@@ -92,6 +92,94 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["handoff.wdt_base"]), 88)
 
 
+def fdt_blob(root: tuple) -> bytes:
+    """Flattened device tree from (name, [(prop, bytes)], [children]) tuples."""
+    strings, struct_block = bytearray(), bytearray()
+
+    def name_off(name: str) -> int:
+        key = name.encode() + b"\0"
+        at = strings.find(key)
+        if at < 0:
+            at = len(strings)
+            strings.extend(key)
+        return at
+
+    def emit(node: tuple) -> None:
+        name, props, children = node
+        struct_block.extend(struct.pack(">I", 1) + name.encode() + b"\0")
+        struct_block.extend(bytes(-len(struct_block) % 4))
+        for prop, value in props:
+            struct_block.extend(struct.pack(">III", 3, len(value), name_off(prop)) + value)
+            struct_block.extend(bytes(-len(struct_block) % 4))
+        for child in children:
+            emit(child)
+        struct_block.extend(struct.pack(">I", 2))
+
+    emit(root)
+    struct_block.extend(struct.pack(">I", 9))
+    rsv = 40
+    so = rsv + 16
+    st = so + len(struct_block)
+    total = st + len(strings)
+    header = struct.pack(">10I", 0xD00DFEED, total, so, st, rsv, 17, 16, 0, len(strings), len(struct_block))
+    return header + bytes(16) + bytes(struct_block) + bytes(strings)
+
+
+def cells(*values: int) -> bytes:
+    return struct.pack(f">{len(values)}I", *values)
+
+
+class TestGicFromFdt(HarnessTestCase):
+    """mq8b_fdt_gicv3_dist: the probe's GICv3 distributor lookup (gate G8)."""
+
+    GIC_PROPS = [("compatible", b"qcom,gic\0arm,gic-v3\0"), ("reg", cells(0, 0x17A00000, 0, 0x10000))]
+
+    def gic(self, root: tuple, blob: bytes | None = None) -> str:
+        path = self.tmp / "gic.dtb"
+        path.write_bytes(fdt_blob(root) if blob is None else blob)
+        return self.run_harness("gic", str(path))
+
+    def board(self, ranges: bytes | None = cells(0, 0, 0, 0, 0x10, 0)) -> tuple:
+        # the SC8280XP layout: /soc@0 (identity ranges) / interrupt-controller@17a00000 / msi-controller
+        its = ("msi-controller@17a40000", [("compatible", b"arm,gic-v3-its\0")], [])
+        intc = ("interrupt-controller@17a00000", self.GIC_PROPS, [its])
+        props = [("#address-cells", cells(2)), ("#size-cells", cells(2))]
+        soc = ("soc@0", props if ranges is None else [("ranges", ranges), *props], [intc])  # no ranges: unmapped
+        return ("", [("#address-cells", cells(2)), ("#size-cells", cells(2))], [("cpus", [], []), soc])
+
+    def test_board_and_qemu_layouts(self) -> None:
+        self.assertEqual(self.gic(self.board()), "0x17a00000")
+        self.assertEqual(self.gic(self.board(ranges=b"")), "0x17a00000")
+        qemu = ("", [("#address-cells", cells(2))],
+                [("intc@8000000", [("compatible", b"arm,gic-v3\0"), ("reg", cells(0, 0x08000000, 0, 0x10000))],
+                  [])])
+        self.assertEqual(self.gic(qemu), "0x8000000")
+
+    def test_rejections(self) -> None:
+        good = fdt_blob(self.board())
+        no_gic = ("", [], [("intc", [("compatible", b"arm,gic-400\0"), ("reg", cells(0, 1, 0, 1))], [])])
+        cases = {
+            "not an FDT": (None, b"\0" * 64),
+            "FDT header out of bounds": (None, good[:-8]),
+            "no arm,gic-v3 node": (no_gic, None),
+            "GICv3 node sits behind a non-identity ranges": (self.board(ranges=cells(0, 0, 0, 0x100, 0x10, 0)), None),
+            "GICv3 node sits behind a non-identity ranges ": (self.board(ranges=None), None),
+            "GICv3 node has no usable reg": (("", [], [("gic", [("compatible", b"arm,gic-v3\0")], [])]), None),
+        }
+        for reason, (root, blob) in cases.items():
+            with self.subTest(reason.strip()):
+                self.assertEqual(self.gic(root, blob), f"ERR {reason.strip()}")
+
+    def test_truncated_structures_are_rejected(self) -> None:
+        good = bytearray(fdt_blob(self.board()))
+        size_struct = struct.unpack_from(">I", good, 36)[0]
+        for cut in range(4, size_struct, 4):
+            blob = bytearray(good)
+            struct.pack_into(">I", blob, 36, cut)
+            with self.subTest(cut=cut):
+                self.assertTrue(self.gic(None, bytes(blob)).startswith(("ERR", "0x17a00000")))
+
+
 class TestFramebufferCheck(HarnessTestCase):
     """mq8b_fb_usable: which GOP framebuffers the loader hands to the EL2 stub's screen console."""
 

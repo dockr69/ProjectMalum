@@ -1,6 +1,6 @@
 /* Malum Q8B UEFI loader (BOOTAA64.EFI).
  *
- * Without \malum\bundle.bin on the boot volume it only probes: it prints the bring-up gates (G1-G5 of
+ * Without \malum\bundle.bin on the boot volume it only probes: it prints the bring-up gates (G1-G5, G8 of
  * docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md), the memory map and GOP mode,
  * writes \malum\probe.txt and \malum\fw.dtb, and returns to the firmware. Nothing is changed on the
  * board.
@@ -326,28 +326,69 @@ static void query_gop(struct framebuffer *fb) {
     fb->depth = 32;
 }
 
-static void dump_firmware_dtb(efi_file *root) {
+/* The firmware's DTB configuration table, or NULL (*why says which) if there is none or it is no FDT. */
+static const uint8_t *firmware_dtb(uint32_t *size, const char **why) {
     for (uint64_t i = 0; i < g_st->number_of_table_entries; ++i) {
         const efi_configuration_table *t = &g_st->configuration_table[i];
         if (!guid_eq(&t->vendor_guid, &kDtbTableGuid)) continue;
         const uint8_t *fdt = (const uint8_t *)t->vendor_table;
         uint32_t magic = (uint32_t)fdt[0] << 24 | (uint32_t)fdt[1] << 16 | (uint32_t)fdt[2] << 8 | fdt[3];
-        uint32_t size = (uint32_t)fdt[4] << 24 | (uint32_t)fdt[5] << 16 | (uint32_t)fdt[6] << 8 | fdt[7];
-        if (magic != 0xd00dfeedU || size < 40 || size > MAX_DTB_BYTES) {
-            out("[Q8B] firmware DTB table entry is not a valid FDT\n");
-            return;
+        *size = (uint32_t)fdt[4] << 24 | (uint32_t)fdt[5] << 16 | (uint32_t)fdt[6] << 8 | fdt[7];
+        if (magic != 0xd00dfeedU || *size < 40 || *size > MAX_DTB_BYTES) {
+            *why = "firmware DTB table entry is not a valid FDT";
+            return NULL;
         }
-        efi_status st = write_file(root, u"\\malum\\fw.dtb", fdt, size);
-        if (st) return out_status("writing fw.dtb", st);
-        out("[Q8B] firmware DTB (");
-        out_dec(size);
-        out(" bytes) saved to \\malum\\fw.dtb\n");
-        return;
+        return fdt;
     }
-    out("[Q8B] firmware provides no DTB configuration table\n");
+    *why = "firmware provides no DTB configuration table";
+    return NULL;
 }
 
-static efi_status probe(efi_file *root) {
+static void dump_firmware_dtb(efi_file *root) {
+    uint32_t size;
+    const char *why;
+    const uint8_t *fdt = firmware_dtb(&size, &why);
+    if (!fdt) {
+        out("[Q8B] ");
+        out(why);
+        out("\n");
+        return;
+    }
+    efi_status st = write_file(root, u"\\malum\\fw.dtb", fdt, size);
+    if (st) return out_status("writing fw.dtb", st);
+    out("[Q8B] firmware DTB (");
+    out_dec(size);
+    out(" bytes) saved to \\malum\\fw.dtb\n");
+}
+
+/* Gate G8: XNU makes the virtual timer (INTID 27) a Group 0 interrupt and takes it as FIQ (pe_fiq.c:
+ * GICR_IGROUPR0, ICC_IGRPEN0_EL1). Non-secure software can do that only if the GIC has a single security
+ * state, GICD_CTLR.DS = 1; in the Non-secure view of a GIC with DS = 0 that bit reads as 0. Read-only. */
+static void report_gic_security(const struct cpu_ids *ids) {
+    uint32_t size;
+    const char *why = "not at EL2 (gate G1), so a hypervisor may own the GIC";
+    uint64_t gicd = 0;
+    const uint8_t *fdt = NULL;
+    if (ids->current_el == 2) fdt = firmware_dtb(&size, &why);
+    if (fdt) why = mq8b_fdt_gicv3_dist(fdt, size, &gicd);
+    if (why) {
+        out("[Q8B] G8 not checked: ");
+        out(why);
+        out("\n");
+        return;
+    }
+    uint32_t ctlr = *(volatile const uint32_t *)(uintptr_t)gicd;
+    out("[Q8B] G8 GICD_CTLR=");
+    out_hex(ctlr);
+    out(" at ");
+    out_hex(gicd);
+    if (ctlr & (1U << 6))
+        out(" DS=1 PASS: Group 0 usable from Non-secure, XNU's timer FIQ works as under QEMU\n");
+    else
+        out(" DS=0 FAIL: Group 0 is Secure; XNU's timer FIQ needs a stub relay (boot continues)\n");
+}
+
+static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
     efi_memory_descriptor *map;
     uint64_t map_size, capacity, key, desc_size;
     efi_status st = get_memory_map(&map, &map_size, &capacity, &key, &desc_size);
@@ -366,6 +407,9 @@ static efi_status probe(efi_file *root) {
     out_dec(largest >> 20);
     out(" MiB)\n");
     dump_firmware_dtb(root);
+    /* G8 reads MMIO the firmware may not have mapped; save everything gathered so far first */
+    save_log(root, u"\\malum\\probe.txt");
+    report_gic_security(ids);
     out("[Q8B] probe done; log saved to \\malum\\probe.txt\n");
     save_log(root, u"\\malum\\probe.txt");
     return EFI_SUCCESS;
@@ -393,6 +437,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         out("[Q8B] ERROR: gate G1 or G2 failed; not booting\n");
         return EFI_UNSUPPORTED;
     }
+    report_gic_security(ids);
     struct mq8b_bundle_header h = mq8b_header(bundle);
 
     struct framebuffer fb;
@@ -553,7 +598,7 @@ efi_status efi_main(efi_handle image, efi_system_table *st) {
         out("[Q8B] no \\malum\\bundle.bin: probe only\n");
         struct framebuffer fb;
         query_gop(&fb);
-        return probe(root);
+        return probe(root, &ids);
     }
     if (rc) return out_status("reading \\malum\\bundle.bin", rc), rc;
     out("[Q8B] bundle: ");

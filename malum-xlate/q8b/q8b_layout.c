@@ -222,3 +222,134 @@ const char *mq8b_fb_usable(const struct mq8b_runtime *rt, uint64_t mem_size, uin
     if (overlaps(rt->fb_base, rt->fb_size, stub_pa, stub_bytes)) return "overlaps the EL2 stub";
     return NULL;
 }
+
+/* --- flattened device tree: locate the GICv3 distributor (gate G8) --- */
+
+#define FDT_MAGIC 0xd00dfeedU
+#define FDT_BEGIN_NODE 1U
+#define FDT_END_NODE 2U
+#define FDT_PROP 3U
+#define FDT_NOP 4U
+#define FDT_END 9U
+#define FDT_MAX_DEPTH 16
+
+static uint32_t be32(const uint8_t *p) {
+    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* Reads `cells` (1 or 2) big-endian cells; returns -1 for other widths. */
+static int fdt_cells(const uint8_t *p, uint32_t cells, uint64_t *v) {
+    if (cells == 1)
+        *v = be32(p);
+    else if (cells == 2)
+        *v = (uint64_t)be32(p) << 32 | be32(p + 4);
+    else
+        return -1;
+    return 0;
+}
+
+static int str_eq(const uint8_t *s, uint64_t avail, const char *lit) {
+    uint64_t i = 0;
+    for (; lit[i]; ++i)
+        if (i >= avail || s[i] != (uint8_t)lit[i]) return 0;
+    return i < avail && s[i] == 0;
+}
+
+static int stringlist_has(const uint8_t *v, uint32_t len, const char *lit) {
+    uint32_t i = 0;
+    while (i < len) {
+        if (str_eq(v + i, len - i, lit)) return 1;
+        while (i < len && v[i])
+            ++i;
+        ++i;
+    }
+    return 0;
+}
+
+struct fdt_node {
+    uint32_t addr_cells, size_cells; /* for this node's children */
+    const uint8_t *ranges, *reg;
+    uint32_t ranges_len, reg_len;
+    int gic, identity; /* identity: this node's own address space maps 1:1 to the CPU's */
+};
+
+/* Whether node n's ranges translate child addresses to identical parent addresses. */
+static int fdt_ranges_identity(const struct fdt_node *n, const struct fdt_node *parent) {
+    if (!n->ranges || n->ranges_len == 0) return n->ranges != NULL;
+    if (n->addr_cells > 2 || parent->addr_cells > 2 || n->size_cells > 2) return 0;
+    uint32_t entry = (n->addr_cells + parent->addr_cells + n->size_cells) * 4U;
+    if (entry == 0 || n->ranges_len % entry) return 0;
+    for (uint32_t off = 0; off < n->ranges_len; off += entry) {
+        uint64_t child, par;
+        if (fdt_cells(n->ranges + off, n->addr_cells, &child) ||
+            fdt_cells(n->ranges + off + n->addr_cells * 4U, parent->addr_cells, &par) || child != par)
+            return 0;
+    }
+    return 1;
+}
+
+const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gicd) {
+    if (!fdt || size < 40 || be32(fdt) != FDT_MAGIC) return "not an FDT";
+    uint64_t total = be32(fdt + 4), so = be32(fdt + 8), str = be32(fdt + 12);
+    uint64_t str_size = be32(fdt + 32), so_size = be32(fdt + 36);
+    if (total > size || so % 4 || so + so_size > total || str + str_size > total)
+        return "FDT header out of bounds";
+    struct fdt_node nodes[FDT_MAX_DEPTH + 1];
+    nodes[0] = (struct fdt_node){.addr_cells = 2, .size_cells = 1, .identity = 1};
+    uint32_t depth = 0;
+    uint64_t pos = so, end = so + so_size;
+    while (pos + 4 <= end) {
+        uint32_t tok = be32(fdt + pos);
+        pos += 4;
+        if (tok == FDT_BEGIN_NODE) {
+            if (depth == FDT_MAX_DEPTH) return "FDT nested too deeply";
+            if (depth > 0) {
+                struct fdt_node *p = &nodes[depth];
+                p->identity =
+                    nodes[depth - 1].identity && (depth == 1 || fdt_ranges_identity(p, &nodes[depth - 1]));
+            }
+            while (pos < end && fdt[pos])
+                ++pos;
+            if (pos >= end) return "FDT node name runs past the structure block";
+            pos = (pos + 4) & ~3ULL;
+            nodes[++depth] = (struct fdt_node){.addr_cells = 2, .size_cells = 1};
+        } else if (tok == FDT_PROP) {
+            if (depth == 0 || pos + 8 > end) return "FDT property outside a node";
+            uint32_t len = be32(fdt + pos), name = be32(fdt + pos + 4);
+            pos += 8;
+            if (len > end - pos || name >= str_size) return "FDT property out of bounds";
+            const uint8_t *v = fdt + pos, *nm = fdt + str + name;
+            uint64_t nm_avail = str_size - name;
+            struct fdt_node *n = &nodes[depth];
+            if (str_eq(nm, nm_avail, "#address-cells") && len == 4)
+                n->addr_cells = be32(v);
+            else if (str_eq(nm, nm_avail, "#size-cells") && len == 4)
+                n->size_cells = be32(v);
+            else if (str_eq(nm, nm_avail, "ranges"))
+                n->ranges = v, n->ranges_len = len;
+            else if (str_eq(nm, nm_avail, "reg"))
+                n->reg = v, n->reg_len = len;
+            else if (str_eq(nm, nm_avail, "compatible"))
+                n->gic = stringlist_has(v, len, "arm,gic-v3");
+            pos = (pos + len + 3) & ~3ULL;
+        } else if (tok == FDT_END_NODE) {
+            if (depth == 0) return "unbalanced FDT end node";
+            struct fdt_node *n = &nodes[depth], *parent = &nodes[depth - 1];
+            /* children of node `parent` live in its address space; identity was set when the first child began */
+            int parent_identity = depth == 1 || parent->identity;
+            if (n->gic) {
+                if (!parent_identity) return "GICv3 node sits behind a non-identity ranges";
+                if (!n->reg || n->reg_len < parent->addr_cells * 4U ||
+                    fdt_cells(n->reg, parent->addr_cells, gicd))
+                    return "GICv3 node has no usable reg";
+                return NULL;
+            }
+            --depth;
+        } else if (tok == FDT_END) {
+            break;
+        } else if (tok != FDT_NOP) {
+            return "unknown FDT token";
+        }
+    }
+    return "no arm,gic-v3 node";
+}

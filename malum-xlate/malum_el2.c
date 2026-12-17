@@ -364,6 +364,31 @@ static void el2_clean_poc_range(uint64_t pa, uint64_t len) {
 }
 #endif
 
+#ifdef TARGET_Q8B
+/* What a secondary reads with its MMU off before it turns translation on: the same 26B131 kernel
+ * objects el2_flush_xnu_smp_handoff() cleans on the Pi 5, as offsets from the kernel image base
+ * (Pi 5 PA - 0x43004000): ResetHandlerData, const boot_args, the bootstrap page tables and cpu_ttep,
+ * then the CpuDataEntries array and each cpu_data it points to (physical addresses, range-checked). */
+#define XNU_ENTRY_OFFSET (0x09ed0480ULL - 0x07004000ULL)
+static void el2_flush_xnu_smp_handoff(void) {
+    const uint64_t lo = g_handoff.phys_base, hi = g_handoff.phys_base + g_handoff.mem_size;
+    const uint64_t kbase = g_handoff.kernel_entry_pa - XNU_ENTRY_OFFSET;
+    const uint64_t reset_data_pa = kbase + 0x88c000ULL;
+    if (kbase < lo || reset_data_pa + 0x100ULL > hi || kbase + 0x92c100ULL > hi) return;
+    el2_clean_poc_range(reset_data_pa, 0x100ULL);
+    el2_clean_poc_range(kbase + 0x8a0c40ULL, 0x1000ULL);  /* const boot_args */
+    el2_clean_poc_range(kbase + 0x8a4000ULL, 0x20000ULL); /* bootstrap page tables */
+    el2_clean_poc_range(kbase + 0x92c000ULL, 0x100ULL);   /* cpu_ttep */
+    uint64_t entries_pa = *(volatile uint64_t *)(reset_data_pa + 8ULL);
+    if (entries_pa < lo || entries_pa + 0x200ULL > hi) return;
+    el2_clean_poc_range(entries_pa, 0x200ULL);
+    for (uint32_t i = 0; i < 32u; ++i) {
+        uint64_t cd_pa = *(volatile uint64_t *)(entries_pa + (uint64_t)i * 16ULL);
+        if (cd_pa >= lo && cd_pa + 0x1000ULL <= hi) el2_clean_poc_range(cd_pa, 0x1000ULL);
+    }
+}
+#endif
+
 #ifdef TARGET_PI5
 static void el2_flush_xnu_smp_handoff(void) {
     const uint64_t reset_data_pa = 0x43890000ULL;
@@ -469,8 +494,8 @@ void el2_handle_sync(TrapFrame *tf) {
                 uint64_t psci_mpidr = target << 8; /* BCM2712 Cortex-A76 uses Aff1 = core ID */
 #elif defined(TARGET_Q8B)
                 /* The secondary starts XNU's reset path with SCTLR_EL1.M=0, so the data it reads must be
-                 * at PoC. Where XNU allocated it is not known here: clean the whole managed range. */
-                el2_clean_poc_range(g_handoff.phys_base, g_handoff.mem_size);
+                 * at PoC. */
+                el2_flush_xnu_smp_handoff();
                 uint64_t psci_mpidr = target << CPU_AFF_SHIFT; /* SC8280XP: Aff1 = core */
 #else
                 uint64_t psci_mpidr = target;
@@ -521,12 +546,8 @@ void el2_handle_sync(TrapFrame *tf) {
         } else if (fid == 0x84000000ULL) {
             tf->x[0] = 0x00010001ULL; /* PSCI 1.1 */
         } else if (fid == 0x8400000aULL) {
-#ifdef TARGET_Q8B
-            tf->x[0] = (tf->x[1] == 0x84000008ULL || tf->x[1] == 0x84000009ULL) ? 0ULL : (uint64_t)-1LL;
-#else
             tf->x[0] = (tf->x[1] == 0xc4000003ULL || tf->x[1] == 0x84000008ULL ||
                         tf->x[1] == 0x84000009ULL) ? 0ULL : (uint64_t)-1LL;
-#endif
         } else {
             if (g_hvc_logs < 8) {
                 g_hvc_logs++;

@@ -82,7 +82,7 @@ Every row below matches it. The probe's `fw.dtb` remains the final word for the 
 | CPUs | 8: `cpu@0`–`cpu@300` Cortex-A78C, `cpu@400`–`cpu@700` Cortex-X1C (MPIDR Aff1 = core) | sc8280xp.dtsi, firmware DTB |
 | PSCI | 1.0, `smc` | sc8280xp.dtsi |
 | GIC | v3, GICD `0x17a00000` (64 KiB), GICR `0x17a60000`, 8 × `0x20000`, ITS `0x17a40000` | sc8280xp.dtsi, firmware DTB |
-| Timer | `arm,armv8-timer`, PPIs 13/14/11/10 (secure phys, non-secure phys, virtual, hypervisor) | firmware DTB |
+| Timer | `arm,armv8-timer`, PPIs 13/14/11/10 (secure phys, non-secure phys, virtual, hypervisor); PMU PPI 7; GIC maintenance PPI 9 | firmware DTB |
 | Watchdog | `watchdog@17c10000`, `qcom,apss-wdt-sc8280xp` + `qcom,kpss-wdt`: EN 0x8, STS 0xC, BARK 0x10, BITE 0x14 (Linux `qcom-wdt.c`) | firmware DTB, Linux |
 | Debug UART | `uart17`, GENI SE at `0x00884000`, `serial0`, compatible `qcom,geni-debug-uart`. Radxa calls it UART0: 40-pin header pin 8 (TX), 10 (RX), 6 (GND), 115200 8N1 | Q8B DTS patch, Radxa UART debug page |
 | DRAM | Starts `0x80000000`; the `memory` node is left for UEFI to fill. Thirteen `no-map` carve-outs from `0x80000000` to `0xC5100000`, among them the `0x8C600000` video region and `0xAEB00000`–`0xC5100000`. Below 4 GiB at most ~940 MiB stay free, so on the 16 GB board the 0xBC000000-byte managed range will sit above 4 GiB | sc8280xp.dtsi, firmware DTB |
@@ -107,6 +107,7 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
 | G5 | UEFI memory map: largest conventional region ≥ 3 GiB that admits `PHYS_BASE ≡ VIRT_BASE (mod 32 MiB)`. Expected above 4 GiB (see DRAM); XNU booted in QEMU with `phys_base` 0x140F04000 (`qemu_xnu.py --min-phys`) | Reduce `MEM_SIZE`, or patch the kernel's physmap assumption |
 | G6 | GENI TX works after `ExitBootServices`; the screen shows the stub's console | The stub console is always mirrored to the GOP framebuffer (Stage 1b), so a silent UART still leaves output on screen. If the screen goes dark at `ExitBootServices`, only GENI remains |
 | G7 | No reset within 60 s of `ExitBootServices`. The stub prints the APSS watchdog's EN/STS/BARK/BITE (bundle default `report`) | Rebuild with `make_bundle.py --watchdog disable`: the stub then clears WDT_EN as `qcom_wdt_stop()` does |
+| G8 | `GICD_CTLR.DS` = 1: XNU makes the virtual timer (INTID 27) Group 0 and takes it as FIQ, which Non-secure software can only do on a GIC with one security state. The loader finds the distributor in the firmware DTB and reads `GICD_CTLR` (bit 6 reads 0 in the Non-secure view when DS = 0) | Stub relays the virtual timer: physical IRQ to EL2, virtual FIQ to XNU (as the Pi 5 relay does for IRQs) |
 
 ## 4. Stages
 
@@ -197,8 +198,12 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
 - Placement above 4 GiB (G5): `qemu_xnu.py --min-phys` makes the loader ignore memory below a given
   address (QEMU-only build define). XNU reached the root-device wait with `phys_base` 0x140F04000 and
   0x880F04000.
+- Interrupt numbers, checked against the 26B131 kernel: XNU hard-codes the virtual timer as INTID 27
+  (pe_fiq.c writes `GICR_IGROUPR0 = 0x81FFFFFF`, making INTIDs 25–30 Group 0, and `GICR_ISENABLER0 = 1 << 27`),
+  and the stock DT's CPU nodes name INTID 23 (PMU). The SC8280XP has the virtual timer on PPI 11 (INTID 27)
+  and the PMU on PPI 7 (INTID 23), so the numbers match. What may not carry over is the group: see G8.
 - Board risks still open: G6 (GENI after `ExitBootServices`), G7 (does the firmware leave the watchdog
-  running?), SC8280XP GIC/timer interrupt numbers versus the vma2 tree, and whether one contiguous
+  running?), G8 (can Non-secure use Group 0, or must the stub relay the timer?), and whether one contiguous
   conventional region of 0xBC000000 bytes exists above 4 GiB (G5).
 
 ### Stage 2: base peripherals
@@ -215,9 +220,12 @@ target. It has to: AppleARMGICv3 matches `GICR_TYPER[47:32]` against `reg`, and 
 XNU's reset path, however, looks up `cpu_data` by `MPIDR_EL1 & 0xff` (the vma2 build lacks `HAS_CLUSTER`),
 so `q8b_kernel.patch_reset_mpidr` widens that one mask to `0xffff`, as the `HAS_CLUSTER` build does. The
 stub relays XNU's PSCI `CPU_ON` to the firmware; the secondary enters the stub's trampoline at EL2 and then
-XNU's entry at EL1. Before each `CPU_ON` the stub cleans the whole managed range
-to PoC, because the secondary starts XNU's reset path with its MMU off and the stub cannot know where XNU
-put the data it reads; QEMU does not model caches, so only the board can show whether this is enough.
+XNU's entry at EL1. Before each `CPU_ON` the stub cleans to PoC what the secondary reads with its MMU off:
+the same 26B131 objects the Pi 5 stub cleans (ResetHandlerData, const boot_args, bootstrap page tables,
+cpu_ttep, CpuDataEntries and each cpu_data), located from the kernel image base instead of fixed Pi
+addresses and range-checked against the managed range. An earlier version cleaned all 3 GiB per CPU;
+that would have cost seconds per core on the board. QEMU does not model caches, so only the board shows
+whether this set is enough. `PSCI_FEATURES` now reports `CPU_ON` as supported, as on the other targets.
 The console has a bakery lock, because the stub's data is Device memory (MMU off), where exclusives are
 CONSTRAINED UNPREDICTABLE. QEMU evidence with `--cpus 8 --cpu neoverse-v1,sve=off`: 7 of 7 secondaries
 start and XNU reaches the root-device wait, both in the plain `virt` layout and with `--aff1`, where QEMU

@@ -57,4 +57,9 @@ const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest, c
 const char *mq8b_fb_usable(const struct mq8b_runtime *rt, uint64_t mem_size, uint64_t stub_pa,
                            uint64_t stub_bytes);
 
+/* Finds the first node compatible with "arm,gic-v3" in a flattened device tree of `size` bytes and stores
+ * the CPU physical address of its first reg entry (the distributor). Every ancestor's ranges must be empty
+ * or identity, so the reg address is the physical one. Returns NULL on success or a static reason. */
+const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gicd);
+
 #endif

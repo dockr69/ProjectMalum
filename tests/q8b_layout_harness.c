@@ -7,6 +7,7 @@
  *                               validate, copy segments, apply fixups, print each segment as hex
  *   fb BASE SIZE STRIDE WIDTH HEIGHT DEPTH PHYS MEM STUB STUB_BYTES
  *                               print mq8b_fb_usable's "OK" or "ERR <reason>"
+ *   gic FILE                    print the FDT's GICv3 distributor address or "ERR <reason>"
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -48,6 +49,18 @@ int main(int argc, char **argv) {
                offsetof(struct mq8b_handoff, fb_stride));
         printf("header.wdt_base %zu\nhandoff.wdt_base %zu\n", offsetof(struct mq8b_bundle_header, wdt_base),
                offsetof(struct mq8b_handoff, wdt_base));
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "gic")) {
+        uint64_t size, gicd = 0;
+        uint8_t *b = slurp(argv[2], &size);
+        if (!b) return 2;
+        const char *err = mq8b_fdt_gicv3_dist(b, size, &gicd);
+        if (err)
+            printf("ERR %s\n", err);
+        else
+            printf("%#llx\n", (unsigned long long)gicd);
+        free(b);
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "validate")) {

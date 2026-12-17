@@ -91,6 +91,9 @@ def probe_run(esp: Path, work: Path, c: Checks) -> None:
     c.check((esp / "malum" / "probe.txt").is_file(), "probe: \\malum\\probe.txt written")
     dtb = esp / "malum" / "fw.dtb"
     c.check(dtb.is_file() and dtb.read_bytes()[:4] == b"\xd0\x0d\xfe\xed", "probe: \\malum\\fw.dtb is an FDT")
+    # QEMU virt without secure=on has a GIC with one security state, so the gate must pass
+    c.check("G8 GICD_CTLR=" in out and "at 0x0000000008000000 DS=1 PASS" in out,
+            "probe: G8 finds the GICv3 distributor in the DTB and reads DS=1")
 
 
 def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: Checks) -> None:
