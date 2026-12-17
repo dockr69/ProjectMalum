@@ -42,24 +42,45 @@ def edk2_dir() -> Path:
     return Path(qemu).resolve().parent.parent / "share" / "qemu"
 
 
-def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True,
-             cpu: str = "cortex-a76", mem: str = "4G", smp: int = 1) -> tuple[str, int | None]:
+def fat_image(esp: Path, work: Path) -> Path | None:
+    """The ESP as a real FAT image (mtools), or None without mtools. QEMU's vvfat (fat:rw:) loses files the
+    guest writes once the loader is larger than 16 KiB (seen with QEMU 10.2: \\malum\\probe.txt vanished)."""
+    if not (shutil.which("mformat") and shutil.which("mcopy")):
+        print("[smoke] mtools not found: using QEMU's vvfat, which can lose files the loader writes")
+        return None
+    img = work / "esp.img"
+    with img.open("wb") as f:
+        f.truncate(64 << 20)
+    subprocess.run(["mformat", "-i", str(img), "-F", "::"], check=True, capture_output=True)
+    for entry in esp.iterdir():
+        subprocess.run(["mcopy", "-i", str(img), "-s", "-Q", str(entry), "::/"], check=True, capture_output=True)
+    return img
+
+
+def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True, cpu: str = "cortex-a76",
+             mem: str = "4G", smp: int = 1, writable_esp: bool = False) -> tuple[str, int | None]:
+    """writable_esp: boot from a FAT image and copy its \\malum directory back into esp afterwards."""
     fw = edk2_dir()
+    img = fat_image(esp, work) if writable_esp else None
+    drive = f"file={img},format=raw" if img else f"file=fat:rw:{esp},format=raw"
     vars_fd = work / "vars.fd"
     shutil.copyfile(fw / "edk2-arm-vars.fd", vars_fd)
     cmd = ["qemu-system-aarch64", "-M", "virt,virtualization=on,gic-version=3" + ("" if acpi else ",acpi=off"), "-cpu", cpu,
            "-smp", str(smp), "-m", mem, "-nographic", "-no-reboot", "-device", "ramfb",
            "-drive", f"if=pflash,format=raw,readonly=on,file={fw / 'edk2-aarch64-code.fd'}",
            "-drive", f"if=pflash,format=raw,file={vars_fd}",
-           "-drive", f"file=fat:rw:{esp},format=raw,if=none,id=esp", "-device", "virtio-blk-pci,drive=esp"]
+           "-drive", f"{drive},if=none,id=esp", "-device", "virtio-blk-pci,drive=esp"]
     try:
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_S)
-        return r.stdout.decode("utf-8", "replace"), r.returncode
+        out, rc = r.stdout.decode("utf-8", "replace"), r.returncode
     except subprocess.TimeoutExpired as e:
-        out = e.stdout.decode("utf-8", "replace") if e.stdout else ""
+        out, rc = e.stdout.decode("utf-8", "replace") if e.stdout else "", None
         if expect_exit:
             out += "\n[smoke] QEMU did not exit within the timeout\n"
-        return out, None
+    if img:
+        subprocess.run(["mcopy", "-i", str(img), "-s", "-o", "-n", "-Q", "::/malum", str(esp)],
+                       check=True, capture_output=True)
+    return out, rc
 
 
 class Checks:
@@ -83,7 +104,7 @@ def crumb(text: str, ident: int) -> tuple[int, int] | None:
 
 def probe_run(esp: Path, work: Path, c: Checks) -> None:
     # edk2 publishes the DTB configuration table only when it has no ACPI tables to offer.
-    out, _ = run_qemu(esp, work, expect_exit=False, acpi=False)
+    out, _ = run_qemu(esp, work, expect_exit=False, acpi=False, writable_esp=True)
     (work / "probe-serial.log").write_text(out)
     c.check("[Q8B] G1 CurrentEL=2 PASS" in out, "probe: loader runs at EL2 under edk2")
     c.check("TGran16=1 PASS" in out or "TGran16=2 PASS" in out, "probe: TGran16 reported")
@@ -102,7 +123,7 @@ def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: C
                               entry_offset=0, console=f"pl011:{PL011:#x}", mem_size=mem_size,
                               cmdline="-v serial=3", watchdog=f"disable:{PL031:#x}")
     (esp / "malum" / "bundle.bin").write_bytes(bundle)
-    out, rc = run_qemu(esp, work, expect_exit=True)
+    out, rc = run_qemu(esp, work, expect_exit=True, writable_esp=True)
     (work / "boot-serial.log").write_text(out)
 
     phys = hexval(r"G5 PASS managed range (0x[0-9a-f]+)", out)

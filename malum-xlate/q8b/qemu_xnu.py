@@ -11,6 +11,7 @@ version banner appeared.
 from __future__ import annotations
 
 import argparse
+import re
 import shutil
 import sys
 import tempfile
@@ -21,6 +22,7 @@ sys.path.insert(0, str(Q8B_DIR))
 
 import build_q8b  # noqa: E402
 import make_bundle  # noqa: E402
+import q8b_kernel  # noqa: E402
 import qemu_smoke  # noqa: E402
 
 
@@ -53,10 +55,19 @@ def main() -> int:
     ap.add_argument("--aff1", action="store_true",
                     help="the board's MPIDR layout (CPU n = Aff1 n): QEMU gets 113 vCPUs, vCPU 16n being CPU n, and "
                          "the bundle uses profile qemu-aff1")
+    ap.add_argument("--gic-relay", action="store_true",
+                    help="force the stub's GIC relay on (gate G8 fallback for a GIC with DS = 0; QEMU's has DS = 1)")
+    ap.add_argument("--ds0", action="store_true",
+                    help="emulate the board's likely GIC (DS = 0) for the relay: XNU's Group 0 setting is patched out, "
+                         "the firmware DTB is withheld so the loader cannot read DS; implies --gic-relay")
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--llvm-bin", type=Path)
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
     args = ap.parse_args()
+    args.gic_relay = args.gic_relay or args.ds0
+    kernel = bytearray(args.kernel.read_bytes())
+    if args.ds0:
+        q8b_kernel.patch_emulate_ds0(kernel)
 
     with tempfile.TemporaryDirectory(prefix="malum-q8b-xnu-") as tmp:
         work = Path(tmp)
@@ -66,18 +77,20 @@ def main() -> int:
         el2_elf, el2_bin = build_q8b.build_stub(out, clang, build_q8b.find_tool("llvm-objcopy", args.llvm_bin))
         efi = build_q8b.build_loader(out, clang, build_q8b.find_tool("lld-link", args.llvm_bin), args.min_phys)
         bundle = make_bundle.make_bundle(el2_elf=el2_elf.read_bytes(), el2_bin=el2_bin.read_bytes(),
-                                         kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
+                                         kernel=bytes(kernel), stock_dt=args.dt.read_bytes(),
                                          trustcache=make_bundle.trustcache_blob(args.trustcache),
                                          profile="qemu-aff1" if args.aff1 else "qemu", console=args.console,
                                          pauth_off=not args.keep_pauth,
-                                         cpus=args.cpus)
+                                         cpus=args.cpus, gic_relay="force" if args.gic_relay else None)
         esp = work / "esp"
         (esp / "EFI" / "BOOT").mkdir(parents=True)
         (esp / "malum").mkdir()
         shutil.copyfile(efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
         (esp / "malum" / "bundle.bin").write_bytes(bundle)
         qemu_smoke.TIMEOUT_S = args.timeout
+        # edk2 passes its DTB, which gate G8 reads, only without ACPI: --gic-relay sees DS = 1, --ds0 nothing
         log, _ = qemu_smoke.run_qemu(esp, work, expect_exit=False, cpu=args.cpu,
+                                     acpi=not args.gic_relay or args.ds0,
                                      mem=f"{qemu_ram_gib(args.min_phys)}G", smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus)
         (work / "xnu-serial.log").write_text(log)
         if args.keep:
@@ -87,12 +100,20 @@ def main() -> int:
     ok = "Darwin Kernel Version" in log
     print(f"[xnu] {'PASS' if ok else 'FAIL'}: XNU version banner {'seen' if ok else 'not seen'} "
           f"({args.console} console, cpu {args.cpu}, PAuth {'kept' if args.keep_pauth else 'off'}"
-          f"{', MPIDR Aff1 layout' if args.aff1 else ''})")
+          f"{', MPIDR Aff1 layout' if args.aff1 else ''}{', GIC relay forced' if args.gic_relay else ''}{', DS = 0 emulated' if args.ds0 else ''})")
     if args.cpus > 1:
         online = log.count("[EL2 SMP] Secondary CPU online")
         smp_ok = online == args.cpus - 1
         print(f"[xnu] {'PASS' if smp_ok else 'FAIL'}: {online} of {args.cpus - 1} secondary CPUs entered EL1")
         ok = ok and smp_ok
+    if args.gic_relay:
+        relayed = len(re.findall(r"G8 GIC relay cpu=\S+ on", log))
+        relay_ok = relayed == args.cpus
+        print(f"[xnu] {'PASS' if relay_ok else 'FAIL'}: GIC relay on for {relayed} of {args.cpus} CPUs")
+        # the root-device wait comes after many timed sleeps: it needs the relayed timer FIQ
+        waited = "Waiting on <dict" in log
+        print(f"[xnu] {'PASS' if waited else 'FAIL'}: root-device wait {'reached' if waited else 'not reached'}")
+        ok = ok and relay_ok and waited
     return 0 if ok else 1
 
 

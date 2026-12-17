@@ -242,7 +242,7 @@ number) takes the same path for A78C (0xD4B) and X1C (0xD4C), and one site store
 global that the last core to start overwrites. If that ever matters, the stub can report the boot CPU's MIDR
 on every core.
 `make_bundle.py --cpus` defaults to 1 until the single-CPU boot works on the board.
-Timer delivery if G8 reads DS = 0 (design, not built): the GIC then has two security states, Non-secure
+Timer delivery if G8 reads DS = 0 (built, `q8b/q8b_vgic.c`, QEMU-tested): the GIC then has two security states, Non-secure
 writes to `GICR_IGROUPR0` are ignored, and INTID 27 stays a Group 1 interrupt that would reach XNU's IRQ path
 instead of its FIQ path. XNU's use of the GIC CPU interface is small: `ICC_IAR0/EOIR0` for the timer FIQ
 (one site), `ICC_IAR1/EOIR1` in AppleARMGICv3 for device IRQs, `ICC_SGI1R` for IPIs, and setup writes to
@@ -252,9 +252,21 @@ interface. Physical interrupts arrive at EL2, where the stub acknowledges them, 
 and injects them through the list registers with the HW bit set: INTID 27 as virtual Group 0 (a vFIQ, as XNU
 expects), everything else as Group 1. XNU's virtual EOI then deactivates the physical interrupt. XNU's
 `ICC_SGI1R` writes trap to EL2 and are re-issued unchanged, which works because the virtual and physical
-MPIDRs now match. A78C/X1C have 4 list registers, so the stub needs a small pending queue and the underflow
-maintenance interrupt. XNU's GICD/GICR MMIO writes (enables, priorities, routing) still reach the hardware.
-The relay can be tested under QEMU even though QEMU's GIC has DS = 1, by forcing it on.
+MPIDRs now match. A78C/X1C (and QEMU) have 4 list registers, so the stub keeps a 32-entry pending queue per CPU and refills from
+the underflow maintenance interrupt (PPI 9, INTID 25), before ending it, since it is level-triggered. If the
+queue overflows, the dropped interrupt is deactivated, so a level one such as the timer fires again. XNU's GICD/GICR MMIO writes (enables, priorities,
+routing) still reach the hardware. ABI 4 carries the redistributor region and a mode in the bundle:
+`auto` (q8b default) turns the relay on exactly when the loader reads DS = 0 at EL2, `force` always, `off`
+never. With DS = 0 the stub never touches Group 0 registers (they are Secure and may trap to EL3); a stray FIQ
+at EL2 is reported and ignored, and if they keep coming (SCR_EL3.FIQ = 0) the stub stops with that reason. QEMU evidence (`qemu_xnu.py`, `neoverse-v1,sve=off`): QEMU's GIC has DS = 1,
+so `--ds0` reproduces the board's view by patching XNU's two `GICR_IGROUPR0 = 0x81FFFFFF` writes to all-ones
+(everything stays Group 1, as a Non-secure write under DS = 0 leaves it) and withholding the firmware DTB, so
+the stub runs its Group 1 path. With the relay, XNU reaches the root-device wait with 1 CPU and with 8 CPUs
+in the `--aff1` layout (7 of 7 secondaries; IPIs through the trapped `ICC_SGI1R`). `--gic-relay` alone
+(DS = 1, Group 0 path) also reaches it. Negative control: relay on but physical Group 0 left disabled while
+XNU makes the timer Group 0, so no timer interrupt arrives; XNU stops after the `stf0` attach messages, far
+short of the root-device wait. Not covered by QEMU: an EL3 that routes FIQs to itself, and the SC8280XP GIC's
+own behaviour.
 Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained before the loader) or with a
 `cpu max frequency` limit set in BIOS.
 

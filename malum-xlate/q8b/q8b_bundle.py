@@ -26,9 +26,9 @@ from typing import Callable
 # DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size) -> (blob, [(kind, width, offset, addend)])
 DtFactory = Callable[[int, int, int, int], tuple[bytes, list[tuple[int, int, int, int]]]]
 
-ABI_VERSION = 3
+ABI_VERSION = 4
 BUNDLE_MAGIC = 0x4238514D
-HEADER_FMT = "<6I6Q2IQ"
+HEADER_FMT = "<6I6Q2IQ2Q2I"
 SEGMENT_FMT = "<IIQQQQ"
 FIXUP_FMT = "<IHBBQQ"
 
@@ -47,6 +47,7 @@ FIX_FB_PRESENT = 9
 
 CONSOLE_KINDS = {"none": 0, "pl011": 1, "geni": 2}
 WATCHDOG_MODES = {"none": 0, "report": 1, "disable": 2}  # q8b_abi.h MQ8B_WDT_*
+GIC_RELAY_MODES = {"off": 0, "auto": 1, "force": 2}  # q8b_abi.h MQ8B_RELAY_*
 
 KERNEL_OFFSET = 0x100000
 CONSOLE_PAGE_OFFSET = KERNEL_OFFSET - 0x4000
@@ -80,7 +81,8 @@ def align_up(v: int, a: int) -> int:
 
 def pack_bundle(*, segments: list[Segment], fixups: list[Fixup], console_kind: int, console_base: int,
                 virt_base: int, phys_align: int, mem_size: int, kernel_entry_offset: int,
-                boot_args_offset: int, wdt_mode: int = 0, wdt_base: int = 0, cpu_aff_shift: int = 0) -> bytes:
+                boot_args_offset: int, wdt_mode: int = 0, wdt_base: int = 0, cpu_aff_shift: int = 0,
+                gic_relay: int = 0, gicr_base: int = 0, gicr_size: int = 0) -> bytes:
     header_size = struct.calcsize(HEADER_FMT)
     data_off = align_up(header_size + len(segments) * struct.calcsize(SEGMENT_FMT)
                         + len(fixups) * struct.calcsize(FIXUP_FMT), 16)
@@ -95,7 +97,7 @@ def pack_bundle(*, segments: list[Segment], fixups: list[Fixup], console_kind: i
                          for f in fixups)
     header = struct.pack(HEADER_FMT, BUNDLE_MAGIC, ABI_VERSION, header_size, len(segments), len(fixups),
                          console_kind, console_base, virt_base, phys_align, mem_size, kernel_entry_offset,
-                         boot_args_offset, wdt_mode, cpu_aff_shift, wdt_base)
+                         boot_args_offset, wdt_mode, cpu_aff_shift, wdt_base, gicr_base, gicr_size, gic_relay, 0)
     tables = header + seg_table + fix_table
     return tables + bytes(data_off - len(tables)) + payload
 
@@ -174,12 +176,33 @@ def parse_watchdog(spec: str) -> tuple[int, int]:
     return WATCHDOG_MODES[mode], value
 
 
+def parse_gic_relay(spec: str) -> tuple[int, int, int]:
+    """'off', or 'auto|force:<GICR base>:<GICR size>' -> (mode, base, size)."""
+    mode, _, rest = spec.partition(":")
+    if mode not in GIC_RELAY_MODES:
+        raise ValueError(f"unknown GIC relay mode {mode!r}; expected off, auto or force")
+    if mode == "off":
+        if rest:
+            raise ValueError("GIC relay off takes no redistributor region")
+        return 0, 0, 0
+    base_s, _, size_s = rest.partition(":")
+    try:
+        base, size = int(base_s, 0), int(size_s, 0)
+    except ValueError:
+        raise ValueError(f"GIC relay {mode} needs <GICR base>:<GICR size>, e.g. {mode}:0x17a60000:0x100000") from None
+    if base <= 0 or base & 0xFFFF or size <= 0 or size % 0x20000 or size > 0x10000000:
+        raise ValueError("GICR base must be 64 KiB aligned and its size a nonzero multiple of 128 KiB up to 256 MiB")
+    return GIC_RELAY_MODES[mode], base, size
+
+
 def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, console: str,
           mem_size: int = DEFAULT_MEM_SIZE, virt_base: int = DEFAULT_VIRT_BASE, cmdline: str = "",
           trustcache: bytes = b"", ramdisk: bytes = b"", devicetree: DtFactory | None = None,
-          console_page: bool = False, watchdog: str = "none", cpu_aff_shift: int = 0) -> bytes:
+          console_page: bool = False, watchdog: str = "none", cpu_aff_shift: int = 0,
+          gic_relay: str = "off") -> bytes:
     file_bytes, mem_bytes = elf_load_extent(el2_elf)
     wdt_mode, wdt_base = parse_watchdog(watchdog)
+    relay_mode, gicr_base, gicr_size = parse_gic_relay(gic_relay)
     if cpu_aff_shift not in (0, 8):
         raise ValueError("cpu_aff_shift must be 0 (MPIDR Aff0 = CPU) or 8 (Aff1 = CPU)")
     if file_bytes != len(el2_bin):
@@ -218,7 +241,8 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
         segments=segments,
         fixups=fixups, console_kind=console_kind, console_base=console_base, virt_base=virt_base,
         phys_align=PHYS_ALIGN, mem_size=mem_size, kernel_entry_offset=KERNEL_OFFSET + entry_offset,
-        boot_args_offset=ba_offset, wdt_mode=wdt_mode, wdt_base=wdt_base, cpu_aff_shift=cpu_aff_shift)
+        boot_args_offset=ba_offset, wdt_mode=wdt_mode, wdt_base=wdt_base, cpu_aff_shift=cpu_aff_shift,
+        gic_relay=relay_mode, gicr_base=gicr_base, gicr_size=gicr_size)
 
 
 def main() -> None:
@@ -235,6 +259,9 @@ def main() -> None:
                     help="physical MPIDR of logical CPU n is n << shift: 8 on the Q8B (default), 0 on QEMU virt")
     ap.add_argument("--watchdog", default="none",
                     help="APSS watchdog after ExitBootServices: none (default), report:<base> or disable:<base>")
+    ap.add_argument("--gic-relay", default="off",
+                    help="timer relay through the virtual GIC: off (default), auto:<GICR base>:<size> "
+                         "(on if GICD_CTLR.DS = 0) or force:<GICR base>:<size>")
     ap.add_argument("--virt-base", type=lambda s: int(s, 0), default=DEFAULT_VIRT_BASE)
     ap.add_argument("--cmdline", default="", help="XNU boot-args")
     ap.add_argument("-o", "--output", type=Path, required=True)
@@ -242,7 +269,7 @@ def main() -> None:
     blob = build(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
                  kernel=args.kernel.read_bytes(), entry_offset=args.entry_offset, console=args.console,
                  mem_size=args.mem_size, virt_base=args.virt_base, cmdline=args.cmdline,
-                 watchdog=args.watchdog, cpu_aff_shift=args.cpu_aff_shift)
+                 watchdog=args.watchdog, cpu_aff_shift=args.cpu_aff_shift, gic_relay=args.gic_relay)
     tmp = args.output.with_name(args.output.name + ".tmp")
     tmp.write_bytes(blob)
     tmp.replace(args.output)

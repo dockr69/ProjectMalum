@@ -81,7 +81,7 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["header"]), struct.calcsize(qb.HEADER_FMT))
         self.assertEqual(int(got["segment"]), struct.calcsize(qb.SEGMENT_FMT))
         self.assertEqual(int(got["fixup"]), struct.calcsize(qb.FIXUP_FMT))
-        self.assertEqual(int(got["handoff"]), 104)
+        self.assertEqual(int(got["handoff"]), 128)
         self.assertEqual(int(got["header.console_base"]), 24)
         self.assertEqual(int(got["header.boot_args_offset"]), 64)
         self.assertEqual(int(got["fixup.offset"]), 8)
@@ -90,6 +90,10 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["handoff.fb_stride"]), 72)
         self.assertEqual(int(got["header.wdt_base"]), 80)
         self.assertEqual(int(got["handoff.wdt_base"]), 88)
+        self.assertEqual(int(got["header.gicr_base"]), 88)
+        self.assertEqual(int(got["header.gic_relay"]), 104)
+        self.assertEqual(int(got["handoff.gicr_base"]), 104)
+        self.assertEqual(int(got["handoff.gic_ds"]), 124)
 
 
 def fdt_blob(root: tuple) -> bytes:
@@ -270,6 +274,41 @@ class TestValidate(HarnessTestCase):
         for bad in ("report", "disable:0x17c10004", "none:0x17c10000", "pet:0x17c10000"):
             with self.subTest(bad), self.assertRaises(ValueError):
                 qb.parse_watchdog(bad)
+
+    def test_gic_relay_fields(self) -> None:
+        good = sample_bundle()
+        board = [(15, 0x17A60000), (16, 0x100000)]
+        for mode in (1, 2):
+            blob = good
+            for idx, value in [*board, (17, mode)]:
+                blob = self.mutate_header(blob, idx, value)
+            self.assertEqual(self.validate(blob), "OK")
+        cases = {
+            "unknown GIC relay mode": [*board, (17, 3)],
+            "unknown GIC relay mode ": [(18, 1)],
+            "GIC redistributor region does not match the relay mode": [(17, 1)],
+            "GIC redistributor region does not match the relay mode ": board,
+            "GIC redistributor region does not match the relay mode  ": [(15, 0x17A68000), (16, 0x100000), (17, 1)],
+            "GIC redistributor region does not match the relay mode   ": [(15, 0x17A60000), (16, 0x10000), (17, 1)],
+            "GIC redistributor region does not match the relay mode    ": [(15, 0x17A60000), (17, 2)],
+            "GIC redistributor region does not match the relay mode     ":
+                [(15, 0xFFFFFFFFFFFF0000), (16, 0x20000), (17, 2)],
+        }
+        for reason, changes in cases.items():
+            with self.subTest(reason):
+                blob = good
+                for idx, value in changes:
+                    blob = self.mutate_header(blob, idx, value)
+                self.assertEqual(self.validate(blob), f"ERR {reason.strip()}")
+
+    def test_parse_gic_relay(self) -> None:
+        self.assertEqual(qb.parse_gic_relay("off"), (0, 0, 0))
+        self.assertEqual(qb.parse_gic_relay("auto:0x17a60000:0x100000"), (1, 0x17A60000, 0x100000))
+        self.assertEqual(qb.parse_gic_relay("force:0x080a0000:0xe20000"), (2, 0x080A0000, 0xE20000))
+        for bad in ("auto", "on:0x17a60000:0x100000", "off:0x17a60000:0x100000", "auto:0x17a68000:0x100000",
+                    "force:0x17a60000:0x10000", "auto:0x17a60000", "auto:x:y", "force:0x17a60000:0x20000000"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                qb.parse_gic_relay(bad)
 
     def test_console_without_base(self) -> None:
         good = sample_bundle()

@@ -308,6 +308,40 @@ class TestResetMpidrPatch(unittest.TestCase):
         self.assertEqual(words, [qk.MRS_MPIDR_X15, qk.AND_X0_X15_FF, qk.AND_X0_X15_FFFF])
 
 
+class TestEmulateDs0Patch(unittest.TestCase):
+    def image(self, sites: int) -> bytearray:
+        img = bytearray(struct.pack("<I", qk.NOP) * 0x400)
+        for i in range(sites):
+            struct.pack_into("<I", img, 0x100 + 0x200 * i, qk.MOV_W9_IGROUPR0)
+        return img
+
+    def test_patch(self) -> None:
+        img = self.image(2)
+        self.assertEqual(qk.patch_emulate_ds0(img), [qk.LINK_BASE + 0x100, qk.LINK_BASE + 0x300])
+        self.assertEqual(struct.unpack_from("<I", img, 0x100)[0], qk.MOV_W9_ALL_GROUP1)
+        self.assertEqual(struct.unpack_from("<I", img, 0x300)[0], qk.MOV_W9_ALL_GROUP1)
+
+    def test_refuses_unless_both_sites(self) -> None:
+        for n in (0, 1, 3):
+            with self.subTest(sites=n):
+                img = self.image(n)
+                before = bytes(img)
+                with self.assertRaises(ValueError):
+                    qk.patch_emulate_ds0(img)
+                self.assertEqual(bytes(img), before)
+
+    def test_encodings_match_the_assembler(self) -> None:
+        llvm_mc = shutil.which("llvm-mc", path=os.environ.get("LLVM_BIN")) or shutil.which("llvm-mc")
+        if not llvm_mc:
+            self.skipTest("llvm-mc not found (set LLVM_BIN)")
+        src = "mov w9, #0x81ffffff\nmov w9, #0xffffffff\n"
+        r = subprocess.run([llvm_mc, "-triple=aarch64", "-show-encoding"], input=src, capture_output=True,
+                           text=True, check=True)
+        words = [int.from_bytes(bytes(int(b, 16) for b in enc.split(",")), "little")
+                 for enc in re.findall(r"encoding: \[([^\]]+)\]", r.stdout)]
+        self.assertEqual(words, [qk.MOV_W9_IGROUPR0, qk.MOV_W9_ALL_GROUP1])
+
+
 class TestBundleLayout(HarnessTestCase):
     def bundle(self, **kw) -> bytes:
         elf = minimal_elf([(0x40080000, 0x40, 0x40), (0x40080040, 0, 0x2000)])

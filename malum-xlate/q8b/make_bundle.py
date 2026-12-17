@@ -28,6 +28,8 @@ CMDLINE = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_wk_
 STUB_CONSOLE = {"q8b": "geni:0x884000", "qemu": "pl011:0x9000000", "qemu-aff1": "pl011:0x9000000"}
 APSS_WDT = 0x17C10000  # SC8280XP watchdog@17c10000, "qcom,apss-wdt-sc8280xp", "qcom,kpss-wdt" (firmware DTB)
 STUB_WATCHDOG = {"q8b": f"report:{APSS_WDT:#x}", "qemu": "none", "qemu-aff1": "none"}
+# Timer relay through the virtual GIC (gate G8): auto on the board (on exactly when GICD_CTLR.DS = 0)
+GIC_RELAY = {"q8b": "auto", "qemu": "off", "qemu-aff1": "off"}
 
 
 def trustcache_blob(path: Path) -> bytes:
@@ -42,10 +44,15 @@ def trustcache_blob(path: Path) -> bytes:
 def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: bytes, trustcache: bytes,
                 profile: str, console: str, mem_size: int = qb.DEFAULT_MEM_SIZE, cmdline: str = CMDLINE,
                 random_seed: bytes | None = None, pauth_off: bool = True, watchdog: str | None = None,
-                cpus: int = 1) -> bytes:
+                cpus: int = 1, gic_relay: str | None = None) -> bytes:
     """console: "relay" (XNU serial_putc -> HVC -> stub console) or "pl011" (XNU drives QEMU's PL011).
     pauth_off: clear SCTLR_EL1.EnI*/EnD* (needed on PAuth cores such as the Q8B's; RES0 on Cortex-A76).
-    cpus: CPUs in the DT and in boot-args cpus=; above 1 the stub relays PSCI CPU_ON (Stage 2)."""
+    cpus: CPUs in the DT and in boot-args cpus=; above 1 the stub relays PSCI CPU_ON (Stage 2).
+    gic_relay: off, auto or force (default per profile); the redistributor region comes from the profile."""
+    relay = GIC_RELAY[profile] if gic_relay is None else gic_relay
+    if relay != "off":
+        gicr_base, gicr_size = q8b_dt.PROFILES[profile].gic[2:4]
+        relay = f"{relay}:{gicr_base:#x}:{gicr_size:#x}"
     img = bytearray(kernel)
     if pauth_off:
         q8b_kernel.patch_pauth_off(img)
@@ -62,7 +69,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
                     console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=f"{cmdline} cpus={cpus}",
                     trustcache=trustcache, cpu_aff_shift=q8b_dt.PROFILES[profile].cpu_aff_shift,
                     devicetree=dt, console_page=console == "relay",
-                    watchdog=STUB_WATCHDOG[profile] if watchdog is None else watchdog)
+                    watchdog=STUB_WATCHDOG[profile] if watchdog is None else watchdog, gic_relay=relay)
 
 
 def main() -> None:
@@ -79,12 +86,15 @@ def main() -> None:
                     help="CPUs handed to XNU (default 1; more needs the stub's PSCI CPU_ON relay, Stage 2)")
     ap.add_argument("--watchdog", choices=("report", "disable", "none"),
                     help="APSS watchdog (gate G7): report (q8b default) prints its state, disable stops it")
+    ap.add_argument("--gic-relay", choices=("off", "auto", "force"),
+                    help="timer relay through the virtual GIC (gate G8): auto (q8b default) turns it on when "
+                         "GICD_CTLR.DS = 0, force always (QEMU test), off never (qemu default)")
     ap.add_argument("-o", "--output", type=Path, required=True)
     args = ap.parse_args()
     blob = make_bundle(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
                        kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
                        trustcache=trustcache_blob(args.trustcache), profile=args.profile, console=args.console,
-                       cmdline=args.cmdline, cpus=args.cpus,
+                       cmdline=args.cmdline, cpus=args.cpus, gic_relay=args.gic_relay,
                        watchdog=None if args.watchdog is None else
                        "none" if args.watchdog == "none" else f"{args.watchdog}:{APSS_WDT:#x}")
     tmp = args.output.with_name(args.output.name + ".tmp")

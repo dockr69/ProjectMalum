@@ -185,3 +185,19 @@ def patch_reset_mpidr(img: bytearray, text_exec: tuple[int, int] = TEXT_EXEC) ->
         raise ValueError(f"reset-path MPIDR mask: expected 1 site, found {len(sites)}")
     struct.pack_into("<I", img, sites[0] + 4, AND_X0_X15_FFFF)
     return LINK_BASE + sites[0] + 4
+
+
+MOV_W9_IGROUPR0 = 0x12AFC009  # mov w9, #0x81ffffff (GICR_IGROUPR0: INTIDs 25-30 Group 0)
+MOV_W9_ALL_GROUP1 = 0x12800009  # mov w9, #0xffffffff
+
+
+def patch_emulate_ds0(img: bytearray) -> list[int]:
+    """QEMU test only (qemu_xnu.py --ds0): XNU's two GICR_IGROUPR0 writes (pe_fiq.c and AppleARMGICv3) make
+    INTIDs 25-30 Group 0. On a GIC with GICD_CTLR.DS = 0 that Non-secure write is ignored and every PPI stays
+    Group 1, which QEMU's DS = 1 GIC cannot show; writing all-ones reproduces it. Returns the patched VAs."""
+    sites = _find_words(img, (MOV_W9_IGROUPR0,), 0, len(img))
+    if len(sites) != 2:
+        raise ValueError(f"GICR_IGROUPR0 value: expected 2 sites, found {len(sites)}")
+    for off in sites:
+        struct.pack_into("<I", img, off, MOV_W9_ALL_GROUP1)
+    return [LINK_BASE + off for off in sites]

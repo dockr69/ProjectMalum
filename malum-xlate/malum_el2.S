@@ -142,7 +142,11 @@ el2_vectors:
     .balign 128
     b el2_irq_a64
     .balign 128
+#ifdef TARGET_Q8B
+    b el2_fiq_a64
+#else
     b el2_unhandled
+#endif
     .balign 128
     b el2_unhandled
     /* Lower EL AArch32 (+0x600..+0x7ff) */
@@ -166,6 +170,14 @@ el2_irq_a64:
     mov x0, sp
     bl el2_handle_irq
     RESTORE_REGS
+
+#ifdef TARGET_Q8B
+el2_fiq_a64:
+    SAVE_REGS
+    mov x0, sp
+    bl el2_handle_fiq
+    RESTORE_REGS
+#endif
 
 el2_unhandled:
     SAVE_REGS

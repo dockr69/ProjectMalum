@@ -363,8 +363,9 @@ static void dump_firmware_dtb(efi_file *root) {
 
 /* Gate G8: XNU makes the virtual timer (INTID 27) a Group 0 interrupt and takes it as FIQ (pe_fiq.c:
  * GICR_IGROUPR0, ICC_IGRPEN0_EL1). Non-secure software can do that only if the GIC has a single security
- * state, GICD_CTLR.DS = 1; in the Non-secure view of a GIC with DS = 0 that bit reads as 0. Read-only. */
-static void report_gic_security(const struct cpu_ids *ids) {
+ * state, GICD_CTLR.DS = 1; in the Non-secure view of a GIC with DS = 0 that bit reads as 0. Read-only.
+ * Returns DS (0 or 1), or -1 if it could not be read. */
+static int report_gic_security(const struct cpu_ids *ids) {
     uint32_t size;
     const char *why = "not at EL2 (gate G1), so a hypervisor may own the GIC";
     uint64_t gicd = 0;
@@ -375,17 +376,36 @@ static void report_gic_security(const struct cpu_ids *ids) {
         out("[Q8B] G8 not checked: ");
         out(why);
         out("\n");
-        return;
+        return -1;
     }
     uint32_t ctlr = *(volatile const uint32_t *)(uintptr_t)gicd;
     out("[Q8B] G8 GICD_CTLR=");
     out_hex(ctlr);
     out(" at ");
     out_hex(gicd);
-    if (ctlr & (1U << 6))
+    if (ctlr & (1U << 6)) {
         out(" DS=1 PASS: Group 0 usable from Non-secure, XNU's timer FIQ works as under QEMU\n");
+        return 1;
+    }
+    out(" DS=0: Group 0 is Secure; XNU's timer FIQ needs the stub's GIC relay\n");
+    return 0;
+}
+
+/* Resolves the bundle's relay mode against G8; returns 1 if the stub relays interrupts. */
+static uint32_t gic_relay_on(uint32_t mode, int ds) {
+    uint32_t on = mode == MQ8B_RELAY_FORCE || (mode == MQ8B_RELAY_AUTO && ds == 0);
+    out("[Q8B] G8 GIC relay ");
+    out(on ? "on" : "off");
+    if (mode == MQ8B_RELAY_OFF)
+        out(" (bundle: off)");
+    else if (mode == MQ8B_RELAY_FORCE)
+        out(" (bundle: force)");
+    else if (ds < 0)
+        out(" (bundle: auto, DS unknown; XNU's timer FIQ may not arrive)");
     else
-        out(" DS=0 FAIL: Group 0 is Secure; XNU's timer FIQ needs a stub relay (boot continues)\n");
+        out(" (bundle: auto)");
+    out("\n");
+    return on;
 }
 
 static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
@@ -437,8 +457,9 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         out("[Q8B] ERROR: gate G1 or G2 failed; not booting\n");
         return EFI_UNSUPPORTED;
     }
-    report_gic_security(ids);
+    int gic_ds = report_gic_security(ids);
     struct mq8b_bundle_header h = mq8b_header(bundle);
+    uint32_t relay = gic_relay_on(h.gic_relay, gic_ds);
 
     struct framebuffer fb;
     query_gop(&fb);
@@ -526,6 +547,10 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         .wdt_base = h.wdt_base,
         .wdt_mode = h.wdt_mode,
         .cpu_aff_shift = h.cpu_aff_shift,
+        .gicr_base = relay ? h.gicr_base : 0,
+        .gicr_size = relay ? h.gicr_size : 0,
+        .gic_relay = relay,
+        .gic_ds = gic_ds == 1,
     };
     out("[Q8B] G6 screen fallback: ");
     out(fb_err ? fb_err : "EL2 stub console mirrored to the GOP framebuffer");

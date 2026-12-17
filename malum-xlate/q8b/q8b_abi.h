@@ -11,7 +11,8 @@
 
 #define MQ8B_BUNDLE_MAGIC 0x4238514dU  /* "MQ8B" */
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
-#define MQ8B_ABI_VERSION 3U /* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout */
+/* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout; 4: GIC timer relay (G8) */
+#define MQ8B_ABI_VERSION 4U
 
 enum {
     MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
@@ -45,6 +46,14 @@ enum {
     MQ8B_WDT_DISABLE = 2, /* report, then WDT_EN = 0 as qcom_wdt_stop() does, and report WDT_EN again */
 };
 
+/* Whether the EL2 stub relays interrupts through the GICv3 virtual CPU interface (q8b_vgic.h), needed when
+ * the GIC has two security states (GICD_CTLR.DS = 0, gate G8) and XNU's Group 0 timer FIQ cannot work. */
+enum {
+    MQ8B_RELAY_OFF = 0,
+    MQ8B_RELAY_AUTO = 1,  /* on exactly when the loader reads DS = 0 at EL2 */
+    MQ8B_RELAY_FORCE = 2, /* always on (QEMU tests of the relay; QEMU's GIC has DS = 1) */
+};
+
 struct mq8b_bundle_header {
     uint32_t magic;
     uint32_t version;
@@ -61,6 +70,10 @@ struct mq8b_bundle_header {
     uint32_t wdt_mode;            /* MQ8B_WDT_* */
     uint32_t cpu_aff_shift;       /* MPIDR of logical CPU n is n << shift: 8 (Q8B Aff1), 0 (QEMU) */
     uint64_t wdt_base;            /* APSS watchdog MMIO base; 0 exactly when wdt_mode is NONE */
+    uint64_t gicr_base;           /* GICv3 redistributor region of the DT handed to XNU; 0 if relay is OFF */
+    uint64_t gicr_size;
+    uint32_t gic_relay; /* MQ8B_RELAY_* */
+    uint32_t reserved;  /* must be 0 */
 };
 
 struct mq8b_segment {
@@ -103,11 +116,15 @@ struct mq8b_handoff {
     uint64_t wdt_base;    /* copied from the bundle header */
     uint32_t wdt_mode;
     uint32_t cpu_aff_shift; /* copied from the bundle header */
+    uint64_t gicr_base;     /* copied from the bundle header */
+    uint64_t gicr_size;
+    uint32_t gic_relay; /* resolved by the loader: 1 relay on, 0 off */
+    uint32_t gic_ds;    /* 1 if the loader read GICD_CTLR.DS = 1 (Group 0 registers usable), else 0 */
 };
 
-_Static_assert(sizeof(struct mq8b_bundle_header) == 88, "bundle header layout");
+_Static_assert(sizeof(struct mq8b_bundle_header) == 112, "bundle header layout");
 _Static_assert(sizeof(struct mq8b_segment) == 40, "segment layout");
 _Static_assert(sizeof(struct mq8b_fixup) == 24, "fixup layout");
-_Static_assert(sizeof(struct mq8b_handoff) == 104, "handoff layout");
+_Static_assert(sizeof(struct mq8b_handoff) == 128, "handoff layout");
 
 #endif

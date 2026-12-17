@@ -100,6 +100,11 @@ const char *mq8b_validate(const uint8_t *bundle, uint64_t size) {
     if (h.cpu_aff_shift != 0 && h.cpu_aff_shift != 8) return "unsupported MPIDR affinity shift";
     if ((h.wdt_mode == MQ8B_WDT_NONE) != (h.wdt_base == 0) || (h.wdt_base & 0xfffULL))
         return "watchdog base does not match its mode";
+    if (h.gic_relay > MQ8B_RELAY_FORCE || h.reserved != 0) return "unknown GIC relay mode";
+    if ((h.gic_relay == MQ8B_RELAY_OFF) != (h.gicr_base == 0) || (h.gicr_base == 0) != (h.gicr_size == 0) ||
+        (h.gicr_base & 0xffffULL) || (h.gicr_size % 0x20000ULL) || h.gicr_size > 0x10000000ULL ||
+        h.gicr_base + h.gicr_size < h.gicr_base)
+        return "GIC redistributor region does not match the relay mode";
     if (!is_pow2(h.phys_align) || h.phys_align < MQ8B_XNU_PAGE)
         return "phys_align is not a power of two >= 16 KiB";
     if (h.mem_size == 0 || (h.mem_size % MQ8B_XNU_PAGE) != 0)

@@ -16,6 +16,7 @@
  * q8b/q8b_abi.h and docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md. */
 #include "q8b/q8b_abi.h"
 #include "q8b/q8b_fbcon.h"
+#include "q8b/q8b_vgic.h"
 #endif
 
 #ifdef TARGET_PI5
@@ -53,6 +54,7 @@ uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
 #define CPU_AFF_SHIFT 0U
 #endif
 
+#define HCR_FMO   (1ULL << 3)
 #define HCR_IMO   (1ULL << 4)
 #define HCR_VI    (1ULL << 7)
 #define HCR_TWI   (1ULL << 13)
@@ -305,6 +307,38 @@ static void el2_handle_wfx(TrapFrame *tf, uint32_t iss) {
 }
 #endif /* TARGET_PI5 */
 
+#ifdef TARGET_Q8B
+/* Gate G8 fallback: route this CPU's physical IRQs and FIQs to EL2 and relay them through the virtual CPU
+ * interface (q8b/q8b_vgic.h). On failure the CPU keeps native delivery and the reason is printed. */
+static void el2_gic_relay_cpu(uint64_t cpu_id, uint64_t hcr) {
+    uint64_t mpidr, sre;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    /* SRE must be 1 before IMO/FMO: then virtual Group 0 is signalled as vFIQ (VFIQEn is RES1) */
+    __asm__ volatile("mrs %0, S3_0_C12_C12_5" : "=r"(sre));
+    __asm__ volatile("msr S3_0_C12_C12_5, %0\nisb" ::"r"(sre | 1ULL));
+    const char *err = mq8b_vgic_init_cpu((uint32_t)cpu_id, mpidr, g_handoff.gicr_base, g_handoff.gicr_size,
+                                         (int)g_handoff.gic_ds);
+    if (!err) {
+        hcr |= HCR_IMO | HCR_FMO;
+        if (cpu_id < MAX_CPUS) g_relay_hcr[cpu_id] = hcr;
+        __asm__ volatile("msr hcr_el2, %0\nisb" ::"r"(hcr) : "memory");
+    }
+    con_lock();
+    uart_puts(EL2_TAG "G8 GIC relay cpu=");
+    uart_hex(cpu_id);
+    if (err) {
+        uart_puts(" OFF: ");
+        uart_puts(err);
+    } else {
+        uart_puts(" on, list registers=");
+        uart_hex(mq8b_vgic_list_registers());
+        uart_puts(g_handoff.gic_ds ? " (Group 0 physical)" : " (Group 1 only)");
+    }
+    uart_puts("\n");
+    con_unlock();
+}
+#endif
+
 static void el2_setup_cpu(uint64_t cpu_id) {
     uint64_t midr = 0;
     __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
@@ -344,6 +378,9 @@ static void el2_setup_cpu(uint64_t cpu_id) {
         __asm__ volatile("msr S3_4_C12_C9_5, %0" :: "r"(0xfULL)); /* ICC_SRE_EL2 */
         __asm__ volatile("msr S3_4_C12_C11_0, %0" :: "r"(0ULL));  /* ICH_HCR_EL2 */
     }
+#ifdef TARGET_Q8B
+    if (g_handoff.gic_relay) el2_gic_relay_cpu(cpu_id, hcr);
+#endif
     __asm__ volatile("msr sctlr_el1, %0" :: "r"(0x30d00800ULL));
     __asm__ volatile("msr cpacr_el1, %0" :: "r"(3ULL << 20));
     __asm__ volatile("isb");
@@ -429,6 +466,12 @@ void el2_handle_unhandled(TrapFrame *tf);
 
 void el2_handle_irq(TrapFrame *tf) {
     uint64_t cpu = el2_current_cpu();
+#ifdef TARGET_Q8B
+    if (g_handoff.gic_relay) {
+        mq8b_vgic_handle((uint32_t)cpu, 0);
+        return;
+    }
+#endif
     if (g_relay_active[cpu]) {
         /* Physical IRQ arrived during the brief IMO|VI handoff window:
          * drop IMO|VI and return to EL1 so hardware delivers the IRQ natively. */
@@ -437,6 +480,39 @@ void el2_handle_irq(TrapFrame *tf) {
     }
     el2_handle_unhandled(tf);
 }
+
+#ifdef TARGET_Q8B
+static uint32_t g_fiq_logs;
+
+/* Physical FIQ from EL1 (malum_el2.S): only with the relay on, which sets HCR_EL2.FMO. */
+void el2_handle_fiq(TrapFrame *tf) {
+    if (!g_handoff.gic_relay) {
+        el2_handle_unhandled(tf);
+        return;
+    }
+    if (g_handoff.gic_ds) {
+        mq8b_vgic_handle((uint32_t)el2_current_cpu(), 1);
+        return;
+    }
+    /* DS = 0: Group 0 and Secure Group 1 FIQs belong to EL3, and Non-secure code cannot acknowledge them
+     * (ICC_IAR0 may even trap to EL3). They reach EL2 only if SCR_EL3.FIQ = 0. A one-off is ignored; a
+     * level-triggered one returns at once and would freeze the CPU silently, so stop with a reason. */
+    if (++g_fiq_logs == 1u) {
+        con_lock();
+        uart_puts(EL2_TAG "G8 unexpected Secure FIQ at EL2, ignored\n");
+        con_unlock();
+    }
+    if (g_fiq_logs >= 0x10000u) {
+        con_lock();
+        uart_puts(EL2_TAG
+                  "G8 FATAL: Secure FIQs keep reaching EL2 (SCR_EL3.FIQ = 0?); the GIC relay cannot run "
+                  "here. Rebuild the bundle with --gic-relay off\n");
+        con_unlock();
+        for (;;)
+            __asm__ volatile("wfe");
+    }
+}
+#endif
 
 void el2_handle_sync(TrapFrame *tf) {
     uint64_t esr = 0, far = 0;
@@ -455,6 +531,13 @@ void el2_handle_sync(TrapFrame *tf) {
     if (ec == 0x18u) {
         uint32_t is_read = iss & 1u;
         uint32_t rt      = (iss >> 5) & 31u;
+#ifdef TARGET_Q8B
+        /* With HCR_EL2.IMO = 1 XNU's ICC_SGI1R_EL1 writes (IPIs) trap here */
+        if (g_handoff.gic_relay && mq8b_vgic_trap_sgi(iss, rt < 31 ? tf->x[rt] : 0ULL)) {
+            tf->elr += 4;
+            return;
+        }
+#endif
         if (g_sysreg_logs < 24) {
             g_sysreg_logs++;
             uart_puts("[EL2 SYSREG] ");
@@ -700,6 +783,10 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     g_handoff.wdt_base = h->wdt_base;
     g_handoff.wdt_mode = h->wdt_mode;
     g_handoff.cpu_aff_shift = h->cpu_aff_shift < 64u ? h->cpu_aff_shift : 0u;
+    g_handoff.gicr_base = h->gicr_base;
+    g_handoff.gicr_size = h->gicr_size;
+    g_handoff.gic_relay = h->gic_relay && h->gicr_base != 0;
+    g_handoff.gic_ds = h->gic_ds;
     mq8b_fbcon_init(&g_fbcon, g_handoff.fb_base, g_handoff.fb_stride, g_handoff.fb_width,
                     g_handoff.fb_height);
     uint64_t el = 0, isar1 = 0;

@@ -49,6 +49,9 @@ int main(int argc, char **argv) {
                offsetof(struct mq8b_handoff, fb_stride));
         printf("header.wdt_base %zu\nhandoff.wdt_base %zu\n", offsetof(struct mq8b_bundle_header, wdt_base),
                offsetof(struct mq8b_handoff, wdt_base));
+        printf("header.gicr_base %zu\nheader.gic_relay %zu\nhandoff.gicr_base %zu\nhandoff.gic_ds %zu\n",
+               offsetof(struct mq8b_bundle_header, gicr_base), offsetof(struct mq8b_bundle_header, gic_relay),
+               offsetof(struct mq8b_handoff, gicr_base), offsetof(struct mq8b_handoff, gic_ds));
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "gic")) {

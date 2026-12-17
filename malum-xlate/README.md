@@ -168,10 +168,11 @@ on a Q8B yet, and the GENI console path is unverified.
 |---|---|
 | `q8b/efi_loader.c`, `q8b/efi_jump.S` | `BOOTAA64.EFI`: checks gates G1–G5, places the managed range from the UEFI memory map, applies fixups, exits boot services and enters the stub with the MMU off |
 | `q8b/q8b_abi.h`, `q8b/q8b_layout.c` | Bundle and handoff layouts, plus validation, placement, fixups and the FDT lookup of the GICv3 distributor for gate G8 (host-tested by `tests/test_q8b_loader.py`) |
+| `q8b/q8b_vgic.c` | EL2 stub's GIC relay for gate G8: with `GICD_CTLR.DS = 0` it takes the physical interrupts at EL2 and injects them through the GICv3 list registers, the virtual timer as a vFIQ; `--gic-relay auto` (q8b default) turns it on only then. QEMU-tested with `qemu_xnu.py --gic-relay` and `--ds0` |
 | `q8b/q8b_fbcon.c`, `q8b/q8b_font8x8.h` | EL2 stub console mirrored to the GOP framebuffer, the fallback when GENI stays silent (gate G6). 8x8 public-domain font (font8x8 by Daniel Hepper), host-tested by `tests/test_q8b_fbcon.py` |
 | `q8b/q8b_bundle.py` | Packs `\malum\bundle.bin` (EL2 stub, kernel, boot_args and run-time fixups) |
 | `q8b/build_q8b.py` | Builds the loader and the stub, and rejects a stub that is not position-independent |
-| `q8b/qemu_smoke.py`, `q8b/qemu_payload.S` | End-to-end check: loader → stub → EL1 stand-in kernel → PSCI power-off |
+| `q8b/qemu_smoke.py`, `q8b/qemu_payload.S` | End-to-end check: loader → stub → EL1 stand-in kernel → PSCI power-off. With mtools it boots from a FAT image; QEMU's `fat:rw:` (vvfat) loses files the loader writes once the loader is over 16 KiB |
 | `q8b/q8b_dt.py` | Apple DeviceTree for profile `q8b` (SC8280XP GICv3), `qemu` or `qemu-aff1` (QEMU with the board's MPIDR layout); cpuN `reg` is the physical MPIDR; phys_base and CNTFRQ values become loader fixups |
 | `q8b/q8b_kernel.py` | Serial relay: XNU `serial_putc` and the console thunk → HVC → stub console (GENI on the board). PAuth off: clears `SCTLR_EL1.En*` in XNU's constants, because the Q8B cores implement PAuth. Reset MPIDR mask: `0xff` → `0xffff`, because Q8B CPUs are numbered in Aff1 |
 | `q8b/make_bundle.py` | Packs the real bundle: stub + `vma2_arm64_e.img` + TrustCache + DeviceTree. `--cpus` (default 1) and `--watchdog report\|disable\|none` (gate G7) |
@@ -181,7 +182,7 @@ Build, with LLVM `clang`, `lld-link` and `llvm-objcopy` (Homebrew: `--llvm-bin "
 
 ```bash
 python3 malum-xlate/q8b/build_q8b.py --out build/q8b
-python3 malum-xlate/q8b/qemu_smoke.py          # needs qemu-system-aarch64 with edk2
+python3 malum-xlate/q8b/qemu_smoke.py          # needs qemu-system-aarch64 with edk2; mtools recommended
 ```
 
 Real kernel under QEMU (inputs from steps 1–2 of the kernelcache preparation above; `tests/test_q8b_stage1b.py`
@@ -195,6 +196,8 @@ python3 malum-xlate/q8b/qemu_xnu.py --kernel build/work/vma2_arm64_e.img \
 #   ... --cpu neoverse-v1,sve=off
 # Stage 2 SMP (stub relays PSCI CPU_ON) and placement above 4 GiB, as on the board:
 #   ... --cpus 8      ... --cpus 8 --aff1 (the board's MPIDR layout)      ... --min-phys 0x880000000
+# GIC relay (gate G8 fallback): --gic-relay forces it on; --ds0 also emulates the board's likely DS = 0 GIC
+#   ... --gic-relay   ... --ds0   ... --ds0 --cpus 8 --aff1
 python3 malum-xlate/q8b/make_bundle.py --el2-elf build/q8b/malum_el2_q8b.elf --el2-bin build/q8b/malum_el2_q8b.bin \
     --kernel build/work/vma2_arm64_e.img --dt build/downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin \
     --trustcache build/macos27-rootfs/141-12233-179.dmg.trustcache -o build/q8b/bundle.bin   # profile q8b
@@ -213,25 +216,28 @@ first one changes nothing on the board.
    `malum/probe.txt` and the firmware DTB as `malum/fw.dtb` to the stick, and returns to the firmware.
    Every gate should read `PASS`. If G1 reports EL1, the hypervisor setting did not take. G5 should
    place the managed range above 4 GiB, because the board's carve-outs leave less than 1 GiB free below it.
-   G8 reads the GIC's security state: `DS=0 FAIL` means XNU's timer FIQ cannot work as it does under QEMU,
-   and the stub has to relay the timer; the first XNU boot then shows how far it gets without one. Keep `probe.txt` and `fw.dtb`: they are the evidence for the board.
+   G8 reads the GIC's security state. `DS=1 PASS` means XNU's timer FIQ works as under QEMU. `DS=0` means
+   it cannot, and the bundle's default `--gic-relay auto` turns on the stub's relay for the boot. Keep
+   `probe.txt` and `fw.dtb`: they are the evidence for the board.
 4. **First XNU boot, one CPU.** Copy the `make_bundle.py` output to `malum/bundle.bin` and boot again. On
    the UART and on screen, look for these in order:
    - the loader's gates;
    - `[Q8B-EL2] G6 screen console on`;
    - `G7 watchdog EN=…` (the bundle default `--watchdog report` only reads the watchdog);
+   - with DS = 0 only: `G8 GIC relay cpu=0 on, list registers=…` (`OFF: …` names why it could not start);
    - `phys_base=`;
    - XNU's `Darwin Kernel Version` banner;
    - `Waiting on <dict …Apple_HFS…>`, the expected end of Stage 1 because there is no disk driver yet.
 
    If the board resets within a minute of `ExitBootServices`, rebuild with `--watchdog disable` (gate G7).
+   If XNU stops after the banner with no further timed messages, the timer is not arriving: check G8.
    If the screen goes black at `ExitBootServices`, rely on the UART: the display did not keep scanning out.
 5. **Several CPUs (Stage 2).** Only after step 4 works, rebuild with `make_bundle.py --cpus 8`. The stub then
    relays XNU's PSCI `CPU_ON` to the firmware and prints `[EL2 SMP] Secondary CPU online` once per core.
 6. **Recovery.** Nothing above writes to the board's own storage; only the USB stick is written. If the firmware itself is broken,
    use Radxa's EDL procedure (`edl-ng` with the flat build) to restore it.
 
-Loader and bundle must come from the same build: both check the bundle ABI version, now 3.
+Loader and bundle must come from the same build: both check the bundle ABI version, now 4.
 
 ## Architectural Guarantees
 
