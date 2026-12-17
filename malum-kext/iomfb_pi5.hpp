@@ -28,9 +28,11 @@ struct Scanout {
     IOLock *lock;         /* serialises scanout writes with the rest of the display code */
     uint32_t refresh_mhz; /* vertical refresh in millihertz (60000 for 60 Hz) */
     uint32_t width_cm, height_cm;
-    const char *manufacturer; /* EDID PNP id, e.g. "SHP" */
-    const char *product_name; /* EDID monitor name, may be empty */
-    const uint8_t *edid;      /* 128-byte EDID base block, or null */
+    const char *manufacturer;      /* EDID PNP id, e.g. "SHP" */
+    const char *product_name;      /* EDID monitor name, may be empty */
+    const uint8_t *edid;           /* 128-byte EDID base block, or null */
+    bool (*wait_vsync)() noexcept; /* blocks until the next vertical blank; null: pace frames by the clock */
+    bool (*blank)(bool off) noexcept; /* blanks or unblanks the output; null: no-op */
 };
 
 /* Create and attach the framebuffer service under `provider`, then start it on its own thread (start waits for

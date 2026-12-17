@@ -724,6 +724,8 @@ void register_mobile_framebuffer(IOService *prov) noexcept {
         so.manufacturer = g_has_edid ? g_edid_mode.manufacturer : "";
         so.product_name = g_has_edid ? g_edid_mode.monitor_name : "";
         so.edid = g_has_edid ? g_edid_block0 : nullptr;
+        so.wait_vsync = mbox::wait_vsync;
+        so.blank = mbox::blank_screen;
         g_mfb_instance = iomfb::start(prov, so);
         if (g_mfb_instance) return;
         klog("[RAVYN-IOMFB] native framebuffer could not be created; using the user-client path\n");

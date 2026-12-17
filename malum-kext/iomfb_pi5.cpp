@@ -5,7 +5,6 @@
  * objects come from that driver's code and are listed in one place (namespace off). */
 
 #include "iomfb_pi5.hpp"
-#include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::display::iomfb {
@@ -527,7 +526,7 @@ void set_cursor(IOSurface *s, int32_t x, int32_t y) noexcept {
  * keeps returning at once, frames are paced by the clock instead. */
 void wait_frame() noexcept {
     const uint64_t t0 = now_usec();
-    if (g_vsync_hw && mbox::wait_vsync()) {
+    if (g_vsync_hw && g_out.wait_vsync && g_out.wait_vsync()) {
         const uint64_t t1 = now_usec();
         if (t1 - t0 >= 1000u) {
             g_fast_vsyncs = 0u;
@@ -789,7 +788,7 @@ IOReturn mfb_do_power_state_change_gated(void *self) noexcept {
     g_powered = desired;
     klog("[MALUM-IOMFB] display power %s\n", desired ? "on" : "off");
     vcall<uint64_t>(self, kpi::kSlotMfbPowerstateNotify, true, desired);
-    if (g_blank_on_power_off || desired) (void)mbox::blank_screen(!desired);
+    if (g_out.blank && (g_blank_on_power_off || desired)) (void)g_out.blank(!desired);
     if (desired && g_out.pixels) {
         /* Repaint whatever was last on screen. */
         if (g_out.lock) kpi_IOLockLock(g_out.lock);
@@ -1067,6 +1066,7 @@ void start_thread(void *) noexcept {
 IOService *start(IOService *provider, const Scanout &scanout) noexcept {
     if (g_self || !provider || !scanout.pixels || !scanout.width || !scanout.height) return nullptr;
     g_out = scanout;
+    g_vsync_hw = scanout.wait_vsync != nullptr;
     g_provider = provider;
     g_has_edid = scanout.edid != nullptr;
     if (g_has_edid) {
