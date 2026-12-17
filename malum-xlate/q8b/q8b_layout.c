@@ -198,3 +198,23 @@ const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest,
     }
     return 0;
 }
+
+static int overlaps(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) {
+    return a < b + b_size && b < a + a_size;
+}
+
+const char *mq8b_fb_usable(const struct mq8b_runtime *rt, uint64_t mem_size, uint64_t stub_pa,
+                           uint64_t stub_bytes) {
+    if (rt->fb_base == 0) return "no framebuffer";
+    if (rt->fb_depth != 32) return "not 32 bpp";
+    if (rt->fb_width == 0 || rt->fb_height == 0 || rt->fb_width > UINT32_MAX / 4 ||
+        rt->fb_height > UINT32_MAX || rt->fb_stride > UINT32_MAX || (rt->fb_stride & 3) ||
+        rt->fb_stride / 4 < rt->fb_width)
+        return "bad geometry";
+    if ((rt->fb_base & 3) || rt->fb_size == 0 || rt->fb_base > UINT64_MAX - rt->fb_size)
+        return "bad base or size";
+    if (rt->fb_height > rt->fb_size / rt->fb_stride) return "geometry exceeds the framebuffer size";
+    if (overlaps(rt->fb_base, rt->fb_size, rt->phys_base, mem_size)) return "overlaps the managed range";
+    if (overlaps(rt->fb_base, rt->fb_size, stub_pa, stub_bytes)) return "overlaps the EL2 stub";
+    return NULL;
+}

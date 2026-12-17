@@ -43,7 +43,8 @@ def build_stub(out: Path, clang: str, objcopy: str) -> tuple[Path, Path]:
              "-march=armv8.2-a", "-mgeneral-regs-only", "-DTARGET_Q8B", f"-I{XLATE_DIR}",
              "-fuse-ld=lld", "-Wl,--build-id=none", "-Wl,--fatal-warnings",
              f"-Wl,--defsym=MALUM_EL2_BASE={base:#x}", f"-Wl,-T,{XLATE_DIR / 'malum_el2.ld'}",
-             str(XLATE_DIR / "malum_el2.S"), str(XLATE_DIR / "malum_el2.c"), "-o", str(elf)])
+             str(XLATE_DIR / "malum_el2.S"), str(XLATE_DIR / "malum_el2.c"), str(Q8B_DIR / "q8b_fbcon.c"),
+             "-o", str(elf)])
         binary = elf.with_suffix(".bin")
         run([objcopy, "-O", "binary", str(elf), str(binary)])
         bins.append((elf, binary))

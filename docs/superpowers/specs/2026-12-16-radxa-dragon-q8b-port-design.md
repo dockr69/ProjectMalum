@@ -98,7 +98,7 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
 | G3 | `ID_AA64ISAR1_EL1` APA/API/GPA fields; the stub's PAuth trap message | Expected present (A78C). The kernel's own `SCTLR_EL1.En*` constants are cleared in the bundle (Stage 1b), so PAC HINT instructions stay NOPs. A trap message now means a code path the patch missed. EL0 PAC under the shim is still unreviewed |
 | G4 | `CNTFRQ_EL0` (expected 19.2 MHz) | DT `timebase-frequency` comes from the measured value, never a constant |
 | G5 | UEFI memory map: largest conventional region ≥ 3 GiB that admits `PHYS_BASE ≡ VIRT_BASE (mod 32 MiB)` | Reduce `MEM_SIZE`, or patch the kernel's physmap assumption |
-| G6 | GENI TX works after `ExitBootServices` | Fall back to the GOP framebuffer for the first output (Stage 1b) |
+| G6 | GENI TX works after `ExitBootServices`; the screen shows the stub's console | The stub console is always mirrored to the GOP framebuffer (Stage 1b), so a silent UART still leaves output on screen. If the screen goes dark at `ExitBootServices`, only GENI remains |
 | G7 | No reset within 60 s of `ExitBootServices` | Pet or disable the APSS watchdog in the EL2 stub |
 
 ## 4. Stages
@@ -171,6 +171,17 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
   - `inject_el1_shim.py` needs GCC: clang rejects `str qN` inline asm under `-mgeneral-regs-only`. On macOS
     the shim was built with clang using `-mno-implicit-float` plus no vectorizers instead. Its disassembly has
     SIMD instructions only in `read_qreg`/`write_qreg`. That is a local workaround, not a supported path.
+- Screen fallback for G6 (2026-12-17). Handoff ABI 2 carries the GOP framebuffer. The loader passes it only if it
+  is 32 bpp and overlaps neither the managed range nor the stub (`mq8b_fb_usable`). `q8b_fbcon.c` draws every
+  stub console byte, including the XNU relay, in grey on black. That is the same in RGBX and BGRX. The font
+  is 8x8, scaled 2x from 1280x720 upwards, so 1080p gives 120x67 characters. The stub's MMU is off, so all
+  framebuffer accesses are aligned 32-bit Device stores. There is no read-back, which is why the console
+  wraps to the top instead of scrolling and keeps a blank row ahead of the cursor. QEMU evidence: XNU does
+  not draw into the framebuffer itself; screendumps before and after showed the boot_args video fields
+  unused. With the mirror, the 26B131 `-v` log appears on screen up to the root-device wait. Open: whether
+  the Q8B's display keeps scanning out after `ExitBootServices`. WoA uses the GOP framebuffer as Basic
+  Display, which suggests it does, but the first board boot decides. Stage 2 needs a lock around the
+  console before secondary CPUs print.
 - Board risks still open: G6 (GENI after `ExitBootServices`), G7 (watchdog), SC8280XP GIC/timer interrupt
   numbers versus the vma2 tree, and whether one contiguous conventional region of 0xBC000000 bytes exists
   (G5).

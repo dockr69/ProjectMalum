@@ -51,4 +51,10 @@ int mq8b_place(const struct mq8b_region *regions, size_t count, uint64_t mem_siz
  * success or a static description of the failure (a value too wide for a 4-byte fixup). */
 const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest, const struct mq8b_runtime *rt);
 
+/* Returns NULL if rt's GOP framebuffer can carry the EL2 stub's text console: 32 bpp, geometry that fits
+ * fb_size and 32-bit fields, and no overlap with [phys_base, phys_base + mem_size) or with the stub's
+ * allocation [stub_pa, stub_pa + stub_bytes). Else a static reason; the loader then passes no framebuffer. */
+const char *mq8b_fb_usable(const struct mq8b_runtime *rt, uint64_t mem_size, uint64_t stub_pa,
+                           uint64_t stub_bytes);
+
 #endif

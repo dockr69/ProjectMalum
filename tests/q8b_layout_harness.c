@@ -5,6 +5,8 @@
  *   place MEM ALIGN VIRT S:Z..  merge regions, print the chosen phys_base or "NONE"
  *   fixup FILE PHYS TIMEBASE FB_BASE FB_SIZE STRIDE WIDTH HEIGHT DEPTH
  *                               validate, copy segments, apply fixups, print each segment as hex
+ *   fb BASE SIZE STRIDE WIDTH HEIGHT DEPTH PHYS MEM STUB STUB_BYTES
+ *                               print mq8b_fb_usable's "OK" or "ERR <reason>"
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -42,6 +44,8 @@ int main(int argc, char **argv) {
                offsetof(struct mq8b_bundle_header, boot_args_offset));
         printf("fixup.offset %zu\nhandoff.mem_size %zu\n", offsetof(struct mq8b_fixup, offset),
                offsetof(struct mq8b_handoff, mem_size));
+        printf("handoff.fb_base %zu\nhandoff.fb_stride %zu\n", offsetof(struct mq8b_handoff, fb_base),
+               offsetof(struct mq8b_handoff, fb_stride));
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "validate")) {
@@ -103,6 +107,18 @@ int main(int argc, char **argv) {
             free(dest[i]);
         }
         free(b);
+        return 0;
+    }
+    if (argc == 12 && !strcmp(argv[1], "fb")) {
+        struct mq8b_runtime rt = {.phys_base = num(argv[8]),
+                                  .fb_base = num(argv[2]),
+                                  .fb_size = num(argv[3]),
+                                  .fb_stride = num(argv[4]),
+                                  .fb_width = num(argv[5]),
+                                  .fb_height = num(argv[6]),
+                                  .fb_depth = num(argv[7])};
+        const char *err = mq8b_fb_usable(&rt, num(argv[9]), num(argv[10]), num(argv[11]));
+        printf(err ? "ERR %s\n" : "OK\n", err);
         return 0;
     }
     fprintf(stderr, "usage: see the header comment\n");

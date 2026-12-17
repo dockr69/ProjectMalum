@@ -168,6 +168,7 @@ on a Q8B yet, and the GENI console path is unverified.
 |---|---|
 | `q8b/efi_loader.c`, `q8b/efi_jump.S` | `BOOTAA64.EFI`: checks gates G1–G5, places the managed range from the UEFI memory map, applies fixups, exits boot services and enters the stub with the MMU off |
 | `q8b/q8b_abi.h`, `q8b/q8b_layout.c` | Bundle and handoff layouts, plus validation, placement and fixups (host-tested by `tests/test_q8b_loader.py`) |
+| `q8b/q8b_fbcon.c`, `q8b/q8b_font8x8.h` | EL2 stub console mirrored to the GOP framebuffer, the fallback when GENI stays silent (gate G6). 8x8 public-domain font (font8x8 by Daniel Hepper), host-tested by `tests/test_q8b_fbcon.py` |
 | `q8b/q8b_bundle.py` | Packs `\malum\bundle.bin` (EL2 stub, kernel, boot_args and run-time fixups) |
 | `q8b/build_q8b.py` | Builds the loader and the stub, and rejects a stub that is not position-independent |
 | `q8b/qemu_smoke.py`, `q8b/qemu_payload.S` | End-to-end check: loader → stub → EL1 stand-in kernel → PSCI power-off |
@@ -201,7 +202,8 @@ python3 malum-xlate/q8b/make_bundle.py --el2-elf build/q8b/malum_el2_q8b.elf --e
 `build/q8b/BOOTAA64.EFI` to `EFI/BOOT/BOOTAA64.EFI` on a FAT32 USB stick and boot from it. Without
 `malum/bundle.bin` the loader prints gates G1–G5 and the memory map on screen, writes `malum/probe.txt`
 and the firmware DTB as `malum/fw.dtb` to the stick, and returns to the firmware. Only after the probe has
-passed, copy `build/q8b/bundle.bin` to `malum/bundle.bin` to boot XNU (single CPU, output on GENI `uart17`).
+passed, copy `build/q8b/bundle.bin` to `malum/bundle.bin` to boot XNU (single CPU, output on GENI `uart17`
+and mirrored on screen). Loader and bundle must come from the same build: both check the bundle ABI version.
 
 ## Architectural Guarantees
 

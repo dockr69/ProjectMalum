@@ -452,6 +452,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         goto fail;
     }
 
+    const char *fb_err = mq8b_fb_usable(&rt, h.mem_size, stub_pa, stub_bytes);
     struct mq8b_handoff *ho = (struct mq8b_handoff *)(uintptr_t)handoff_pa;
     *ho = (struct mq8b_handoff){
         .magic = MQ8B_HANDOFF_MAGIC,
@@ -462,7 +463,15 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         .boot_args_pa = rt.phys_base + h.boot_args_offset,
         .phys_base = rt.phys_base,
         .mem_size = h.mem_size,
+        .fb_base = fb_err ? 0 : rt.fb_base,
+        .fb_size = fb_err ? 0 : rt.fb_size,
+        .fb_stride = fb_err ? 0 : (uint32_t)rt.fb_stride,
+        .fb_width = fb_err ? 0 : (uint32_t)rt.fb_width,
+        .fb_height = fb_err ? 0 : (uint32_t)rt.fb_height,
     };
+    out("[Q8B] G6 screen fallback: ");
+    out(fb_err ? fb_err : "EL2 stub console mirrored to the GOP framebuffer");
+    out("\n");
     out("[Q8B] EL2 stub ");
     out_hex(stub_pa);
     out(" handoff ");

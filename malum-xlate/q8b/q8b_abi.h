@@ -11,7 +11,7 @@
 
 #define MQ8B_BUNDLE_MAGIC 0x4238514dU  /* "MQ8B" */
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
-#define MQ8B_ABI_VERSION 1U
+#define MQ8B_ABI_VERSION 2U            /* 2: handoff carries the GOP framebuffer */
 
 enum {
     MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
@@ -81,11 +81,19 @@ struct mq8b_handoff {
     uint64_t boot_args_pa;
     uint64_t phys_base;
     uint64_t mem_size;
+    /* GOP framebuffer for the stub's text console (gate G6 fallback); fb_base 0 means none. The loader
+     * passes it only if it is 32 bpp and lies outside the managed range and the stub (mq8b_fb_usable). */
+    uint64_t fb_base;
+    uint64_t fb_size;
+    uint32_t fb_stride; /* bytes per scanline */
+    uint32_t fb_width;
+    uint32_t fb_height;
+    uint32_t fb_reserved; /* 0 */
 };
 
 _Static_assert(sizeof(struct mq8b_bundle_header) == 72, "bundle header layout");
 _Static_assert(sizeof(struct mq8b_segment) == 40, "segment layout");
 _Static_assert(sizeof(struct mq8b_fixup) == 24, "fixup layout");
-_Static_assert(sizeof(struct mq8b_handoff) == 56, "handoff layout");
+_Static_assert(sizeof(struct mq8b_handoff) == 88, "handoff layout");
 
 #endif

@@ -15,6 +15,7 @@
 /* Radxa Dragon Q8B (SC8280XP). Every address comes from the UEFI loader's handoff; see
  * q8b/q8b_abi.h and docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md. */
 #include "q8b/q8b_abi.h"
+#include "q8b/q8b_fbcon.h"
 #endif
 
 #ifdef TARGET_PI5
@@ -33,6 +34,7 @@
 #define MAX_CPUS 8
 #define EL2_STACK_SIZE 0x4000U /* malum_el2.S EL2_STACK_SIZE */
 static struct mq8b_handoff g_handoff;
+static struct mq8b_fbcon g_fbcon; /* GOP framebuffer mirror of the console (gate G6 fallback) */
 /* Per-CPU EL2 stacks; malum_el2.S points SP at the top of slot N for CPU N. */
 uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
 #define KERNEL_ENTRY_PA (g_handoff.kernel_entry_pa)
@@ -105,6 +107,7 @@ static void pl011_putc(uint64_t base, char c) {
 }
 
 static void uart_putc(char c) {
+    mq8b_fbcon_putc(&g_fbcon, c);
     if (g_handoff.console_kind == MQ8B_CONSOLE_GENI)
         geni_putc(g_handoff.console_base, c);
     else if (g_handoff.console_kind == MQ8B_CONSOLE_PL011)
@@ -570,6 +573,13 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     g_handoff.boot_args_pa = h->boot_args_pa;
     g_handoff.phys_base = h->phys_base;
     g_handoff.mem_size = h->mem_size;
+    g_handoff.fb_base = h->fb_base;
+    g_handoff.fb_size = h->fb_size;
+    g_handoff.fb_stride = h->fb_stride;
+    g_handoff.fb_width = h->fb_width;
+    g_handoff.fb_height = h->fb_height;
+    mq8b_fbcon_init(&g_fbcon, g_handoff.fb_base, g_handoff.fb_stride, g_handoff.fb_width,
+                    g_handoff.fb_height);
     uint64_t el = 0, isar1 = 0;
     __asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
     __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(isar1));
@@ -581,6 +591,12 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     uart_hex(g_handoff.phys_base);
     uart_puts(" mem_size=");
     uart_hex(g_handoff.mem_size);
+    if (g_fbcon.base) {
+        uart_puts("\n[Q8B-EL2] G6 screen console on, framebuffer=");
+        uart_hex(g_fbcon.base);
+    } else {
+        uart_puts("\n[Q8B-EL2] G6 screen console off");
+    }
     uart_puts("\n");
     el2_main();
 }

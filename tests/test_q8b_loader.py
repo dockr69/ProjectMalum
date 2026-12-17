@@ -81,11 +81,43 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["header"]), struct.calcsize(qb.HEADER_FMT))
         self.assertEqual(int(got["segment"]), struct.calcsize(qb.SEGMENT_FMT))
         self.assertEqual(int(got["fixup"]), struct.calcsize(qb.FIXUP_FMT))
-        self.assertEqual(int(got["handoff"]), 56)
+        self.assertEqual(int(got["handoff"]), 88)
         self.assertEqual(int(got["header.console_base"]), 24)
         self.assertEqual(int(got["header.boot_args_offset"]), 64)
         self.assertEqual(int(got["fixup.offset"]), 8)
         self.assertEqual(int(got["handoff.mem_size"]), 48)
+        self.assertEqual(int(got["handoff.fb_base"]), 56)
+        self.assertEqual(int(got["handoff.fb_stride"]), 72)
+
+
+class TestFramebufferCheck(HarnessTestCase):
+    """mq8b_fb_usable: which GOP framebuffers the loader hands to the EL2 stub's screen console."""
+
+    GOOD = dict(base=0x8C600000, size=1920 * 1080 * 4, stride=1920 * 4, width=1920, height=1080, depth=32,
+                phys=0x90000000, mem=0xBC000000, stub=0x2000000, stub_bytes=0x10000)
+
+    def fb(self, **changes: int) -> str:
+        v = {**self.GOOD, **changes}
+        return self.run_harness("fb", *(hex(v[k]) for k in ("base", "size", "stride", "width", "height", "depth",
+                                                             "phys", "mem", "stub", "stub_bytes")))
+
+    def test_accepts_a_separate_32bpp_framebuffer(self) -> None:
+        self.assertEqual(self.fb(), "OK")
+        self.assertEqual(self.fb(base=0x90000000 + 0xBC000000), "OK")  # directly after the managed range
+
+    def test_rejections(self) -> None:
+        cases = {
+            "no framebuffer": dict(base=0),
+            "not 32 bpp": dict(depth=0),
+            "bad geometry": dict(stride=1919 * 4),
+            "geometry exceeds the framebuffer size": dict(size=1920 * 1079 * 4),
+            "bad base or size": dict(base=2**64 - 0x1000),
+            "overlaps the managed range": dict(base=0x90000000 + 0xBC000000 - 4),
+            "overlaps the EL2 stub": dict(base=0x2000000 + 0x10000 - 4, size=0x1000, stride=16, width=4, height=1),
+        }
+        for reason, change in cases.items():
+            with self.subTest(reason):
+                self.assertEqual(self.fb(**change), f"ERR {reason}")
 
 
 class TestValidate(HarnessTestCase):
@@ -109,7 +141,7 @@ class TestValidate(HarnessTestCase):
         good = sample_bundle()
         cases = {
             "bad bundle magic": (0, 0x12345678),
-            "unsupported bundle version": (1, 2),
+            "unsupported bundle version": (1, qb.ABI_VERSION + 1),
             "unexpected bundle header size": (2, 80),
             "bad segment count": (3, 0),
             "too many fixups": (4, 5000),
