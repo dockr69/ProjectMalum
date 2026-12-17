@@ -763,6 +763,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         .gicr_size = relay ? h.gicr_size : 0,
         .gic_relay = relay,
         .gic_ds = gic_ds == 1,
+        .pcie_smmu_base = h.pcie_smmu_base,
+        .pcie_smmu_mode = h.pcie_smmu_mode,
     };
     out("[Q8B] G6 screen fallback: ");
     out(fb_err ? fb_err : "EL2 stub console mirrored to the GOP framebuffer");

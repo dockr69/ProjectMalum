@@ -35,12 +35,14 @@ def run(cmd: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
 
-def build_stub(out: Path, clang: str, objcopy: str) -> tuple[Path, Path]:
+def build_stub(out: Path, clang: str, objcopy: str, defines: tuple[str, ...] = ()) -> tuple[Path, Path]:
+    """defines: extra -D flags for QEMU-only test builds (MQ8B_TEST_*); never set for the board."""
     bins = []
     for base in STUB_BASES:
         elf = out / f"malum_el2_q8b_{base:x}.elf"
         run([clang, "--target=aarch64-none-elf", "-ffreestanding", "-nostdlib", "-Os", *WARN,
-             "-march=armv8.2-a", "-mgeneral-regs-only", "-DTARGET_Q8B", f"-I{XLATE_DIR}",
+             "-march=armv8.2-a", "-mgeneral-regs-only", "-DTARGET_Q8B", *(f"-D{d}" for d in defines),
+             f"-I{XLATE_DIR}",
              "-fuse-ld=lld", "-Wl,--build-id=none", "-Wl,--fatal-warnings",
              f"-Wl,--defsym=MALUM_EL2_BASE={base:#x}", f"-Wl,-T,{XLATE_DIR / 'malum_el2.ld'}",
              str(XLATE_DIR / "malum_el2.S"), str(XLATE_DIR / "malum_el2.c"), str(Q8B_DIR / "q8b_fbcon.c"),

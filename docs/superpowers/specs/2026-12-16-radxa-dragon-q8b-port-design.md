@@ -281,9 +281,26 @@ register and no config space. QEMU evidence (`qemu_xnu.py --cpus 8 --aff1 --ds0 
 image, `neoverse-v1,sve=off`): G10 hands BAR0 `0x8000008000` (size `0x4000`, above 4 GiB) to XNU, the kext
 resets the controller edk2 left enabled, Identify reads `QEMU NVMe Ctrl`, LBA 1 reads `EFI PART`,
 `MalumQ8BNVMe` registers, and XNU reaches the root-device wait with no panic; without `--nvme` the kext
-reports `no NVMe in the DeviceTree` and boots on. Open on the board: whether the PCIe SMMUv3 lets the SSD's
-DMA through (gate G9; the stub's global bypass is the next step), whether the link stays up after
+reports `no NVMe in the DeviceTree` and boots on. Open on the board: whether the link stays up after
 `ExitBootServices`, and MSI through the ITS (completions are polled until then).
+The kext registers its OSMetaClasses before it resets the controller: `OSMetaClass::postModLoad` looks the
+kext up under the kext lock while holding the stalled-classes lock, the reverse of a kext load's order. Run
+after the slower SMMUv3-path controller reset, it deadlocked under QEMU against a kext load (every CPU idle,
+no panic); the Pi 5 drivers share the pattern, so this is a known latent race, not a fix of its cause.
+PCIe SMMUv3 (built, QEMU-tested): nothing at EL2 owns the SMMUv3 in front of the PCIe root complexes, and
+XNU does not drive it, so the stub puts it into global bypass before XNU runs (`make_bundle.py --pcie-smmu`,
+q8b default `bypass` at `0x14f80000`; bundle header and handoff carry the base and mode, ABI 5 extended in
+place). Arm SMMUv3 sequence: if `CR0.SMMUEN`, clear it and poll `CR0ACK`; then write `GBPA` with `UPDATE`
+set and `ABORT` clear, keeping the attribute fields as read, and poll `UPDATE` back to 0. Each poll is
+bounded by 10 ms of `CNTPCT`; a timeout prints `FAIL` and the boot goes on. It prints
+`[Q8B-EL2] G9 pcie_smmu CR0=… GBPA=… -> bypass` (`-> left as found` with `leave`). QEMU evidence
+(`qemu_xnu.py --smmuv3`, PCIe behind QEMU's SMMUv3): QEMU resets `GBPA` to bypass (`0x1000`), so the stub
+finds it open; with `--kext --nvme` the NVMe lines above all appear, with 1 CPU and with `--cpus 8 --aff1
+--ds0`. Negative control (`--smmu-abort-test`, a test-only stub build that sets `GBPA.ABORT`): the first
+admin command (Set Features, 0x09) times out after 1 s with `[Q8B-NVME] admin command 0x09 timed out after
+1000 ms (DMA blocked?)`, the SSD stays offline and XNU boots on to the root-device wait. Open on the board:
+what the firmware leaves in `CR0`/`GBPA` (gate G9), and whether an EL3 or hypervisor-reserved SMMU accepts
+the writes.
 Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained before the loader) or with a
 `cpu max frequency` limit set in BIOS.
 

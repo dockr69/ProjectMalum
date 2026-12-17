@@ -69,6 +69,13 @@ bool start(const Hw &hw, const Identity &id) noexcept;
 /* Publishes the started controller as an IOService provider with an IOBlockStorageDevice child. */
 bool register_block_device(const BlockNames &names) noexcept;
 
+/* Registers the controller and device OSMetaClasses (once; register_block_device calls it too). Call it
+ * before slow bring-up work: OSMetaClass::postModLoad looks the kext up under the kext lock while it holds
+ * the stalled-classes lock, the reverse of the order a kext load takes them, so it deadlocks against a kext
+ * that starts loading meanwhile. Early in bsd_init no load is in flight (QEMU: q8b NVMe behind the SMMUv3
+ * hung here when this ran after the controller reset). */
+bool register_block_classes(const BlockNames &names) noexcept;
+
 /* Reads logical block `lba` through the I/O queue into the core's scratch page and copies up to out_bytes
  * of it (bring-up checks; block I/O goes through the IOBlockStorageDevice). */
 bool read_block(uint64_t lba, uint8_t *out, uint32_t out_bytes) noexcept;

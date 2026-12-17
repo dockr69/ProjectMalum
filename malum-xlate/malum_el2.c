@@ -761,6 +761,67 @@ static void q8b_watchdog(void) {
     uart_puts("\n");
 }
 
+/* The PCIe SMMUv3 (Arm IHI 0070: SMMU_CR0/CR0ACK/GBPA). No hypervisor owns it at EL2 and XNU does not
+ * drive it, so PCIe DMA reaches memory only in global bypass: SMMUEN = 0 and GBPA.ABORT = 0. */
+#define SMMU_CR0 0x20U
+#define SMMU_CR0ACK 0x24U
+#define SMMU_GBPA 0x44U
+#define SMMU_CR0_SMMUEN 1U
+#define SMMU_GBPA_ABORT (1U << 20)
+#define SMMU_GBPA_UPDATE (1U << 31)
+
+/* Polls until (reg & mask) == want, for at most 10 ms of the system counter. */
+static int q8b_poll32(uint64_t addr, uint32_t mask, uint32_t want) {
+    uint64_t freq = 0, start = 0, now = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    __asm__ volatile("isb\nmrs %0, cntpct_el0" : "=r"(start));
+    const uint64_t limit = freq / 100u ? freq / 100u : 1u;
+    do {
+        if ((mmio_read32(addr) & mask) == want) return 1;
+        __asm__ volatile("isb\nmrs %0, cntpct_el0" : "=r"(now));
+    } while (now - start < limit);
+    return (mmio_read32(addr) & mask) == want;
+}
+
+static void q8b_pcie_smmu(void) {
+    const uint64_t base = g_handoff.pcie_smmu_base;
+    if (g_handoff.pcie_smmu_mode == MQ8B_PSMMU_NONE || base == 0) return;
+    const uint32_t cr0 = mmio_read32(base + SMMU_CR0), gbpa = mmio_read32(base + SMMU_GBPA);
+    uart_puts("[Q8B-EL2] G9 pcie_smmu CR0=");
+    uart_hex(cr0);
+    uart_puts(" GBPA=");
+    uart_hex(gbpa);
+    if (g_handoff.pcie_smmu_mode != MQ8B_PSMMU_BYPASS) {
+        uart_puts(" -> left as found\n");
+        return;
+    }
+    if (cr0 & SMMU_CR0_SMMUEN) {
+        mmio_write32(base + SMMU_CR0, cr0 & ~SMMU_CR0_SMMUEN);
+        if (!q8b_poll32(base + SMMU_CR0ACK, SMMU_CR0_SMMUEN, 0u)) {
+            uart_puts(" -> FAIL: CR0ACK.SMMUEN still set after 10 ms\n");
+            return;
+        }
+    }
+#ifdef MQ8B_TEST_PCIE_SMMU_ABORT
+    const uint32_t abort = SMMU_GBPA_ABORT; /* QEMU negative control only (qemu_xnu.py --smmu-abort-test) */
+#else
+    const uint32_t abort = 0u;
+#endif
+    /* An earlier GBPA update must have completed; the new one keeps every attribute field as read */
+    int done = q8b_poll32(base + SMMU_GBPA, SMMU_GBPA_UPDATE, 0u);
+    if (done) {
+        mmio_write32(base + SMMU_GBPA, (gbpa & ~(SMMU_GBPA_UPDATE | SMMU_GBPA_ABORT)) | abort | SMMU_GBPA_UPDATE);
+        done = q8b_poll32(base + SMMU_GBPA, SMMU_GBPA_UPDATE, 0u);
+    }
+    if (!done) {
+        uart_puts(" -> FAIL: GBPA.UPDATE still set after 10 ms\n");
+        return;
+    }
+    uart_puts(abort ? " -> abort (test build), GBPA=" : " -> bypass, GBPA=");
+    uart_hex(mmio_read32(base + SMMU_GBPA));
+    uart_puts("\n");
+}
+
 void el2_q8b_main(const struct mq8b_handoff *h) {
     if (h->magic != MQ8B_HANDOFF_MAGIC || h->version != MQ8B_ABI_VERSION) {
         for (;;)
@@ -787,6 +848,8 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     g_handoff.gicr_size = h->gicr_size;
     g_handoff.gic_relay = h->gic_relay && h->gicr_base != 0;
     g_handoff.gic_ds = h->gic_ds;
+    g_handoff.pcie_smmu_base = h->pcie_smmu_base;
+    g_handoff.pcie_smmu_mode = h->pcie_smmu_mode;
     mq8b_fbcon_init(&g_fbcon, g_handoff.fb_base, g_handoff.fb_stride, g_handoff.fb_width,
                     g_handoff.fb_height);
     uint64_t el = 0, isar1 = 0;
@@ -808,6 +871,7 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     }
     uart_puts("\n");
     q8b_watchdog();
+    q8b_pcie_smmu();
     el2_main();
 }
 #endif

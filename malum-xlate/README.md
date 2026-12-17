@@ -175,8 +175,8 @@ on a Q8B yet, and the GENI console path is unverified.
 | `q8b/qemu_smoke.py`, `q8b/qemu_payload.S` | End-to-end check: loader → stub → EL1 stand-in kernel → PSCI power-off. With mtools it boots from a FAT image; QEMU's `fat:rw:` (vvfat) loses files the loader writes once the loader is over 16 KiB |
 | `q8b/q8b_dt.py` | Apple DeviceTree for profile `q8b` (SC8280XP GICv3), `qemu` or `qemu-aff1` (QEMU with the board's MPIDR layout); cpuN `reg` is the physical MPIDR; phys_base and CNTFRQ values become loader fixups |
 | `q8b/q8b_kernel.py` | Serial relay: XNU `serial_putc` and the console thunk → HVC → stub console (GENI on the board). PAuth off: clears `SCTLR_EL1.En*` in XNU's constants, because the Q8B cores implement PAuth. Reset MPIDR mask: `0xff` → `0xffff`, because Q8B CPUs are numbered in Aff1 |
-| `q8b/make_bundle.py` | Packs the real bundle: stub + `vma2_arm64_e.img` + TrustCache + DeviceTree. `--cpus` (default 1), `--watchdog report\|disable\|none` (gate G7) and `--kext` (builds the q8b Malum kext, `malum-kext/build_malum_kext.py --target q8b`, into the kernel and adds `malum_q8b=1`) |
-| `q8b/qemu_xnu.py` | Boots the real kernelcache through loader and stub under QEMU; passes when XNU's banner appears (and, with `--cpus`, every secondary CPU reaches EL1). `--kext` and `--nvme FILE` (a QEMU NVMe controller) also check the kext's NVMe bring-up |
+| `q8b/make_bundle.py` | Packs the real bundle: stub + `vma2_arm64_e.img` + TrustCache + DeviceTree. `--cpus` (default 1), `--watchdog report\|disable\|none` (gate G7), `--pcie-smmu bypass\|leave\|none` (the stub puts the PCIe SMMUv3 in global bypass; q8b default `bypass`) and `--kext` (builds the q8b Malum kext, `malum-kext/build_malum_kext.py --target q8b`, into the kernel and adds `malum_q8b=1`) |
+| `q8b/qemu_xnu.py` | Boots the real kernelcache through loader and stub under QEMU; passes when XNU's banner appears (and, with `--cpus`, every secondary CPU reaches EL1). `--kext` and `--nvme FILE` (a QEMU NVMe controller) also check the kext's NVMe bring-up; `--smmuv3` puts PCIe behind QEMU's SMMUv3, which the stub bypasses (`--smmu-abort-test`: negative control) |
 
 Build, with LLVM `clang`, `lld-link` and `llvm-objcopy` (Homebrew: `--llvm-bin "$(brew --prefix llvm)/bin"`):
 
@@ -201,6 +201,8 @@ python3 malum-xlate/q8b/qemu_xnu.py --kernel build/work/vma2_arm64_e.img \
 # Stage 2 NVMe: the q8b kext drives the controller gate G10 hands over (any raw disk image with a GPT;
 # the kext tools clang++, ld.lld, llvm-objcopy and llvm-nm must be on PATH)
 #   ... --kext   ... --ds0 --cpus 8 --aff1 --kext --nvme disk.img
+# PCIe SMMUv3 global bypass (stub), and the control that must make NVMe time out:
+#   ... --kext --nvme disk.img --smmuv3      ... --kext --nvme disk.img --smmuv3 --smmu-abort-test
 python3 malum-xlate/q8b/make_bundle.py --el2-elf build/q8b/malum_el2_q8b.elf --el2-bin build/q8b/malum_el2_q8b.bin \
     --kernel build/work/vma2_arm64_e.img --dt build/downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin \
     --trustcache build/macos27-rootfs/141-12233-179.dmg.trustcache -o build/q8b/bundle.bin   # profile q8b
@@ -233,12 +235,14 @@ first one changes nothing on the board.
    - `G7 watchdog EN=…` (the bundle default `--watchdog report` only reads the watchdog);
    - with DS = 0 only: `G8 GIC relay cpu=0 on, list registers=…` (`OFF: …` names why it could not start);
    - `phys_base=`;
+   - `G9 pcie_smmu CR0=… GBPA=… -> bypass` (the bundle default `--pcie-smmu bypass`; a `FAIL` there means
+     the SMMUv3 did not accept the writes, and NVMe DMA will time out);
    - XNU's `Darwin Kernel Version` banner;
    - `Waiting on <dict …Apple_HFS…>`, the expected end of Stage 1 because there is no disk driver yet.
 
    With `make_bundle.py --kext` and an SSD that G10 listed, `[Q8B-NVME] Online! …` and
-   `[Q8B-NVME] LBA1 signature "EFI PART"` come before the root-device wait. `Identify timed out` or an
-   init failure there means the SSD's DMA does not reach memory: check G9's `pcie_smmu` line.
+   `[Q8B-NVME] LBA1 signature "EFI PART"` come before the root-device wait. `admin command … timed out
+   (DMA blocked?)` means the SSD's DMA does not reach memory: check both `pcie_smmu` lines (probe and stub).
 
    If the board resets within a minute of `ExitBootServices`, rebuild with `--watchdog disable` (gate G7).
    If XNU stops after the banner with no further timed messages, the timer is not arriving: check G8.

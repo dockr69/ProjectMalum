@@ -226,6 +226,11 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
          * leaving every later completion off by one. Only a controller reset resynchronizes. */
         ++d.io_errors;
         d.needs_reset = true;
+        if (&q == &d.admin_q) {
+            /* The admin queues and their completions travel by DMA: a blocked SMMU looks exactly like this */
+            klog("%s admin command 0x%02x timed out after %u ms (DMA blocked?)\n", d.tag, cmd.opc,
+                 static_cast<uint32_t>(timeout_us / 1000u));
+        }
         return false;
     }
 
@@ -726,19 +731,23 @@ bool read_block(uint64_t lba, uint8_t *out, uint32_t out_bytes) noexcept {
     return true;
 }
 
-bool register_block_device(const BlockNames &names) noexcept {
-    if (!g_nvme || !g_nvme->online) return false;
-    NvmeDriver *drv = g_nvme;
+bool register_block_classes(const BlockNames &names) noexcept {
+    static bool s_ready = false;
+    if (s_ready) return true;
     g_names = names;
     void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
-    if (!g_prov_meta.init(names.controller_class, &kpi_gMetaClass_IOService, kProvInstanceSize,
-                          meta_alloc_null) ||
-        !g_blk_meta.init(names.device_class, &kpi_gMetaClass_IOBlockStorageDevice, kBlkInstanceSize,
-                         meta_alloc_null)) {
-        if (mod) kpi_OSMetaClass_postModLoad(mod);
-        return false;
-    }
+    s_ready = g_prov_meta.init(names.controller_class, &kpi_gMetaClass_IOService, kProvInstanceSize,
+                               meta_alloc_null) &&
+              g_blk_meta.init(names.device_class, &kpi_gMetaClass_IOBlockStorageDevice, kBlkInstanceSize,
+                              meta_alloc_null);
     if (mod) kpi_OSMetaClass_postModLoad(mod);
+    return s_ready;
+}
+
+bool register_block_device(const BlockNames &names) noexcept {
+    if (!g_nvme || !g_nvme->online || !register_block_classes(names)) return false;
+    NvmeDriver *drv = g_nvme;
+    g_names = names;
 
     g_prov_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
     g_blk_vptr = clone_vtable(kpi_vtable_IOBlockStorageDevice, kpi::kVtableSlotsIOBlockStorageDevice);

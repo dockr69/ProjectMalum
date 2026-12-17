@@ -61,6 +61,11 @@ int main(int argc, char **argv) {
         printf("header.gicr_base %zu\nheader.gic_relay %zu\nhandoff.gicr_base %zu\nhandoff.gic_ds %zu\n",
                offsetof(struct mq8b_bundle_header, gicr_base), offsetof(struct mq8b_bundle_header, gic_relay),
                offsetof(struct mq8b_handoff, gicr_base), offsetof(struct mq8b_handoff, gic_ds));
+        printf("header.pcie_smmu_mode %zu\nheader.pcie_smmu_base %zu\n",
+               offsetof(struct mq8b_bundle_header, pcie_smmu_mode),
+               offsetof(struct mq8b_bundle_header, pcie_smmu_base));
+        printf("handoff.pcie_smmu_base %zu\nhandoff.pcie_smmu_mode %zu\n", offsetof(struct mq8b_handoff, pcie_smmu_base),
+               offsetof(struct mq8b_handoff, pcie_smmu_mode));
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "gic")) {

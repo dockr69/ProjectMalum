@@ -81,7 +81,7 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["header"]), struct.calcsize(qb.HEADER_FMT))
         self.assertEqual(int(got["segment"]), struct.calcsize(qb.SEGMENT_FMT))
         self.assertEqual(int(got["fixup"]), struct.calcsize(qb.FIXUP_FMT))
-        self.assertEqual(int(got["handoff"]), 128)
+        self.assertEqual(int(got["handoff"]), 144)
         self.assertEqual(int(got["header.console_base"]), 24)
         self.assertEqual(int(got["header.boot_args_offset"]), 64)
         self.assertEqual(int(got["fixup.offset"]), 8)
@@ -94,6 +94,10 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["header.gic_relay"]), 104)
         self.assertEqual(int(got["handoff.gicr_base"]), 104)
         self.assertEqual(int(got["handoff.gic_ds"]), 124)
+        self.assertEqual(int(got["header.pcie_smmu_mode"]), 108)
+        self.assertEqual(int(got["header.pcie_smmu_base"]), 112)
+        self.assertEqual(int(got["handoff.pcie_smmu_base"]), 128)
+        self.assertEqual(int(got["handoff.pcie_smmu_mode"]), 136)
 
     def test_abi_version_5(self) -> None:
         got = dict(line.split() for line in self.run_harness("abi").splitlines())
@@ -368,7 +372,6 @@ class TestValidate(HarnessTestCase):
             self.assertEqual(self.validate(blob), "OK")
         cases = {
             "unknown GIC relay mode": [*board, (17, 3)],
-            "unknown GIC relay mode ": [(18, 1)],
             "GIC redistributor region does not match the relay mode": [(17, 1)],
             "GIC redistributor region does not match the relay mode ": board,
             "GIC redistributor region does not match the relay mode  ": [(15, 0x17A68000), (16, 0x100000), (17, 1)],
@@ -383,6 +386,32 @@ class TestValidate(HarnessTestCase):
                 for idx, value in changes:
                     blob = self.mutate_header(blob, idx, value)
                 self.assertEqual(self.validate(blob), f"ERR {reason.strip()}")
+
+    def test_pcie_smmu_fields(self) -> None:
+        good = sample_bundle()
+        for mode in (1, 2):
+            self.assertEqual(self.validate(self.mutate_header(self.mutate_header(good, 18, mode), 19, 0x14F80000)), "OK")
+        cases = {
+            "unknown PCIe SMMU mode": [(18, 3), (19, 0x14F80000)],
+            "PCIe SMMU base does not match its mode": [(18, 2)],
+            "PCIe SMMU base does not match its mode ": [(18, 1)],
+            "PCIe SMMU base does not match its mode  ": [(19, 0x14F80000)],
+            "PCIe SMMU base does not match its mode   ": [(18, 2), (19, 0x14F88000)],
+        }
+        for reason, changes in cases.items():
+            with self.subTest(reason):
+                blob = good
+                for idx, value in changes:
+                    blob = self.mutate_header(blob, idx, value)
+                self.assertEqual(self.validate(blob), f"ERR {reason.strip()}")
+
+    def test_parse_pcie_smmu(self) -> None:
+        self.assertEqual(qb.parse_pcie_smmu("none"), (0, 0))
+        self.assertEqual(qb.parse_pcie_smmu("leave:0x14f80000"), (1, 0x14F80000))
+        self.assertEqual(qb.parse_pcie_smmu("bypass:0x14f80000"), (2, 0x14F80000))
+        for bad in ("bypass", "leave", "none:0x14f80000", "bypass:0x14f88000", "abort:0x14f80000", "bypass:x"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                qb.parse_pcie_smmu(bad)
 
     def test_parse_gic_relay(self) -> None:
         self.assertEqual(qb.parse_gic_relay("off"), (0, 0, 0))

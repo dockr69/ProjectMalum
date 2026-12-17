@@ -9,7 +9,9 @@ from the documented pipeline (see make_bundle.py). Prints the serial log; exit s
 version banner appeared (plus the checks the options below add).
 
 --kext builds the q8b Malum kext into the kernel (make_bundle.py --kext); --nvme FILE attaches FILE as a
-QEMU NVMe controller, which gate G10 hands to XNU and the kext's NVMe driver brings up.
+QEMU NVMe controller, which gate G10 hands to XNU and the kext's NVMe driver brings up. --smmuv3 puts the
+PCIe bus behind QEMU's SMMUv3, which the stub switches to global bypass as on the board; --smmu-abort-test
+builds a stub that sets GBPA.ABORT instead (negative control: NVMe admin commands must time out).
 """
 from __future__ import annotations
 
@@ -29,6 +31,7 @@ import q8b_kernel  # noqa: E402
 import qemu_smoke  # noqa: E402
 
 
+QEMU_SMMUV3 = 0x09050000  # QEMU hw/arm/virt.c base_memmap[VIRT_SMMU], with -M virt,iommu=smmuv3
 QEMU_AFF1_VCPUS = 113  # q8b_dt.py profile qemu-aff1: vCPU 16n has MPIDR n << 8 for n = 0..7
 
 
@@ -61,6 +64,20 @@ def kext_checks(log: str, nvme: bool) -> list[tuple[bool, str]]:
     return checks
 
 
+def smmu_checks(log: str, abort_test: bool) -> list[tuple[bool, str]]:
+    """(passed, description) for the stub's PCIe SMMUv3 line and, in the abort control, the NVMe timeout."""
+    want = "-> abort (test build)" if abort_test else "-> bypass"
+    checks = [(re.search(r"\[Q8B-EL2\] G9 pcie_smmu CR0=\S+ GBPA=\S+ " + re.escape(want), log) is not None,
+               f"stub set the PCIe SMMUv3 to {'abort (test build)' if abort_test else 'global bypass'}")]
+    if abort_test:
+        checks += [
+            (re.search(r"\[Q8B-NVME\] admin command 0x[0-9a-f]+ timed out after \d+ ms \(DMA blocked\?\)", log)
+             is not None, "NVMe admin command timed out behind the aborting SMMU"),
+            ("[Q8B-NVME] Online!" not in log, "NVMe stayed offline"),
+        ]
+    return checks
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--kernel", type=Path, required=True, help="vma2_arm64_e.img (translated, shim injected)")
@@ -89,11 +106,16 @@ def main() -> int:
     ap.add_argument("--kext", action="store_true", help="build the q8b Malum kext into the kernel")
     ap.add_argument("--kc-ref", type=Path, help="kernel for the kext's KPI addresses (default: --kernel)")
     ap.add_argument("--nvme", type=Path, help="raw disk image to attach as a QEMU NVMe controller")
+    ap.add_argument("--smmuv3", action="store_true", help="PCIe behind QEMU's SMMUv3; the stub bypasses it")
+    ap.add_argument("--smmu-abort-test", action="store_true",
+                    help="with --smmuv3: test-only stub that aborts PCIe DMA (expects the NVMe timeout)")
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--llvm-bin", type=Path)
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
     args = ap.parse_args()
     args.gic_relay = args.gic_relay or args.ds0
+    if args.smmu_abort_test and not (args.smmuv3 and args.kext and args.nvme):
+        ap.error("--smmu-abort-test needs --smmuv3 --kext --nvme")
     kernel = bytearray(args.kernel.read_bytes())
     if args.ds0:
         q8b_kernel.patch_emulate_ds0(kernel)
@@ -103,7 +125,8 @@ def main() -> int:
         out = work / "build"
         out.mkdir()
         clang = build_q8b.find_tool("clang", args.llvm_bin)
-        el2_elf, el2_bin = build_q8b.build_stub(out, clang, build_q8b.find_tool("llvm-objcopy", args.llvm_bin))
+        el2_elf, el2_bin = build_q8b.build_stub(out, clang, build_q8b.find_tool("llvm-objcopy", args.llvm_bin),
+                                                ("MQ8B_TEST_PCIE_SMMU_ABORT",) if args.smmu_abort_test else ())
         efi = build_q8b.build_loader(out, clang, build_q8b.find_tool("lld-link", args.llvm_bin), args.min_phys)
         bundle = make_bundle.make_bundle(el2_elf=el2_elf.read_bytes(), el2_bin=el2_bin.read_bytes(),
                                          kernel=bytes(kernel), stock_dt=args.dt.read_bytes(),
@@ -111,6 +134,7 @@ def main() -> int:
                                          profile="qemu-aff1" if args.aff1 else "qemu", console=args.console,
                                          pauth_off=not args.keep_pauth,
                                          cpus=args.cpus, gic_relay="force" if args.gic_relay else None,
+                                         pcie_smmu=f"bypass:{QEMU_SMMUV3:#x}" if args.smmuv3 else None,
                                          kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel))
                                          if args.kext else None)
         esp = work / "esp"
@@ -123,7 +147,7 @@ def main() -> int:
         log, _ = qemu_smoke.run_qemu(esp, work, expect_exit=False, cpu=args.cpu,
                                      acpi=not args.gic_relay or args.ds0,
                                      mem=f"{qemu_ram_gib(args.min_phys)}G", smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus,
-                                     extra=nvme_args(args.nvme))
+                                     extra=nvme_args(args.nvme), machine=",iommu=smmuv3" if args.smmuv3 else "")
         (work / "xnu-serial.log").write_text(log)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True,
@@ -138,8 +162,12 @@ def main() -> int:
         smp_ok = online == args.cpus - 1
         print(f"[xnu] {'PASS' if smp_ok else 'FAIL'}: {online} of {args.cpus - 1} secondary CPUs entered EL1")
         ok = ok and smp_ok
-    if args.kext:
-        for passed, what in kext_checks(log, args.nvme is not None):
+    if args.kext or args.smmuv3:
+        checks = kext_checks(log, args.nvme is not None) if args.kext else []
+        if args.smmu_abort_test:
+            checks = checks[:1]  # the kext runs; the NVMe bring-up must fail instead
+        checks += smmu_checks(log, args.smmu_abort_test) if args.smmuv3 else []
+        for passed, what in checks:
             print(f"[xnu] {'PASS' if passed else 'FAIL'}: {what}")
             ok = ok and passed
         panics = log.count("panic(cpu")

@@ -12,7 +12,7 @@
 #define MQ8B_BUNDLE_MAGIC 0x4238514dU  /* "MQ8B" */
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
 /* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout; 4: GIC timer relay (G8);
- * 5: NVMe BAR0 fixups (G10) */
+ * 5: NVMe BAR0 fixups (G10), PCIe SMMUv3 mode */
 #define MQ8B_ABI_VERSION 5U
 
 enum {
@@ -57,6 +57,15 @@ enum {
     MQ8B_RELAY_FORCE = 2, /* always on (QEMU tests of the relay; QEMU's GIC has DS = 1) */
 };
 
+/* What the EL2 stub does with the PCIe SMMUv3 (SC8280XP smmu@14f80000, "arm,smmu-v3") before XNU runs.
+ * No hypervisor owns it at EL2, and XNU does not drive it, so DMA from PCIe devices passes only if it is in
+ * global bypass (SMMU_CR0.SMMUEN = 0, SMMU_GBPA.ABORT = 0). Gate G9 reports the state in the probe. */
+enum {
+    MQ8B_PSMMU_NONE = 0,   /* not touched */
+    MQ8B_PSMMU_LEAVE = 1,  /* report CR0/GBPA, change nothing */
+    MQ8B_PSMMU_BYPASS = 2, /* report, then SMMUEN = 0 and GBPA.ABORT = 0 */
+};
+
 struct mq8b_bundle_header {
     uint32_t magic;
     uint32_t version;
@@ -75,8 +84,9 @@ struct mq8b_bundle_header {
     uint64_t wdt_base;            /* APSS watchdog MMIO base; 0 exactly when wdt_mode is NONE */
     uint64_t gicr_base;           /* GICv3 redistributor region of the DT handed to XNU; 0 if relay is OFF */
     uint64_t gicr_size;
-    uint32_t gic_relay; /* MQ8B_RELAY_* */
-    uint32_t reserved;  /* must be 0 */
+    uint32_t gic_relay;      /* MQ8B_RELAY_* */
+    uint32_t pcie_smmu_mode; /* MQ8B_PSMMU_* */
+    uint64_t pcie_smmu_base; /* SMMUv3 MMIO base, 64 KiB aligned; 0 exactly when pcie_smmu_mode is NONE */
 };
 
 struct mq8b_segment {
@@ -123,11 +133,14 @@ struct mq8b_handoff {
     uint64_t gicr_size;
     uint32_t gic_relay; /* resolved by the loader: 1 relay on, 0 off */
     uint32_t gic_ds;    /* 1 if the loader read GICD_CTLR.DS = 1 (Group 0 registers usable), else 0 */
+    uint64_t pcie_smmu_base; /* copied from the bundle header */
+    uint32_t pcie_smmu_mode;
+    uint32_t pcie_smmu_reserved; /* 0 */
 };
 
-_Static_assert(sizeof(struct mq8b_bundle_header) == 112, "bundle header layout");
+_Static_assert(sizeof(struct mq8b_bundle_header) == 120, "bundle header layout");
 _Static_assert(sizeof(struct mq8b_segment) == 40, "segment layout");
 _Static_assert(sizeof(struct mq8b_fixup) == 24, "fixup layout");
-_Static_assert(sizeof(struct mq8b_handoff) == 128, "handoff layout");
+_Static_assert(sizeof(struct mq8b_handoff) == 144, "handoff layout");
 
 #endif

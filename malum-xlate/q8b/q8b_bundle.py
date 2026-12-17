@@ -28,7 +28,7 @@ DtFactory = Callable[[int, int, int, int], tuple[bytes, list[tuple[int, int, int
 
 ABI_VERSION = 5
 BUNDLE_MAGIC = 0x4238514D
-HEADER_FMT = "<6I6Q2IQ2Q2I"
+HEADER_FMT = "<6I6Q2IQ2Q2IQ"
 SEGMENT_FMT = "<IIQQQQ"
 FIXUP_FMT = "<IHBBQQ"
 
@@ -50,6 +50,7 @@ FIX_NVME_BAR0_SIZE = 11
 CONSOLE_KINDS = {"none": 0, "pl011": 1, "geni": 2}
 WATCHDOG_MODES = {"none": 0, "report": 1, "disable": 2}  # q8b_abi.h MQ8B_WDT_*
 GIC_RELAY_MODES = {"off": 0, "auto": 1, "force": 2}  # q8b_abi.h MQ8B_RELAY_*
+PCIE_SMMU_MODES = {"none": 0, "leave": 1, "bypass": 2}  # q8b_abi.h MQ8B_PSMMU_*
 
 KERNEL_OFFSET = 0x100000
 CONSOLE_PAGE_OFFSET = KERNEL_OFFSET - 0x4000
@@ -84,7 +85,8 @@ def align_up(v: int, a: int) -> int:
 def pack_bundle(*, segments: list[Segment], fixups: list[Fixup], console_kind: int, console_base: int,
                 virt_base: int, phys_align: int, mem_size: int, kernel_entry_offset: int,
                 boot_args_offset: int, wdt_mode: int = 0, wdt_base: int = 0, cpu_aff_shift: int = 0,
-                gic_relay: int = 0, gicr_base: int = 0, gicr_size: int = 0) -> bytes:
+                gic_relay: int = 0, gicr_base: int = 0, gicr_size: int = 0, pcie_smmu_mode: int = 0,
+                pcie_smmu_base: int = 0) -> bytes:
     header_size = struct.calcsize(HEADER_FMT)
     data_off = align_up(header_size + len(segments) * struct.calcsize(SEGMENT_FMT)
                         + len(fixups) * struct.calcsize(FIXUP_FMT), 16)
@@ -99,7 +101,8 @@ def pack_bundle(*, segments: list[Segment], fixups: list[Fixup], console_kind: i
                          for f in fixups)
     header = struct.pack(HEADER_FMT, BUNDLE_MAGIC, ABI_VERSION, header_size, len(segments), len(fixups),
                          console_kind, console_base, virt_base, phys_align, mem_size, kernel_entry_offset,
-                         boot_args_offset, wdt_mode, cpu_aff_shift, wdt_base, gicr_base, gicr_size, gic_relay, 0)
+                         boot_args_offset, wdt_mode, cpu_aff_shift, wdt_base, gicr_base, gicr_size, gic_relay,
+                         pcie_smmu_mode, pcie_smmu_base)
     tables = header + seg_table + fix_table
     return tables + bytes(data_off - len(tables)) + payload
 
@@ -197,12 +200,31 @@ def parse_gic_relay(spec: str) -> tuple[int, int, int]:
     return GIC_RELAY_MODES[mode], base, size
 
 
+def parse_pcie_smmu(spec: str) -> tuple[int, int]:
+    """none, leave:<base> or bypass:<base> (PCIe SMMUv3, Q8B 0x14f80000) -> (MQ8B_PSMMU_*, base)."""
+    mode, _, base = spec.partition(":")
+    if mode not in PCIE_SMMU_MODES:
+        raise ValueError(f"unknown PCIe SMMU mode {mode!r}; expected one of {sorted(PCIE_SMMU_MODES)}")
+    if mode == "none":
+        if base:
+            raise ValueError("PCIe SMMU none takes no base address")
+        return 0, 0
+    try:
+        value = int(base, 0) if base else 0
+    except ValueError:
+        value = 0
+    if value <= 0 or value & 0xFFFF:
+        raise ValueError(f"PCIe SMMU {mode} needs a 64 KiB-aligned base address, e.g. {mode}:0x14f80000")
+    return PCIE_SMMU_MODES[mode], value
+
+
 def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, console: str,
           mem_size: int = DEFAULT_MEM_SIZE, virt_base: int = DEFAULT_VIRT_BASE, cmdline: str = "",
           trustcache: bytes = b"", ramdisk: bytes = b"", devicetree: DtFactory | None = None,
           console_page: bool = False, watchdog: str = "none", cpu_aff_shift: int = 0,
-          gic_relay: str = "off") -> bytes:
+          gic_relay: str = "off", pcie_smmu: str = "none") -> bytes:
     file_bytes, mem_bytes = elf_load_extent(el2_elf)
+    psmmu_mode, psmmu_base = parse_pcie_smmu(pcie_smmu)
     wdt_mode, wdt_base = parse_watchdog(watchdog)
     relay_mode, gicr_base, gicr_size = parse_gic_relay(gic_relay)
     if cpu_aff_shift not in (0, 8):
@@ -244,7 +266,8 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
         fixups=fixups, console_kind=console_kind, console_base=console_base, virt_base=virt_base,
         phys_align=PHYS_ALIGN, mem_size=mem_size, kernel_entry_offset=KERNEL_OFFSET + entry_offset,
         boot_args_offset=ba_offset, wdt_mode=wdt_mode, wdt_base=wdt_base, cpu_aff_shift=cpu_aff_shift,
-        gic_relay=relay_mode, gicr_base=gicr_base, gicr_size=gicr_size)
+        gic_relay=relay_mode, gicr_base=gicr_base, gicr_size=gicr_size, pcie_smmu_mode=psmmu_mode,
+        pcie_smmu_base=psmmu_base)
 
 
 def main() -> None:
@@ -264,6 +287,8 @@ def main() -> None:
     ap.add_argument("--gic-relay", default="off",
                     help="timer relay through the virtual GIC: off (default), auto:<GICR base>:<size> "
                          "(on if GICD_CTLR.DS = 0) or force:<GICR base>:<size>")
+    ap.add_argument("--pcie-smmu", default="none",
+                    help="PCIe SMMUv3 before XNU: none (default), leave:<base> (report only) or bypass:<base>")
     ap.add_argument("--virt-base", type=lambda s: int(s, 0), default=DEFAULT_VIRT_BASE)
     ap.add_argument("--cmdline", default="", help="XNU boot-args")
     ap.add_argument("-o", "--output", type=Path, required=True)
@@ -271,7 +296,8 @@ def main() -> None:
     blob = build(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
                  kernel=args.kernel.read_bytes(), entry_offset=args.entry_offset, console=args.console,
                  mem_size=args.mem_size, virt_base=args.virt_base, cmdline=args.cmdline,
-                 watchdog=args.watchdog, cpu_aff_shift=args.cpu_aff_shift, gic_relay=args.gic_relay)
+                 watchdog=args.watchdog, cpu_aff_shift=args.cpu_aff_shift, gic_relay=args.gic_relay,
+                 pcie_smmu=args.pcie_smmu)
     tmp = args.output.with_name(args.output.name + ".tmp")
     tmp.write_bytes(blob)
     tmp.replace(args.output)

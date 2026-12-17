@@ -15,6 +15,8 @@ namespace ravyn::nvme_q8b {
 
 namespace {
 
+constexpr nvme_core::BlockNames kNames{"MalumQ8BNVMeController", "MalumQ8BNVMe", "NVMe", "Q8B PCIe NVMe"};
+
 constexpr uint64_t kMinBar0Bytes = 0x2000u; /* registers + doorbells of the admin and one I/O queue */
 constexpr uint64_t kMaxMapBytes = 0x10000u;
 
@@ -54,6 +56,10 @@ bool register_nvme() noexcept {
         klog("[Q8B-NVME] BAR0 0x%llx size 0x%llx is unusable\n", reg[0], reg[1]);
         return false;
     }
+    if (!nvme_core::register_block_classes(kNames)) {
+        klog("[Q8B-NVME] OSMetaClass registration failed\n");
+        return false;
+    }
     nvme_core::Hw hw{};
     if (!hw.bar0.map(reg[0], static_cast<size_t>(reg[1] < kMaxMapBytes ? reg[1] : kMaxMapBytes))) {
         klog("[Q8B-NVME] Failed to map BAR0 @ 0x%llx\n", reg[0]);
@@ -64,8 +70,7 @@ bool register_nvme() noexcept {
     hw.tag = "[Q8B-NVME]";
     klog("[Q8B-NVME] BAR0 0x%llx size 0x%llx from the loader\n", reg[0], reg[1]);
     if (!nvme_core::start(hw, nvme_core::Identity{})) return false;
-    if (!nvme_core::register_block_device(
-            {"MalumQ8BNVMeController", "MalumQ8BNVMe", "NVMe", "Q8B PCIe NVMe"})) {
+    if (!nvme_core::register_block_device(kNames)) {
         klog("[Q8B-NVME] block device registration failed\n");
         return false;
     }

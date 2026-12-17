@@ -35,6 +35,8 @@ APSS_WDT = 0x17C10000  # SC8280XP watchdog@17c10000, "qcom,apss-wdt-sc8280xp", "
 STUB_WATCHDOG = {"q8b": f"report:{APSS_WDT:#x}", "qemu": "none", "qemu-aff1": "none"}
 # Timer relay through the virtual GIC (gate G8): auto on the board (on exactly when GICD_CTLR.DS = 0)
 GIC_RELAY = {"q8b": "auto", "qemu": "off", "qemu-aff1": "off"}
+PCIE_SMMU = 0x14F80000  # SC8280XP smmu@14f80000, "arm,smmu-v3" (firmware DTB), in front of the PCIe RCs
+STUB_PCIE_SMMU = {"q8b": f"bypass:{PCIE_SMMU:#x}", "qemu": "none", "qemu-aff1": "none"}
 KEXT_BUILD = Q8B_DIR.parent.parent / "malum-kext" / "build_malum_kext.py"
 
 
@@ -62,12 +64,13 @@ def inject_q8b_kext(kernel: bytes, kc_ref: Path) -> bytes:
 def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: bytes, trustcache: bytes,
                 profile: str, console: str, mem_size: int = qb.DEFAULT_MEM_SIZE, cmdline: str = CMDLINE,
                 random_seed: bytes | None = None, pauth_off: bool = True, watchdog: str | None = None,
-                cpus: int = 1, gic_relay: str | None = None,
+                cpus: int = 1, gic_relay: str | None = None, pcie_smmu: str | None = None,
                 kext: Callable[[bytes], bytes] | None = None) -> bytes:
     """console: "relay" (XNU serial_putc -> HVC -> stub console) or "pl011" (XNU drives QEMU's PL011).
     pauth_off: clear SCTLR_EL1.EnI*/EnD* (needed on PAuth cores such as the Q8B's; RES0 on Cortex-A76).
     cpus: CPUs in the DT and in boot-args cpus=; above 1 the stub relays PSCI CPU_ON (Stage 2).
     gic_relay: off, auto or force (default per profile); the redistributor region comes from the profile.
+    pcie_smmu: none, leave:<base> or bypass:<base> (default per profile: bypass on the board).
     kext: builds the q8b kext into the untouched kernel (inject_q8b_kext) before the Q8B patches; the boot-arg
     malum_q8b=1 then enables it."""
     relay = GIC_RELAY[profile] if gic_relay is None else gic_relay
@@ -92,7 +95,8 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
                     console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=f"{cmdline} cpus={cpus}",
                     trustcache=trustcache, cpu_aff_shift=q8b_dt.PROFILES[profile].cpu_aff_shift,
                     devicetree=dt, console_page=console == "relay",
-                    watchdog=STUB_WATCHDOG[profile] if watchdog is None else watchdog, gic_relay=relay)
+                    watchdog=STUB_WATCHDOG[profile] if watchdog is None else watchdog, gic_relay=relay,
+                    pcie_smmu=STUB_PCIE_SMMU[profile] if pcie_smmu is None else pcie_smmu)
 
 
 def main() -> None:
@@ -112,6 +116,9 @@ def main() -> None:
     ap.add_argument("--gic-relay", choices=("off", "auto", "force"),
                     help="timer relay through the virtual GIC (gate G8): auto (q8b default) turns it on when "
                          "GICD_CTLR.DS = 0, force always (QEMU test), off never (qemu default)")
+    ap.add_argument("--pcie-smmu", choices=("bypass", "leave", "none"),
+                    help="PCIe SMMUv3 before XNU: bypass (q8b default) puts it in global bypass so NVMe DMA "
+                         "reaches memory, leave only reports it, none does not touch it (qemu default)")
     ap.add_argument("--kext", action="store_true", help="build the q8b Malum kext (NVMe) into the kernel")
     ap.add_argument("--kc-ref", type=Path, help="kernel for the kext's KPI addresses (default: --kernel)")
     ap.add_argument("-o", "--output", type=Path, required=True)
@@ -120,6 +127,8 @@ def main() -> None:
                        kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
                        trustcache=trustcache_blob(args.trustcache), profile=args.profile, console=args.console,
                        cmdline=args.cmdline, cpus=args.cpus, gic_relay=args.gic_relay,
+                       pcie_smmu=None if args.pcie_smmu is None else
+                       "none" if args.pcie_smmu == "none" else f"{args.pcie_smmu}:{PCIE_SMMU:#x}",
                        kext=(lambda k: inject_q8b_kext(k, args.kc_ref or args.kernel)) if args.kext else None,
                        watchdog=None if args.watchdog is None else
                        "none" if args.watchdog == "none" else f"{args.watchdog}:{APSS_WDT:#x}")

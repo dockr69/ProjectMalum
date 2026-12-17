@@ -385,6 +385,13 @@ class TestMakeBundleKext(unittest.TestCase):
         self.assertIn(" malum_q8b=1", captured["cmdline"])
         self.assertEqual(captured["kernel"][:4], b"KEXT")
 
+    def test_pcie_smmu_default_per_profile(self) -> None:
+        import make_bundle as mb
+        self.assertEqual(mb.STUB_PCIE_SMMU["q8b"], "bypass:0x14f80000")  # firmware DTB smmu@14f80000, arm,smmu-v3
+        self.assertEqual(mb.STUB_PCIE_SMMU["qemu"], "none")
+        _, captured = self.run_make_bundle(kext=False)
+        self.assertEqual(captured["pcie_smmu"], "none")
+
     def test_no_kext_no_boot_arg(self) -> None:
         calls, captured = self.run_make_bundle(kext=False)
         self.assertNotIn("malum_q8b", captured["cmdline"])
@@ -421,6 +428,21 @@ class TestQemuXnuKext(unittest.TestCase):
             with self.subTest(line=line[:40]):
                 log = self.LOG.replace(line, "")
                 self.assertFalse(all(ok for ok, _ in qemu_xnu.kext_checks(log, nvme=True)))
+
+    def test_smmu_checks_bypass(self) -> None:
+        import qemu_xnu
+        log = "[Q8B-EL2] G9 pcie_smmu CR0=0x0 GBPA=0x1000 -> bypass, GBPA=0x1000\n" + self.LOG
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.smmu_checks(log, abort_test=False)))
+        self.assertFalse(all(ok for ok, _ in qemu_xnu.smmu_checks(self.LOG, abort_test=False)))
+
+    def test_smmu_checks_abort_control(self) -> None:
+        import qemu_xnu
+        blocked = ("[Q8B-EL2] G9 pcie_smmu CR0=0x0 GBPA=0x1000 -> abort (test build), GBPA=0x101000\n"
+                   "[Q8B-NVME] admin command 0x09 timed out after 1000 ms (DMA blocked?)\n")
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.smmu_checks(blocked, abort_test=True)))
+        # the control fails if the SSD came online anyway, or if nothing timed out
+        self.assertFalse(all(ok for ok, _ in qemu_xnu.smmu_checks(blocked + self.LOG, abort_test=True)))
+        self.assertFalse(all(ok for ok, _ in qemu_xnu.smmu_checks(blocked.splitlines()[0], abort_test=True)))
 
     def test_kext_checks_without_nvme(self) -> None:
         import qemu_xnu
