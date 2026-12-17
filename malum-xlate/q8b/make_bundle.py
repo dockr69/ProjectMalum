@@ -23,9 +23,13 @@ from extract_ipsw import unwrap_im4p  # noqa: E402
 
 # vma2 26B131 start: VA 0xfffffe0009ed0480, image linked at 0xfffffe0007004000 (malum_el2.c KERNEL_ENTRY_PA)
 ENTRY_OFFSET = 0x09ED0480 - 0x07004000
-# malum_pack.py's boot-args; cpus=1 until the stub supports PSCI CPU_ON (Stage 2)
-CMDLINE = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_wk_sw cpus=1"
+# malum_pack.py's boot-args; make_bundle() appends cpus=<n>
+CMDLINE = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_wk_sw"
 STUB_CONSOLE = {"q8b": "geni:0x884000", "qemu": "pl011:0x9000000"}
+APSS_WDT = 0x17C10000  # SC8280XP watchdog@17c10000, "qcom,apss-wdt-sc8280xp", "qcom,kpss-wdt" (firmware DTB)
+# Logical CPU n (DT reg, VMPIDR_EL2) -> physical MPIDR n << shift: SC8280XP cpu@0..cpu@700 use Aff1; QEMU virt Aff0
+CPU_AFF_SHIFT = {"q8b": 8, "qemu": 0}
+STUB_WATCHDOG = {"q8b": f"report:{APSS_WDT:#x}", "qemu": "none"}
 
 
 def trustcache_blob(path: Path) -> bytes:
@@ -39,9 +43,11 @@ def trustcache_blob(path: Path) -> bytes:
 
 def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: bytes, trustcache: bytes,
                 profile: str, console: str, mem_size: int = qb.DEFAULT_MEM_SIZE, cmdline: str = CMDLINE,
-                random_seed: bytes | None = None, pauth_off: bool = True) -> bytes:
+                random_seed: bytes | None = None, pauth_off: bool = True, watchdog: str | None = None,
+                cpus: int = 1) -> bytes:
     """console: "relay" (XNU serial_putc -> HVC -> stub console) or "pl011" (XNU drives QEMU's PL011).
-    pauth_off: clear SCTLR_EL1.EnI*/EnD* (needed on PAuth cores such as the Q8B's; RES0 on Cortex-A76)."""
+    pauth_off: clear SCTLR_EL1.EnI*/EnD* (needed on PAuth cores such as the Q8B's; RES0 on Cortex-A76).
+    cpus: CPUs in the DT and in boot-args cpus=; above 1 the stub relays PSCI CPU_ON (Stage 2)."""
     img = bytearray(kernel)
     if pauth_off:
         q8b_kernel.patch_pauth_off(img)
@@ -50,11 +56,14 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
 
     def dt(tc_offset: int, tc_size: int, rd_offset: int, rd_size: int):
         return q8b_dt.build_dt(stock_dt, profile, console=console, mem_size=mem_size, tc_offset=tc_offset,
-                               tc_size=tc_size, rd_offset=rd_offset, rd_size=rd_size, random_seed=random_seed)
+                               tc_size=tc_size, cpus=cpus, rd_offset=rd_offset, rd_size=rd_size,
+                               random_seed=random_seed)
 
     return qb.build(el2_elf=el2_elf, el2_bin=el2_bin, kernel=bytes(img), entry_offset=ENTRY_OFFSET,
-                    console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=cmdline, trustcache=trustcache,
-                    devicetree=dt, console_page=console == "relay")
+                    console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=f"{cmdline} cpus={cpus}",
+                    trustcache=trustcache, cpu_aff_shift=CPU_AFF_SHIFT[profile],
+                    devicetree=dt, console_page=console == "relay",
+                    watchdog=STUB_WATCHDOG[profile] if watchdog is None else watchdog)
 
 
 def main() -> None:
@@ -67,12 +76,18 @@ def main() -> None:
     ap.add_argument("--profile", choices=sorted(q8b_dt.PROFILES), default="q8b")
     ap.add_argument("--console", choices=("relay", "pl011"), default="relay")
     ap.add_argument("--cmdline", default=CMDLINE)
+    ap.add_argument("--cpus", type=int, choices=range(1, 9), default=1, metavar="1..8",
+                    help="CPUs handed to XNU (default 1; more needs the stub's PSCI CPU_ON relay, Stage 2)")
+    ap.add_argument("--watchdog", choices=("report", "disable", "none"),
+                    help="APSS watchdog (gate G7): report (q8b default) prints its state, disable stops it")
     ap.add_argument("-o", "--output", type=Path, required=True)
     args = ap.parse_args()
     blob = make_bundle(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
                        kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
                        trustcache=trustcache_blob(args.trustcache), profile=args.profile, console=args.console,
-                       cmdline=args.cmdline)
+                       cmdline=args.cmdline, cpus=args.cpus,
+                       watchdog=None if args.watchdog is None else
+                       "none" if args.watchdog == "none" else f"{args.watchdog}:{APSS_WDT:#x}")
     tmp = args.output.with_name(args.output.name + ".tmp")
     tmp.write_bytes(blob)
     tmp.replace(args.output)

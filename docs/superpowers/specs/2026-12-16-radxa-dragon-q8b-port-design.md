@@ -72,13 +72,20 @@ shim. The V3D backend, the packet layer and the kernel HAL do not.
 
 ## 2. Q8B facts used by the plan
 
+Checked on 2026-12-17 against the board firmware's own DTB (model "Radxa Dragon Q8B", compatible
+`radxa,dragon-q8b`). It is embedded LZMA-compressed in the firmware volume of `xbl.elf` in
+`dragon-q8b_flat_build_wp_261015`; the Radxa OS image ships no DTB of its own, because UEFI passes this one.
+Every row below matches it. The probe's `fw.dtb` remains the final word for the board as configured.
+
 | Item | Value | Source |
 |---|---|---|
-| CPUs | 8 (X1C + A78C). Linux enumerates MPIDRs `0x000`…`0x700` (Aff1 = core) | sc8280xp.dtsi |
+| CPUs | 8: `cpu@0`–`cpu@300` Cortex-A78C, `cpu@400`–`cpu@700` Cortex-X1C (MPIDR Aff1 = core) | sc8280xp.dtsi, firmware DTB |
 | PSCI | 1.0, `smc` | sc8280xp.dtsi |
-| GIC | v3, GICD `0x17a00000` (64 KiB), GICR `0x17a60000`, 8 × `0x20000` | sc8280xp.dtsi |
+| GIC | v3, GICD `0x17a00000` (64 KiB), GICR `0x17a60000`, 8 × `0x20000`, ITS `0x17a40000` | sc8280xp.dtsi, firmware DTB |
+| Timer | `arm,armv8-timer`, PPIs 13/14/11/10 (secure phys, non-secure phys, virtual, hypervisor) | firmware DTB |
+| Watchdog | `watchdog@17c10000`, `qcom,apss-wdt-sc8280xp` + `qcom,kpss-wdt`: EN 0x8, STS 0xC, BARK 0x10, BITE 0x14 (Linux `qcom-wdt.c`) | firmware DTB, Linux |
 | Debug UART | `uart17`, GENI SE at `0x00884000`, `serial0`, compatible `qcom,geni-debug-uart`. Radxa calls it UART0: 40-pin header pin 8 (TX), 10 (RX), 6 (GND), 115200 8N1 | Q8B DTS patch, Radxa UART debug page |
-| DRAM | Starts `0x80000000`. `no-map` carve-outs `0x80000000`–`0x8E400000` and `0xAEB00000`–`0xC5100000` (plus the board's `0x8C600000` video region) | sc8280xp.dtsi, Q8B DTS |
+| DRAM | Starts `0x80000000`; the `memory` node is left for UEFI to fill. Thirteen `no-map` carve-outs from `0x80000000` to `0xC5100000`, among them the `0x8C600000` video region and `0xAEB00000`–`0xC5100000`. Below 4 GiB at most ~940 MiB stay free, so on the 16 GB board the 0xBC000000-byte managed range will sit above 4 GiB | sc8280xp.dtsi, firmware DTB |
 | GPU / display | Adreno at `0x3d00000`, MDSS0 at `0xae00000`, DP2 on the Q8B display output | sc8280xp.dtsi, Q8B DTS |
 | EL2 | Only with BIOS `Hypervisor Override = Enabled` (menu `Radxa Platform Configuration → Hypervisor Settings`), or `Auto` plus `/chosen/radxa,enable-kvm` in the DTB. At EL2 the firmware no longer preloads ADSP/CDSP, so the firmware fan service stops unless qebspil preloads it. Firmware changelog 260916: "Fix video firmware node for Hypervisor boot" | radxa-dragon-q8b-fixes, Radxa BIOS docs and changelog |
 
@@ -97,9 +104,9 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
 | G2 | `ID_AA64MMFR0_EL1.TGran16 != 0` on X1C and A78C | The stock `vma2` kernel uses 16 KiB pages. Without TGran16 a shadow MMU is required, a separate project. The porting guide says 8cx is 4 KiB-only, but that row groups 8cx with Oryon. The Arm Cortex-A78 TRM gives an MMFR0 reset value with TGran16 = 1 |
 | G3 | `ID_AA64ISAR1_EL1` APA/API/GPA fields; the stub's PAuth trap message | Expected present (A78C). The kernel's own `SCTLR_EL1.En*` constants are cleared in the bundle (Stage 1b), so PAC HINT instructions stay NOPs. A trap message now means a code path the patch missed. EL0 PAC under the shim is still unreviewed |
 | G4 | `CNTFRQ_EL0` (expected 19.2 MHz) | DT `timebase-frequency` comes from the measured value, never a constant |
-| G5 | UEFI memory map: largest conventional region ≥ 3 GiB that admits `PHYS_BASE ≡ VIRT_BASE (mod 32 MiB)` | Reduce `MEM_SIZE`, or patch the kernel's physmap assumption |
+| G5 | UEFI memory map: largest conventional region ≥ 3 GiB that admits `PHYS_BASE ≡ VIRT_BASE (mod 32 MiB)`. Expected above 4 GiB (see DRAM); XNU booted in QEMU with `phys_base` 0x140F04000 (`qemu_xnu.py --min-phys`) | Reduce `MEM_SIZE`, or patch the kernel's physmap assumption |
 | G6 | GENI TX works after `ExitBootServices`; the screen shows the stub's console | The stub console is always mirrored to the GOP framebuffer (Stage 1b), so a silent UART still leaves output on screen. If the screen goes dark at `ExitBootServices`, only GENI remains |
-| G7 | No reset within 60 s of `ExitBootServices` | Pet or disable the APSS watchdog in the EL2 stub |
+| G7 | No reset within 60 s of `ExitBootServices`. The stub prints the APSS watchdog's EN/STS/BARK/BITE (bundle default `report`) | Rebuild with `make_bundle.py --watchdog disable`: the stub then clears WDT_EN as `qcom_wdt_stop()` does |
 
 ## 4. Stages
 
@@ -124,7 +131,7 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
   packer. The Pi 5 and QEMU stub builds are byte-identical before and after the change.
 - Decisions made in 1a: one bundle file with run-time fixups, so the loader knows neither the Apple DT nor
   the boot_args layout. The stub is position-independent (stacks in `.bss`), and `build_q8b.py` proves
-  this by linking at two bases. PSCI `CPU_ON` reports NOT_SUPPORTED until Stage 2. `HCR_EL2.API/APK` stay
+  this by linking at two bases. PSCI `CPU_ON` reported NOT_SUPPORTED until Stage 2 began. `HCR_EL2.API/APK` stay
   0, so a PAuth trap stops the stub with a G3 message instead of guessing.
 
 ### Stage 1b: first output on the Q8B
@@ -180,20 +187,38 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
   not draw into the framebuffer itself; screendumps before and after showed the boot_args video fields
   unused. With the mirror, the 26B131 `-v` log appears on screen up to the root-device wait. Open: whether
   the Q8B's display keeps scanning out after `ExitBootServices`. WoA uses the GOP framebuffer as Basic
-  Display, which suggests it does, but the first board boot decides. Stage 2 needs a lock around the
-  console before secondary CPUs print.
-- Board risks still open: G6 (GENI after `ExitBootServices`), G7 (watchdog), SC8280XP GIC/timer interrupt
-  numbers versus the vma2 tree, and whether one contiguous conventional region of 0xBC000000 bytes exists
-  (G5).
+  Display, which suggests it does, but the first board boot decides. The console has a lock since Stage 2
+  started.
+- Watchdog (G7): the bundle header and handoff (ABI 3) carry a watchdog mode and base. With `report`
+  (default for profile `q8b`), the stub prints `WDT_EN`, `WDT_STS`, `WDT_BARK_TIME` and `WDT_BITE_TIME`
+  of `watchdog@17c10000` after `ExitBootServices`. With `disable`, it then writes `WDT_EN = 0`, as Linux
+  `qcom_wdt_stop()` does, and prints `WDT_EN` again. `qemu_smoke.py` checks both modes on the PL031 page as
+  stand-in MMIO; the register values on the board are unknown until the first boot.
+- Placement above 4 GiB (G5): `qemu_xnu.py --min-phys` makes the loader ignore memory below a given
+  address (QEMU-only build define). XNU reached the root-device wait with `phys_base` 0x140F04000 and
+  0x880F04000.
+- Board risks still open: G6 (GENI after `ExitBootServices`), G7 (does the firmware leave the watchdog
+  running?), SC8280XP GIC/timer interrupt numbers versus the vma2 tree, and whether one contiguous
+  conventional region of 0xBC000000 bytes exists above 4 GiB (G5).
 
 ### Stage 2: base peripherals
 
-Order: GICv3 + timer + all 8 CPUs via PSCI (DT `cpus` nodes with real MPIDRs; check heterogeneous MIDR
-handling in `vma2`), then SMMU state (read S2CRs for PCIe/USB SIDs; program bypass only where UEFI left
+Order: GICv3 + timer + all 8 CPUs via PSCI, then SMMU state (read S2CRs for PCIe/USB SIDs; program bypass only where UEFI left
 translation in place), then NVMe on the UEFI-trained PCIe link (reuse the `nvme_bcm2712` queue code, drop the
 brcmstb RC code), then USB via DWC3/xHCI. The references are the Linux drivers for each block.
 PCIe hazard (DTS v4 notes): config-space reads to a powered-off downstream port of the TC9563 switch raise an
 SError instead of returning all-ones and stop the boot. Never probe disabled TC9563 functions.
+CPUs, started: XNU's DT `reg` and the virtual MPIDR (`VMPIDR_EL2`) stay the logical CPU number n.
+The stub relays XNU's PSCI `CPU_ON` to the firmware with the physical MPIDR `n << cpu_aff_shift` (bundle
+header, ABI 3: 8 for the SC8280XP's `cpu@0`–`cpu@700`, 0 for QEMU `virt`). The secondary enters the stub's
+trampoline at EL2 and then XNU's entry at EL1. Before each `CPU_ON` the stub cleans the whole managed range
+to PoC, because the secondary starts XNU's reset path with its MMU off and the stub cannot know where XNU
+put the data it reads; QEMU does not model caches, so only the board can show whether this is enough.
+The console has a bakery lock, because the stub's data is Device memory (MMU off), where exclusives are
+CONSTRAINED UNPREDICTABLE. QEMU evidence: `qemu_xnu.py --cpus 8 --cpu neoverse-v1,sve=off` starts 7 of 7
+secondaries and XNU reaches the root-device wait. Open on the board: whether the firmware's PSCI starts the
+cores at EL2, and how `vma2` handles the two MIDRs (A78C and X1C; `VPIDR_EL2` passes each core's own).
+`make_bundle.py --cpus` defaults to 1 until the single-CPU boot works on the board.
 Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained before the loader) or with a
 `cpu max frequency` limit set in BIOS.
 

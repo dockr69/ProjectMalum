@@ -57,9 +57,10 @@ def build_stub(out: Path, clang: str, objcopy: str) -> tuple[Path, Path]:
     return elf, binary
 
 
-def build_loader(out: Path, clang: str, lld_link: str) -> Path:
+def build_loader(out: Path, clang: str, lld_link: str, min_phys: int = 0) -> Path:
+    """min_phys: QEMU-only test hook (MQ8B_TEST_MIN_PHYS); never set for the board."""
     flags = ["--target=aarch64-unknown-windows", "-ffreestanding", "-fno-stack-protector", "-fno-builtin",
-             "-std=c11", "-Os", *WARN]
+             "-std=c11", "-Os", *WARN] + ([f"-DMQ8B_TEST_MIN_PHYS={min_phys:#x}ULL"] if min_phys else [])
     objs = []
     for src in ("efi_loader.c", "q8b_layout.c", "efi_jump.S"):
         obj = out / (Path(src).stem + ".obj")

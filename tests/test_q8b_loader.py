@@ -81,13 +81,15 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["header"]), struct.calcsize(qb.HEADER_FMT))
         self.assertEqual(int(got["segment"]), struct.calcsize(qb.SEGMENT_FMT))
         self.assertEqual(int(got["fixup"]), struct.calcsize(qb.FIXUP_FMT))
-        self.assertEqual(int(got["handoff"]), 88)
+        self.assertEqual(int(got["handoff"]), 104)
         self.assertEqual(int(got["header.console_base"]), 24)
         self.assertEqual(int(got["header.boot_args_offset"]), 64)
         self.assertEqual(int(got["fixup.offset"]), 8)
         self.assertEqual(int(got["handoff.mem_size"]), 48)
         self.assertEqual(int(got["handoff.fb_base"]), 56)
         self.assertEqual(int(got["handoff.fb_stride"]), 72)
+        self.assertEqual(int(got["header.wdt_base"]), 80)
+        self.assertEqual(int(got["handoff.wdt_base"]), 88)
 
 
 class TestFramebufferCheck(HarnessTestCase):
@@ -154,6 +156,32 @@ class TestValidate(HarnessTestCase):
         for reason, (idx, value) in cases.items():
             with self.subTest(reason):
                 self.assertEqual(self.validate(self.mutate_header(good, idx, value)), f"ERR {reason}")
+
+    def test_watchdog_fields(self) -> None:
+        good = sample_bundle()
+        self.assertEqual(self.validate(self.mutate_header(self.mutate_header(good, 12, 1), 14, 0x17C10000)), "OK")
+        self.assertEqual(self.validate(self.mutate_header(good, 13, 8)), "OK")
+        cases = {
+            "unknown watchdog mode": [(12, 3)],
+            "unsupported MPIDR affinity shift": [(13, 1)],
+            "watchdog base does not match its mode": [(12, 1)],
+            "watchdog base does not match its mode ": [(14, 0x17C10000)],
+            "watchdog base does not match its mode  ": [(12, 2), (14, 0x17C10004)],
+        }
+        for reason, changes in cases.items():
+            with self.subTest(reason):
+                blob = good
+                for idx, value in changes:
+                    blob = self.mutate_header(blob, idx, value)
+                self.assertEqual(self.validate(blob), f"ERR {reason.strip()}")
+
+    def test_parse_watchdog(self) -> None:
+        self.assertEqual(qb.parse_watchdog("none"), (0, 0))
+        self.assertEqual(qb.parse_watchdog("report:0x17c10000"), (1, 0x17C10000))
+        self.assertEqual(qb.parse_watchdog("disable:0x17c10000"), (2, 0x17C10000))
+        for bad in ("report", "disable:0x17c10004", "none:0x17c10000", "pet:0x17c10000"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                qb.parse_watchdog(bad)
 
     def test_console_without_base(self) -> None:
         good = sample_bundle()

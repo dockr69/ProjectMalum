@@ -46,6 +46,8 @@ int main(int argc, char **argv) {
                offsetof(struct mq8b_handoff, mem_size));
         printf("handoff.fb_base %zu\nhandoff.fb_stride %zu\n", offsetof(struct mq8b_handoff, fb_base),
                offsetof(struct mq8b_handoff, fb_stride));
+        printf("header.wdt_base %zu\nhandoff.wdt_base %zu\n", offsetof(struct mq8b_bundle_header, wdt_base),
+               offsetof(struct mq8b_handoff, wdt_base));
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "validate")) {

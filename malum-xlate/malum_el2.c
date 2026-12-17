@@ -106,14 +106,73 @@ static void pl011_putc(uint64_t base, char c) {
     g_handoff.console_kind = MQ8B_CONSOLE_NONE;
 }
 
+/* Console lock for several CPUs. The stub runs with its MMU off, so its data is Device-nGnRnE and
+ * LDXR/STXR or LSE atomics on it are CONSTRAINED UNPREDICTABLE; Lamport's bakery lock needs only
+ * ordered loads and stores. Recursive, so a message can hold it across uart_puts/uart_hex calls. */
+static volatile uint32_t g_con_choosing[MAX_CPUS];
+static volatile uint32_t g_con_ticket[MAX_CPUS];
+static volatile uint32_t g_con_owner = MAX_CPUS;
+static uint32_t g_con_depth;
+
+static uint32_t con_cpu(void) {
+    uint64_t mpidr = 0;
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+    uint64_t cpu = (mpidr >> g_handoff.cpu_aff_shift) & 0xffULL;
+    return cpu < MAX_CPUS ? (uint32_t)cpu : 0u;
+}
+
+static void con_lock(void) {
+    uint32_t me = con_cpu();
+    if (g_con_owner == me) {
+        ++g_con_depth;
+        return;
+    }
+    g_con_choosing[me] = 1u;
+    __asm__ volatile("dmb sy" ::: "memory");
+    uint32_t max = 0;
+    for (uint32_t j = 0; j < MAX_CPUS; ++j)
+        max = g_con_ticket[j] > max ? g_con_ticket[j] : max;
+    g_con_ticket[me] = max + 1u;
+    __asm__ volatile("dmb sy" ::: "memory");
+    g_con_choosing[me] = 0u;
+    __asm__ volatile("dmb sy" ::: "memory");
+    for (uint32_t j = 0; j < MAX_CPUS; ++j) {
+        if (j == me) continue;
+        while (g_con_choosing[j]) {
+        }
+        __asm__ volatile("dmb sy" ::: "memory");
+        for (;;) {
+            uint32_t tj = g_con_ticket[j];
+            if (tj == 0u || tj > g_con_ticket[me] || (tj == g_con_ticket[me] && j > me)) break;
+        }
+    }
+    __asm__ volatile("dmb sy" ::: "memory");
+    g_con_owner = me;
+    g_con_depth = 1u;
+}
+
+static void con_unlock(void) {
+    if (--g_con_depth != 0u) return;
+    g_con_owner = MAX_CPUS;
+    __asm__ volatile("dmb sy" ::: "memory");
+    g_con_ticket[con_cpu()] = 0u;
+    __asm__ volatile("dmb sy" ::: "memory");
+}
+
 static void uart_putc(char c) {
+    con_lock();
     mq8b_fbcon_putc(&g_fbcon, c);
     if (g_handoff.console_kind == MQ8B_CONSOLE_GENI)
         geni_putc(g_handoff.console_base, c);
     else if (g_handoff.console_kind == MQ8B_CONSOLE_PL011)
         pl011_putc(g_handoff.console_base, c);
+    con_unlock();
 }
 #else
+/* One CPU prints at a time on the other targets; expand to nothing so their stubs stay unchanged. */
+#define con_lock()
+#define con_unlock()
+
 static inline void uart_putc(char c) {
     volatile uint32_t *dr = (volatile uint32_t *)(UART_BASE + 0x00);
     volatile uint32_t *fr = (volatile uint32_t *)(UART_BASE + 0x18);
@@ -123,16 +182,20 @@ static inline void uart_putc(char c) {
 #endif
 
 static void uart_puts(const char *s) {
+    con_lock();
     while (*s) {
         if (*s == '\n') uart_putc('\r');
         uart_putc(*s++);
     }
+    con_unlock();
 }
 
 static void uart_hex(uint64_t v) {
     static const char h[] = "0123456789abcdef";
+    con_lock();
     uart_puts("0x");
     for (int i = 60; i >= 0; i -= 4) uart_putc(h[(v >> i) & 0xf]);
+    con_unlock();
 }
 
 typedef struct {
@@ -281,7 +344,7 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     __asm__ volatile("isb");
 }
 
-#ifdef TARGET_PI5
+#if defined(TARGET_PI5) || defined(TARGET_Q8B)
 /* Clean physical address range [pa, pa+len) from CPU0's PIPT L1/L2/L3 caches to PoC
  * so secondary Cortex-A76 cores starting with SCTLR_EL1.M=0 (non-cacheable) see
  * CPU0's ResetHandlerData, CpuDataEntries, cpu_data_t, const_boot_args, and cpu_ttep! */
@@ -294,7 +357,9 @@ static void el2_clean_poc_range(uint64_t pa, uint64_t len) {
     }
     __asm__ volatile("dsb sy" ::: "memory");
 }
+#endif
 
+#ifdef TARGET_PI5
 static void el2_flush_xnu_smp_handoff(void) {
     const uint64_t reset_data_pa = 0x43890000ULL;
     const uint64_t boot_args_pa  = 0x438a4c40ULL;
@@ -376,21 +441,16 @@ void el2_handle_sync(TrapFrame *tf) {
         if (fid == RAVYN_HVC_TIMER_RELAY_ACK) {
             el2_relay_clear(el2_current_cpu());
             tf->x[0] = 0ULL;
-#ifdef TARGET_Q8B
-        } else if (fid == 0xc4000003ULL) {
-            /* Secondary CPUs are Stage 2 (MPIDR map, SMP handoff cleaning); report it per the PSCI
-             * contract instead of starting a core we cannot hand off correctly. */
-            uart_puts("[Q8B-EL2] PSCI_CPU_ON not supported yet (boot with cpus=1)\n");
-            tf->x[0] = (uint64_t)-1LL; /* NOT_SUPPORTED */
-#else
         } else if (fid == 0xc4000003ULL) {
             /* PSCI_CPU_ON(target_mpidr, entry_pa, context_id) */
             uint64_t target = tf->x[1] & 0xffULL;
             uint64_t entry  = tf->x[2];
             uint64_t ctx    = tf->x[3];
+            con_lock();
             uart_puts("[EL2 SMP] PSCI_CPU_ON cpu="); uart_hex(target);
             uart_puts(" entry="); uart_hex(entry);
             uart_puts(" ctx="); uart_hex(ctx); uart_puts("\n");
+            con_unlock();
             if (target > 0 && target < MAX_CPUS) {
                 g_cpu_ctx[target] = ctx;
                 __asm__ volatile("dmb ishst" ::: "memory");
@@ -402,18 +462,24 @@ void el2_handle_sync(TrapFrame *tf) {
 #ifdef TARGET_PI5
                 el2_flush_xnu_smp_handoff();
                 uint64_t psci_mpidr = target << 8; /* BCM2712 Cortex-A76 uses Aff1 = core ID */
+#elif defined(TARGET_Q8B)
+                /* The secondary starts XNU's reset path with SCTLR_EL1.M=0, so the data it reads must be
+                 * at PoC. Where XNU allocated it is not known here: clean the whole managed range. */
+                el2_clean_poc_range(g_handoff.phys_base, g_handoff.mem_size);
+                uint64_t psci_mpidr = target << g_handoff.cpu_aff_shift; /* SC8280XP: Aff1 = core */
 #else
                 uint64_t psci_mpidr = target;
 #endif
                 uint64_t rc = psci_smc4(0xc4000003ULL, psci_mpidr,
                                         (uint64_t)(uintptr_t)el2_secondary_trampoline, target);
+                con_lock();
                 uart_puts("[EL2 SMP] smc PSCI_CPU_ON rc="); uart_hex(rc); uart_puts("\n");
+                con_unlock();
                 __asm__ volatile("sev" ::: "memory");
                 tf->x[0] = (rc == 0 || rc == (uint64_t)-4LL) ? 0ULL : rc;
             } else {
                 tf->x[0] = (uint64_t)-2LL; /* INVALID_PARAMETERS */
             }
-#endif
 #ifdef TARGET_Q8B
         } else if (fid == RAVYN_HVC_CONSOLE_PUTC) {
             uart_putc((char)(tf->x[1] & 0xffU));
@@ -552,13 +618,40 @@ void el2_secondary_main(uint64_t cpu_id) {
     uint64_t entry = g_cpu_entry[cpu_id];
     uint64_t ctx   = g_cpu_ctx[cpu_id];
     el2_setup_cpu(cpu_id);
+    con_lock();
     uart_puts("[EL2 SMP] Secondary CPU online -> EL1 cpu="); uart_hex(cpu_id); uart_puts("\n");
+    con_unlock();
     enter_el1_kernel(entry, ctx);
 }
 
 void el2_main(void);
 
 #ifdef TARGET_Q8B
+/* Gate G7: the APSS watchdog in the kpss-wdt register layout (Linux drivers/watchdog/qcom-wdt.c). */
+#define WDT_EN 0x08U
+#define WDT_STS 0x0cU
+#define WDT_BARK_TIME 0x10U
+#define WDT_BITE_TIME 0x14U
+
+static void q8b_watchdog(void) {
+    uint64_t base = g_handoff.wdt_base;
+    if (g_handoff.wdt_mode == MQ8B_WDT_NONE) return;
+    uart_puts("[Q8B-EL2] G7 watchdog EN=");
+    uart_hex(mmio_read32(base + WDT_EN));
+    uart_puts(" STS=");
+    uart_hex(mmio_read32(base + WDT_STS));
+    uart_puts(" BARK=");
+    uart_hex(mmio_read32(base + WDT_BARK_TIME));
+    uart_puts(" BITE=");
+    uart_hex(mmio_read32(base + WDT_BITE_TIME));
+    if (g_handoff.wdt_mode == MQ8B_WDT_DISABLE) {
+        mmio_write32(base + WDT_EN, 0u); /* qcom_wdt_stop() */
+        uart_puts(" -> disabled, EN=");
+        uart_hex(mmio_read32(base + WDT_EN));
+    }
+    uart_puts("\n");
+}
+
 void el2_q8b_main(const struct mq8b_handoff *h) {
     if (h->magic != MQ8B_HANDOFF_MAGIC || h->version != MQ8B_ABI_VERSION) {
         for (;;)
@@ -578,6 +671,9 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     g_handoff.fb_stride = h->fb_stride;
     g_handoff.fb_width = h->fb_width;
     g_handoff.fb_height = h->fb_height;
+    g_handoff.wdt_base = h->wdt_base;
+    g_handoff.wdt_mode = h->wdt_mode;
+    g_handoff.cpu_aff_shift = h->cpu_aff_shift < 64u ? h->cpu_aff_shift : 0u;
     mq8b_fbcon_init(&g_fbcon, g_handoff.fb_base, g_handoff.fb_stride, g_handoff.fb_width,
                     g_handoff.fb_height);
     uint64_t el = 0, isar1 = 0;
@@ -598,6 +694,7 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
         uart_puts("\n[Q8B-EL2] G6 screen console off");
     }
     uart_puts("\n");
+    q8b_watchdog();
     el2_main();
 }
 #endif

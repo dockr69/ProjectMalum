@@ -11,7 +11,7 @@
 
 #define MQ8B_BUNDLE_MAGIC 0x4238514dU  /* "MQ8B" */
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
-#define MQ8B_ABI_VERSION 2U            /* 2: handoff carries the GOP framebuffer */
+#define MQ8B_ABI_VERSION 3U /* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout */
 
 enum {
     MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
@@ -37,6 +37,14 @@ enum {
     MQ8B_CONSOLE_GENI = 2, /* Qualcomm GENI SE already configured as a FIFO-mode UART by firmware */
 };
 
+/* What the EL2 stub does with the APSS watchdog (Qualcomm kpss-wdt layout, Linux qcom-wdt.c) right
+ * after ExitBootServices. Gate G7. */
+enum {
+    MQ8B_WDT_NONE = 0,    /* not touched */
+    MQ8B_WDT_REPORT = 1,  /* read and print WDT_EN/STS/BARK_TIME/BITE_TIME */
+    MQ8B_WDT_DISABLE = 2, /* report, then WDT_EN = 0 as qcom_wdt_stop() does, and report WDT_EN again */
+};
+
 struct mq8b_bundle_header {
     uint32_t magic;
     uint32_t version;
@@ -50,6 +58,9 @@ struct mq8b_bundle_header {
     uint64_t mem_size;            /* bytes handed to XNU, starting at phys_base */
     uint64_t kernel_entry_offset; /* must fall inside a managed segment's file data */
     uint64_t boot_args_offset;    /* must fall inside a managed segment */
+    uint32_t wdt_mode;            /* MQ8B_WDT_* */
+    uint32_t cpu_aff_shift;       /* MPIDR of logical CPU n is n << shift: 8 (Q8B Aff1), 0 (QEMU) */
+    uint64_t wdt_base;            /* APSS watchdog MMIO base; 0 exactly when wdt_mode is NONE */
 };
 
 struct mq8b_segment {
@@ -89,11 +100,14 @@ struct mq8b_handoff {
     uint32_t fb_width;
     uint32_t fb_height;
     uint32_t fb_reserved; /* 0 */
+    uint64_t wdt_base;    /* copied from the bundle header */
+    uint32_t wdt_mode;
+    uint32_t cpu_aff_shift; /* copied from the bundle header */
 };
 
-_Static_assert(sizeof(struct mq8b_bundle_header) == 72, "bundle header layout");
+_Static_assert(sizeof(struct mq8b_bundle_header) == 88, "bundle header layout");
 _Static_assert(sizeof(struct mq8b_segment) == 40, "segment layout");
 _Static_assert(sizeof(struct mq8b_fixup) == 24, "fixup layout");
-_Static_assert(sizeof(struct mq8b_handoff) == 88, "handoff layout");
+_Static_assert(sizeof(struct mq8b_handoff) == 104, "handoff layout");
 
 #endif

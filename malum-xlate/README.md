@@ -159,7 +159,7 @@ sudo reboot '0 tryboot'
 
 ## Radxa Dragon Q8B (SC8280XP), experimental
 
-Stages 1a and 1b (host side) of [the Q8B port](../docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md):
+Stages 1a and 1b (host side) and the start of Stage 2 (several CPUs) of [the Q8B port](../docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md):
 a UEFI loader, a `TARGET_Q8B` build of the EL2 stub, a Q8B DeviceTree and a serial relay for XNU. Tested under
 QEMU `virt` with edk2 at EL2, including the real 26B131 kernelcache up to the root-device wait. Nothing has run
 on a Q8B yet, and the GENI console path is unverified.
@@ -174,8 +174,8 @@ on a Q8B yet, and the GENI console path is unverified.
 | `q8b/qemu_smoke.py`, `q8b/qemu_payload.S` | End-to-end check: loader → stub → EL1 stand-in kernel → PSCI power-off |
 | `q8b/q8b_dt.py` | Apple DeviceTree for profile `q8b` (SC8280XP GICv3) or `qemu`; phys_base and CNTFRQ values become loader fixups |
 | `q8b/q8b_kernel.py` | Serial relay: XNU `serial_putc` and the console thunk → HVC → stub console (GENI on the board). PAuth off: clears `SCTLR_EL1.En*` in XNU's constants, because the Q8B cores implement PAuth |
-| `q8b/make_bundle.py` | Packs the real bundle: stub + `vma2_arm64_e.img` + TrustCache + DeviceTree |
-| `q8b/qemu_xnu.py` | Boots the real kernelcache through loader and stub under QEMU; passes when XNU's banner appears |
+| `q8b/make_bundle.py` | Packs the real bundle: stub + `vma2_arm64_e.img` + TrustCache + DeviceTree. `--cpus` (default 1) and `--watchdog report\|disable\|none` (gate G7) |
+| `q8b/qemu_xnu.py` | Boots the real kernelcache through loader and stub under QEMU; passes when XNU's banner appears (and, with `--cpus`, every secondary CPU reaches EL1) |
 
 Build, with LLVM `clang`, `lld-link` and `llvm-objcopy` (Homebrew: `--llvm-bin "$(brew --prefix llvm)/bin"`):
 
@@ -193,17 +193,44 @@ python3 malum-xlate/q8b/qemu_xnu.py --kernel build/work/vma2_arm64_e.img \
     --trustcache build/macos27-rootfs/141-12233-179.dmg.trustcache
 # same, on a PAuth CPU like the Q8B's (add --keep-pauth to see the G3 trap the patch prevents):
 #   ... --cpu neoverse-v1,sve=off
+# Stage 2 SMP (stub relays PSCI CPU_ON) and placement above 4 GiB, as on the board:
+#   ... --cpus 8      ... --min-phys 0x880000000
 python3 malum-xlate/q8b/make_bundle.py --el2-elf build/q8b/malum_el2_q8b.elf --el2-bin build/q8b/malum_el2_q8b.bin \
     --kernel build/work/vma2_arm64_e.img --dt build/downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin \
     --trustcache build/macos27-rootfs/141-12233-179.dmg.trustcache -o build/q8b/bundle.bin   # profile q8b
 ```
 
-**Probe the board (changes nothing on it):** in the BIOS set `Hypervisor Override = Enabled`. Copy
-`build/q8b/BOOTAA64.EFI` to `EFI/BOOT/BOOTAA64.EFI` on a FAT32 USB stick and boot from it. Without
-`malum/bundle.bin` the loader prints gates G1–G5 and the memory map on screen, writes `malum/probe.txt`
-and the firmware DTB as `malum/fw.dtb` to the stick, and returns to the firmware. Only after the probe has
-passed, copy `build/q8b/bundle.bin` to `malum/bundle.bin` to boot XNU (single CPU, output on GENI `uart17`
-and mirrored on screen). Loader and bundle must come from the same build: both check the bundle ABI version.
+**When the board arrives.** None of this has run on a Q8B yet. Each step says what to look for, and the
+first one changes nothing on the board.
+
+1. **Hardware.** Fit the heatsink and fan before the first long run. For the serial console, connect a 3.3 V
+   USB-UART to the 40-pin header: pin 8 is TX, pin 10 is RX, pin 6 is GND, at 115200 8N1 (Radxa calls it
+   UART0; it is GENI `uart17` at `0x884000`). Without a UART, the screen shows the same output (gate G6).
+2. **Firmware.** In the BIOS, under `Radxa Platform Configuration → Hypervisor Settings`, set
+   `Hypervisor Override = Enabled`. Set it back to `Auto` to boot Radxa OS or Windows again.
+3. **Probe.** Copy `build/q8b/BOOTAA64.EFI` to `EFI/BOOT/BOOTAA64.EFI` on a FAT32 USB stick with no
+   `malum/bundle.bin` and boot from it. The loader prints gates G1–G5 and the memory map, writes
+   `malum/probe.txt` and the firmware DTB as `malum/fw.dtb` to the stick, and returns to the firmware.
+   Every gate should read `PASS`. If G1 reports EL1, the hypervisor setting did not take. G5 should
+   place the managed range above 4 GiB, because the board's carve-outs leave less than 1 GiB free below it.
+   Keep `probe.txt` and `fw.dtb`: they are the evidence for the board.
+4. **First XNU boot, one CPU.** Copy the `make_bundle.py` output to `malum/bundle.bin` and boot again. On
+   the UART and on screen, look for these in order:
+   - the loader's gates;
+   - `[Q8B-EL2] G6 screen console on`;
+   - `G7 watchdog EN=…` (the bundle default `--watchdog report` only reads the watchdog);
+   - `phys_base=`;
+   - XNU's `Darwin Kernel Version` banner;
+   - `Waiting on <dict …Apple_HFS…>`, the expected end of Stage 1 because there is no disk driver yet.
+
+   If the board resets within a minute of `ExitBootServices`, rebuild with `--watchdog disable` (gate G7).
+   If the screen goes black at `ExitBootServices`, rely on the UART: the display did not keep scanning out.
+5. **Several CPUs (Stage 2).** Only after step 4 works, rebuild with `make_bundle.py --cpus 8`. The stub then
+   relays XNU's PSCI `CPU_ON` to the firmware and prints `[EL2 SMP] Secondary CPU online` once per core.
+6. **Recovery.** Nothing above writes to the board's own storage; only the USB stick is written. If the firmware itself is broken,
+   use Radxa's EDL procedure (`edl-ng` with the flat build) to restore it.
+
+Loader and bundle must come from the same build: both check the bundle ABI version, now 3.
 
 ## Architectural Guarantees
 

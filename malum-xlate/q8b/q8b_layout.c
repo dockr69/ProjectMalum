@@ -96,6 +96,10 @@ const char *mq8b_validate(const uint8_t *bundle, uint64_t size) {
     if (tables > size) return "segment or fixup table lies outside the bundle";
     if (h.console_kind > MQ8B_CONSOLE_GENI) return "unknown console kind";
     if (h.console_kind != MQ8B_CONSOLE_NONE && h.console_base == 0) return "console has no base address";
+    if (h.wdt_mode > MQ8B_WDT_DISABLE) return "unknown watchdog mode";
+    if (h.cpu_aff_shift != 0 && h.cpu_aff_shift != 8) return "unsupported MPIDR affinity shift";
+    if ((h.wdt_mode == MQ8B_WDT_NONE) != (h.wdt_base == 0) || (h.wdt_base & 0xfffULL))
+        return "watchdog base does not match its mode";
     if (!is_pow2(h.phys_align) || h.phys_align < MQ8B_XNU_PAGE)
         return "phys_align is not a power of two >= 16 KiB";
     if (h.mem_size == 0 || (h.mem_size % MQ8B_XNU_PAGE) != 0)

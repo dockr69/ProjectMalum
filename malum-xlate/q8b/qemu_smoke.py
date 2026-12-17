@@ -28,6 +28,7 @@ import build_q8b  # noqa: E402
 import q8b_bundle  # noqa: E402
 
 PL011 = 0x09000000
+PL031 = 0x09010000  # QEMU virt RTC; its 4 KiB page stands in for the APSS watchdog (offset 0x8 is RTCLR)
 TIMEOUT_S = 120
 
 
@@ -42,12 +43,12 @@ def edk2_dir() -> Path:
 
 
 def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True,
-             cpu: str = "cortex-a76") -> tuple[str, int | None]:
+             cpu: str = "cortex-a76", mem: str = "4G", smp: int = 1) -> tuple[str, int | None]:
     fw = edk2_dir()
     vars_fd = work / "vars.fd"
     shutil.copyfile(fw / "edk2-arm-vars.fd", vars_fd)
     cmd = ["qemu-system-aarch64", "-M", "virt,virtualization=on,gic-version=3" + ("" if acpi else ",acpi=off"), "-cpu", cpu,
-           "-smp", "1", "-m", "4G", "-nographic", "-no-reboot", "-device", "ramfb",
+           "-smp", str(smp), "-m", mem, "-nographic", "-no-reboot", "-device", "ramfb",
            "-drive", f"if=pflash,format=raw,readonly=on,file={fw / 'edk2-aarch64-code.fd'}",
            "-drive", f"if=pflash,format=raw,file={vars_fd}",
            "-drive", f"file=fat:rw:{esp},format=raw,if=none,id=esp", "-device", "virtio-blk-pci,drive=esp"]
@@ -96,7 +97,7 @@ def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: C
     mem_size = q8b_bundle.DEFAULT_MEM_SIZE
     bundle = q8b_bundle.build(el2_elf=el2[0].read_bytes(), el2_bin=el2[1].read_bytes(), kernel=payload,
                               entry_offset=0, console=f"pl011:{PL011:#x}", mem_size=mem_size,
-                              cmdline="-v serial=3")
+                              cmdline="-v serial=3", watchdog=f"disable:{PL031:#x}")
     (esp / "malum" / "bundle.bin").write_bytes(bundle)
     out, rc = run_qemu(esp, work, expect_exit=True)
     (work / "boot-serial.log").write_text(out)
@@ -110,6 +111,10 @@ def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: C
         c.check((phys - q8b_bundle.DEFAULT_VIRT_BASE) % align == 0, "boot: phys_base == virt_base mod 32 MiB")
     c.check(re.search(r"EL2 stub after ExitBootServices: CurrentEL=0x0*2\b", out) is not None,
             "boot: EL2 stub entered at EL2 after ExitBootServices")
+    c.check(re.search(r"G7 watchdog EN=0x[0-9a-f]+ STS=0x[0-9a-f]+ BARK=0x[0-9a-f]+ BITE=0x[0-9a-f]+ "
+                      r"-> disabled, EN=0x0+\n", out.replace("\r", "")) is not None,
+            "boot: watchdog reported and disabled (PL031 as stand-in MMIO)")
+    c.check("G6 screen console on" in out or "GOP: none" in out, "boot: screen console follows the GOP")
     c.check("[Q8B-PAYLOAD] EL1 entry, CurrentEL=1" in out, "boot: payload entered at EL1")
     c.check(crumb(out, 0x51) == (phys, mem_size), "boot: boot_args physBase and memSize")
     top = crumb(out, 0x52)

@@ -203,12 +203,22 @@ static size_t collect_regions(efi_memory_descriptor *map, uint64_t map_size, uin
             out("\n");
         }
         if (d->type != EFI_CONVENTIONAL_MEMORY || d->number_of_pages > (UINT64_MAX >> 12)) continue;
+        uint64_t start = d->physical_start, size = d->number_of_pages << 12;
+#ifdef MQ8B_TEST_MIN_PHYS
+        /* QEMU test hook (qemu_xnu.py --min-phys): place above an address, as the Q8B's DRAM layout does.
+         * Board builds never define it. */
+        if (start + size <= MQ8B_TEST_MIN_PHYS) continue;
+        if (start < MQ8B_TEST_MIN_PHYS) {
+            size -= MQ8B_TEST_MIN_PHYS - start;
+            start = MQ8B_TEST_MIN_PHYS;
+        }
+#endif
         if (n == MAX_REGIONS) {
             out("[Q8B] ERROR: more conventional regions than the loader can track\n");
             return 0;
         }
-        g_regions[n].start = d->physical_start;
-        g_regions[n].size = d->number_of_pages << 12;
+        g_regions[n].start = start;
+        g_regions[n].size = size;
         ++n;
     }
     return mq8b_merge_regions(g_regions, n);
@@ -468,6 +478,9 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         .fb_stride = fb_err ? 0 : (uint32_t)rt.fb_stride,
         .fb_width = fb_err ? 0 : (uint32_t)rt.fb_width,
         .fb_height = fb_err ? 0 : (uint32_t)rt.fb_height,
+        .wdt_base = h.wdt_base,
+        .wdt_mode = h.wdt_mode,
+        .cpu_aff_shift = h.cpu_aff_shift,
     };
     out("[Q8B] G6 screen fallback: ");
     out(fb_err ? fb_err : "EL2 stub console mirrored to the GOP framebuffer");

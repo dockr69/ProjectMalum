@@ -26,9 +26,9 @@ from typing import Callable
 # DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size) -> (blob, [(kind, width, offset, addend)])
 DtFactory = Callable[[int, int, int, int], tuple[bytes, list[tuple[int, int, int, int]]]]
 
-ABI_VERSION = 2
+ABI_VERSION = 3
 BUNDLE_MAGIC = 0x4238514D
-HEADER_FMT = "<6I6Q"
+HEADER_FMT = "<6I6Q2IQ"
 SEGMENT_FMT = "<IIQQQQ"
 FIXUP_FMT = "<IHBBQQ"
 
@@ -46,6 +46,7 @@ FIX_FB_DEPTH = 8
 FIX_FB_PRESENT = 9
 
 CONSOLE_KINDS = {"none": 0, "pl011": 1, "geni": 2}
+WATCHDOG_MODES = {"none": 0, "report": 1, "disable": 2}  # q8b_abi.h MQ8B_WDT_*
 
 KERNEL_OFFSET = 0x100000
 CONSOLE_PAGE_OFFSET = KERNEL_OFFSET - 0x4000
@@ -79,7 +80,7 @@ def align_up(v: int, a: int) -> int:
 
 def pack_bundle(*, segments: list[Segment], fixups: list[Fixup], console_kind: int, console_base: int,
                 virt_base: int, phys_align: int, mem_size: int, kernel_entry_offset: int,
-                boot_args_offset: int) -> bytes:
+                boot_args_offset: int, wdt_mode: int = 0, wdt_base: int = 0, cpu_aff_shift: int = 0) -> bytes:
     header_size = struct.calcsize(HEADER_FMT)
     data_off = align_up(header_size + len(segments) * struct.calcsize(SEGMENT_FMT)
                         + len(fixups) * struct.calcsize(FIXUP_FMT), 16)
@@ -94,7 +95,7 @@ def pack_bundle(*, segments: list[Segment], fixups: list[Fixup], console_kind: i
                          for f in fixups)
     header = struct.pack(HEADER_FMT, BUNDLE_MAGIC, ABI_VERSION, header_size, len(segments), len(fixups),
                          console_kind, console_base, virt_base, phys_align, mem_size, kernel_entry_offset,
-                         boot_args_offset)
+                         boot_args_offset, wdt_mode, cpu_aff_shift, wdt_base)
     tables = header + seg_table + fix_table
     return tables + bytes(data_off - len(tables)) + payload
 
@@ -158,11 +159,29 @@ def parse_console(spec: str) -> tuple[int, int]:
     return CONSOLE_KINDS[kind], int(base, 0)
 
 
+def parse_watchdog(spec: str) -> tuple[int, int]:
+    """none, report:<base> or disable:<base> (APSS watchdog, Q8B 0x17c10000) -> (MQ8B_WDT_*, base)."""
+    mode, _, base = spec.partition(":")
+    if mode not in WATCHDOG_MODES:
+        raise ValueError(f"unknown watchdog mode {mode!r}; expected one of {sorted(WATCHDOG_MODES)}")
+    if mode == "none":
+        if base:
+            raise ValueError("watchdog none takes no base address")
+        return 0, 0
+    value = int(base, 0) if base else 0
+    if value == 0 or value & 0xFFF:
+        raise ValueError(f"watchdog {mode} needs a 4 KiB-aligned base address, e.g. {mode}:0x17c10000")
+    return WATCHDOG_MODES[mode], value
+
+
 def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, console: str,
           mem_size: int = DEFAULT_MEM_SIZE, virt_base: int = DEFAULT_VIRT_BASE, cmdline: str = "",
           trustcache: bytes = b"", ramdisk: bytes = b"", devicetree: DtFactory | None = None,
-          console_page: bool = False) -> bytes:
+          console_page: bool = False, watchdog: str = "none", cpu_aff_shift: int = 0) -> bytes:
     file_bytes, mem_bytes = elf_load_extent(el2_elf)
+    wdt_mode, wdt_base = parse_watchdog(watchdog)
+    if cpu_aff_shift not in (0, 8):
+        raise ValueError("cpu_aff_shift must be 0 (MPIDR Aff0 = CPU) or 8 (Aff1 = CPU)")
     if file_bytes != len(el2_bin):
         raise ValueError(f"EL2 binary is {len(el2_bin)} bytes but its ELF loads {file_bytes}")
     if not 0 <= entry_offset < len(kernel) or entry_offset & 3:
@@ -199,7 +218,7 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
         segments=segments,
         fixups=fixups, console_kind=console_kind, console_base=console_base, virt_base=virt_base,
         phys_align=PHYS_ALIGN, mem_size=mem_size, kernel_entry_offset=KERNEL_OFFSET + entry_offset,
-        boot_args_offset=ba_offset)
+        boot_args_offset=ba_offset, wdt_mode=wdt_mode, wdt_base=wdt_base, cpu_aff_shift=cpu_aff_shift)
 
 
 def main() -> None:
@@ -212,13 +231,18 @@ def main() -> None:
     ap.add_argument("--console", default="geni:0x884000",
                     help="EL2 stub console: geni:<base> (Q8B uart17, default), pl011:<base> or none")
     ap.add_argument("--mem-size", type=lambda s: int(s, 0), default=DEFAULT_MEM_SIZE)
+    ap.add_argument("--cpu-aff-shift", type=int, choices=(0, 8), default=8,
+                    help="physical MPIDR of logical CPU n is n << shift: 8 on the Q8B (default), 0 on QEMU virt")
+    ap.add_argument("--watchdog", default="none",
+                    help="APSS watchdog after ExitBootServices: none (default), report:<base> or disable:<base>")
     ap.add_argument("--virt-base", type=lambda s: int(s, 0), default=DEFAULT_VIRT_BASE)
     ap.add_argument("--cmdline", default="", help="XNU boot-args")
     ap.add_argument("-o", "--output", type=Path, required=True)
     args = ap.parse_args()
     blob = build(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
                  kernel=args.kernel.read_bytes(), entry_offset=args.entry_offset, console=args.console,
-                 mem_size=args.mem_size, virt_base=args.virt_base, cmdline=args.cmdline)
+                 mem_size=args.mem_size, virt_base=args.virt_base, cmdline=args.cmdline,
+                 watchdog=args.watchdog, cpu_aff_shift=args.cpu_aff_shift)
     tmp = args.output.with_name(args.output.name + ".tmp")
     tmp.write_bytes(blob)
     tmp.replace(args.output)
