@@ -17,6 +17,14 @@
 - The Pi 5 and generic-QEMU EL2 stubs stay byte-identical. The Pi kext build must still compile with an unchanged `SOURCES` list and entry symbol `ravyn_pi5_before_find_bsd_root`.
 - PCIe: never read config space of functions UEFI did not enumerate. Config reads of a powered-off TC9563 port raise an SError (DTS v4 notes). Discovery goes only through `EFI_PCI_IO_PROTOCOL` handles.
 - Board facts (firmware DTB): `apps_smmu` is `qcom,sc8280xp-smmu-500` at `0x15000000` (size `0x100000`). The USB stream IDs are `0x800` (`usb@a400000`, multiport), `0x820` (`usb@a600000`) and `0x860` (`usb@a800000`), all with mask 0. The PCIe SMMU is `arm,smmu-v3` at `0x14f80000` with status `"reserved"`. The PCIe nodes have no `iommu-map` but are `dma-coherent`, and their MSIs go to the ITS at `0x17a40000`.
+- At EL2 there is no Qualcomm hypervisor, so the OS has to take over the PCIe SMMUv3. slbounce's `dtbo/sc8280xp-el2.dtso` (BSD-3-Clause) enables `iommu@14f80000` and maps the stream IDs as `RID + base`:
+  - `pcie@1c00000` from `0x60000`;
+  - `pcie@1c08000` from `0x50000`;
+  - `pcie@1c10000` from `0x40000`;
+  - `pcie@1c18000` from `0x30000`;
+  - `pcie@1c20000` from `0x20000`.
+
+  The jglathe EL2 wiki adds that Linux "needs to take control of it, though, to get PCIe devices working". Task 5 handles this.
 - SMMU-500 registers (Arm SMMUv2 architecture):
   - `sCR0` at `0x0`: `CLIENTPD` bit 0, `EXIDENABLE` bit 3, `USFCFG` bit 10 (1 = unmatched streams fault).
   - `sIDR0` at `0x20`: `NUMSMRG` bits 7:0.
@@ -33,6 +41,7 @@
 3. **UEFI leaves the controller enabled** (edk2's NvmExpressDxe keeps `CC.EN = 1` with its own queues). The core must clear `CC.EN`, wait for `CSTS.RDY = 0` within `CAP.TO`, and only then program `AQA/ASQ/ACQ`. Under QEMU this path always runs; Task 4 asserts the log line `controller was enabled by firmware; reset`.
 4. **A 64-bit BAR0 above 4 GiB:** edk2 may place it high, so every BAR field is `uint64_t` end to end (EFI descriptor, fixup width 8, DT `reg`, kext mapping). Task 2's harness test uses a BAR at `0x8000000000`.
 5. **SMMU-500 with extended stream IDs (`EXIDENABLE`):** the decoder reads validity from `S2CR.EXIDVALID`, not from `SMR.VALID`. Task 1 adds `test_smmu500_extended_ids`.
+6. **The PCIe SMMUv3 aborts or translates all DMA at EL2:** NVMe Identify then times out, which looks like a dead SSD. Task 5 puts it in global bypass and reports what it found. Its QEMU negative control keeps `GBPA.ABORT` set and expects the bounded Identify timeout with the log line `[Q8B-NVME] Identify timed out (DMA blocked?)`.
 
 ---
 
@@ -159,6 +168,30 @@
 - [ ] **Step 5: Docs.** Update the spec's Stage 2 with QEMU evidence and the board-open points (SMMU per G9, link state after `ExitBootServices`, MSI). Add a README file-table row and a `--kext --nvme` example.
 - [ ] **Step 6: Commit** `q8b: kext target with the NVMe driver on the BAR0 UEFI enumerated (QEMU-tested)`.
 
+### Task 5: PCIe SMMUv3 global bypass at EL2
+
+**Files:**
+- Modify: `malum-xlate/malum_el2.c` (Q8B only: `q8b_pcie_smmu()` before XNU entry, next to `q8b_watchdog()`)
+- Modify: `q8b_abi.h` (header and handoff `pcie_smmu_base`, `pcie_smmu_mode`), `q8b_bundle.py`, `make_bundle.py` (`--pcie-smmu bypass|leave`, q8b default `bypass:0x14f80000`, qemu profiles `leave`)
+- Modify: `qemu_xnu.py` (`--smmuv3` adds `iommu=smmuv3` to `-M virt`. The SMMUv3 base comes from the QEMU DTB and is passed as `bypass:<base>`)
+- Test: `tests/test_q8b_loader.py` (validation of the new fields), QEMU runs below
+
+**Interfaces:**
+- Consumes: Task 2's ABI 5, extended in place (same ABI version, since nothing has shipped in between).
+- Produces: the stub log line `[Q8B-EL2] G9 pcie_smmu CR0=… GBPA=… -> bypass` or `-> left as found`.
+
+- [ ] **Step 1: Write failing validation tests:**
+  - A mode other than `none`/`leave`/`bypass` is rejected.
+  - `bypass` needs a 64 KiB-aligned nonzero base.
+  - `leave` and `none` need base 0.
+- [ ] **Step 2: Implement** the fields and the CLI until the tests pass.
+- [ ] **Step 3: Implement `static void q8b_pcie_smmu(void)`**, the Arm SMMUv3 sequence:
+  1. If `SMMU_CR0.SMMUEN` is set, write `CR0` with `SMMUEN` cleared and poll `SMMU_CR0ACK` (`0x24`), bounded by 10 ms of `CNTPCT`.
+  2. Write `SMMU_GBPA` (`0x44`) with `UPDATE` (bit 31) set and `ABORT` (bit 20) cleared, leaving the other fields as read. Poll `UPDATE` back to 0 within the same bound.
+  3. A timeout logs `FAIL` and continues.
+- [ ] **Step 4: Run QEMU** with `qemu_xnu.py … --kext --nvme <img> --smmuv3`. Expected: the Task 4 NVMe lines appear (DMA passes through the bypassed SMMUv3). Negative control: the same with `--pcie-smmu leave`, if QEMU's reset `GBPA` aborts. If QEMU resets `GBPA` to bypass, the control instead sets `ABORT` from a test-only stub flag and expects the Identify timeout from Review Focus 6.
+- [ ] **Step 5: Commit** `q8b: put the PCIe SMMUv3 in global bypass before XNU (EL2 has no hypervisor to own it)`. Add a spec Stage 2 note.
+
 ---
 
 ## Not in this plan
@@ -166,4 +199,4 @@
 - **Root filesystem from NVMe** under QEMU or on the board. It needs `build_nvme_image.py`'s 48 GB image (Mac, sudo) and the APFS root path. This is a follow-up plan once Task 4 is green.
 - **MSI through the ITS.** XNU's AppleARMGICv3 does not drive the ITS; this plan polls.
 - **USB** (three DWC3 hosts: `a400000` with a WCH hub, probably the USB-A ports, and `a600000`/`a800000` for USB-C). It is a separate plan built on G9's USB stream results. The xHCI core of `xhci_rp1.cpp` carries over, the RP1 and PCIe binding does not.
-- Anything that programs the SMMUs or the PCIe root complexes.
+- Anything that programs `apps_smmu`, the GPU SMMU or the PCIe root complexes, and per-stream SMMUv3 tables (Task 5 only switches to global bypass).
