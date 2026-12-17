@@ -72,9 +72,37 @@ typedef struct {
     efi_status (*set_watchdog_timer)(uint64_t timeout, uint64_t code, uint64_t data_size, char16 *data);
     void *connect_controller, *disconnect_controller;
     void *open_protocol, *close_protocol, *open_protocol_information;
-    void *protocols_per_handle, *locate_handle_buffer;
+    void *protocols_per_handle;
+    efi_status (*locate_handle_buffer)(uint32_t search_type, const efi_guid *protocol, void *search_key,
+                                       uint64_t *handle_count, efi_handle **handles);
     efi_status (*locate_protocol)(const efi_guid *protocol, void *registration, void **interface);
 } efi_boot_services;
+
+enum { EFI_LOCATE_BY_PROTOCOL = 2 };
+
+/* EFI_PCI_IO_PROTOCOL (UEFI 2.x; member order from edk2 MdePkg/Include/Protocol/PciIo.h). */
+enum { EFI_PCI_IO_WIDTH_UINT32 = 2 };
+enum { EFI_PCI_IO_ATTRIBUTE_OPERATION_ENABLE = 2 };
+#define EFI_PCI_IO_ATTRIBUTE_MEMORY 0x0200ULL
+#define EFI_PCI_IO_ATTRIBUTE_BUS_MASTER 0x0400ULL
+typedef struct efi_pci_io efi_pci_io;
+typedef efi_status (*efi_pci_io_config)(efi_pci_io *self, uint32_t width, uint32_t offset, uint64_t count,
+                                        void *buffer);
+struct efi_pci_io {
+    void *poll_mem, *poll_io;
+    void *mem_read, *mem_write, *io_read, *io_write;
+    efi_pci_io_config pci_read, pci_write;
+    void *copy_mem, *map, *unmap, *allocate_buffer, *free_buffer, *flush;
+    efi_status (*get_location)(efi_pci_io *self, uint64_t *segment, uint64_t *bus, uint64_t *device,
+                               uint64_t *function);
+    efi_status (*attributes)(efi_pci_io *self, uint32_t operation, uint64_t attributes, uint64_t *result);
+    /* *resources: ACPI QWORD address space descriptors ending in an end tag, from the pool (caller frees).
+     * Per UEFI 2.7 AddrRangeMin is the host (CPU) address: device address - AddrTranslationOffset. */
+    efi_status (*get_bar_attributes)(efi_pci_io *self, uint8_t bar_index, uint64_t *supports, void **resources);
+    void *set_bar_attributes;
+    uint64_t rom_size;
+    void *rom_image;
+};
 
 typedef struct {
     efi_guid vendor_guid;

@@ -11,8 +11,9 @@
 
 #define MQ8B_BUNDLE_MAGIC 0x4238514dU  /* "MQ8B" */
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
-/* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout; 4: GIC timer relay (G8) */
-#define MQ8B_ABI_VERSION 4U
+/* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout; 4: GIC timer relay (G8);
+ * 5: NVMe BAR0 fixups (G10) */
+#define MQ8B_ABI_VERSION 5U
 
 enum {
     MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
@@ -30,6 +31,8 @@ enum {
     MQ8B_FIX_FB_HEIGHT = 7,
     MQ8B_FIX_FB_DEPTH = 8,   /* bits per pixel; GOP modes accepted by the loader are 32 bpp */
     MQ8B_FIX_FB_PRESENT = 9, /* 1 if a usable GOP framebuffer was found, else 0 */
+    MQ8B_FIX_NVME_BAR0 = 10,      /* CPU physical base of the first UEFI-enumerated NVMe BAR0, 0 if none */
+    MQ8B_FIX_NVME_BAR0_SIZE = 11, /* its size in bytes, 0 if none */
 };
 
 enum {

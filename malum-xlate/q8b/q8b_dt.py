@@ -107,6 +107,17 @@ def _drop(dt: DeviceTree, path: str) -> None:
         dt.children.pop(path, None)
 
 
+def _add_node(dt: DeviceTree, parent: str, name: str) -> str:
+    path = f"{parent}/{name}"
+    if path in dt.nodes:
+        raise ValueError(f"DeviceTree already has {path}")
+    dt.nodes[path] = {}
+    dt.set(path, "name", name.encode() + b"\0")
+    dt.children[path] = []
+    dt.children[parent].append(path)
+    return path
+
+
 def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offset: int, tc_size: int,
              cpus: int = 1, rd_offset: int = 0, rd_size: int = 0,
              random_seed: bytes | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
@@ -144,6 +155,11 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
         dt.put("/device-tree/chosen", "boot-ramdmg-size", struct.pack("<Q", rd_size))
         dt.put("/device-tree/chosen", "boot-ramdmg-extents",
                struct.pack("<QQ", fx.u64(qb.FIX_PHYS, rd_offset), rd_size))
+
+    # Gate G10: the loader writes the first UEFI-enumerated NVMe BAR0 here (0, 0 without one) for the
+    # Malum kext; little-endian like every other reg in this tree.
+    nvme = _add_node(dt, "/device-tree/chosen", "malum-nvme")
+    dt.set(nvme, "reg", struct.pack("<QQ", fx.u64(qb.FIX_NVME_BAR0), fx.u64(qb.FIX_NVME_BAR0_SIZE)))
 
     dt.set("/device-tree/product", "product-name", p.product.encode() + b"\0")
     dt.put("/device-tree/product", "product-soc-name", p.soc.encode() + b"\0")

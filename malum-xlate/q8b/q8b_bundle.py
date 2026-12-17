@@ -26,7 +26,7 @@ from typing import Callable
 # DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size) -> (blob, [(kind, width, offset, addend)])
 DtFactory = Callable[[int, int, int, int], tuple[bytes, list[tuple[int, int, int, int]]]]
 
-ABI_VERSION = 4
+ABI_VERSION = 5
 BUNDLE_MAGIC = 0x4238514D
 HEADER_FMT = "<6I6Q2IQ2Q2I"
 SEGMENT_FMT = "<IIQQQQ"
@@ -44,6 +44,8 @@ FIX_FB_WIDTH = 6
 FIX_FB_HEIGHT = 7
 FIX_FB_DEPTH = 8
 FIX_FB_PRESENT = 9
+FIX_NVME_BAR0 = 10
+FIX_NVME_BAR0_SIZE = 11
 
 CONSOLE_KINDS = {"none": 0, "pl011": 1, "geni": 2}
 WATCHDOG_MODES = {"none": 0, "report": 1, "disable": 2}  # q8b_abi.h MQ8B_WDT_*

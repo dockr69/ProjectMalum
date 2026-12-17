@@ -212,7 +212,7 @@ first one changes nothing on the board.
 2. **Firmware.** In the BIOS, under `Radxa Platform Configuration → Hypervisor Settings`, set
    `Hypervisor Override = Enabled`. Set it back to `Auto` to boot Radxa OS or Windows again.
 3. **Probe.** Copy `build/q8b/BOOTAA64.EFI` to `EFI/BOOT/BOOTAA64.EFI` on a FAT32 USB stick with no
-   `malum/bundle.bin` and boot from it. The loader prints gates G1–G5, G8 and G9 and the memory map, writes
+   `malum/bundle.bin` and boot from it. The loader prints gates G1–G5 and G8–G10 and the memory map, writes
    `malum/probe.txt` and the firmware DTB as `malum/fw.dtb` to the stick, and returns to the firmware.
    Every gate should read `PASS`. If G1 reports EL1, the hypervisor setting did not take. G5 should
    place the managed range above 4 GiB, because the board's carve-outs leave less than 1 GiB free below it.
@@ -221,7 +221,8 @@ first one changes nothing on the board.
    the SMMUs: one `apps_smmu` line per USB controller (SID `0x800`, `0x820`, `0x860`: `bypass`, `translate
    cb=N` or `fault`) and one `pcie_smmu` line (`bypass`, `abort` or `per-stream`). It decides whether USB and
    NVMe DMA can reach memory. If the probe stops right after G8, the firmware protects an SMMU: `probe.txt`
-   still holds G1–G8. Keep `probe.txt` and `fw.dtb`: they are the evidence for the board.
+   still holds G1–G8. G10 lists every NVMe controller UEFI enumerated (`SSSS:BB:DD.F VVVV:DDDD BAR0=…`);
+   `no NVMe controller` means UEFI did not train the M.2 link or no SSD is fitted. Keep `probe.txt` and `fw.dtb`: they are the evidence for the board.
 4. **First XNU boot, one CPU.** Copy the `make_bundle.py` output to `malum/bundle.bin` and boot again. On
    the UART and on screen, look for these in order:
    - the loader's gates;
@@ -240,7 +241,7 @@ first one changes nothing on the board.
 6. **Recovery.** Nothing above writes to the board's own storage; only the USB stick is written. If the firmware itself is broken,
    use Radxa's EDL procedure (`edl-ng` with the flat build) to restore it.
 
-Loader and bundle must come from the same build: both check the bundle ABI version, now 4.
+Loader and bundle must come from the same build: both check the bundle ABI version, now 5.
 
 ## Architectural Guarantees
 

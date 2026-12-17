@@ -119,7 +119,7 @@ const char *mq8b_validate(const uint8_t *bundle, uint64_t size) {
 
     for (uint32_t i = 0; i < h.fixup_count; ++i) {
         struct mq8b_fixup f = fixup_at(bundle, &h, i);
-        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_FB_PRESENT) return "unknown fixup kind";
+        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_NVME_BAR0_SIZE) return "unknown fixup kind";
         if (f.segment >= h.segment_count) return "fixup names a missing segment";
         if (f.width != 4 && f.width != 8) return "fixup width is not 4 or 8";
         if (f.reserved != 0) return "fixup reserved field is not zero";
@@ -188,9 +188,18 @@ static uint64_t fixup_value(uint32_t kind, const struct mq8b_runtime *rt) {
         return rt->fb_height;
     case MQ8B_FIX_FB_DEPTH:
         return rt->fb_depth;
+    case MQ8B_FIX_NVME_BAR0:
+        return rt->nvme_bar0;
+    case MQ8B_FIX_NVME_BAR0_SIZE:
+        return rt->nvme_bar0_size;
     default: /* MQ8B_FIX_FB_PRESENT; other kinds were rejected by mq8b_validate */
         return rt->fb_base != 0;
     }
+}
+
+void mq8b_rt_set_nvme(struct mq8b_runtime *rt, const struct mq8b_nvme *first) {
+    rt->nvme_bar0 = first ? first->bar0 : 0;
+    rt->nvme_bar0_size = first ? first->bar0_size : 0;
 }
 
 const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest,

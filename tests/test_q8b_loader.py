@@ -95,6 +95,13 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["handoff.gicr_base"]), 104)
         self.assertEqual(int(got["handoff.gic_ds"]), 124)
 
+    def test_abi_version_5(self) -> None:
+        got = dict(line.split() for line in self.run_harness("abi").splitlines())
+        self.assertEqual(int(got["version"]), 5)
+        self.assertEqual(qb.ABI_VERSION, 5)
+        self.assertEqual((int(got["fix.nvme_bar0"]), int(got["fix.nvme_bar0_size"])),
+                         (qb.FIX_NVME_BAR0, qb.FIX_NVME_BAR0_SIZE))
+
 
 def fdt_blob(root: tuple) -> bytes:
     """Flattened device tree from (name, [(prop, bytes)], [children]) tuples."""
@@ -413,7 +420,7 @@ class TestValidate(HarnessTestCase):
         off = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT)
         orig = struct.unpack_from(qb.FIXUP_FMT, good, off)
         cases = [
-            ((0, 10), "ERR unknown fixup kind"),
+            ((0, 12), "ERR unknown fixup kind"),
             ((1, 3), "ERR fixup names a missing segment"),
             ((2, 3), "ERR fixup width is not 4 or 8"),
             ((3, 1), "ERR fixup reserved field is not zero"),

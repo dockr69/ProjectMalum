@@ -29,6 +29,7 @@ from test_q8b_loader import HarnessTestCase, minimal_elf  # noqa: E402
 
 PHYS = 0x8E104000
 TIMEBASE = 19_200_000
+NVME_BAR0, NVME_SIZE = 0x8000000000, 0x4000  # a 64-bit BAR above 4 GiB
 
 
 def prop(name: str, value: bytes) -> bytes:
@@ -60,7 +61,8 @@ def stock_dt(extra_chosen: list[bytes] = ()) -> bytes:
 def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.DeviceTree:
     out = bytearray(blob)
     for kind, width, off, addend in fixups:
-        value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE}[kind]
+        value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE, qb.FIX_NVME_BAR0: NVME_BAR0,
+                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE}[kind]
         out[off:off + width] = value.to_bytes(width, "little")
     return appledt.DeviceTree(bytes(out))
 
@@ -100,6 +102,16 @@ class TestDeviceTree(unittest.TestCase):
             self.assertNotIn(gone, dt.nodes)
         self.assertNotIn("has-xart", dt.nodes["/device-tree/defaults"])
         self.assertEqual(dt.get("/device-tree/product", "product-name"), b"Radxa Dragon Q8B\0")
+
+    def test_dt_has_malum_nvme_node(self) -> None:
+        blob, fixups = build()
+        kinds = {k for k, *_ in fixups}
+        self.assertTrue({qb.FIX_NVME_BAR0, qb.FIX_NVME_BAR0_SIZE} <= kinds)
+        self.assertTrue(all(w == 8 for k, w, *_ in fixups if k in (qb.FIX_NVME_BAR0, qb.FIX_NVME_BAR0_SIZE)))
+        dt = apply(blob, fixups)
+        self.assertEqual(dt.get("/device-tree/chosen/malum-nvme", "name"), b"malum-nvme\0")
+        self.assertEqual(struct.unpack("<QQ", dt.get("/device-tree/chosen/malum-nvme", "reg")),
+                         (NVME_BAR0, NVME_SIZE))
 
     def test_qemu_pl011_console_is_the_real_uart(self) -> None:
         dt = apply(*build("qemu", "pl011", cpus=4))
@@ -376,6 +388,20 @@ class TestBundleLayout(HarnessTestCase):
         ba = bytes.fromhex(segs[2])
         dt_offset = [s[5] for s in self.segments(blob)][-1]
         self.assertEqual(struct.unpack_from("<Q", ba, 0x60)[0], qb.DEFAULT_VIRT_BASE + dt_offset)
+
+    def nvme_reg(self, bar0: str, size: str) -> tuple[int, int]:
+        p = self.tmp / "nvme.bin"
+        p.write_bytes(self.bundle())
+        out = self.run_harness("fixup", str(p), hex(PHYS), str(TIMEBASE), "0", "0", "0", "0", "0", "0", bar0, size)
+        self.assertFalse(out.startswith("ERR"), out)
+        dt = appledt.DeviceTree(bytes.fromhex(out.splitlines()[-1]))
+        return struct.unpack("<QQ", dt.get("/device-tree/chosen/malum-nvme", "reg"))
+
+    def test_nvme_fixups_applied(self) -> None:
+        self.assertEqual(self.nvme_reg(hex(NVME_BAR0), hex(NVME_SIZE)), (NVME_BAR0, NVME_SIZE))
+
+    def test_nvme_fixups_zero_without_controller(self) -> None:
+        self.assertEqual(self.nvme_reg("none", "0"), (0, 0))
 
     def test_trustcache_must_fit_below_the_console_page(self) -> None:
         with self.assertRaises(ValueError):

@@ -1,6 +1,6 @@
 /* Malum Q8B UEFI loader (BOOTAA64.EFI).
  *
- * Without \malum\bundle.bin on the boot volume it only probes: it prints the bring-up gates (G1-G5, G8-G9 of
+ * Without \malum\bundle.bin on the boot volume it only probes: it prints the bring-up gates (G1-G5, G8-G10 of
  * docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md), the memory map and GOP mode,
  * writes \malum\probe.txt and \malum\fw.dtb, and returns to the firmware. Nothing is changed on the
  * board.
@@ -41,10 +41,13 @@ static const efi_guid kGopGuid = {
     0x9042a9de, 0x23dc, 0x4a38, {0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a}};
 static const efi_guid kDtbTableGuid = {
     0xb1b621d5, 0xf19c, 0x41a5, {0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0}};
+static const efi_guid kPciIoGuid = {
+    0x4cf5b200, 0x68b8, 0x4ca5, {0x9e, 0xec, 0xb2, 0x3e, 0x3f, 0x50, 0x02, 0x9a}};
 
 #define LOG_CAPACITY 65536U
 #define MAX_REGIONS 512U
 #define MAX_DTB_BYTES (4U << 20)
+#define MAX_NVME 8U
 
 static efi_system_table *g_st;
 static efi_boot_services *g_bs;
@@ -77,6 +80,16 @@ static void out_hex(uint64_t v) {
     for (int i = 0; i < 16; ++i)
         b[2 + i] = digits[(v >> (60 - 4 * i)) & 0xf];
     b[18] = 0;
+    out(b);
+}
+
+/* `digits` hex digits without a prefix, for PCI locations and IDs. */
+static void out_hexw(uint64_t v, int digits) {
+    static const char hex[] = "0123456789abcdef";
+    char b[17];
+    for (int i = 0; i < digits; ++i)
+        b[i] = hex[(v >> (4 * (digits - 1 - i))) & 0xf];
+    b[digits] = 0;
     out(b);
 }
 
@@ -506,6 +519,100 @@ static void report_smmu(const struct cpu_ids *ids) {
     }
 }
 
+static uint64_t le64_at(const uint8_t *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; --i)
+        v = v << 8 | p[i];
+    return v;
+}
+
+/* BAR0 from GetBarAttributes: an ACPI QWORD address space descriptor (tag 0x8a, length 43, ResType 0 =
+ * memory; AddrRangeMin at 14 is already the CPU address, AddrTranslationOffset at 30, AddrLen at 38). */
+static int pci_bar0(efi_pci_io *io, uint64_t *base, uint64_t *size, uint64_t *xlat) {
+    void *res = 0;
+    if (io->get_bar_attributes(io, 0, 0, &res) || !res) return -1;
+    const uint8_t *d = (const uint8_t *)res;
+    int ok = d[0] == 0x8a && (d[1] | d[2] << 8) == 43 && d[3] == 0;
+    if (ok) {
+        *base = le64_at(d + 14);
+        *xlat = le64_at(d + 30);
+        *size = le64_at(d + 38);
+    }
+    g_bs->free_pool(res);
+    return ok && *base && *size ? 0 : -1;
+}
+
+/* "[Q8B] G10 NVMe SSSS:BB:DD.F VVVV:DDDD" */
+static void out_pci_function(const struct mq8b_nvme *c) {
+    out("[Q8B] G10 NVMe ");
+    out_hexw(c->seg, 4);
+    out(":");
+    out_hexw(c->bus, 2);
+    out(":");
+    out_hexw(c->dev, 2);
+    out(".");
+    out_hexw(c->fn, 1);
+    out(" ");
+    out_hexw(c->vendor, 4);
+    out(":");
+    out_hexw(c->device, 4);
+}
+
+/* Gate G10: the NVMe controllers (class 01/08/02) UEFI enumerated. Only EFI_PCI_IO handles are touched:
+ * config reads of functions UEFI did not enumerate (a powered-off TC9563 port) raise an SError. Prints each
+ * one and stores up to `cap` usable ones in `list`. With enable_first, the first usable one gets memory
+ * decode and bus mastering for XNU; one that refuses is reported and not stored. Returns the count. */
+static size_t nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_first) {
+    uint64_t count = 0;
+    efi_handle *handles = 0;
+    efi_status st = g_bs->locate_handle_buffer(EFI_LOCATE_BY_PROTOCOL, &kPciIoGuid, 0, &count, &handles);
+    if (st && st != EFI_NOT_FOUND) return out_status("G10 LocateHandleBuffer(PciIo)", st), 0;
+    size_t n = 0;
+    for (uint64_t i = 0; i < count; ++i) {
+        efi_pci_io *io;
+        uint32_t id, class_rev;
+        uint64_t seg, bus, dev, fn, xlat = 0;
+        struct mq8b_nvme c;
+        if (g_bs->handle_protocol(handles[i], &kPciIoGuid, (void **)&io) ||
+            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x08, 1, &class_rev) || (class_rev >> 8) != 0x010802)
+            continue;
+        if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x00, 1, &id) || io->get_location(io, &seg, &bus, &dev, &fn)) {
+            out("[Q8B] G10 NVMe controller with unreadable ID or location skipped\n");
+            continue;
+        }
+        c = (struct mq8b_nvme){.seg = (uint32_t)seg, .bus = (uint32_t)bus, .dev = (uint32_t)dev,
+                               .fn = (uint32_t)fn, .vendor = (uint16_t)id, .device = (uint16_t)(id >> 16)};
+        out_pci_function(&c);
+        if (pci_bar0(io, &c.bar0, &c.bar0_size, &xlat)) {
+            out(" BAR0 not a memory BAR: skipped\n");
+            continue;
+        }
+        out(" BAR0=");
+        out_hex(c.bar0);
+        out(" size=");
+        out_hex(c.bar0_size);
+        out(" xlat=");
+        out_hex(xlat);
+        if (enable_first && n == 0) {
+            /* no I/O decode: NVMe needs only BAR0, and edk2 refuses attributes a function does not support */
+            st = io->attributes(io, EFI_PCI_IO_ATTRIBUTE_OPERATION_ENABLE,
+                                EFI_PCI_IO_ATTRIBUTE_MEMORY | EFI_PCI_IO_ATTRIBUTE_BUS_MASTER, 0);
+            if (st) {
+                out(" enable FAILED, status ");
+                out_hex(st);
+                out(": not handed to XNU\n");
+                continue;
+            }
+            out(" -> handed to XNU (memory + bus master on)");
+        }
+        out("\n");
+        if (n < cap) list[n++] = c;
+    }
+    if (handles) g_bs->free_pool(handles);
+    if (n == 0) out("[Q8B] G10 no NVMe controller enumerated by UEFI\n");
+    return n;
+}
+
 static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
     efi_memory_descriptor *map;
     uint64_t map_size, capacity, key, desc_size;
@@ -525,6 +632,8 @@ static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
     out_dec(largest >> 20);
     out(" MiB)\n");
     dump_firmware_dtb(root);
+    struct mq8b_nvme nvme[MAX_NVME];
+    nvme_inventory(nvme, MAX_NVME, 0);
     /* G8 reads MMIO the firmware may not have mapped; save everything gathered so far first */
     save_log(root, u"\\malum\\probe.txt");
     report_gic_security(ids);
@@ -560,6 +669,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     int gic_ds = report_gic_security(ids);
     struct mq8b_bundle_header h = mq8b_header(bundle);
     uint32_t relay = gic_relay_on(h.gic_relay, gic_ds);
+    struct mq8b_nvme nvme[MAX_NVME];
+    size_t nvme_count = nvme_inventory(nvme, MAX_NVME, 1);
 
     struct framebuffer fb;
     query_gop(&fb);
@@ -619,6 +730,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     rt.fb_width = fb.width;
     rt.fb_height = fb.height;
     rt.fb_depth = fb.depth;
+    mq8b_rt_set_nvme(&rt, nvme_count ? &nvme[0] : 0);
     err = mq8b_apply_fixups(bundle, seg_dest, &rt);
     if (err) {
         out("[Q8B] ERROR: fixup: ");

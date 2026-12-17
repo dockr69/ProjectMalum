@@ -58,7 +58,8 @@ def fat_image(esp: Path, work: Path) -> Path | None:
 
 
 def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True, cpu: str = "cortex-a76",
-             mem: str = "4G", smp: int = 1, writable_esp: bool = False) -> tuple[str, int | None]:
+             mem: str = "4G", smp: int = 1, writable_esp: bool = False,
+             extra: tuple[str, ...] = ()) -> tuple[str, int | None]:
     """writable_esp: boot from a FAT image and copy its \\malum directory back into esp afterwards."""
     fw = edk2_dir()
     img = fat_image(esp, work) if writable_esp else None
@@ -69,7 +70,7 @@ def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True, cpu: s
            "-smp", str(smp), "-m", mem, "-nographic", "-no-reboot", "-device", "ramfb",
            "-drive", f"if=pflash,format=raw,readonly=on,file={fw / 'edk2-aarch64-code.fd'}",
            "-drive", f"if=pflash,format=raw,file={vars_fd}",
-           "-drive", f"{drive},if=none,id=esp", "-device", "virtio-blk-pci,drive=esp"]
+           "-drive", f"{drive},if=none,id=esp", "-device", "virtio-blk-pci,drive=esp", *extra]
     try:
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_S)
         out, rc = r.stdout.decode("utf-8", "replace"), r.returncode
@@ -104,7 +105,11 @@ def crumb(text: str, ident: int) -> tuple[int, int] | None:
 
 def probe_run(esp: Path, work: Path, c: Checks) -> None:
     # edk2 publishes the DTB configuration table only when it has no ACPI tables to offer.
-    out, _ = run_qemu(esp, work, expect_exit=False, acpi=False, writable_esp=True)
+    disk = work / "nvme.img"  # gate G10: one NVMe controller, as edk2 enumerates it (QEMU vendor 0x1b36)
+    with disk.open("wb") as f:
+        f.truncate(64 << 20)
+    nvme = ("-drive", f"if=none,id=nvm,file={disk},format=raw", "-device", "nvme,serial=malum,drive=nvm")
+    out, _ = run_qemu(esp, work, expect_exit=False, acpi=False, writable_esp=True, extra=nvme)
     (work / "probe-serial.log").write_text(out)
     c.check("[Q8B] G1 CurrentEL=2 PASS" in out, "probe: loader runs at EL2 under edk2")
     c.check("TGran16=1 PASS" in out or "TGran16=2 PASS" in out, "probe: TGran16 reported")
@@ -115,6 +120,9 @@ def probe_run(esp: Path, work: Path, c: Checks) -> None:
     # QEMU virt without secure=on has a GIC with one security state, so the gate must pass
     c.check("G8 GICD_CTLR=" in out and "at 0x0000000008000000 DS=1 PASS" in out,
             "probe: G8 finds the GICv3 distributor in the DTB and reads DS=1")
+    c.check(re.search(r"\[Q8B\] G10 NVMe [0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] 1b36:[0-9a-f]{4} BAR0=0x[0-9a-f]+ "
+                      r"size=0x0*[1-9a-f][0-9a-f]* xlat=0x0+\r?\n", out) is not None,
+            "probe: G10 lists the QEMU NVMe controller with its BAR0")
     # virt without iommu= has no SMMU; on the board G9 reads MMIO, so probe.txt must hold G8 before it
     c.check("[Q8B] G9 not checked: no SMMU in the firmware DTB" in out, "probe: G9 finds no SMMU on QEMU virt")
     saved = (esp / "malum" / "probe.txt").read_text("utf-8", "replace") if (esp / "malum" / "probe.txt").is_file() else ""
@@ -142,6 +150,7 @@ def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: C
     c.check(re.search(r"G7 watchdog EN=0x[0-9a-f]+ STS=0x[0-9a-f]+ BARK=0x[0-9a-f]+ BITE=0x[0-9a-f]+ "
                       r"-> disabled, EN=0x0+\n", out.replace("\r", "")) is not None,
             "boot: watchdog reported and disabled (PL031 as stand-in MMIO)")
+    c.check("[Q8B] G10 no NVMe controller enumerated by UEFI" in out, "boot: G10 without NVMe hands none to XNU")
     c.check("G6 screen console on" in out or "GOP: none" in out, "boot: screen console follows the GOP")
     c.check("[Q8B-PAYLOAD] EL1 entry, CurrentEL=1" in out, "boot: payload entered at EL1")
     c.check(crumb(out, 0x51) == (phys, mem_size), "boot: boot_args physBase and memSize")

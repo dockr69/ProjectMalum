@@ -29,7 +29,18 @@ struct mq8b_runtime {
     uint64_t fb_width;
     uint64_t fb_height;
     uint64_t fb_depth;
+    uint64_t nvme_bar0, nvme_bar0_size; /* set through mq8b_rt_set_nvme */
 };
+
+/* An NVMe controller (class 01/08/02) as UEFI enumerated it (gate G10). bar0 is a CPU physical address. */
+struct mq8b_nvme {
+    uint64_t bar0, bar0_size;
+    uint32_t seg, bus, dev, fn;
+    uint16_t vendor, device;
+};
+
+/* Records the controller handed to XNU; with first == NULL both NVMe fixup values are 0. */
+void mq8b_rt_set_nvme(struct mq8b_runtime *rt, const struct mq8b_nvme *first);
 
 /* Returns NULL if `bundle` is a well-formed bundle of `size` bytes, else a static description of the
  * first violation. Every later accessor assumes a bundle that passed this check. */

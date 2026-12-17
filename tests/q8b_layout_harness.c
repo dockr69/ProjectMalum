@@ -3,7 +3,7 @@
  *   abi                         print struct sizes and offsets, one "name value" per line
  *   validate FILE               print "OK" or "ERR <reason>"
  *   place MEM ALIGN VIRT S:Z..  merge regions, print the chosen phys_base or "NONE"
- *   fixup FILE PHYS TIMEBASE FB_BASE FB_SIZE STRIDE WIDTH HEIGHT DEPTH
+ *   fixup FILE PHYS TIMEBASE FB_BASE FB_SIZE STRIDE WIDTH HEIGHT DEPTH [NVME_BAR0|none NVME_SIZE]
  *                               validate, copy segments, apply fixups, print each segment as hex
  *   fb BASE SIZE STRIDE WIDTH HEIGHT DEPTH PHYS MEM STUB STUB_BYTES
  *                               print mq8b_fb_usable's "OK" or "ERR <reason>"
@@ -45,6 +45,8 @@ static const char *kind_name(uint32_t kind) {
 
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "abi")) {
+        printf("version %u\nfix.nvme_bar0 %d\nfix.nvme_bar0_size %d\n", MQ8B_ABI_VERSION, MQ8B_FIX_NVME_BAR0,
+               MQ8B_FIX_NVME_BAR0_SIZE);
         printf("header %zu\nsegment %zu\nfixup %zu\nhandoff %zu\n", sizeof(struct mq8b_bundle_header),
                sizeof(struct mq8b_segment), sizeof(struct mq8b_fixup), sizeof(struct mq8b_handoff));
         printf("header.console_base %zu\nheader.boot_args_offset %zu\n",
@@ -136,7 +138,7 @@ int main(int argc, char **argv) {
         free(r);
         return 0;
     }
-    if (argc == 11 && !strcmp(argv[1], "fixup")) {
+    if ((argc == 11 || argc == 13) && !strcmp(argv[1], "fixup")) {
         uint64_t size;
         uint8_t *b = slurp(argv[2], &size);
         if (!b) return 2;
@@ -153,7 +155,12 @@ int main(int argc, char **argv) {
             memcpy(dest[i], b + s.file_offset, s.file_size);
         }
         struct mq8b_runtime rt = {num(argv[3]), num(argv[4]), num(argv[5]), num(argv[6]),
-                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10])};
+                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10]), 0, 0};
+        if (argc == 13) {
+            struct mq8b_nvme n = {.bar0 = num(argv[11]), .bar0_size = num(argv[12])};
+            rt.nvme_bar0 = rt.nvme_bar0_size = 0x5a5a5a5a5a5a5a5aULL; /* must be overwritten either way */
+            mq8b_rt_set_nvme(&rt, strcmp(argv[11], "none") ? &n : NULL);
+        }
         err = mq8b_apply_fixups(b, dest, &rt);
         if (err) {
             printf("ERR %s\n", err);
