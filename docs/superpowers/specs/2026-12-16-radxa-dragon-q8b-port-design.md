@@ -24,6 +24,11 @@ the order of a bring-up that can be verified one stage at a time.
   firmware traps the key registers via `SCR_EL3.APK`/`HCR_EL2.APK`); the Arm A-profile pseudocode
   `IsAPIBKeyEnabled()`; the Cortex-A78 TRM r1p1 (101430, 4/16/64 KiB granules, `TGran16` = 1).
 - Radxa docs (fetched 2026-12-17): Q8B BIOS menu (`Hypervisor Settings`), UART debug page, SPI/EDL flashing.
+- Board-independent research (2026-12-17): disassembly of the 26B131 kernelcache (GIC CPU-interface and
+  `MIDR_EL1` use); Linux `qcom_geni_serial.c` earlycon setup (torvalds/linux master); linux-arm-msm threads on
+  sc8280xp `simplefb`/`efifb` and `dispcc` clock parking (Huawei Matebook E Go series, 2024-12, and
+  "dispcc-sc8280xp: Don't park mdp_clk_src at registration time", 2026-03). No public sc8280xp log with the
+  Linux line `GICD_CTLR.DS=…` was found, so G8 stays open until the probe runs.
 
 ## 1. Platform dependency inventory
 
@@ -105,7 +110,7 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
 | G3 | `ID_AA64ISAR1_EL1` APA/API/GPA fields; the stub's PAuth trap message | Expected present (A78C). The kernel's own `SCTLR_EL1.En*` constants are cleared in the bundle (Stage 1b), so PAC HINT instructions stay NOPs. A trap message now means a code path the patch missed. EL0 PAC under the shim is still unreviewed |
 | G4 | `CNTFRQ_EL0` (expected 19.2 MHz) | DT `timebase-frequency` comes from the measured value, never a constant |
 | G5 | UEFI memory map: largest conventional region ≥ 3 GiB that admits `PHYS_BASE ≡ VIRT_BASE (mod 32 MiB)`. Expected above 4 GiB (see DRAM); XNU booted in QEMU with `phys_base` 0x140F04000 (`qemu_xnu.py --min-phys`) | Reduce `MEM_SIZE`, or patch the kernel's physmap assumption |
-| G6 | GENI TX works after `ExitBootServices`; the screen shows the stub's console | The stub console is always mirrored to the GOP framebuffer (Stage 1b), so a silent UART still leaves output on screen. If the screen goes dark at `ExitBootServices`, only GENI remains |
+| G6 | GENI TX works after `ExitBootServices`; the screen shows the stub's console | The stub console is always mirrored to the GOP framebuffer (Stage 1b), so a silent UART still leaves output on screen. If the screen goes dark at `ExitBootServices`, only GENI remains. Evidence for both: Linux's GENI earlycon keeps the firmware's clocks and baud rate and only resets the SE to FIFO mode, 4 bytes per word, 8N1, after aborting a pending command; the stub could do the same if the raw UEFI state does not work. On sc8280xp devices the early `simplefb` image survives until Linux's `dispcc` driver parks the display clock, so scanout continues after `ExitBootServices` while nobody touches the clocks |
 | G7 | No reset within 60 s of `ExitBootServices`. The stub prints the APSS watchdog's EN/STS/BARK/BITE (bundle default `report`) | Rebuild with `make_bundle.py --watchdog disable`: the stub then clears WDT_EN as `qcom_wdt_stop()` does |
 | G8 | `GICD_CTLR.DS` = 1: XNU makes the virtual timer (INTID 27) Group 0 and takes it as FIQ, which Non-secure software can only do on a GIC with one security state. The loader finds the distributor in the firmware DTB and reads `GICD_CTLR` (bit 6 reads 0 in the Non-secure view when DS = 0) | Stub relays the virtual timer: physical IRQ to EL2, virtual FIQ to XNU (as the Pi 5 relay does for IRQs) |
 
@@ -208,9 +213,9 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
 
 ### Stage 2: base peripherals
 
-Order: GICv3 + timer + all 8 CPUs via PSCI, then SMMU state (read S2CRs for PCIe/USB SIDs; program bypass only where UEFI left
-translation in place), then NVMe on the UEFI-trained PCIe link (reuse the `nvme_bcm2712` queue code, drop the
-brcmstb RC code), then USB via DWC3/xHCI. The references are the Linux drivers for each block.
+Order: GICv3 + timer + all 8 CPUs via PSCI, then SMMU state (read S2CRs for PCIe/USB SIDs; program bypass
+only where UEFI left translation in place), then NVMe on the UEFI-trained PCIe link (reuse the
+`nvme_bcm2712` queue code, drop the brcmstb RC code), then USB via DWC3/xHCI. The references are the Linux drivers for each block.
 PCIe hazard (DTS v4 notes): config-space reads to a powered-off downstream port of the TC9563 switch raise an
 SError instead of returning all-ones and stop the boot. Never probe disabled TC9563 functions.
 CPUs, started: logical CPU n carries the physical MPIDR `n << cpu_aff_shift` (bundle header, ABI 3: 8 for
@@ -230,9 +235,26 @@ The console has a bakery lock, because the stub's data is Device memory (MMU off
 CONSTRAINED UNPREDICTABLE. QEMU evidence with `--cpus 8 --cpu neoverse-v1,sve=off`: 7 of 7 secondaries
 start and XNU reaches the root-device wait, both in the plain `virt` layout and with `--aff1`, where QEMU
 gets 113 vCPUs so that vCPU 16n has the board's MPIDR `n << 8` (profile `qemu-aff1`). The previous commit
-(reg and virtual MPIDR = n) failed that test with `cpu 1 failed to boot for the first time`. Open on the board: whether the firmware's PSCI starts the
-cores at EL2, and how `vma2` handles the two MIDRs (A78C and X1C; `VPIDR_EL2` passes each core's own).
+(reg and virtual MPIDR = n) failed that test with `cpu 1 failed to boot for the first time`. Open on the
+board: whether the firmware's PSCI starts the cores at EL2. Mixed cores: the kernel reads `MIDR_EL1` (which
+`VPIDR_EL2` passes per core) at six sites; the only branch on it (`MIDR & 0xffe0 == 0x300`, an Apple part
+number) takes the same path for A78C (0xD4B) and X1C (0xD4C), and one site stores a MIDR-derived value in a
+global that the last core to start overwrites. If that ever matters, the stub can report the boot CPU's MIDR
+on every core.
 `make_bundle.py --cpus` defaults to 1 until the single-CPU boot works on the board.
+Timer delivery if G8 reads DS = 0 (design, not built): the GIC then has two security states, Non-secure
+writes to `GICR_IGROUPR0` are ignored, and INTID 27 stays a Group 1 interrupt that would reach XNU's IRQ path
+instead of its FIQ path. XNU's use of the GIC CPU interface is small: `ICC_IAR0/EOIR0` for the timer FIQ
+(one site), `ICC_IAR1/EOIR1` in AppleARMGICv3 for device IRQs, `ICC_SGI1R` for IPIs, and setup writes to
+`ICC_SRE/PMR/BPR0/BPR1/CTLR/IGRPEN0/IGRPEN1`; there is no `ICC_DIR`. That fits the GICv3 virtualisation path
+KVM uses. With `HCR_EL2.IMO = FMO = 1` and `ICH_HCR_EL2.En = 1`, XNU's `ICC_*` accesses go to the virtual CPU
+interface. Physical interrupts arrive at EL2, where the stub acknowledges them, drops priority (EOImode 1)
+and injects them through the list registers with the HW bit set: INTID 27 as virtual Group 0 (a vFIQ, as XNU
+expects), everything else as Group 1. XNU's virtual EOI then deactivates the physical interrupt. XNU's
+`ICC_SGI1R` writes trap to EL2 and are re-issued unchanged, which works because the virtual and physical
+MPIDRs now match. A78C/X1C have 4 list registers, so the stub needs a small pending queue and the underflow
+maintenance interrupt. XNU's GICD/GICR MMIO writes (enables, priorities, routing) still reach the hardware.
+The relay can be tested under QEMU even though QEMU's GIC has DS = 1, by forcing it on.
 Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained before the loader) or with a
 `cpu max frequency` limit set in BIOS.
 
