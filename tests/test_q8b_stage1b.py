@@ -59,11 +59,16 @@ def stock_dt(extra_chosen: list[bytes] = ()) -> bytes:
         node("cpus", [], cpus), arm_io, node("port-virtual-1")])
 
 
+# a GOP mode whose stride is wider than width * 4, as real firmware reports (display/GPU plan, Review Focus 2)
+FB = {qb.FIX_FB_BASE: 0x8C600000, qb.FIX_FB_SIZE: 7680 * 1200, qb.FIX_FB_STRIDE: 7680, qb.FIX_FB_WIDTH: 1800,
+      qb.FIX_FB_HEIGHT: 1200, qb.FIX_FB_DEPTH: 32, qb.FIX_FB_PRESENT: 1}
+
+
 def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.DeviceTree:
     out = bytearray(blob)
     for kind, width, off, addend in fixups:
         value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE, qb.FIX_NVME_BAR0: NVME_BAR0,
-                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE}[kind]
+                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, **FB}[kind]
         out[off:off + width] = value.to_bytes(width, "little")
     return appledt.DeviceTree(bytes(out))
 
@@ -113,6 +118,14 @@ class TestDeviceTree(unittest.TestCase):
         self.assertEqual(dt.get("/device-tree/chosen/malum-nvme", "name"), b"malum-nvme\0")
         self.assertEqual(struct.unpack("<QQ", dt.get("/device-tree/chosen/malum-nvme", "reg")),
                          (NVME_BAR0, NVME_SIZE))
+
+    def test_dt_has_malum_fb_node(self) -> None:
+        dt = apply(*build())
+        node = "/device-tree/chosen/malum-fb"
+        self.assertEqual(dt.get(node, "name"), b"malum-fb\0")
+        self.assertEqual(struct.unpack("<QQ", dt.get(node, "reg")), (0x8C600000, 7680 * 1200))
+        got = {k: struct.unpack("<I", dt.get(node, k))[0] for k in ("stride", "width", "height", "depth")}
+        self.assertEqual(got, {"stride": 7680, "width": 1800, "height": 1200, "depth": 32})
 
     def test_qemu_pl011_console_is_the_real_uart(self) -> None:
         dt = apply(*build("qemu", "pl011", cpus=4))
@@ -444,6 +457,24 @@ class TestQemuXnuKext(unittest.TestCase):
         self.assertFalse(all(ok for ok, _ in qemu_xnu.smmu_checks(blocked + self.LOG, abort_test=True)))
         self.assertFalse(all(ok for ok, _ in qemu_xnu.smmu_checks(blocked.splitlines()[0], abort_test=True)))
 
+    def test_display_checks_with_gop(self) -> None:
+        import qemu_xnu
+        log = ("[Q8B-DISP] GOP 1280x800 stride 5120 @ 0x7e000000\n"
+               "[Q8B-DISP] framebuffer word 0 = 0x00000000; test write 0xffffffff read back 0xffffffff (live memory)\n"
+               "[Q8B-DISP] IOBootFramebuffer attached\n"
+               "[MALUM-IOMFB] MalumHDMIFramebuffer created (1280x800 stride 5120), starting\n")
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.display_checks(log, gop=True)))
+        for line in log.splitlines():
+            with self.subTest(line=line[:30]):
+                self.assertFalse(all(ok for ok, _ in qemu_xnu.display_checks(log.replace(line, ""), gop=True)))
+
+    def test_display_checks_without_gop(self) -> None:
+        import qemu_xnu
+        log = "[Q8B-DISP] no usable GOP framebuffer: none (headless boot?)\n"
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.display_checks(log, gop=False)))
+        self.assertFalse(all(ok for ok, _ in qemu_xnu.display_checks(log + "[Q8B-DISP] IOBootFramebuffer attached\n",
+                                                                     gop=False)))
+
     def test_kext_checks_without_nvme(self) -> None:
         import qemu_xnu
         log = "[MALUM-Q8B] SC8280XP driver suite starting\n[Q8B-NVME] no NVMe in the DeviceTree\n"
@@ -499,6 +530,16 @@ class TestBundleLayout(HarnessTestCase):
 
     def test_nvme_fixups_zero_without_controller(self) -> None:
         self.assertEqual(self.nvme_reg("none", "0"), (0, 0))
+
+    def test_dt_malum_fb_zero_without_gop(self) -> None:
+        p = self.tmp / "fb.bin"
+        p.write_bytes(self.bundle())
+        out = self.run_harness("fixup", str(p), hex(PHYS), str(TIMEBASE), "0", "0", "0", "0", "0", "0")
+        self.assertFalse(out.startswith("ERR"), out)
+        dt = appledt.DeviceTree(bytes.fromhex(out.splitlines()[-1]))
+        node = "/device-tree/chosen/malum-fb"
+        self.assertEqual(struct.unpack("<QQ", dt.get(node, "reg")), (0, 0))
+        self.assertEqual([dt.get(node, k) for k in ("stride", "width", "height", "depth")], [bytes(4)] * 4)
 
     def test_trustcache_must_fit_below_the_console_page(self) -> None:
         with self.assertRaises(ValueError):

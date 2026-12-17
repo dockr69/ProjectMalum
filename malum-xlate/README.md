@@ -203,6 +203,8 @@ python3 malum-xlate/q8b/qemu_xnu.py --kernel build/work/vma2_arm64_e.img \
 #   ... --kext   ... --ds0 --cpus 8 --aff1 --kext --nvme disk.img
 # PCIe SMMUv3 global bypass (stub), and the control that must make NVMe time out:
 #   ... --kext --nvme disk.img --smmuv3      ... --kext --nvme disk.img --smmuv3 --smmu-abort-test
+# Stage 3a display: with --kext the kext drives QEMU's ramfb (edk2's GOP); --no-gop checks the headless path
+#   ... --kext      ... --kext --no-gop
 python3 malum-xlate/q8b/make_bundle.py --el2-elf build/q8b/malum_el2_q8b.elf --el2-bin build/q8b/malum_el2_q8b.bin \
     --kernel build/work/vma2_arm64_e.img --dt build/downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin \
     --trustcache build/macos27-rootfs/141-12233-179.dmg.trustcache -o build/q8b/bundle.bin   # profile q8b
@@ -241,7 +243,10 @@ first one changes nothing on the board.
    - `Waiting on <dict …Apple_HFS…>`, the expected end of Stage 1 because there is no disk driver yet.
 
    With `make_bundle.py --kext` and an SSD that G10 listed, `[Q8B-NVME] Online! …` and
-   `[Q8B-NVME] LBA1 signature "EFI PART"` come before the root-device wait. `admin command … timed out
+   `[Q8B-NVME] LBA1 signature "EFI PART"` come before the root-device wait. `--kext` also brings up the
+   GOP display: `[Q8B-DISP] GOP …`, `framebuffer word 0 … (live memory)` and `IOBootFramebuffer attached`.
+   After a Stage 2 root filesystem exists, the desktop should appear at the GOP resolution, CPU-rendered;
+   only a person at the monitor can confirm that (the UART cannot see the DP output). `admin command … timed out
    (DMA blocked?)` means the SSD's DMA does not reach memory: check both `pcie_smmu` lines (probe and stub).
 
    If the board resets within a minute of `ExitBootServices`, rebuild with `--watchdog disable` (gate G7).

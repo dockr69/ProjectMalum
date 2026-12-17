@@ -307,7 +307,17 @@ Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained b
 ### Stage 3: display and graphics
 
 - 3a: GOP framebuffer as the scanout behind the existing `IOMobileFramebufferLegacy` service (no mode
-  setting, fixed resolution). This gives WindowServer a CPU-rendered desktop.
+  setting, fixed resolution). This gives WindowServer a CPU-rendered desktop. Built, QEMU-tested up to
+  service start; WindowServer needs the NVMe root. The loader's GOP fixups also fill `/chosen/malum-fb`
+  (`reg = <base, size>`, `stride`, `width`, `height`, `depth`; all 0 without GOP). The q8b kext's
+  `display_q8b` refuses a buffer that is absent, not 32 bpp, has a stride below width × 4 or is smaller
+  than stride × height, and otherwise maps it write-combined, attaches Apple's `IOBootFramebuffer` and
+  starts `iomfb_pi5` with clock pacing at 60 Hz (no vsync source, no blanking: `Scanout.wait_vsync` and
+  `Scanout.blank` are null; the Pi passes `mbox::wait_vsync`/`mbox::blank_screen`), maker `QCM`, no EDID
+  and a 96 dpi size estimate. It logs the first framebuffer word before and after a test write, the only
+  sign the UART can give that the buffer is live memory; whether the DP output keeps scanning it out after
+  `ExitBootServices` (gate G6) only a person at the monitor can confirm. The display registers before the
+  NVMe stage, so its OSMetaClass registration also runs before any slow bring-up.
 - 3b (evaluation only): Adreno 690 through Mesa freedreno/turnip via `drm-xnu`. That needs a kernel-side
   msm-like DRM ABI (GEM, submit, fences), GMU firmware, the zap shader through a TZ SCM call, GPU SMMU
   page tables, and an AIR → NIR → ir3 path instead of V3D. Firmware: zap shader `qcdxkmsuc8280.mbn` (the

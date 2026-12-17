@@ -11,7 +11,9 @@ version banner appeared (plus the checks the options below add).
 --kext builds the q8b Malum kext into the kernel (make_bundle.py --kext); --nvme FILE attaches FILE as a
 QEMU NVMe controller, which gate G10 hands to XNU and the kext's NVMe driver brings up. --smmuv3 puts the
 PCIe bus behind QEMU's SMMUv3, which the stub switches to global bypass as on the board; --smmu-abort-test
-builds a stub that sets GBPA.ABORT instead (negative control: NVMe admin commands must time out).
+builds a stub that sets GBPA.ABORT instead (negative control: NVMe admin commands must time out). With
+--kext the kext also drives QEMU's ramfb, which edk2 offers as the GOP, as the macOS display; --no-gop
+leaves ramfb out, and the kext must then register no display.
 """
 from __future__ import annotations
 
@@ -64,6 +66,20 @@ def kext_checks(log: str, nvme: bool) -> list[tuple[bool, str]]:
     return checks
 
 
+def display_checks(log: str, gop: bool) -> list[tuple[bool, str]]:
+    """(passed, description) for the kext's GOP display (Stage 3a)."""
+    if not gop:
+        return [("[Q8B-DISP] no usable GOP framebuffer" in log, "no display without a GOP framebuffer"),
+                ("[Q8B-DISP] IOBootFramebuffer attached" not in log, "no IOBootFramebuffer without a GOP")]
+    return [
+        (re.search(r"\[Q8B-DISP\] GOP \d+x\d+ stride \d+ @ 0x[0-9a-f]+", log) is not None, "GOP framebuffer read from the DT"),
+        ("(live memory)" in log, "framebuffer test write read back"),
+        ("[Q8B-DISP] IOBootFramebuffer attached" in log, "IOBootFramebuffer attached"),
+        (re.search(r"\[MALUM-IOMFB\] \S+ created \(\d+x\d+ stride \d+\), starting", log) is not None,
+         "IOMobileFramebuffer service started"),
+    ]
+
+
 def smmu_checks(log: str, abort_test: bool) -> list[tuple[bool, str]]:
     """(passed, description) for the stub's PCIe SMMUv3 line and, in the abort control, the NVMe timeout."""
     want = "-> abort (test build)" if abort_test else "-> bypass"
@@ -106,6 +122,7 @@ def main() -> int:
     ap.add_argument("--kext", action="store_true", help="build the q8b Malum kext into the kernel")
     ap.add_argument("--kc-ref", type=Path, help="kernel for the kext's KPI addresses (default: --kernel)")
     ap.add_argument("--nvme", type=Path, help="raw disk image to attach as a QEMU NVMe controller")
+    ap.add_argument("--no-gop", action="store_true", help="no ramfb, so UEFI has no GOP framebuffer")
     ap.add_argument("--smmuv3", action="store_true", help="PCIe behind QEMU's SMMUv3; the stub bypasses it")
     ap.add_argument("--smmu-abort-test", action="store_true",
                     help="with --smmuv3: test-only stub that aborts PCIe DMA (expects the NVMe timeout)")
@@ -147,7 +164,8 @@ def main() -> int:
         log, _ = qemu_smoke.run_qemu(esp, work, expect_exit=False, cpu=args.cpu,
                                      acpi=not args.gic_relay or args.ds0,
                                      mem=f"{qemu_ram_gib(args.min_phys)}G", smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus,
-                                     extra=nvme_args(args.nvme), machine=",iommu=smmuv3" if args.smmuv3 else "")
+                                     extra=nvme_args(args.nvme), machine=",iommu=smmuv3" if args.smmuv3 else "",
+                                     ramfb=not args.no_gop)
         (work / "xnu-serial.log").write_text(log)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True,
@@ -167,6 +185,7 @@ def main() -> int:
         if args.smmu_abort_test:
             checks = checks[:1]  # the kext runs; the NVMe bring-up must fail instead
         checks += smmu_checks(log, args.smmu_abort_test) if args.smmuv3 else []
+        checks += display_checks(log, not args.no_gop) if args.kext else []
         for passed, what in checks:
             print(f"[xnu] {'PASS' if passed else 'FAIL'}: {what}")
             ok = ok and passed

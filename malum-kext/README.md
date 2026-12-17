@@ -18,6 +18,7 @@
 | `nvme_core.cpp/.hpp` | **NVMe 1.4 core** | Admin and I/O queues, Identify, SMART, TRIM, polled completions and the `IOBlockStorageDevice`; the binding supplies BAR0, DMA address translation, cache maintenance and the log tag |
 | `nvme_bcm2712.cpp/.hpp` | **Pi 5 NVMe binding** | PCIe1 bring-up (`pcie_bcm2712`), RP1 DMA window and cache maintenance for `nvme_core` |
 | `nvme_q8b.cpp/.hpp`, `q8b_devtree.hpp`, `malum_q8b_entry.cpp` | **Radxa Dragon Q8B target (`--target q8b`)** | Binds `nvme_core` to the BAR0 the Q8B UEFI loader enumerated (`/chosen/malum-nvme`, read from the IORegistry DeviceTree plane); identity DMA, no cache maintenance. Entry `malum_q8b_before_find_bsd_root`, enabled by boot-arg `malum_q8b=1` (`malum-xlate/q8b/make_bundle.py --kext`) |
+| `display_q8b.cpp/.hpp` | **Q8B GOP display (`--target q8b`)** | The UEFI GOP framebuffer (`/chosen/malum-fb`) as the scanout of `iomfb_pi5`'s `IOMobileFramebufferLegacy` service plus Apple's `IOBootFramebuffer`; clock-paced, no mode setting |
 | `kext_runtime.cpp` | **Shared runtime** | `memcpy`/`memset` for `-mstrict-align` and the Darwin variadic `IOLog` trampoline, linked into both targets |
 | `gen_vma2_kpi.py` / `vma2_kpi.hpp` | **KPI Linker Generator** | Automatically extracts 88 XNU KPIs and 53 IOKit vtable slot offsets directly from the user's `vma2` kernelcache |
 | `build_malum_kext.py` | **Builder & Injector** | Compiles, links (`ld.lld`), verifies RX/RW bounds, and patches the single `bsd_init` entry hook |

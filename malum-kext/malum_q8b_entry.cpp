@@ -3,6 +3,7 @@
  * (malum-xlate/q8b/make_bundle.py --kext), then always proceeds into _IOFindBSDRoot.
  */
 
+#include "display_q8b.hpp"
 #include "nvme_q8b.hpp"
 #include "vma2_kpi.hpp"
 
@@ -14,10 +15,14 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
         int is_q8b = 0;
         if (kpi_PE_parse_boot_argn("malum_q8b", &is_q8b, sizeof(is_q8b)) && is_q8b == 1) {
             ravyn::klog("[MALUM-Q8B] SC8280XP driver suite starting\n");
+            /* Display first: it registers its OSMetaClasses before any slow bring-up (see
+             * nvme_core::register_block_classes for the lock-order race this avoids). */
+            ravyn::klog("[MALUM-Q8B] Stage 3a: GOP framebuffer display...\n");
+            const bool display = ravyn::display_q8b::register_display();
             ravyn::klog("[MALUM-Q8B] Stage 2: NVMe on the BAR0 UEFI enumerated...\n");
             const bool nvme = ravyn::nvme_q8b::register_nvme();
-            ravyn::klog("[MALUM-Q8B] bring-up complete (nvme=%u) -> entering IOFindBSDRoot\n",
-                        nvme ? 1u : 0u);
+            ravyn::klog("[MALUM-Q8B] bring-up complete (display=%u nvme=%u) -> entering IOFindBSDRoot\n",
+                        display ? 1u : 0u, nvme ? 1u : 0u);
         }
     }
     return kpi_IOFindBSDRoot(rootName, rootNameSize, rootDev, flags);

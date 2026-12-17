@@ -52,7 +52,8 @@ SOURCES = [
     "apple_usb.cpp",
     "malum_pi5_entry.cpp",
 ]
-SOURCES_Q8B = ["kext_runtime.cpp", "nvme_core.cpp", "nvme_q8b.cpp", "malum_q8b_entry.cpp"]
+SOURCES_Q8B = ["kext_runtime.cpp", "nvme_core.cpp", "nvme_q8b.cpp", "iomfb_pi5.cpp", "display_q8b.cpp",
+               "malum_q8b_entry.cpp"]
 TARGET_SOURCES = {"pi5": SOURCES, "q8b": SOURCES_Q8B}
 ENTRY_SYMBOL = {"pi5": "ravyn_pi5_before_find_bsd_root", "q8b": "malum_q8b_before_find_bsd_root"}
 

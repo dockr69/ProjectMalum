@@ -59,16 +59,16 @@ def fat_image(esp: Path, work: Path) -> Path | None:
 
 def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True, cpu: str = "cortex-a76",
              mem: str = "4G", smp: int = 1, writable_esp: bool = False,
-             extra: tuple[str, ...] = (), machine: str = "") -> tuple[str, int | None]:
+             extra: tuple[str, ...] = (), machine: str = "", ramfb: bool = True) -> tuple[str, int | None]:
     """writable_esp: boot from a FAT image and copy its \\malum directory back into esp afterwards.
-    machine: extra -M virt options, e.g. ",iommu=smmuv3"."""
+    machine: extra -M virt options, e.g. ",iommu=smmuv3". ramfb: offer QEMU's ramfb, which edk2 drives as the GOP."""
     fw = edk2_dir()
     img = fat_image(esp, work) if writable_esp else None
     drive = f"file={img},format=raw" if img else f"file=fat:rw:{esp},format=raw"
     vars_fd = work / "vars.fd"
     shutil.copyfile(fw / "edk2-arm-vars.fd", vars_fd)
     cmd = ["qemu-system-aarch64", "-M", "virt,virtualization=on,gic-version=3" + ("" if acpi else ",acpi=off") + machine, "-cpu", cpu,
-           "-smp", str(smp), "-m", mem, "-nographic", "-no-reboot", "-device", "ramfb",
+           "-smp", str(smp), "-m", mem, "-nographic", "-no-reboot", *(("-device", "ramfb") if ramfb else ()),
            "-drive", f"if=pflash,format=raw,readonly=on,file={fw / 'edk2-aarch64-code.fd'}",
            "-drive", f"if=pflash,format=raw,file={vars_fd}",
            "-drive", f"{drive},if=none,id=esp", "-device", "virtio-blk-pci,drive=esp", *extra]

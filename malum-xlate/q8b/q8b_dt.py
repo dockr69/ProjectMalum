@@ -160,6 +160,13 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
     # Malum kext; little-endian like every other reg in this tree.
     nvme = _add_node(dt, "/device-tree/chosen", "malum-nvme")
     dt.set(nvme, "reg", struct.pack("<QQ", fx.u64(qb.FIX_NVME_BAR0), fx.u64(qb.FIX_NVME_BAR0_SIZE)))
+    # The GOP framebuffer as the loader read it (all 0 without GOP), for the kext's display (Stage 3a). The
+    # kext checks it (32 bpp, stride >= width * 4) itself: it sees the mode, the loader's checks are for G6.
+    fb = _add_node(dt, "/device-tree/chosen", "malum-fb")
+    dt.set(fb, "reg", struct.pack("<QQ", fx.u64(qb.FIX_FB_BASE), fx.u64(qb.FIX_FB_SIZE)))
+    for name, kind in (("stride", qb.FIX_FB_STRIDE), ("width", qb.FIX_FB_WIDTH), ("height", qb.FIX_FB_HEIGHT),
+                       ("depth", qb.FIX_FB_DEPTH)):
+        dt.set(fb, name, struct.pack("<I", fx.u32(kind)))
 
     dt.set("/device-tree/product", "product-name", p.product.encode() + b"\0")
     dt.put("/device-tree/product", "product-soc-name", p.soc.encode() + b"\0")
