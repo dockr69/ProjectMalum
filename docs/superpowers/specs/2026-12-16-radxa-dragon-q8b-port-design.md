@@ -208,15 +208,21 @@ translation in place), then NVMe on the UEFI-trained PCIe link (reuse the `nvme_
 brcmstb RC code), then USB via DWC3/xHCI. The references are the Linux drivers for each block.
 PCIe hazard (DTS v4 notes): config-space reads to a powered-off downstream port of the TC9563 switch raise an
 SError instead of returning all-ones and stop the boot. Never probe disabled TC9563 functions.
-CPUs, started: XNU's DT `reg` and the virtual MPIDR (`VMPIDR_EL2`) stay the logical CPU number n.
-The stub relays XNU's PSCI `CPU_ON` to the firmware with the physical MPIDR `n << cpu_aff_shift` (bundle
-header, ABI 3: 8 for the SC8280XP's `cpu@0`–`cpu@700`, 0 for QEMU `virt`). The secondary enters the stub's
-trampoline at EL2 and then XNU's entry at EL1. Before each `CPU_ON` the stub cleans the whole managed range
+CPUs, started: logical CPU n carries the physical MPIDR `n << cpu_aff_shift` (bundle header, ABI 3: 8 for
+the SC8280XP's `cpu@0`–`cpu@700`, 0 for QEMU `virt`) in its DT `reg`, in `VMPIDR_EL2` and as the PSCI
+target. It has to: AppleARMGICv3 matches `GICR_TYPER[47:32]` against `reg`, and XNU's `find_gicr_pe_base`
+(pe_fiq.c) matches it against `MPIDR_EL1[15:0]`; with HCR_EL2.VM=0 the stub cannot virtualise `GICR_TYPER`.
+XNU's reset path, however, looks up `cpu_data` by `MPIDR_EL1 & 0xff` (the vma2 build lacks `HAS_CLUSTER`),
+so `q8b_kernel.patch_reset_mpidr` widens that one mask to `0xffff`, as the `HAS_CLUSTER` build does. The
+stub relays XNU's PSCI `CPU_ON` to the firmware; the secondary enters the stub's trampoline at EL2 and then
+XNU's entry at EL1. Before each `CPU_ON` the stub cleans the whole managed range
 to PoC, because the secondary starts XNU's reset path with its MMU off and the stub cannot know where XNU
 put the data it reads; QEMU does not model caches, so only the board can show whether this is enough.
 The console has a bakery lock, because the stub's data is Device memory (MMU off), where exclusives are
-CONSTRAINED UNPREDICTABLE. QEMU evidence: `qemu_xnu.py --cpus 8 --cpu neoverse-v1,sve=off` starts 7 of 7
-secondaries and XNU reaches the root-device wait. Open on the board: whether the firmware's PSCI starts the
+CONSTRAINED UNPREDICTABLE. QEMU evidence with `--cpus 8 --cpu neoverse-v1,sve=off`: 7 of 7 secondaries
+start and XNU reaches the root-device wait, both in the plain `virt` layout and with `--aff1`, where QEMU
+gets 113 vCPUs so that vCPU 16n has the board's MPIDR `n << 8` (profile `qemu-aff1`). The previous commit
+(reg and virtual MPIDR = n) failed that test with `cpu 1 failed to boot for the first time`. Open on the board: whether the firmware's PSCI starts the
 cores at EL2, and how `vma2` handles the two MIDRs (A78C and X1C; `VPIDR_EL2` passes each core's own).
 `make_bundle.py --cpus` defaults to 1 until the single-CPU boot works on the board.
 Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained before the loader) or with a

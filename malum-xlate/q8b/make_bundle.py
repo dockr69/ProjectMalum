@@ -25,11 +25,9 @@ from extract_ipsw import unwrap_im4p  # noqa: E402
 ENTRY_OFFSET = 0x09ED0480 - 0x07004000
 # malum_pack.py's boot-args; make_bundle() appends cpus=<n>
 CMDLINE = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_wk_sw"
-STUB_CONSOLE = {"q8b": "geni:0x884000", "qemu": "pl011:0x9000000"}
+STUB_CONSOLE = {"q8b": "geni:0x884000", "qemu": "pl011:0x9000000", "qemu-aff1": "pl011:0x9000000"}
 APSS_WDT = 0x17C10000  # SC8280XP watchdog@17c10000, "qcom,apss-wdt-sc8280xp", "qcom,kpss-wdt" (firmware DTB)
-# Logical CPU n (DT reg, VMPIDR_EL2) -> physical MPIDR n << shift: SC8280XP cpu@0..cpu@700 use Aff1; QEMU virt Aff0
-CPU_AFF_SHIFT = {"q8b": 8, "qemu": 0}
-STUB_WATCHDOG = {"q8b": f"report:{APSS_WDT:#x}", "qemu": "none"}
+STUB_WATCHDOG = {"q8b": f"report:{APSS_WDT:#x}", "qemu": "none", "qemu-aff1": "none"}
 
 
 def trustcache_blob(path: Path) -> bytes:
@@ -51,6 +49,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
     img = bytearray(kernel)
     if pauth_off:
         q8b_kernel.patch_pauth_off(img)
+    q8b_kernel.patch_reset_mpidr(img)  # cpuN reg / MPIDR carry Aff1 on the Q8B
     if console == "relay":
         q8b_kernel.patch_console_relay(img)
 
@@ -61,7 +60,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
 
     return qb.build(el2_elf=el2_elf, el2_bin=el2_bin, kernel=bytes(img), entry_offset=ENTRY_OFFSET,
                     console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=f"{cmdline} cpus={cpus}",
-                    trustcache=trustcache, cpu_aff_shift=CPU_AFF_SHIFT[profile],
+                    trustcache=trustcache, cpu_aff_shift=q8b_dt.PROFILES[profile].cpu_aff_shift,
                     devicetree=dt, console_page=console == "relay",
                     watchdog=STUB_WATCHDOG[profile] if watchdog is None else watchdog)
 

@@ -107,6 +107,14 @@ class TestDeviceTree(unittest.TestCase):
         self.assertEqual(q8b_dt.ARM_IO_BASE + uart_off, 0x09000000)
         self.assertEqual(dt.get("/device-tree/cpus/cpu3", "state"), b"waiting\x00")
         self.assertNotIn("/device-tree/cpus/cpu4", dt.nodes)
+        self.assertEqual(dt.get("/device-tree/cpus/cpu3", "reg"), struct.pack("<I", 3))
+
+    def test_cpu_reg_is_the_physical_mpidr(self) -> None:
+        # GICR_TYPER on the SC8280XP reports Aff1 = core, and XNU matches it against cpuN reg and MPIDR
+        for profile, console in (("q8b", "relay"), ("qemu-aff1", "pl011")):
+            dt = apply(*build(profile, console, cpus=8))
+            regs = [struct.unpack("<I", dt.get(f"/device-tree/cpus/cpu{i}", "reg"))[0] for i in range(8)]
+            self.assertEqual(regs, [i << 8 for i in range(8)], profile)
 
     def test_rejected_configurations(self) -> None:
         with self.assertRaises(ValueError):
@@ -261,6 +269,43 @@ class TestPAuthOffPatch(unittest.TestCase):
                  for enc in re.findall(r"encoding: \[([^\]]+)\]", r.stdout)]
         self.assertEqual(tuple(words[:5]), qk._movk_seq(0, qk.SCTLR_EL1_BOOT) + (qk.MSR_SCTLR_EL1,))
         self.assertEqual(words[5], qk._movk_seq(1, qk.SCTLR_EL1_PAUTH)[2])
+
+
+class TestResetMpidrPatch(unittest.TestCase):
+    TEXT = (0x1000, 0x2000)
+
+    def image(self) -> bytearray:
+        img = bytearray(struct.pack("<I", qk.NOP) * 0x1000)
+        struct.pack_into("<2I", img, 0x1400, qk.MRS_MPIDR_X15, qk.AND_X0_X15_FF)
+        return img
+
+    def test_patch(self) -> None:
+        img = self.image()
+        self.assertEqual(qk.patch_reset_mpidr(img, self.TEXT), qk.LINK_BASE + 0x1404)
+        self.assertEqual(struct.unpack_from("<2I", img, 0x1400), (qk.MRS_MPIDR_X15, qk.AND_X0_X15_FFFF))
+
+    def test_refusals_leave_the_image_unchanged(self) -> None:
+        twice = self.image()
+        struct.pack_into("<2I", twice, 0x1800, qk.MRS_MPIDR_X15, qk.AND_X0_X15_FF)
+        cases = {"site twice": (twice, self.TEXT), "site outside the text range": (self.image(), (0x2000, 0x1000)),
+                 "text range outside the image": (self.image(), (0x1000, 0x10000))}
+        for what, (img, text) in cases.items():
+            with self.subTest(what):
+                before = bytes(img)
+                with self.assertRaises(ValueError):
+                    qk.patch_reset_mpidr(img, text)
+                self.assertEqual(bytes(img), before)
+
+    def test_encodings_match_the_assembler(self) -> None:
+        llvm_mc = shutil.which("llvm-mc", path=os.environ.get("LLVM_BIN")) or shutil.which("llvm-mc")
+        if not llvm_mc:
+            self.skipTest("llvm-mc not found (set LLVM_BIN)")
+        src = "mrs x15, mpidr_el1\nand x0, x15, #0xff\nand x0, x15, #0xffff\n"
+        r = subprocess.run([llvm_mc, "-triple=aarch64", "-show-encoding"], input=src, capture_output=True,
+                           text=True, check=True)
+        words = [int.from_bytes(bytes(int(b, 16) for b in enc.split(",")), "little")
+                 for enc in re.findall(r"encoding: \[([^\]]+)\]", r.stdout)]
+        self.assertEqual(words, [qk.MRS_MPIDR_X15, qk.AND_X0_X15_FF, qk.AND_X0_X15_FFFF])
 
 
 class TestBundleLayout(HarnessTestCase):

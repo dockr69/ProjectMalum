@@ -172,8 +172,8 @@ on a Q8B yet, and the GENI console path is unverified.
 | `q8b/q8b_bundle.py` | Packs `\malum\bundle.bin` (EL2 stub, kernel, boot_args and run-time fixups) |
 | `q8b/build_q8b.py` | Builds the loader and the stub, and rejects a stub that is not position-independent |
 | `q8b/qemu_smoke.py`, `q8b/qemu_payload.S` | End-to-end check: loader → stub → EL1 stand-in kernel → PSCI power-off |
-| `q8b/q8b_dt.py` | Apple DeviceTree for profile `q8b` (SC8280XP GICv3) or `qemu`; phys_base and CNTFRQ values become loader fixups |
-| `q8b/q8b_kernel.py` | Serial relay: XNU `serial_putc` and the console thunk → HVC → stub console (GENI on the board). PAuth off: clears `SCTLR_EL1.En*` in XNU's constants, because the Q8B cores implement PAuth |
+| `q8b/q8b_dt.py` | Apple DeviceTree for profile `q8b` (SC8280XP GICv3), `qemu` or `qemu-aff1` (QEMU with the board's MPIDR layout); cpuN `reg` is the physical MPIDR; phys_base and CNTFRQ values become loader fixups |
+| `q8b/q8b_kernel.py` | Serial relay: XNU `serial_putc` and the console thunk → HVC → stub console (GENI on the board). PAuth off: clears `SCTLR_EL1.En*` in XNU's constants, because the Q8B cores implement PAuth. Reset MPIDR mask: `0xff` → `0xffff`, because Q8B CPUs are numbered in Aff1 |
 | `q8b/make_bundle.py` | Packs the real bundle: stub + `vma2_arm64_e.img` + TrustCache + DeviceTree. `--cpus` (default 1) and `--watchdog report\|disable\|none` (gate G7) |
 | `q8b/qemu_xnu.py` | Boots the real kernelcache through loader and stub under QEMU; passes when XNU's banner appears (and, with `--cpus`, every secondary CPU reaches EL1) |
 
@@ -194,7 +194,7 @@ python3 malum-xlate/q8b/qemu_xnu.py --kernel build/work/vma2_arm64_e.img \
 # same, on a PAuth CPU like the Q8B's (add --keep-pauth to see the G3 trap the patch prevents):
 #   ... --cpu neoverse-v1,sve=off
 # Stage 2 SMP (stub relays PSCI CPU_ON) and placement above 4 GiB, as on the board:
-#   ... --cpus 8      ... --min-phys 0x880000000
+#   ... --cpus 8      ... --cpus 8 --aff1 (the board's MPIDR layout)      ... --min-phys 0x880000000
 python3 malum-xlate/q8b/make_bundle.py --el2-elf build/q8b/malum_el2_q8b.elf --el2-bin build/q8b/malum_el2_q8b.bin \
     --kernel build/work/vma2_arm64_e.img --dt build/downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin \
     --trustcache build/macos27-rootfs/141-12233-179.dmg.trustcache -o build/q8b/bundle.bin   # profile q8b

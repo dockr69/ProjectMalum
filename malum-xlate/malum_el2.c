@@ -38,6 +38,8 @@ static struct mq8b_fbcon g_fbcon; /* GOP framebuffer mirror of the console (gate
 /* Per-CPU EL2 stacks; malum_el2.S points SP at the top of slot N for CPU N. */
 uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
 #define KERNEL_ENTRY_PA (g_handoff.kernel_entry_pa)
+/* Logical CPU n has MPIDR n << shift (DT reg, VMPIDR_EL2 and the firmware's PSCI target alike). */
+#define CPU_AFF_SHIFT (g_handoff.cpu_aff_shift)
 #define BOOT_ARGS_PA (g_handoff.boot_args_pa)
 #else
 #define EL2_TAG "[PI5-M27-EL2] "
@@ -46,6 +48,9 @@ uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
 #define RAMDISK_PA 0x48400000ULL       /* malum_pack.py RD_PA */
 #define RAMDISK_STAGE_PA 0x08000000ULL /* malum_pack.py INITRD_STAGE_PA */
 #define MAX_CPUS        4
+#endif
+#ifndef CPU_AFF_SHIFT
+#define CPU_AFF_SHIFT 0U
 #endif
 
 #define HCR_IMO   (1ULL << 4)
@@ -117,7 +122,7 @@ static uint32_t g_con_depth;
 static uint32_t con_cpu(void) {
     uint64_t mpidr = 0;
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
-    uint64_t cpu = (mpidr >> g_handoff.cpu_aff_shift) & 0xffULL;
+    uint64_t cpu = (mpidr >> CPU_AFF_SHIFT) & 0xffULL;
     return cpu < MAX_CPUS ? (uint32_t)cpu : 0u;
 }
 
@@ -212,7 +217,7 @@ static uint32_t g_unhandled_el0_logs = 0;
 static inline uint64_t el2_current_cpu(void) {
     uint64_t vmpidr = 0;
     __asm__ volatile("mrs %0, vmpidr_el2" : "=r"(vmpidr));
-    uint64_t cpu = vmpidr & 0xffULL;
+    uint64_t cpu = (vmpidr >> CPU_AFF_SHIFT) & 0xffULL;
     return (cpu < MAX_CPUS) ? cpu : 0ULL;
 }
 
@@ -318,7 +323,7 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     __asm__ volatile("msr cntvoff_el2, %0" :: "r"(0ULL));
     __asm__ volatile("msr cptr_el2, %0" :: "r"(0x33ffULL));
     __asm__ volatile("msr vpidr_el2, %0" :: "r"(midr));
-    __asm__ volatile("msr vmpidr_el2, %0" :: "r"(0x80000000ULL | cpu_id));
+    __asm__ volatile("msr vmpidr_el2, %0" :: "r"(0x80000000ULL | (cpu_id << CPU_AFF_SHIFT)));
 #ifdef TARGET_PI5
     /* Enable this core's banked GIC-400 Distributor PPI 27 (vtimer) + SGIs 0..15 & CPU interface
      * so ALL 4 Cortex-A76 cores receive live 54 MHz timer IRQs and IPIs immediately! */
@@ -443,7 +448,7 @@ void el2_handle_sync(TrapFrame *tf) {
             tf->x[0] = 0ULL;
         } else if (fid == 0xc4000003ULL) {
             /* PSCI_CPU_ON(target_mpidr, entry_pa, context_id) */
-            uint64_t target = tf->x[1] & 0xffULL;
+            uint64_t target = (tf->x[1] >> CPU_AFF_SHIFT) & 0xffULL;
             uint64_t entry  = tf->x[2];
             uint64_t ctx    = tf->x[3];
             con_lock();
@@ -466,7 +471,7 @@ void el2_handle_sync(TrapFrame *tf) {
                 /* The secondary starts XNU's reset path with SCTLR_EL1.M=0, so the data it reads must be
                  * at PoC. Where XNU allocated it is not known here: clean the whole managed range. */
                 el2_clean_poc_range(g_handoff.phys_base, g_handoff.mem_size);
-                uint64_t psci_mpidr = target << g_handoff.cpu_aff_shift; /* SC8280XP: Aff1 = core */
+                uint64_t psci_mpidr = target << CPU_AFF_SHIFT; /* SC8280XP: Aff1 = core */
 #else
                 uint64_t psci_mpidr = target;
 #endif

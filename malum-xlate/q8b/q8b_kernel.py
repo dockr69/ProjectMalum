@@ -164,3 +164,24 @@ def patch_pauth_off(img: bytearray, text_exec: tuple[int, int] = TEXT_EXEC) -> l
     for off, rd in mask_sites:
         struct.pack_into("<4I", img, off, *_movk_seq(rd, 0))
     return sorted(LINK_BASE + off for off in [boot_sites[0]] + [o for o, _ in mask_sites])
+
+
+MRS_MPIDR_X15 = 0xD53800AF  # mrs x15, mpidr_el1
+AND_X0_X15_FF = 0x92401DE0  # and x0, x15, #0xff
+AND_X0_X15_FFFF = 0x92403DE0  # and x0, x15, #0xffff
+
+
+def patch_reset_mpidr(img: bytearray, text_exec: tuple[int, int] = TEXT_EXEC) -> int:
+    """XNU's reset path finds a starting CPU's cpu_data by MPIDR_EL1 & 0xff (the vma2 build has no
+    HAS_CLUSTER), while the topology and GICv3 code match MPIDR & 0xffff and GICR_TYPER[47:32] against
+    cpuN reg. On the SC8280XP CPU n is Aff1 = n, so reg and MPIDR must be n << 8: widen the reset mask
+    to 0xffff, as XNU's HAS_CLUSTER build does. Returns the patched VA; refuses unless the site is unique."""
+    lo, size = text_exec
+    hi = lo + size
+    if not (0 <= lo <= hi <= len(img) and lo % 4 == 0):
+        raise ValueError("__TEXT_EXEC range lies outside the image")
+    sites = _find_words(img, (MRS_MPIDR_X15, AND_X0_X15_FF), lo, hi)
+    if len(sites) != 1:
+        raise ValueError(f"reset-path MPIDR mask: expected 1 site, found {len(sites)}")
+    struct.pack_into("<I", img, sites[0] + 4, AND_X0_X15_FFFF)
+    return LINK_BASE + sites[0] + 4

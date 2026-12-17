@@ -24,6 +24,9 @@ import make_bundle  # noqa: E402
 import qemu_smoke  # noqa: E402
 
 
+QEMU_AFF1_VCPUS = 113  # q8b_dt.py profile qemu-aff1: vCPU 16n has MPIDR n << 8 for n = 0..7
+
+
 def qemu_ram_gib(min_phys: int) -> int:
     """QEMU virt RAM starts at 1 GiB. Above min_phys it must hold the 0xBC000000-byte managed range, the
     32 MiB placement alignment and edk2's own allocations at the top of RAM (1 GiB of slack)."""
@@ -47,6 +50,9 @@ def main() -> int:
                          "where the free DRAM lies above 4 GiB); QEMU gets enough RAM to reach it")
     ap.add_argument("--cpus", type=int, choices=range(1, 9), default=1, metavar="1..8",
                     help="QEMU -smp and the bundle's CPU count; above 1 exercises the stub's PSCI CPU_ON relay")
+    ap.add_argument("--aff1", action="store_true",
+                    help="the board's MPIDR layout (CPU n = Aff1 n): QEMU gets 113 vCPUs, vCPU 16n being CPU n, and "
+                         "the bundle uses profile qemu-aff1")
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--llvm-bin", type=Path)
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
@@ -62,7 +68,8 @@ def main() -> int:
         bundle = make_bundle.make_bundle(el2_elf=el2_elf.read_bytes(), el2_bin=el2_bin.read_bytes(),
                                          kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
                                          trustcache=make_bundle.trustcache_blob(args.trustcache),
-                                         profile="qemu", console=args.console, pauth_off=not args.keep_pauth,
+                                         profile="qemu-aff1" if args.aff1 else "qemu", console=args.console,
+                                         pauth_off=not args.keep_pauth,
                                          cpus=args.cpus)
         esp = work / "esp"
         (esp / "EFI" / "BOOT").mkdir(parents=True)
@@ -71,7 +78,7 @@ def main() -> int:
         (esp / "malum" / "bundle.bin").write_bytes(bundle)
         qemu_smoke.TIMEOUT_S = args.timeout
         log, _ = qemu_smoke.run_qemu(esp, work, expect_exit=False, cpu=args.cpu,
-                                     mem=f"{qemu_ram_gib(args.min_phys)}G", smp=args.cpus)
+                                     mem=f"{qemu_ram_gib(args.min_phys)}G", smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus)
         (work / "xnu-serial.log").write_text(log)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True,
@@ -79,7 +86,8 @@ def main() -> int:
     print(log)
     ok = "Darwin Kernel Version" in log
     print(f"[xnu] {'PASS' if ok else 'FAIL'}: XNU version banner {'seen' if ok else 'not seen'} "
-          f"({args.console} console, cpu {args.cpu}, PAuth {'kept' if args.keep_pauth else 'off'})")
+          f"({args.console} console, cpu {args.cpu}, PAuth {'kept' if args.keep_pauth else 'off'}"
+          f"{', MPIDR Aff1 layout' if args.aff1 else ''})")
     if args.cpus > 1:
         online = log.count("[EL2 SMP] Secondary CPU online")
         smp_ok = online == args.cpus - 1
