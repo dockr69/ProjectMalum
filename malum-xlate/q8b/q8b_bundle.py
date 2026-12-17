@@ -1,0 +1,229 @@
+#!/usr/bin/env python3
+"""Pack the Radxa Dragon Q8B boot bundle (\\malum\\bundle.bin) read by the UEFI loader.
+
+The layouts mirror q8b_abi.h; tests/test_q8b_loader.py checks both sides against each other. The
+C validator in q8b_layout.c is the authority on what the loader accepts; this module only rejects
+inputs it cannot represent.
+
+Managed range layout, as offsets from phys_base (the Pi 5 packer uses the same kernel offset, so the
+default virt_base maps the kernel to its link address 0xfffffe0007004000). Each item starts 16 KiB aligned:
+  0x0               TrustCache (optional; XNU requires it below the kernel)
+  0xFC000           console relay page (optional; q8b_dt.py relay console), zero-filled
+  0x100000          kernel image (entry at kernel_offset + --entry-offset)
+  next              boot_args (4 KiB)
+  next              ramdisk (optional)
+  next              DeviceTree (optional; q8b_dt.py)
+  top_of_kernel     end + 64 KiB, rounded up to 4 MiB
+"""
+from __future__ import annotations
+
+import argparse
+import struct
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable
+
+# DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size) -> (blob, [(kind, width, offset, addend)])
+DtFactory = Callable[[int, int, int, int], tuple[bytes, list[tuple[int, int, int, int]]]]
+
+ABI_VERSION = 1
+BUNDLE_MAGIC = 0x4238514D
+HEADER_FMT = "<6I6Q"
+SEGMENT_FMT = "<IIQQQQ"
+FIXUP_FMT = "<IHBBQQ"
+
+SEG_EL2_STUB = 1
+SEG_MANAGED = 2
+
+FIX_PHYS = 1
+FIX_TIMEBASE = 2
+FIX_FB_BASE = 3
+FIX_FB_SIZE = 4
+FIX_FB_STRIDE = 5
+FIX_FB_WIDTH = 6
+FIX_FB_HEIGHT = 7
+FIX_FB_DEPTH = 8
+FIX_FB_PRESENT = 9
+
+CONSOLE_KINDS = {"none": 0, "pl011": 1, "geni": 2}
+
+KERNEL_OFFSET = 0x100000
+CONSOLE_PAGE_OFFSET = KERNEL_OFFSET - 0x4000
+DEFAULT_VIRT_BASE = 0xFFFFFE0006F04000  # malum_pack.py VIRT_BASE
+DEFAULT_MEM_SIZE = 0xBC000000  # malum_pack.py MEM_SIZE
+PHYS_ALIGN = 32 << 20  # XNU maps the kernel with 32 MiB L2 blocks; PA and VA must agree modulo this
+BOOT_ARGS_SIZE = 0x1000
+BOOT_LINE_LENGTH = 1024
+
+
+@dataclass(frozen=True)
+class Segment:
+    kind: int
+    data: bytes
+    mem_size: int
+    load_offset: int = 0
+
+
+@dataclass(frozen=True)
+class Fixup:
+    kind: int
+    segment: int
+    width: int
+    offset: int
+    addend: int = 0
+
+
+def align_up(v: int, a: int) -> int:
+    return (v + a - 1) & ~(a - 1)
+
+
+def pack_bundle(*, segments: list[Segment], fixups: list[Fixup], console_kind: int, console_base: int,
+                virt_base: int, phys_align: int, mem_size: int, kernel_entry_offset: int,
+                boot_args_offset: int) -> bytes:
+    header_size = struct.calcsize(HEADER_FMT)
+    data_off = align_up(header_size + len(segments) * struct.calcsize(SEGMENT_FMT)
+                        + len(fixups) * struct.calcsize(FIXUP_FMT), 16)
+    seg_table, payload = b"", b""
+    for s in segments:
+        if s.mem_size < len(s.data):
+            raise ValueError("segment mem_size is smaller than its data")
+        off = data_off + len(payload)
+        seg_table += struct.pack(SEGMENT_FMT, s.kind, 0, off, len(s.data), s.mem_size, s.load_offset)
+        payload += s.data + bytes(-len(s.data) % 16)
+    fix_table = b"".join(struct.pack(FIXUP_FMT, f.kind, f.segment, f.width, 0, f.offset, f.addend)
+                         for f in fixups)
+    header = struct.pack(HEADER_FMT, BUNDLE_MAGIC, ABI_VERSION, header_size, len(segments), len(fixups),
+                         console_kind, console_base, virt_base, phys_align, mem_size, kernel_entry_offset,
+                         boot_args_offset)
+    tables = header + seg_table + fix_table
+    return tables + bytes(data_off - len(tables)) + payload
+
+
+def elf_load_extent(elf: bytes) -> tuple[int, int]:
+    """(file bytes, memory bytes) spanned by an ELF64 LE image's PT_LOAD segments, from the lowest vaddr."""
+    if elf[:4] != b"\x7fELF" or elf[4] != 2 or elf[5] != 1:
+        raise ValueError("not a little-endian ELF64 file")
+    phoff, = struct.unpack_from("<Q", elf, 0x20)
+    phentsize, phnum = struct.unpack_from("<HH", elf, 0x36)
+    loads = []
+    for i in range(phnum):
+        p_type, _flags, _off, vaddr, _paddr, filesz, memsz, _align = struct.unpack_from(
+            "<IIQQQQQQ", elf, phoff + i * phentsize)
+        if p_type == 1:
+            loads.append((vaddr, filesz, memsz))
+    if not loads:
+        raise ValueError("ELF has no PT_LOAD segments")
+    base = min(v for v, _, _ in loads)
+    file_end = max(v + f for v, f, _ in loads if f)
+    mem_end = max(v + m for v, _, m in loads)
+    return file_end - base, mem_end - base
+
+
+def boot_args(*, virt_base: int, mem_size: int, top_of_kernel_offset: int, dt_va: int, dt_size: int,
+              cmdline: str, segment: int) -> tuple[bytes, list[Fixup]]:
+    """XNU arm64 boot_args (revision 2, version 2) and the fixups the loader resolves at run time."""
+    line = cmdline.encode()
+    if len(line) >= BOOT_LINE_LENGTH:
+        raise ValueError(f"boot-args are {len(line)} bytes; XNU's CommandLine holds at most 1023 + NUL")
+    ba = bytearray(BOOT_ARGS_SIZE)
+    struct.pack_into("<HH", ba, 0, 2, 2)
+    struct.pack_into("<QQ", ba, 8, virt_base, 0)  # physBase: fixup
+    struct.pack_into("<QQ", ba, 24, mem_size, 0)  # topOfKernelData: fixup
+    struct.pack_into("<Q", ba, 0x60, dt_va)
+    struct.pack_into("<I", ba, 0x68, dt_size)
+    ba[0x6C:0x6C + len(line)] = line
+    struct.pack_into("<QQ", ba, 0x470, 0, mem_size)  # bootFlags, memSizeActual
+    fixups = [
+        Fixup(FIX_PHYS, segment, 8, 16),
+        Fixup(FIX_PHYS, segment, 8, 32, top_of_kernel_offset),
+        # boot_args.Video: v_baseAddr, v_display, v_rowBytes, v_width, v_height, v_depth
+        Fixup(FIX_FB_BASE, segment, 8, 40),
+        Fixup(FIX_FB_PRESENT, segment, 8, 48),
+        Fixup(FIX_FB_STRIDE, segment, 8, 56),
+        Fixup(FIX_FB_WIDTH, segment, 8, 64),
+        Fixup(FIX_FB_HEIGHT, segment, 8, 72),
+        Fixup(FIX_FB_DEPTH, segment, 8, 80),
+    ]
+    return bytes(ba), fixups
+
+
+def parse_console(spec: str) -> tuple[int, int]:
+    kind, _, base = spec.partition(":")
+    if kind not in CONSOLE_KINDS:
+        raise ValueError(f"unknown console kind {kind!r}; expected one of {sorted(CONSOLE_KINDS)}")
+    if kind == "none":
+        return 0, 0
+    if not base:
+        raise ValueError(f"console {kind} needs a base address, e.g. {kind}:0x884000")
+    return CONSOLE_KINDS[kind], int(base, 0)
+
+
+def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, console: str,
+          mem_size: int = DEFAULT_MEM_SIZE, virt_base: int = DEFAULT_VIRT_BASE, cmdline: str = "",
+          trustcache: bytes = b"", ramdisk: bytes = b"", devicetree: DtFactory | None = None,
+          console_page: bool = False) -> bytes:
+    file_bytes, mem_bytes = elf_load_extent(el2_elf)
+    if file_bytes != len(el2_bin):
+        raise ValueError(f"EL2 binary is {len(el2_bin)} bytes but its ELF loads {file_bytes}")
+    if not 0 <= entry_offset < len(kernel) or entry_offset & 3:
+        raise ValueError("kernel entry offset must be a 4-byte aligned offset inside the kernel image")
+    tc_limit = CONSOLE_PAGE_OFFSET if console_page else KERNEL_OFFSET
+    if len(trustcache) > tc_limit:
+        raise ValueError(f"TrustCache is {len(trustcache)} bytes; at most {tc_limit:#x} fit below the kernel")
+    page = 0x4000
+    ba_offset = align_up(KERNEL_OFFSET + len(kernel), page)
+    rd_offset = ba_offset + page
+    dt_offset = align_up(rd_offset + len(ramdisk), page)
+    dt_blob, dt_fixups = devicetree(0, len(trustcache), rd_offset, len(ramdisk)) if devicetree else (b"", [])
+    top = align_up(dt_offset + len(dt_blob) + 0x10000, 0x400000)
+    if top > mem_size:
+        raise ValueError("kernel, boot_args, ramdisk and DeviceTree do not fit in mem_size")
+    ba, ba_fixups = boot_args(virt_base=virt_base, mem_size=mem_size, top_of_kernel_offset=top,
+                              dt_va=virt_base + dt_offset if dt_blob else 0, dt_size=len(dt_blob),
+                              cmdline=cmdline, segment=2)
+    segments = [Segment(SEG_EL2_STUB, el2_bin, mem_bytes),
+                Segment(SEG_MANAGED, kernel, align_up(len(kernel), page), KERNEL_OFFSET),
+                Segment(SEG_MANAGED, ba, BOOT_ARGS_SIZE, ba_offset)]
+    fixups = list(ba_fixups)
+    if trustcache:
+        segments.append(Segment(SEG_MANAGED, trustcache, align_up(len(trustcache), page), 0))
+    if console_page:
+        segments.append(Segment(SEG_MANAGED, b"", 0x4000, CONSOLE_PAGE_OFFSET))
+    if ramdisk:
+        segments.append(Segment(SEG_MANAGED, ramdisk, align_up(len(ramdisk), page), rd_offset))
+    if dt_blob:
+        segments.append(Segment(SEG_MANAGED, dt_blob, align_up(len(dt_blob), page), dt_offset))
+        fixups += [Fixup(kind, len(segments) - 1, width, off, addend) for kind, width, off, addend in dt_fixups]
+    console_kind, console_base = parse_console(console)
+    return pack_bundle(
+        segments=segments,
+        fixups=fixups, console_kind=console_kind, console_base=console_base, virt_base=virt_base,
+        phys_align=PHYS_ALIGN, mem_size=mem_size, kernel_entry_offset=KERNEL_OFFSET + entry_offset,
+        boot_args_offset=ba_offset)
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--el2-elf", type=Path, required=True, help="Q8B EL2 stub ELF (for its .bss extent)")
+    ap.add_argument("--el2-bin", type=Path, required=True, help="the same stub as a flat binary")
+    ap.add_argument("--kernel", type=Path, required=True, help="kernel image loaded at phys_base + 0x100000")
+    ap.add_argument("--entry-offset", type=lambda s: int(s, 0), default=0,
+                    help="entry point as an offset into the kernel image")
+    ap.add_argument("--console", default="geni:0x884000",
+                    help="EL2 stub console: geni:<base> (Q8B uart17, default), pl011:<base> or none")
+    ap.add_argument("--mem-size", type=lambda s: int(s, 0), default=DEFAULT_MEM_SIZE)
+    ap.add_argument("--virt-base", type=lambda s: int(s, 0), default=DEFAULT_VIRT_BASE)
+    ap.add_argument("--cmdline", default="", help="XNU boot-args")
+    ap.add_argument("-o", "--output", type=Path, required=True)
+    args = ap.parse_args()
+    blob = build(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
+                 kernel=args.kernel.read_bytes(), entry_offset=args.entry_offset, console=args.console,
+                 mem_size=args.mem_size, virt_base=args.virt_base, cmdline=args.cmdline)
+    tmp = args.output.with_name(args.output.name + ".tmp")
+    tmp.write_bytes(blob)
+    tmp.replace(args.output)
+    print(f"[Q8B] wrote {args.output} ({len(blob):,} bytes)")
+
+
+if __name__ == "__main__":
+    main()

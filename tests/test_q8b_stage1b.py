@@ -1,0 +1,321 @@
+#!/usr/bin/env python3
+"""Deterministic tests for the Q8B Stage 1b host code: q8b_dt.py (DeviceTree + fixups), q8b_kernel.py
+(serial relay and PAuth-off patches) and the TrustCache / console page / DeviceTree layout in q8b_bundle.build.
+
+The real-kernel QEMU run is malum-xlate/q8b/qemu_xnu.py; it needs the extracted 26B131 inputs.
+"""
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+Q8B_DIR = REPO_ROOT / "malum-xlate" / "q8b"
+sys.path.insert(0, str(REPO_ROOT / "malum-xlate"))
+sys.path.insert(0, str(Q8B_DIR))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import appledt  # noqa: E402
+import q8b_bundle as qb  # noqa: E402
+import q8b_dt  # noqa: E402
+import q8b_kernel as qk  # noqa: E402
+from test_q8b_loader import HarnessTestCase, minimal_elf  # noqa: E402
+
+PHYS = 0x8E104000
+TIMEBASE = 19_200_000
+
+
+def prop(name: str, value: bytes) -> bytes:
+    return name.encode().ljust(32, b"\0") + struct.pack("<I", len(value)) + value + bytes(-len(value) & 3)
+
+
+def node(name: str, props: list[bytes] = (), kids: list[bytes] = ()) -> bytes:
+    allp = [prop("name", name.encode() + b"\0"), *props]
+    return struct.pack("<2I", len(allp), len(kids)) + b"".join(allp) + b"".join(kids)
+
+
+def stock_dt(extra_chosen: list[bytes] = ()) -> bytes:
+    """The subset of DeviceTree.vma2macosap that build_dt edits, plus nodes it must drop."""
+    cpus = [node(f"cpu{i}", [prop("reg", struct.pack("<I", i)),
+                             prop("timebase-frequency", struct.pack("<Q", 24_000_000))]) for i in range(10)]
+    arm_io = node("arm-io", [prop("ranges", bytes(24))], [
+        node("uart0", [prop("reg", bytes(16)), prop("compatible", b"arm,pl011\0")]),
+        node("gic", [prop("reg", bytes(48))]),
+        node("pl031-rtc", [prop("reg", bytes(16))]),
+        node("pcie"), node("gfx"), node("aes")])
+    return node("device-tree", [prop("clock-frequency", bytes(4))], [
+        node("chosen", list(extra_chosen), [node("memory-map")]),
+        node("memory", [prop("reg", bytes(16))]),
+        node("product", [prop("product-name", b"VirtualMac2,1\0")]),
+        node("defaults", [prop("has-xart", bytes(4))]),
+        node("cpus", [], cpus), arm_io, node("port-virtual-1")])
+
+
+def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.DeviceTree:
+    out = bytearray(blob)
+    for kind, width, off, addend in fixups:
+        value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE}[kind]
+        out[off:off + width] = value.to_bytes(width, "little")
+    return appledt.DeviceTree(bytes(out))
+
+
+def build(profile: str = "q8b", console: str = "relay", **kw):
+    args = dict(mem_size=0xBC000000, tc_offset=0, tc_size=0x5000, random_seed=bytes(256))
+    args.update(kw)
+    return q8b_dt.build_dt(stock_dt(), profile, console=console, **args)
+
+
+class TestDeviceTree(unittest.TestCase):
+    def test_fixups_are_zeroed_and_resolve_to_runtime_values(self) -> None:
+        blob, fixups = build(rd_offset=0x5000000, rd_size=0x200000)
+        for _kind, width, off, _ in fixups:
+            self.assertEqual(blob[off:off + width], bytes(width))
+        dt = apply(blob, fixups)
+        u64 = lambda p, n: struct.unpack("<Q", dt.get(p, n)[:8])[0]  # noqa: E731
+        self.assertEqual(u64("/device-tree/chosen", "dram-base"), PHYS)
+        self.assertEqual(struct.unpack("<QQ", dt.get("/device-tree/memory", "reg")), (PHYS, 0xBC000000))
+        self.assertEqual(struct.unpack("<QQ", dt.get("/device-tree/chosen/memory-map", "TrustCache")),
+                         (PHYS, 0x5000))
+        self.assertEqual(struct.unpack("<QQ", dt.get("/device-tree/chosen", "boot-ramdmg-extents")),
+                         (PHYS + 0x5000000, 0x200000))
+        self.assertEqual(struct.unpack("<I", dt.get("/device-tree", "clock-frequency"))[0], TIMEBASE)
+        self.assertEqual(u64("/device-tree/cpus/cpu0", "timebase-frequency"), TIMEBASE)
+        uart_off, _ = struct.unpack("<QQ", dt.get("/device-tree/arm-io/uart0", "reg"))
+        self.assertEqual(q8b_dt.ARM_IO_BASE + uart_off, PHYS + qb.CONSOLE_PAGE_OFFSET)
+
+    def test_q8b_addresses_and_dropped_nodes(self) -> None:
+        dt = apply(*build())
+        base = struct.unpack("<3Q", dt.get("/device-tree/arm-io", "ranges"))[1]
+        gic = struct.unpack("<6Q", dt.get("/device-tree/arm-io/gic", "reg"))
+        self.assertEqual([base + gic[i] for i in (0, 2, 4)], [0x17A00000, 0x17A60000, 0x17A40000])
+        self.assertEqual(gic[3], 8 * 0x20000)
+        for gone in ("/device-tree/arm-io/pl031-rtc", "/device-tree/arm-io/pcie", "/device-tree/arm-io/gfx",
+                     "/device-tree/port-virtual-1", "/device-tree/cpus/cpu1"):
+            self.assertNotIn(gone, dt.nodes)
+        self.assertNotIn("has-xart", dt.nodes["/device-tree/defaults"])
+        self.assertEqual(dt.get("/device-tree/product", "product-name"), b"Radxa Dragon Q8B\0")
+
+    def test_qemu_pl011_console_is_the_real_uart(self) -> None:
+        dt = apply(*build("qemu", "pl011", cpus=4))
+        uart_off, _ = struct.unpack("<QQ", dt.get("/device-tree/arm-io/uart0", "reg"))
+        self.assertEqual(q8b_dt.ARM_IO_BASE + uart_off, 0x09000000)
+        self.assertEqual(dt.get("/device-tree/cpus/cpu3", "state"), b"waiting\x00")
+        self.assertNotIn("/device-tree/cpus/cpu4", dt.nodes)
+
+    def test_rejected_configurations(self) -> None:
+        with self.assertRaises(ValueError):
+            build("q8b", "pl011")  # the Q8B has no PL011
+        for cpus in (0, 9):
+            with self.subTest(cpus=cpus), self.assertRaises(ValueError):
+                build(cpus=cpus)
+
+    def test_sentinel_collision_is_detected(self) -> None:
+        clash = prop("clash", struct.pack("<Q", 0x4D51384200000001))  # the second 64-bit sentinel
+        with self.assertRaisesRegex(ValueError, "not unique"):
+            q8b_dt.build_dt(stock_dt([clash]), "q8b", console="relay", mem_size=0xBC000000, tc_offset=0,
+                            tc_size=0x5000, random_seed=bytes(256))
+
+
+def fileset(symbols: dict[str, int], size: int = 0x40000) -> bytearray:
+    """Flat fileset kernelcache: a header with one LC_FILESET_ENTRY whose Mach-O has an LC_SYMTAB."""
+    img = bytearray(size)
+    entry_id = b"com.apple.kernel\0"
+    fe_size = (32 + len(entry_id) + 7) & ~7
+    fe = struct.pack("<IIQQI", qk.FILESET_ENTRY, fe_size, qk.LINK_BASE + 0x1000, 0x1000, 32) + bytes(4)
+    fe = (fe + entry_id).ljust(fe_size, b"\0")
+    struct.pack_into("<8I", img, 0, qk.MH_MAGIC_64, 0x0100000C, 0, 0xC, 1, len(fe), 0, 0)
+    img[32:32 + len(fe)] = fe
+    names = b"\0" + b"".join(n.encode() + b"\0" for n in symbols)
+    symoff, stroff = 0x2000, 0x3000
+    struct.pack_into("<8I", img, 0x1000, qk.MH_MAGIC_64, 0x0100000C, 0, 2, 1, 24, 0, 0)
+    struct.pack_into("<6I", img, 0x1000 + 32, qk.LC_SYMTAB, 24, symoff, len(symbols), stroff, len(names))
+    strx = 1
+    for i, (name, value) in enumerate(symbols.items()):
+        struct.pack_into("<IBBHQ", img, symoff + 16 * i, strx, 0x0F, 1, 0, value)
+        strx += len(name) + 1
+    img[stroff:stroff + len(names)] = names
+    return img
+
+
+PUTC = qk.LINK_BASE + 0x10004
+CONS_OPS = qk.LINK_BASE + 0x20000
+
+
+def kernel_image(**overrides) -> bytearray:
+    img = fileset({"_serial_putc": PUTC, "_cons_ops": CONS_OPS, **overrides})
+    struct.pack_into("<5I", img, PUTC - qk.LINK_BASE, *qk.SERIAL_PUTC_PROLOGUE)
+    struct.pack_into("<I", img, PUTC - 4 - qk.LINK_BASE, 0x14000123)  # b <serial_putc_options>
+    # auth chained pointer to the thunk: target offset in bits 0..29, auth bit 63
+    struct.pack_into("<Q", img, CONS_OPS - qk.LINK_BASE, (1 << 63) | (0xD7E1 << 32) | (PUTC - 4 - qk.LINK_BASE))
+    return img
+
+
+class TestConsoleRelayPatch(unittest.TestCase):
+    def test_patch(self) -> None:
+        img = kernel_image()
+        self.assertEqual(qk.patch_console_relay(img), PUTC)
+        off = PUTC - qk.LINK_BASE
+        self.assertEqual(struct.unpack_from("<I", img, off - 4)[0], qk.NOP)
+        self.assertEqual(struct.unpack_from("<5I", img, off), qk.CONSOLE_RELAY)
+
+    def test_refusals_leave_the_image_unchanged(self) -> None:
+        cases = {}
+        img = kernel_image()
+        struct.pack_into("<I", img, PUTC - qk.LINK_BASE + 4, 0)
+        cases["prologue"] = img
+        img = kernel_image()
+        struct.pack_into("<I", img, PUTC - 4 - qk.LINK_BASE, qk.NOP)
+        cases["thunk is not a branch"] = img
+        img = kernel_image()
+        struct.pack_into("<Q", img, CONS_OPS - qk.LINK_BASE, 0x8000)
+        cases["cons_ops points elsewhere"] = img
+        cases["missing symbol"] = fileset({"_serial_putc": PUTC})
+        for what, img in cases.items():
+            with self.subTest(what):
+                before = bytes(img)
+                with self.assertRaises(ValueError):
+                    qk.patch_console_relay(img)
+                self.assertEqual(bytes(img), before)
+
+    def test_relay_encoding_matches_the_assembler(self) -> None:
+        llvm_mc = shutil.which("llvm-mc", path=os.environ.get("LLVM_BIN")) or shutil.which("llvm-mc")
+        if not llvm_mc:
+            self.skipTest("llvm-mc not found (set LLVM_BIN)")
+        src = "mov x1, x0\nmovz x0, #0x0008\nmovk x0, #0x7777, lsl #16\nhvc #0\nret\nnop\n"
+        r = subprocess.run([llvm_mc, "-triple=aarch64", "-show-encoding"], input=src, capture_output=True,
+                           text=True, check=True)
+        words = [int.from_bytes(bytes(int(b, 16) for b in enc.split(",")), "little")
+                 for enc in re.findall(r"encoding: \[([^\]]+)\]", r.stdout)]
+        self.assertEqual(tuple(words[:5]), qk.CONSOLE_RELAY)
+        self.assertEqual(words[5], qk.NOP)
+        self.assertEqual((qk.CONSOLE_RELAY[1] >> 5) & 0xFFFF | ((qk.CONSOLE_RELAY[2] >> 5) & 0xFFFF) << 16,
+                         qk.HVC_CONSOLE_PUTC)
+
+
+PAUTH_TEXT = (0x1000, 0x2000)
+PAUTH_BOOT = 0x1100
+PAUTH_MASKS = (0x1400, 0x1480, 0x1500, 0x1580, 0x1600)
+ORR_X0_X1 = 0xAA010000
+BIC_X4_X4_X1 = 0x8A210084
+
+
+def pauth_image() -> bytearray:
+    """The 26B131 SCTLR_EL1 sites in miniature: boot constant + msr, four OR paths, one BIC path."""
+    img = bytearray(0x4000)
+    struct.pack_into("<5I", img, PAUTH_BOOT, *qk._movk_seq(0, qk.SCTLR_EL1_BOOT), qk.MSR_SCTLR_EL1)
+    for off in PAUTH_MASKS[:4]:
+        struct.pack_into("<6I", img, off, *qk._movk_seq(1, qk.SCTLR_EL1_PAUTH), ORR_X0_X1, qk.MSR_SCTLR_EL1)
+    struct.pack_into("<7I", img, PAUTH_MASKS[4], *qk._movk_seq(1, qk.SCTLR_EL1_PAUTH), 0xD5381004,
+                     BIC_X4_X4_X1, qk.MSR_SCTLR_EL1 | 4)  # mrs x4, sctlr_el1; bic; msr sctlr_el1, x4
+    return img
+
+
+class TestPAuthOffPatch(unittest.TestCase):
+    def test_patch(self) -> None:
+        img = pauth_image()
+        sites = qk.patch_pauth_off(img, PAUTH_TEXT)
+        self.assertEqual(sites, sorted(qk.LINK_BASE + o for o in (PAUTH_BOOT, *PAUTH_MASKS)))
+        boot = struct.unpack_from("<4I", img, PAUTH_BOOT)
+        value = sum(((w >> 5) & 0xFFFF) << (16 * ((w >> 21) & 3)) for w in boot)
+        self.assertEqual(value, 0x120010003414593D)
+        self.assertEqual(value & qk.SCTLR_EL1_PAUTH, 0)
+        for off in PAUTH_MASKS:
+            self.assertEqual(struct.unpack_from("<4I", img, off), qk._movk_seq(1, 0))
+        self.assertEqual(struct.unpack_from("<I", img, PAUTH_MASKS[0] + 20)[0], qk.MSR_SCTLR_EL1)
+
+    def test_refusals_leave_the_image_unchanged(self) -> None:
+        cases = {}
+        img = pauth_image()
+        struct.pack_into("<I", img, PAUTH_BOOT + 8, 0)
+        cases["boot constant changed"] = (img, PAUTH_TEXT)
+        img = pauth_image()
+        struct.pack_into("<I", img, PAUTH_MASKS[2], 0)
+        cases["a mask site is missing"] = (img, PAUTH_TEXT)
+        img = pauth_image()
+        struct.pack_into("<I", img, 0x1E00, qk.MSR_SCTLR_EL1 | 3)
+        cases["msr sctlr_el1 without a known constant"] = (img, PAUTH_TEXT)
+        cases["text range outside the image"] = (pauth_image(), (0x1000, 0x10000))
+        cases["sites outside the text range"] = (pauth_image(), (0x2000, 0x1000))
+        for what, (img, text) in cases.items():
+            with self.subTest(what):
+                before = bytes(img)
+                with self.assertRaises(ValueError):
+                    qk.patch_pauth_off(img, text)
+                self.assertEqual(bytes(img), before)
+
+    def test_encodings_match_the_assembler(self) -> None:
+        llvm_mc = shutil.which("llvm-mc", path=os.environ.get("LLVM_BIN")) or shutil.which("llvm-mc")
+        if not llvm_mc:
+            self.skipTest("llvm-mc not found (set LLVM_BIN)")
+        src = ("movk x0, #0x1200, lsl #48\nmovk x0, #0x1000, lsl #32\nmovk x0, #0xfc14, lsl #16\n"
+               "movk x0, #0x793d\nmsr sctlr_el1, x0\nmovk x1, #0xc800, lsl #16\n")
+        r = subprocess.run([llvm_mc, "-triple=aarch64", "-show-encoding"], input=src, capture_output=True,
+                           text=True, check=True)
+        words = [int.from_bytes(bytes(int(b, 16) for b in enc.split(",")), "little")
+                 for enc in re.findall(r"encoding: \[([^\]]+)\]", r.stdout)]
+        self.assertEqual(tuple(words[:5]), qk._movk_seq(0, qk.SCTLR_EL1_BOOT) + (qk.MSR_SCTLR_EL1,))
+        self.assertEqual(words[5], qk._movk_seq(1, qk.SCTLR_EL1_PAUTH)[2])
+
+
+class TestBundleLayout(HarnessTestCase):
+    def bundle(self, **kw) -> bytes:
+        elf = minimal_elf([(0x40080000, 0x40, 0x40), (0x40080040, 0, 0x2000)])
+        args = dict(el2_elf=elf, el2_bin=b"\xaa" * 0x40, kernel=b"\x1f\x20\x03\xd5" * 64, entry_offset=0,
+                    console="geni:0x884000", mem_size=0x10000000, cmdline="-v", trustcache=b"\x01" * 0x5000,
+                    console_page=True, devicetree=lambda *_: build(mem_size=0x10000000))
+        args.update(kw)
+        return qb.build(**args)
+
+    def segments(self, blob: bytes) -> list[tuple]:
+        h = struct.unpack_from(qb.HEADER_FMT, blob)
+        base = struct.calcsize(qb.HEADER_FMT)
+        return [struct.unpack_from(qb.SEGMENT_FMT, blob, base + i * struct.calcsize(qb.SEGMENT_FMT))
+                for i in range(h[3])]
+
+    def test_layout_is_accepted_by_the_loader_validator(self) -> None:
+        blob = self.bundle()
+        self.assertEqual(self.validate(blob), "OK")
+        loads = {s[5]: s for s in self.segments(blob) if s[0] == qb.SEG_MANAGED}
+        self.assertEqual(loads[0][3], 0x5000)  # TrustCache at phys_base
+        self.assertEqual(loads[qb.CONSOLE_PAGE_OFFSET][3:5], (0, 0x4000))  # zeroed console page
+        self.assertIn(qb.KERNEL_OFFSET, loads)
+
+    def test_dt_fixups_land_in_the_dt_segment(self) -> None:
+        blob = self.bundle()
+        p = self.tmp / "dt.bin"
+        p.write_bytes(blob)
+        out = self.run_harness("fixup", str(p), hex(PHYS), str(TIMEBASE), "0", "0", "0", "0", "0", "0")
+        segs = out.splitlines()
+        dt = appledt.DeviceTree(bytes.fromhex(segs[-1]))  # zero padding after the tree is accepted
+        self.assertEqual(struct.unpack("<Q", dt.get("/device-tree/chosen", "dram-base"))[0], PHYS)
+        ba = bytes.fromhex(segs[2])
+        dt_offset = [s[5] for s in self.segments(blob)][-1]
+        self.assertEqual(struct.unpack_from("<Q", ba, 0x60)[0], qb.DEFAULT_VIRT_BASE + dt_offset)
+
+    def test_trustcache_must_fit_below_the_console_page(self) -> None:
+        with self.assertRaises(ValueError):
+            self.bundle(trustcache=b"\x01" * (qb.CONSOLE_PAGE_OFFSET + 1))
+        self.bundle(trustcache=b"\x01" * qb.CONSOLE_PAGE_OFFSET)
+
+    def test_empty_segments(self) -> None:
+        def rewrite(blob: bytes, index: int, field: int, value: int) -> bytes:
+            off = struct.calcsize(qb.HEADER_FMT) + index * struct.calcsize(qb.SEGMENT_FMT)
+            fields = list(struct.unpack_from(qb.SEGMENT_FMT, blob, off))
+            fields[field] = value
+            b = bytearray(blob)
+            struct.pack_into(qb.SEGMENT_FMT, b, off, *fields)
+            return bytes(b)
+        blob = self.bundle()
+        page = next(i for i, s in enumerate(self.segments(blob)) if s[5] == qb.CONSOLE_PAGE_OFFSET and s[0] == 2)
+        self.assertEqual(self.validate(rewrite(blob, page, 4, 0)), "ERR segment is empty")
+        self.assertEqual(self.validate(rewrite(blob, 0, 3, 0)), "ERR EL2 stub segment has no data")
+
+
+if __name__ == "__main__":
+    unittest.main()

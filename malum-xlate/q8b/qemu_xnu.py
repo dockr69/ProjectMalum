@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Stage 1b host test: boot the real translated vma2 kernelcache through the Q8B UEFI loader and EL2
+stub under QEMU virt (edk2 at EL2), with the q8b_dt.py "qemu" DeviceTree profile.
+
+This exercises everything the board run needs except GENI and SC8280XP addresses: bundle placement
+from the UEFI memory map, TrustCache below the kernel, DT and boot_args fixups (phys_base, CNTFRQ),
+ExitBootServices, the EL2 -> EL1 entry and (default) the serial relay the Q8B depends on. Inputs come
+from the documented pipeline (see make_bundle.py). Prints the serial log; exit status 0 means XNU's
+version banner appeared.
+"""
+from __future__ import annotations
+
+import argparse
+import shutil
+import sys
+import tempfile
+from pathlib import Path
+
+Q8B_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(Q8B_DIR))
+
+import build_q8b  # noqa: E402
+import make_bundle  # noqa: E402
+import qemu_smoke  # noqa: E402
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--kernel", type=Path, required=True, help="vma2_arm64_e.img (translated, shim injected)")
+    ap.add_argument("--dt", type=Path, required=True, help="stock DeviceTree.vma2macosap.bin")
+    ap.add_argument("--trustcache", type=Path, required=True, help="a vma2 .trustcache file (IM4P or raw)")
+    ap.add_argument("--console", choices=("relay", "pl011"), default="relay",
+                    help="relay (default): XNU serial_putc -> HVC -> EL2 stub, the path the Q8B uses; "
+                         "pl011: XNU drives QEMU's PL011 directly")
+    ap.add_argument("--cpu", default="cortex-a76",
+                    help="QEMU CPU model; max,pauth-impdef=on has FEAT_PAuth like the Q8B's Cortex-A78C/X1C")
+    ap.add_argument("--keep-pauth", action="store_true",
+                    help="skip q8b_kernel.patch_pauth_off (shows the failure on a PAuth CPU)")
+    ap.add_argument("--timeout", type=int, default=90)
+    ap.add_argument("--llvm-bin", type=Path)
+    ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
+    args = ap.parse_args()
+
+    with tempfile.TemporaryDirectory(prefix="malum-q8b-xnu-") as tmp:
+        work = Path(tmp)
+        out = work / "build"
+        out.mkdir()
+        clang = build_q8b.find_tool("clang", args.llvm_bin)
+        el2_elf, el2_bin = build_q8b.build_stub(out, clang, build_q8b.find_tool("llvm-objcopy", args.llvm_bin))
+        efi = build_q8b.build_loader(out, clang, build_q8b.find_tool("lld-link", args.llvm_bin))
+        bundle = make_bundle.make_bundle(el2_elf=el2_elf.read_bytes(), el2_bin=el2_bin.read_bytes(),
+                                         kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
+                                         trustcache=make_bundle.trustcache_blob(args.trustcache),
+                                         profile="qemu", console=args.console, pauth_off=not args.keep_pauth)
+        esp = work / "esp"
+        (esp / "EFI" / "BOOT").mkdir(parents=True)
+        (esp / "malum").mkdir()
+        shutil.copyfile(efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
+        (esp / "malum" / "bundle.bin").write_bytes(bundle)
+        qemu_smoke.TIMEOUT_S = args.timeout
+        log, _ = qemu_smoke.run_qemu(esp, work, expect_exit=False, cpu=args.cpu)
+        (work / "xnu-serial.log").write_text(log)
+        if args.keep:
+            shutil.copytree(work, args.keep, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("bundle.bin", "*.fd"))
+    print(log)
+    ok = "Darwin Kernel Version" in log
+    print(f"[xnu] {'PASS' if ok else 'FAIL'}: XNU version banner {'seen' if ok else 'not seen'} "
+          f"({args.console} console, cpu {args.cpu}, PAuth {'kept' if args.keep_pauth else 'off'})")
+    return 0 if ok else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

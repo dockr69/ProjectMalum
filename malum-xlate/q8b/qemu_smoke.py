@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Stage 1a acceptance test: run the Q8B loader and EL2 stub under QEMU virt with edk2 at EL2.
+
+Two boots from a host directory exposed as a FAT disk:
+  probe  no bundle: the loader must report the gates, write \\malum\\probe.txt and \\malum\\fw.dtb.
+  boot   bundle with qemu_payload.S as the kernel: loader -> ExitBootServices -> EL2 stub -> EL1
+         payload, which reports boot_args through stub breadcrumbs and powers off via PSCI.
+
+QEMU has no GENI UART, so the stub console is PL011 here; the GENI path needs the board (Stage 1b).
+Needs qemu-system-aarch64 with edk2-aarch64-code.fd/edk2-arm-vars.fd (set MALUM_EDK2_DIR if they are
+not in <qemu prefix>/share/qemu) and the LLVM tools build_q8b.py needs. Exit status 0 means every
+check passed; each check is printed.
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+Q8B_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(Q8B_DIR))
+
+import build_q8b  # noqa: E402
+import q8b_bundle  # noqa: E402
+
+PL011 = 0x09000000
+TIMEOUT_S = 120
+
+
+def edk2_dir() -> Path:
+    import os
+    if os.environ.get("MALUM_EDK2_DIR"):
+        return Path(os.environ["MALUM_EDK2_DIR"])
+    qemu = shutil.which("qemu-system-aarch64")
+    if not qemu:
+        raise SystemExit("qemu-system-aarch64 not found")
+    return Path(qemu).resolve().parent.parent / "share" / "qemu"
+
+
+def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True,
+             cpu: str = "cortex-a76") -> tuple[str, int | None]:
+    fw = edk2_dir()
+    vars_fd = work / "vars.fd"
+    shutil.copyfile(fw / "edk2-arm-vars.fd", vars_fd)
+    cmd = ["qemu-system-aarch64", "-M", "virt,virtualization=on,gic-version=3" + ("" if acpi else ",acpi=off"), "-cpu", cpu,
+           "-smp", "1", "-m", "4G", "-nographic", "-no-reboot", "-device", "ramfb",
+           "-drive", f"if=pflash,format=raw,readonly=on,file={fw / 'edk2-aarch64-code.fd'}",
+           "-drive", f"if=pflash,format=raw,file={vars_fd}",
+           "-drive", f"file=fat:rw:{esp},format=raw,if=none,id=esp", "-device", "virtio-blk-pci,drive=esp"]
+    try:
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_S)
+        return r.stdout.decode("utf-8", "replace"), r.returncode
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout.decode("utf-8", "replace") if e.stdout else ""
+        if expect_exit:
+            out += "\n[smoke] QEMU did not exit within the timeout\n"
+        return out, None
+
+
+class Checks:
+    def __init__(self) -> None:
+        self.failed = 0
+
+    def check(self, ok: bool, what: str) -> None:
+        print(f"[smoke] {'PASS' if ok else 'FAIL'} {what}")
+        self.failed += not ok
+
+
+def hexval(pattern: str, text: str) -> int | None:
+    m = re.search(pattern, text)
+    return int(m.group(1), 16) if m else None
+
+
+def crumb(text: str, ident: int) -> tuple[int, int] | None:
+    m = re.search(rf"\[BREADCRUMB\] id=0x0*{ident:x} a0=(0x[0-9a-f]+) a1=(0x[0-9a-f]+)", text)
+    return (int(m.group(1), 16), int(m.group(2), 16)) if m else None
+
+
+def probe_run(esp: Path, work: Path, c: Checks) -> None:
+    # edk2 publishes the DTB configuration table only when it has no ACPI tables to offer.
+    out, _ = run_qemu(esp, work, expect_exit=False, acpi=False)
+    (work / "probe-serial.log").write_text(out)
+    c.check("[Q8B] G1 CurrentEL=2 PASS" in out, "probe: loader runs at EL2 under edk2")
+    c.check("TGran16=1 PASS" in out or "TGran16=2 PASS" in out, "probe: TGran16 reported")
+    c.check("[Q8B] G5 largest conventional region" in out, "probe: memory map summary")
+    c.check((esp / "malum" / "probe.txt").is_file(), "probe: \\malum\\probe.txt written")
+    dtb = esp / "malum" / "fw.dtb"
+    c.check(dtb.is_file() and dtb.read_bytes()[:4] == b"\xd0\x0d\xfe\xed", "probe: \\malum\\fw.dtb is an FDT")
+
+
+def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: Checks) -> None:
+    mem_size = q8b_bundle.DEFAULT_MEM_SIZE
+    bundle = q8b_bundle.build(el2_elf=el2[0].read_bytes(), el2_bin=el2[1].read_bytes(), kernel=payload,
+                              entry_offset=0, console=f"pl011:{PL011:#x}", mem_size=mem_size,
+                              cmdline="-v serial=3")
+    (esp / "malum" / "bundle.bin").write_bytes(bundle)
+    out, rc = run_qemu(esp, work, expect_exit=True)
+    (work / "boot-serial.log").write_text(out)
+
+    phys = hexval(r"G5 PASS managed range (0x[0-9a-f]+)", out)
+    ba_pa = hexval(r" boot_args (0x[0-9a-f]+)", out)
+    gop = re.search(r"GOP: (\d+)x(\d+) .* base=(0x[0-9a-f]+)", out)
+    c.check(phys is not None, "boot: loader placed the managed range")
+    if phys is not None:
+        align = q8b_bundle.PHYS_ALIGN
+        c.check((phys - q8b_bundle.DEFAULT_VIRT_BASE) % align == 0, "boot: phys_base == virt_base mod 32 MiB")
+    c.check(re.search(r"EL2 stub after ExitBootServices: CurrentEL=0x0*2\b", out) is not None,
+            "boot: EL2 stub entered at EL2 after ExitBootServices")
+    c.check("[Q8B-PAYLOAD] EL1 entry, CurrentEL=1" in out, "boot: payload entered at EL1")
+    c.check(crumb(out, 0x51) == (phys, mem_size), "boot: boot_args physBase and memSize")
+    top = crumb(out, 0x52)
+    c.check(top is not None and ba_pa is not None and top[1] == ba_pa and phys is not None
+            and top[0] > ba_pa and (top[0] - phys) % 0x400000 == 0,
+            "boot: x0 is the boot_args PA and topOfKernelData is a 4 MiB-aligned offset past it")
+    video = crumb(out, 0x53)
+    if gop:
+        c.check(video == (int(gop.group(3), 16), 1), "boot: Video base/display from GOP")
+        c.check(crumb(out, 0x54) == (int(gop.group(1)), int(gop.group(2))), "boot: Video width/height")
+    else:
+        c.check(video == (0, 0), "boot: no GOP, Video display off")
+    c.check("[EL2] PSCI SYSTEM_OFF" in out and rc == 0, "boot: PSCI SYSTEM_OFF relayed, QEMU exited cleanly")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--llvm-bin", type=Path)
+    ap.add_argument("--keep", type=Path, help="copy the work directory (serial logs, ESP) here")
+    args = ap.parse_args()
+    c = Checks()
+    with tempfile.TemporaryDirectory(prefix="malum-q8b-smoke-") as tmp:
+        work = Path(tmp)
+        out = work / "build"
+        out.mkdir()
+        clang = build_q8b.find_tool("clang", args.llvm_bin)
+        el2 = build_q8b.build_stub(out, clang, build_q8b.find_tool("llvm-objcopy", args.llvm_bin))
+        efi = build_q8b.build_loader(out, clang, build_q8b.find_tool("lld-link", args.llvm_bin))
+        payload_elf = out / "qemu_payload.elf"
+        subprocess.run([clang, "--target=aarch64-none-elf", "-nostdlib", "-fuse-ld=lld", "-Wl,-Ttext=0", "-Wl,--image-base=0",
+                        "-Wl,--build-id=none", str(Q8B_DIR / "qemu_payload.S"), "-o", str(payload_elf)],
+                       check=True)
+        subprocess.run([build_q8b.find_tool("llvm-objcopy", args.llvm_bin), "-O", "binary", str(payload_elf),
+                        str(out / "qemu_payload.bin")], check=True)
+
+        esp = work / "esp"
+        (esp / "EFI" / "BOOT").mkdir(parents=True)
+        (esp / "malum").mkdir()
+        shutil.copyfile(efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
+        probe_run(esp, work, c)
+        boot_run(esp, work, (out / "qemu_payload.bin").read_bytes(), el2, c)
+        if args.keep:
+            shutil.copytree(work, args.keep, dirs_exist_ok=True)
+    print(f"[smoke] {'ALL PASSED' if not c.failed else f'{c.failed} CHECK(S) FAILED'}")
+    return 1 if c.failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

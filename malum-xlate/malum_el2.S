@@ -1,7 +1,35 @@
 /* vma2_el2.S — 4-Core SMP ARMv8.2-A (Cortex-A76) EL2 Micro-Hypervisor for macOS 27.2.1 (26B131) vma2 */
+#ifdef TARGET_Q8B
+#define EL2_STACK_SHIFT 14
+#define EL2_STACK_SIZE (1 << EL2_STACK_SHIFT)
+#endif
 .section .text.boot, "ax"
 .global _start
 _start:
+#ifdef TARGET_Q8B
+    /* Entered from the UEFI loader (efi_jump.S) at EL2, MMU off, x0 = handoff PA. The stub is placed
+     * at a run-time address, so stacks come from .bss and every address is PC-relative. */
+    mov x19, x0
+    adrp x0, el2_stacks
+    add  x0, x0, :lo12:el2_stacks
+    add  sp, x0, #EL2_STACK_SIZE        /* boot CPU uses slot 0 */
+    adr x0, el2_vectors
+    msr vbar_el2, x0
+    isb
+    adrp x0, __bss_start
+    add  x0, x0, :lo12:__bss_start
+    adrp x1, __bss_end
+    add  x1, x1, :lo12:__bss_end
+5:  cmp  x0, x1
+    b.hs 6f
+    stp  xzr, xzr, [x0], #16
+    b    5b
+6:
+    mov x0, x19
+    bl el2_q8b_main
+7:  wfe
+    b 7b
+#else
     mrs x10, mpidr_el1
     and x10, x10, #0xff
 
@@ -37,6 +65,7 @@ _start:
     bl el2_main
 2:  wfe
     b 2b
+#endif
 
 .macro SAVE_REGS
     sub sp, sp, #272
@@ -149,9 +178,17 @@ el2_unhandled:
 el2_secondary_trampoline:
     /* Entered directly at EL2 from PSCI_CPU_ON (x0 = cpu_id) */
     mov x10, x0
+#ifdef TARGET_Q8B
+    adrp x1, el2_stacks
+    add  x1, x1, :lo12:el2_stacks
+    add  x2, x10, #1
+    lsl  x2, x2, #EL2_STACK_SHIFT
+    add  sp, x1, x2
+#else
     ldr x1, =0x4007f000
     lsl x2, x10, #14
     sub sp, x1, x2
+#endif
     adr x1, el2_vectors
     msr vbar_el2, x1
     isb

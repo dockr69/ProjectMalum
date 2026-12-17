@@ -1,0 +1,543 @@
+/* Malum Q8B UEFI loader (BOOTAA64.EFI).
+ *
+ * Without \malum\bundle.bin on the boot volume it only probes: it prints the bring-up gates (G1-G5 of
+ * docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md), the memory map and GOP mode,
+ * writes \malum\probe.txt and \malum\fw.dtb, and returns to the firmware. Nothing is changed on the
+ * board.
+ *
+ * With a bundle it validates it, reserves the managed range at an aligned address, copies the
+ * segments, applies fixups, writes \malum\boot.txt, exits boot services, cleans the caches to PoC and
+ * enters the EL2 stub with the MMU off (mq8b_enter_stub, efi_jump.S).
+ */
+#include "efi.h"
+#include "q8b_abi.h"
+#include "q8b_layout.h"
+
+void mq8b_enter_stub(uint64_t entry_pa, uint64_t handoff_pa) __attribute__((noreturn));
+
+/* clang emits calls to these for struct copies and zero-initialisation even with -ffreestanding. */
+void *memcpy(void *dst, const void *src, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    while (n--)
+        *d++ = *s++;
+    return dst;
+}
+
+void *memset(void *dst, int c, size_t n) {
+    uint8_t *d = (uint8_t *)dst;
+    while (n--)
+        *d++ = (uint8_t)c;
+    return dst;
+}
+
+static const efi_guid kLoadedImageGuid = {
+    0x5b1b31a1, 0x9562, 0x11d2, {0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+static const efi_guid kSimpleFsGuid = {
+    0x964e5b22, 0x6459, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+static const efi_guid kFileInfoGuid = {
+    0x09576e92, 0x6d3f, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
+static const efi_guid kGopGuid = {
+    0x9042a9de, 0x23dc, 0x4a38, {0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a}};
+static const efi_guid kDtbTableGuid = {
+    0xb1b621d5, 0xf19c, 0x41a5, {0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0}};
+
+#define LOG_CAPACITY 65536U
+#define MAX_REGIONS 512U
+#define MAX_DTB_BYTES (4U << 20)
+
+static efi_system_table *g_st;
+static efi_boot_services *g_bs;
+static char g_log[LOG_CAPACITY];
+static uint32_t g_log_len;
+static struct mq8b_region g_regions[MAX_REGIONS];
+
+static void out(const char *s) {
+    char16 buf[130];
+    uint32_t n = 0;
+    for (; *s; ++s) {
+        if (g_log_len < LOG_CAPACITY) g_log[g_log_len++] = *s;
+        if (*s == '\n') buf[n++] = '\r';
+        buf[n++] = (char16)(uint8_t)*s;
+        if (n >= 126) {
+            buf[n] = 0;
+            g_st->con_out->output_string(g_st->con_out, buf);
+            n = 0;
+        }
+    }
+    if (n) {
+        buf[n] = 0;
+        g_st->con_out->output_string(g_st->con_out, buf);
+    }
+}
+
+static void out_hex(uint64_t v) {
+    static const char digits[] = "0123456789abcdef";
+    char b[19] = "0x";
+    for (int i = 0; i < 16; ++i)
+        b[2 + i] = digits[(v >> (60 - 4 * i)) & 0xf];
+    b[18] = 0;
+    out(b);
+}
+
+static void out_dec(uint64_t v) {
+    char b[21];
+    int i = 20;
+    b[i] = 0;
+    do {
+        b[--i] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    out(&b[i]);
+}
+
+static void out_status(const char *what, efi_status st) {
+    out("[Q8B] ERROR: ");
+    out(what);
+    out(" failed, status ");
+    out_hex(st);
+    out("\n");
+}
+
+static int guid_eq(const efi_guid *a, const efi_guid *b) {
+    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
+    for (unsigned i = 0; i < sizeof(*a); ++i)
+        if (x[i] != y[i]) return 0;
+    return 1;
+}
+
+struct cpu_ids {
+    uint64_t current_el, midr, mpidr, mmfr0, isar1, isar2, cntfrq;
+};
+
+static void read_cpu_ids(struct cpu_ids *c) {
+    __asm__ volatile("mrs %0, CurrentEL" : "=r"(c->current_el));
+    __asm__ volatile("mrs %0, midr_el1" : "=r"(c->midr));
+    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(c->mpidr));
+    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(c->mmfr0));
+    __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(c->isar1));
+    __asm__ volatile("mrs %0, S3_0_C0_C6_2" : "=r"(c->isar2)); /* ID_AA64ISAR2_EL1 */
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(c->cntfrq));
+    c->current_el = (c->current_el >> 2) & 3;
+}
+
+static int tgran16_supported(const struct cpu_ids *c) {
+    uint64_t t = (c->mmfr0 >> 20) & 0xf; /* 0: absent, 1: 16 KiB, 2: 16 KiB with 52-bit addresses */
+    return t == 1 || t == 2;
+}
+
+/* Gates G1-G4 for the boot CPU only; the other cluster is checked when SMP comes up (Stage 2). */
+static void report_cpu_gates(const struct cpu_ids *c) {
+    out("[Q8B] boot CPU MIDR=");
+    out_hex(c->midr);
+    out(" MPIDR=");
+    out_hex(c->mpidr);
+    out("\n[Q8B] G1 CurrentEL=");
+    out_dec(c->current_el);
+    out(c->current_el == 2 ? " PASS\n" : " FAIL (needs EL2: BIOS Hypervisor Override = Enabled)\n");
+    out("[Q8B] G2 ID_AA64MMFR0_EL1=");
+    out_hex(c->mmfr0);
+    out(" TGran16=");
+    out_dec((c->mmfr0 >> 20) & 0xf);
+    out(tgran16_supported(c) ? " PASS\n" : " FAIL (no 16 KiB granule)\n");
+    uint64_t apa = (c->isar1 >> 4) & 0xf, api = (c->isar1 >> 8) & 0xf;
+    uint64_t gpa = (c->isar1 >> 24) & 0xf, gpi = (c->isar1 >> 28) & 0xf, apa3 = (c->isar2 >> 12) & 0xf;
+    out("[Q8B] G3 ID_AA64ISAR1_EL1=");
+    out_hex(c->isar1);
+    out(" ISAR2=");
+    out_hex(c->isar2);
+    out((apa | api | gpa | gpi | apa3) ? " FEAT_PAuth present (review EL0 PAC path)\n" : " no FEAT_PAuth\n");
+    out("[Q8B] G4 CNTFRQ_EL0=");
+    out_dec(c->cntfrq);
+    out(" Hz\n");
+}
+
+static const char *memory_type_name(uint32_t t) {
+    static const char *const names[] = {"Reserved", "LoaderCode", "LoaderData",   "BSCode",   "BSData",
+                                        "RTCode",   "RTData",     "Conventional", "Unusable", "ACPIReclaim",
+                                        "ACPINVS",  "MMIO",       "MMIOPort",     "PalCode",  "Persistent"};
+    return t < sizeof(names) / sizeof(names[0]) ? names[t] : "Other";
+}
+
+/* Fetches the memory map into a pool buffer with headroom for the allocations that follow. */
+static efi_status get_memory_map(efi_memory_descriptor **map, uint64_t *map_size, uint64_t *capacity,
+                                 uint64_t *map_key, uint64_t *desc_size) {
+    uint32_t version;
+    uint64_t size = 0;
+    *map = 0;
+    efi_status st = g_bs->get_memory_map(&size, 0, map_key, desc_size, &version);
+    if (st != EFI_BUFFER_TOO_SMALL) return st == EFI_SUCCESS ? EFI_ABORTED : st;
+    for (int attempt = 0; attempt < 4; ++attempt) {
+        *capacity = size + 16 * *desc_size;
+        st = g_bs->allocate_pool(EFI_LOADER_DATA, *capacity, (void **)map);
+        if (st) return st;
+        size = *capacity;
+        st = g_bs->get_memory_map(&size, *map, map_key, desc_size, &version);
+        if (st == EFI_SUCCESS) {
+            *map_size = size;
+            return EFI_SUCCESS;
+        }
+        g_bs->free_pool(*map);
+        *map = 0;
+        if (st != EFI_BUFFER_TOO_SMALL) return st;
+    }
+    return st;
+}
+
+#define DESC_AT(map, ds, i) ((efi_memory_descriptor *)((uint8_t *)(map) + (uint64_t)(i) * (ds)))
+
+/* Conventional memory as merged regions in g_regions; returns the count, or 0 if the map does not fit. */
+static size_t collect_regions(efi_memory_descriptor *map, uint64_t map_size, uint64_t desc_size, int print) {
+    size_t n = 0;
+    for (uint64_t i = 0; i < map_size / desc_size; ++i) {
+        efi_memory_descriptor *d = DESC_AT(map, desc_size, i);
+        if (print) {
+            out("[Q8B]   ");
+            out_hex(d->physical_start);
+            out(" pages=");
+            out_hex(d->number_of_pages);
+            out(" attr=");
+            out_hex(d->attribute);
+            out(" ");
+            out(memory_type_name(d->type));
+            out("\n");
+        }
+        if (d->type != EFI_CONVENTIONAL_MEMORY || d->number_of_pages > (UINT64_MAX >> 12)) continue;
+        if (n == MAX_REGIONS) {
+            out("[Q8B] ERROR: more conventional regions than the loader can track\n");
+            return 0;
+        }
+        g_regions[n].start = d->physical_start;
+        g_regions[n].size = d->number_of_pages << 12;
+        ++n;
+    }
+    return mq8b_merge_regions(g_regions, n);
+}
+
+static efi_file *open_boot_volume(efi_handle image) {
+    efi_loaded_image *li;
+    efi_simple_file_system *fs;
+    efi_file *root;
+    efi_status st = g_bs->handle_protocol(image, &kLoadedImageGuid, (void **)&li);
+    if (st) return out_status("LoadedImage", st), (efi_file *)0;
+    st = g_bs->handle_protocol(li->device_handle, &kSimpleFsGuid, (void **)&fs);
+    if (st) return out_status("SimpleFileSystem on the boot device", st), (efi_file *)0;
+    st = fs->open_volume(fs, &root);
+    if (st) return out_status("OpenVolume", st), (efi_file *)0;
+    return root;
+}
+
+/* Reads a whole file into a pool buffer. EFI_NOT_FOUND is returned silently. */
+static efi_status read_file(efi_file *root, const char16 *name, uint8_t **data, uint64_t *size) {
+    efi_file *f;
+    efi_status st = root->open(root, &f, name, EFI_FILE_MODE_READ, 0);
+    if (st) return st;
+    uint64_t info_size = 0;
+    efi_file_info *info = 0;
+    st = f->get_info(f, &kFileInfoGuid, &info_size, 0);
+    if (st == EFI_BUFFER_TOO_SMALL && !(st = g_bs->allocate_pool(EFI_LOADER_DATA, info_size, (void **)&info)))
+        st = f->get_info(f, &kFileInfoGuid, &info_size, info);
+    if (!st) {
+        *size = info->file_size;
+        st = g_bs->allocate_pool(EFI_LOADER_DATA, *size ? *size : 1, (void **)data);
+    }
+    if (info) g_bs->free_pool(info);
+    if (!st) {
+        uint64_t got = *size;
+        st = f->read(f, &got, *data);
+        if (!st && got != *size) st = EFI_ABORTED;
+        if (st) g_bs->free_pool(*data);
+    }
+    f->close(f);
+    return st;
+}
+
+static efi_status write_file(efi_file *root, const char16 *name, const void *data, uint64_t size) {
+    efi_file *f;
+    if (root->open(root, &f, name, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS)
+        f->delete_file(f); /* recreate so no stale tail survives a shorter write */
+    efi_status st =
+        root->open(root, &f, name, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE, 0);
+    if (st) return st;
+    uint64_t n = size;
+    st = f->write(f, &n, data);
+    if (!st && n != size) st = EFI_ABORTED;
+    efi_status close_st = f->close(f);
+    return st ? st : close_st;
+}
+
+static void ensure_malum_dir(efi_file *root) {
+    efi_file *d;
+    if (root->open(root, &d, u"\\malum", EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE | EFI_FILE_MODE_CREATE,
+                   0x10 /* EFI_FILE_DIRECTORY */) == EFI_SUCCESS)
+        d->close(d);
+}
+
+static void save_log(efi_file *root, const char16 *name) {
+    efi_status st = write_file(root, name, g_log, g_log_len);
+    if (st) out_status("writing the log file", st);
+}
+
+struct framebuffer {
+    uint64_t base, size, stride, width, height, depth;
+};
+
+static void query_gop(struct framebuffer *fb) {
+    efi_gop *gop;
+    *fb = (struct framebuffer){0};
+    efi_status st = g_bs->locate_protocol(&kGopGuid, 0, (void **)&gop);
+    if (st) {
+        out("[Q8B] GOP: none (no firmware framebuffer)\n");
+        return;
+    }
+    const efi_gop_mode_info *info = gop->mode->info;
+    out("[Q8B] GOP: ");
+    out_dec(info->horizontal_resolution);
+    out("x");
+    out_dec(info->vertical_resolution);
+    out(" stride=");
+    out_dec(info->pixels_per_scan_line);
+    out(" format=");
+    out_dec(info->pixel_format);
+    out(" base=");
+    out_hex(gop->mode->frame_buffer_base);
+    out(" size=");
+    out_hex(gop->mode->frame_buffer_size);
+    if (info->pixel_format != EFI_PIXEL_RGBX_8BPC && info->pixel_format != EFI_PIXEL_BGRX_8BPC) {
+        out(" (not a 32-bpp direct format; not passed on)\n");
+        return;
+    }
+    out("\n");
+    fb->base = gop->mode->frame_buffer_base;
+    fb->size = gop->mode->frame_buffer_size;
+    fb->stride = (uint64_t)info->pixels_per_scan_line * 4;
+    fb->width = info->horizontal_resolution;
+    fb->height = info->vertical_resolution;
+    fb->depth = 32;
+}
+
+static void dump_firmware_dtb(efi_file *root) {
+    for (uint64_t i = 0; i < g_st->number_of_table_entries; ++i) {
+        const efi_configuration_table *t = &g_st->configuration_table[i];
+        if (!guid_eq(&t->vendor_guid, &kDtbTableGuid)) continue;
+        const uint8_t *fdt = (const uint8_t *)t->vendor_table;
+        uint32_t magic = (uint32_t)fdt[0] << 24 | (uint32_t)fdt[1] << 16 | (uint32_t)fdt[2] << 8 | fdt[3];
+        uint32_t size = (uint32_t)fdt[4] << 24 | (uint32_t)fdt[5] << 16 | (uint32_t)fdt[6] << 8 | fdt[7];
+        if (magic != 0xd00dfeedU || size < 40 || size > MAX_DTB_BYTES) {
+            out("[Q8B] firmware DTB table entry is not a valid FDT\n");
+            return;
+        }
+        efi_status st = write_file(root, u"\\malum\\fw.dtb", fdt, size);
+        if (st) return out_status("writing fw.dtb", st);
+        out("[Q8B] firmware DTB (");
+        out_dec(size);
+        out(" bytes) saved to \\malum\\fw.dtb\n");
+        return;
+    }
+    out("[Q8B] firmware provides no DTB configuration table\n");
+}
+
+static efi_status probe(efi_file *root) {
+    efi_memory_descriptor *map;
+    uint64_t map_size, capacity, key, desc_size;
+    efi_status st = get_memory_map(&map, &map_size, &capacity, &key, &desc_size);
+    if (st) return out_status("GetMemoryMap", st), st;
+    out("[Q8B] UEFI memory map:\n");
+    size_t n = collect_regions(map, map_size, desc_size, 1);
+    g_bs->free_pool(map);
+    uint64_t largest = 0, largest_start = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (g_regions[i].size > largest) largest = g_regions[i].size, largest_start = g_regions[i].start;
+    out("[Q8B] G5 largest conventional region ");
+    out_hex(largest_start);
+    out(" size ");
+    out_hex(largest);
+    out(" (");
+    out_dec(largest >> 20);
+    out(" MiB)\n");
+    dump_firmware_dtb(root);
+    out("[Q8B] probe done; log saved to \\malum\\probe.txt\n");
+    save_log(root, u"\\malum\\probe.txt");
+    return EFI_SUCCESS;
+}
+
+static void clean_inval_to_poc(uint64_t start, uint64_t size) {
+    uint64_t ctr;
+    __asm__ volatile("mrs %0, ctr_el0" : "=r"(ctr));
+    uint64_t line = 4ULL << ((ctr >> 16) & 0xf); /* DminLine, in words */
+    for (uint64_t p = start & ~(line - 1); p < start + size; p += line)
+        __asm__ volatile("dc civac, %0" ::"r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, uint64_t bundle_size,
+                       const struct cpu_ids *ids) {
+    const char *err = mq8b_validate(bundle, bundle_size);
+    if (err) {
+        out("[Q8B] ERROR: invalid bundle: ");
+        out(err);
+        out("\n");
+        return EFI_LOAD_ERROR;
+    }
+    if (ids->current_el != 2 || !tgran16_supported(ids)) {
+        out("[Q8B] ERROR: gate G1 or G2 failed; not booting\n");
+        return EFI_UNSUPPORTED;
+    }
+    struct mq8b_bundle_header h = mq8b_header(bundle);
+
+    struct framebuffer fb;
+    query_gop(&fb);
+
+    efi_memory_descriptor *map;
+    uint64_t map_size, capacity, key, desc_size;
+    efi_status st = get_memory_map(&map, &map_size, &capacity, &key, &desc_size);
+    if (st) return out_status("GetMemoryMap", st), st;
+    size_t n = collect_regions(map, map_size, desc_size, 0);
+    g_bs->free_pool(map);
+
+    struct mq8b_runtime rt = {0};
+    if (mq8b_place(g_regions, n, h.mem_size, h.phys_align, h.virt_base, &rt.phys_base) != 0) {
+        out("[Q8B] G5 FAIL: no conventional region holds ");
+        out_hex(h.mem_size);
+        out(" bytes at the required alignment\n");
+        return EFI_UNSUPPORTED;
+    }
+    uint64_t got = rt.phys_base;
+    st = g_bs->allocate_pages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, h.mem_size >> 12, &got);
+    if (st || got != rt.phys_base) return out_status("reserving the managed range", st), EFI_ABORTED;
+    out("[Q8B] G5 PASS managed range ");
+    out_hex(rt.phys_base);
+    out(" + ");
+    out_hex(h.mem_size);
+    out("\n");
+
+    uint8_t *seg_dest[MQ8B_MAX_SEGMENTS];
+    uint64_t stub_pa = 0, stub_bytes = 0, handoff_pa = 0;
+    for (uint32_t i = 0; i < h.segment_count; ++i) {
+        struct mq8b_segment s = mq8b_segment_at(bundle, i);
+        if (s.kind != MQ8B_SEG_EL2_STUB) continue;
+        handoff_pa = (s.mem_size + 63) & ~63ULL;
+        stub_bytes = handoff_pa + sizeof(struct mq8b_handoff);
+        st = g_bs->allocate_pages(EFI_ALLOCATE_ANY_PAGES, EFI_LOADER_CODE, (stub_bytes + 4095) >> 12,
+                                  &stub_pa);
+        if (st) {
+            out_status("allocating the EL2 stub", st);
+            stub_pa = 0;
+            goto fail;
+        }
+        handoff_pa += stub_pa;
+    }
+    for (uint32_t i = 0; i < h.segment_count; ++i) {
+        struct mq8b_segment s = mq8b_segment_at(bundle, i);
+        uint8_t *dst =
+            (uint8_t *)(uintptr_t)(s.kind == MQ8B_SEG_EL2_STUB ? stub_pa : rt.phys_base + s.load_offset);
+        memcpy(dst, bundle + s.file_offset, s.file_size);
+        memset(dst + s.file_size, 0, s.mem_size - s.file_size);
+        seg_dest[i] = dst;
+    }
+
+    rt.timebase = ids->cntfrq;
+    rt.fb_base = fb.base;
+    rt.fb_size = fb.size;
+    rt.fb_stride = fb.stride;
+    rt.fb_width = fb.width;
+    rt.fb_height = fb.height;
+    rt.fb_depth = fb.depth;
+    err = mq8b_apply_fixups(bundle, seg_dest, &rt);
+    if (err) {
+        out("[Q8B] ERROR: fixup: ");
+        out(err);
+        out("\n");
+        st = EFI_LOAD_ERROR;
+        goto fail;
+    }
+
+    struct mq8b_handoff *ho = (struct mq8b_handoff *)(uintptr_t)handoff_pa;
+    *ho = (struct mq8b_handoff){
+        .magic = MQ8B_HANDOFF_MAGIC,
+        .version = MQ8B_ABI_VERSION,
+        .console_kind = h.console_kind,
+        .console_base = h.console_base,
+        .kernel_entry_pa = rt.phys_base + h.kernel_entry_offset,
+        .boot_args_pa = rt.phys_base + h.boot_args_offset,
+        .phys_base = rt.phys_base,
+        .mem_size = h.mem_size,
+    };
+    out("[Q8B] EL2 stub ");
+    out_hex(stub_pa);
+    out(" handoff ");
+    out_hex(handoff_pa);
+    out(" kernel entry ");
+    out_hex(ho->kernel_entry_pa);
+    out(" boot_args ");
+    out_hex(ho->boot_args_pa);
+    out("\n[Q8B] exiting boot services; further output comes from the EL2 stub console\n");
+    save_log(root, u"\\malum\\boot.txt");
+
+    /* The map buffer is allocated before the final GetMemoryMap so the key stays valid; on a stale
+     * key the spec allows one more GetMemoryMap into the same buffer, without allocating. */
+    st = get_memory_map(&map, &map_size, &capacity, &key, &desc_size);
+    if (st) {
+        out_status("GetMemoryMap", st);
+        goto fail;
+    }
+    st = g_bs->exit_boot_services(image, key);
+    if (st == EFI_INVALID_PARAMETER) {
+        uint32_t version;
+        map_size = capacity;
+        st = g_bs->get_memory_map(&map_size, map, &key, &desc_size, &version);
+        if (!st) st = g_bs->exit_boot_services(image, key);
+    }
+    if (st) {
+        /* Boot services may already be partly torn down; only report, as the spec allows nothing else. */
+        out_status("ExitBootServices", st);
+        return st;
+    }
+
+    /* No boot services from here on. Clean the whole managed range, not only the copied segments:
+     * XNU starts with its MMU off, and dirty lines left by firmware could otherwise be evicted over
+     * memory the kernel has already written. */
+    clean_inval_to_poc(stub_pa, stub_bytes);
+    clean_inval_to_poc(rt.phys_base, h.mem_size);
+    __asm__ volatile("ic iallu\ndsb sy\nisb" ::: "memory");
+    mq8b_enter_stub(stub_pa, handoff_pa);
+
+fail:
+    if (stub_pa) g_bs->free_pages(stub_pa, (stub_bytes + 4095) >> 12);
+    g_bs->free_pages(rt.phys_base, h.mem_size >> 12);
+    return st;
+}
+
+efi_status efi_main(efi_handle image, efi_system_table *st) {
+    g_st = st;
+    g_bs = st->boot_services;
+    g_bs->set_watchdog_timer(0, 0, 0, 0);
+    out("\n[Q8B] Malum Radxa Dragon Q8B loader (bundle ABI ");
+    out_dec(MQ8B_ABI_VERSION);
+    out(")\n");
+
+    struct cpu_ids ids;
+    read_cpu_ids(&ids);
+    report_cpu_gates(&ids);
+
+    efi_file *root = open_boot_volume(image);
+    if (!root) return EFI_NOT_FOUND;
+    ensure_malum_dir(root);
+
+    uint8_t *bundle;
+    uint64_t bundle_size;
+    efi_status rc = read_file(root, u"\\malum\\bundle.bin", &bundle, &bundle_size);
+    if (rc == EFI_NOT_FOUND) {
+        out("[Q8B] no \\malum\\bundle.bin: probe only\n");
+        struct framebuffer fb;
+        query_gop(&fb);
+        return probe(root);
+    }
+    if (rc) return out_status("reading \\malum\\bundle.bin", rc), rc;
+    out("[Q8B] bundle: ");
+    out_dec(bundle_size);
+    out(" bytes\n");
+    rc = boot(image, root, bundle, bundle_size, &ids);
+    save_log(root, u"\\malum\\boot.txt");
+    return rc;
+}

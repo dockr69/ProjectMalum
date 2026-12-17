@@ -17,6 +17,7 @@ REQUIRED_TOOLS=(
     aarch64-linux-gnu-gcc
     aarch64-linux-gnu-objcopy
     aarch64-linux-gnu-readelf
+    lld-link
 )
 MISSING_TOOLS=()
 for tool in "${REQUIRED_TOOLS[@]}"; do
@@ -159,6 +160,9 @@ for target in pi5 qemu; do
         exit 1
     fi
 done
+
+# Q8B: UEFI loader (PE/COFF) and the TARGET_Q8B stub, linked at two bases to prove it is position-independent.
+python3 malum-xlate/q8b/build_q8b.py --out "$TMP_WORK/q8b"
 
 echo "=== [7/8] Freestanding C++20 malum-kext cross-compile (-Werror, synthetic KPI) ==="
 python3 malum-kext/build_malum_kext.py \

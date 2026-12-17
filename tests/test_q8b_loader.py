@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Deterministic tests for the Q8B bundle packer (q8b_bundle.py) and the loader's layout code
+(q8b_layout.c, driven through tests/q8b_layout_harness.c built with the host C compiler).
+
+The QEMU end-to-end check is malum-xlate/q8b/qemu_smoke.py; it needs QEMU, edk2 and LLVM and runs
+here only when MALUM_Q8B_QEMU=1.
+"""
+from __future__ import annotations
+
+import os
+import random
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+Q8B_DIR = REPO_ROOT / "malum-xlate" / "q8b"
+sys.path.insert(0, str(Q8B_DIR))
+
+import q8b_bundle as qb  # noqa: E402
+
+CC = shutil.which("cc") or shutil.which("clang")
+
+
+def minimal_elf(loads: list[tuple[int, int, int]]) -> bytes:
+    """ELF64 LE header plus PT_LOAD program headers (vaddr, filesz, memsz)."""
+    ehdr = bytearray(64)
+    ehdr[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<Q", ehdr, 0x20, 64)
+    struct.pack_into("<HH", ehdr, 0x36, 56, len(loads))
+    ph = b"".join(struct.pack("<IIQQQQQQ", 1, 5, 0, v, v, f, m, 0x1000) for v, f, m in loads)
+    return bytes(ehdr) + ph
+
+
+def sample_bundle(kernel: bytes = b"\x1f\x20\x03\xd5" * 64, **kw) -> bytes:
+    el2_bin = b"\xaa" * 0x40
+    elf = minimal_elf([(0x40080000, 0x40, 0x40), (0x40080040, 0, 0x2000)])
+    args = dict(el2_elf=elf, el2_bin=el2_bin, kernel=kernel, entry_offset=0, console="pl011:0x9000000",
+                mem_size=0x10000000, cmdline="-v")
+    args.update(kw)
+    return qb.build(**args)
+
+
+@unittest.skipUnless(CC, "no host C compiler")
+class HarnessTestCase(unittest.TestCase):
+    tmp: Path
+    harness: Path
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = Path(tempfile.mkdtemp(prefix="malum-q8b-test-"))
+        cls.harness = cls.tmp / "harness"
+        flags = ["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", f"-I{Q8B_DIR}"]
+        srcs = [str(REPO_ROOT / "tests" / "q8b_layout_harness.c"), str(Q8B_DIR / "q8b_layout.c")]
+        san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
+        if subprocess.run([CC, *flags, *san, *srcs, "-o", str(cls.harness)], capture_output=True).returncode:
+            subprocess.run([CC, *flags, *srcs, "-o", str(cls.harness)], check=True)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_harness(self, *args: str) -> str:
+        r = subprocess.run([str(self.harness), *args], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def validate(self, blob: bytes) -> str:
+        p = self.tmp / "b.bin"
+        p.write_bytes(blob)
+        return self.run_harness("validate", str(p))
+
+
+class TestAbi(HarnessTestCase):
+    def test_c_layouts_match_python(self) -> None:
+        got = dict(line.split() for line in self.run_harness("abi").splitlines())
+        self.assertEqual(int(got["header"]), struct.calcsize(qb.HEADER_FMT))
+        self.assertEqual(int(got["segment"]), struct.calcsize(qb.SEGMENT_FMT))
+        self.assertEqual(int(got["fixup"]), struct.calcsize(qb.FIXUP_FMT))
+        self.assertEqual(int(got["handoff"]), 56)
+        self.assertEqual(int(got["header.console_base"]), 24)
+        self.assertEqual(int(got["header.boot_args_offset"]), 64)
+        self.assertEqual(int(got["fixup.offset"]), 8)
+        self.assertEqual(int(got["handoff.mem_size"]), 48)
+
+
+class TestValidate(HarnessTestCase):
+    def test_packed_bundle_is_accepted(self) -> None:
+        self.assertEqual(self.validate(sample_bundle()), "OK")
+
+    def mutate_header(self, blob: bytes, fmt_index: int, value: int) -> bytes:
+        fields = list(struct.unpack_from(qb.HEADER_FMT, blob))
+        fields[fmt_index] = value
+        return struct.pack(qb.HEADER_FMT, *fields) + blob[struct.calcsize(qb.HEADER_FMT):]
+
+    def segment_field(self, blob: bytes, index: int, field: int, value: int) -> bytes:
+        off = struct.calcsize(qb.HEADER_FMT) + index * struct.calcsize(qb.SEGMENT_FMT)
+        fields = list(struct.unpack_from(qb.SEGMENT_FMT, blob, off))
+        fields[field] = value
+        b = bytearray(blob)
+        struct.pack_into(qb.SEGMENT_FMT, b, off, *fields)
+        return bytes(b)
+
+    def test_header_violations(self) -> None:
+        good = sample_bundle()
+        cases = {
+            "bad bundle magic": (0, 0x12345678),
+            "unsupported bundle version": (1, 2),
+            "unexpected bundle header size": (2, 80),
+            "bad segment count": (3, 0),
+            "too many fixups": (4, 5000),
+            "unknown console kind": (5, 3),
+            "phys_align is not a power of two >= 16 KiB": (8, 0x3000000),
+            "mem_size is not a nonzero multiple of 16 KiB": (9, 0x10001000),
+            "kernel entry is not inside managed segment data": (10, 0x2),
+            "boot_args is not inside a managed segment": (11, 0x8000000),
+        }
+        for reason, (idx, value) in cases.items():
+            with self.subTest(reason):
+                self.assertEqual(self.validate(self.mutate_header(good, idx, value)), f"ERR {reason}")
+
+    def test_console_without_base(self) -> None:
+        good = sample_bundle()
+        self.assertEqual(self.validate(self.mutate_header(good, 6, 0)), "ERR console has no base address")
+
+    def test_segment_violations(self) -> None:
+        good = sample_bundle()
+        cases = [
+            ((0, 0, 2), "ERR bundle has no EL2 stub segment"),
+            ((1, 0, 1), "ERR more than one EL2 stub segment"),
+            ((1, 0, 9), "ERR unknown segment kind"),
+            ((1, 1, 1), "ERR segment reserved field is not zero"),
+            ((1, 2, len(good)), "ERR segment data lies outside the bundle"),
+            ((1, 4, 0x10), "ERR segment mem_size is smaller than file_size"),
+            ((1, 5, 0x100800), "ERR managed segment is not 4 KiB aligned"),
+            ((1, 5, 0x10000000 - 0x1000), "ERR managed segment extends past mem_size"),
+            ((2, 5, 0x100000), "ERR managed segments overlap"),
+            ((0, 5, 0x1000), "ERR EL2 stub segment has a load_offset"),
+        ]
+        for (index, field, value), want in cases:
+            with self.subTest(want):
+                self.assertEqual(self.validate(self.segment_field(good, index, field, value)), want)
+
+    def test_fixup_violations(self) -> None:
+        good = bytearray(sample_bundle())
+        off = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT)
+        orig = struct.unpack_from(qb.FIXUP_FMT, good, off)
+        cases = [
+            ((0, 10), "ERR unknown fixup kind"),
+            ((1, 3), "ERR fixup names a missing segment"),
+            ((2, 3), "ERR fixup width is not 4 or 8"),
+            ((3, 1), "ERR fixup reserved field is not zero"),
+            ((4, qb.BOOT_ARGS_SIZE - 4), "ERR fixup lies outside its segment"),
+            ((4, 2**64 - 4), "ERR fixup lies outside its segment"),
+        ]
+        for (field, value), want in cases:
+            with self.subTest(want):
+                b = bytearray(good)
+                fields = list(orig)
+                fields[field] = value
+                struct.pack_into(qb.FIXUP_FMT, b, off, *fields)
+                self.assertEqual(self.validate(bytes(b)), want)
+
+    def test_truncation_is_rejected(self) -> None:
+        # Every length through the tables and the first data bytes, then a stride over the rest.
+        good = sample_bundle()
+        dense = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT) + 8 * 24 + 64
+        for n in [*range(dense), *range(dense, len(good), 61), len(good) - 1]:
+            with self.subTest(length=n):
+                self.assertTrue(self.validate(good[:n]).startswith("ERR"))
+
+    def test_random_corruption_never_crashes(self) -> None:
+        # The harness is built with ASan/UBSan when the compiler supports it; any out-of-bounds read
+        # or overflow aborts it and fails run_harness.
+        good = sample_bundle()
+        rng = random.Random(0x51384)
+        tables = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT) + 8 * 24
+        for _ in range(300):
+            b = bytearray(good)
+            for _ in range(rng.randint(1, 8)):
+                b[rng.randrange(tables)] = rng.randrange(256)
+            self.assertRegex(self.validate(bytes(b)), r"^(OK|ERR .+)$")
+
+
+class TestPlace(HarnessTestCase):
+    MB = 1 << 20
+
+    def place(self, mem: int, align: int, virt: int, *regions: tuple[int, int]) -> str:
+        return self.run_harness("place", hex(mem), hex(align), hex(virt), *(f"{s:#x}:{z:#x}" for s, z in regions))
+
+    def test_congruent_to_virt_base(self) -> None:
+        got = int(self.place(0x10000000, 32 * self.MB, qb.DEFAULT_VIRT_BASE, (0x80001000, 0x40000000)), 16)
+        self.assertEqual((got - qb.DEFAULT_VIRT_BASE) % (32 * self.MB), 0)
+        self.assertGreaterEqual(got, 0x80001000)
+        self.assertLess(got - 0x80001000, 32 * self.MB)
+
+    def test_lowest_fitting_region_wins(self) -> None:
+        got = self.place(0x4000000, 32 * self.MB, 0, (0x200000000, 0x10000000), (0x90000000, 0x2000000),
+                         (0xA0000000, 0x8000000))
+        self.assertEqual(got, "0xa0000000")
+
+    def test_adjacent_regions_are_merged(self) -> None:
+        self.assertEqual(self.place(0x8000000, 32 * self.MB, 0, (0xA4000000, 0x4000000), (0xA0000000, 0x4000000)),
+                         "0xa0000000")
+
+    def test_no_fit(self) -> None:
+        self.assertEqual(self.place(0x8000000, 32 * self.MB, 0, (0xA0000000, 0x7FFF000)), "NONE")
+        self.assertEqual(self.place(0x8000000, 32 * self.MB, 0x1000000, (0xA0000000, 0x8000000)), "NONE")
+
+    def test_regions_near_the_top_of_the_address_space(self) -> None:
+        self.assertEqual(self.place(0x4000000, 32 * self.MB, 0, (2**64 - 0x2000000, 0x2000000 - 1)), "NONE")
+        self.assertEqual(self.place(0x4000000, 32 * self.MB, 0, (2**64 - 0x1000, 0x2000)), "NONE")
+
+
+class TestFixups(HarnessTestCase):
+    def apply(self, blob: bytes, phys: int, fb_base: int = 0xE0000000) -> list[bytes]:
+        p = self.tmp / "f.bin"
+        p.write_bytes(blob)
+        out = self.run_harness("fixup", str(p), hex(phys), "19200000", hex(fb_base), "0x7e9000", "7680",
+                               "1920", "1080", "32")
+        self.assertFalse(out.startswith("ERR"), out)
+        return [bytes.fromhex(line) for line in out.splitlines()]
+
+    def test_boot_args_fields(self) -> None:
+        blob = sample_bundle()
+        phys = 0x8E000000 + ((qb.DEFAULT_VIRT_BASE - 0x8E000000) % (32 << 20))
+        ba = self.apply(blob, phys)[2]
+        physbase, memsize, top = struct.unpack_from("<QQQ", ba, 16)
+        self.assertEqual(struct.unpack_from("<HH", ba, 0), (2, 2))
+        self.assertEqual(struct.unpack_from("<Q", ba, 8)[0], qb.DEFAULT_VIRT_BASE)
+        self.assertEqual((physbase, memsize), (phys, 0x10000000))
+        hdr = struct.unpack_from(qb.HEADER_FMT, blob)
+        self.assertGreater(top, phys + hdr[11])
+        self.assertEqual((top - phys) % 0x400000, 0)
+        self.assertEqual(struct.unpack_from("<6Q", ba, 40), (0xE0000000, 1, 7680, 1920, 1080, 32))
+        self.assertEqual(ba[0x6C:0x6F], b"-v\0")
+
+    def test_without_gop_display_is_off(self) -> None:
+        ba = self.apply(sample_bundle(), 0x90000000, fb_base=0)[2]
+        self.assertEqual(struct.unpack_from("<2Q", ba, 40), (0, 0))
+
+    def test_four_byte_overflow_is_reported(self) -> None:
+        b = bytearray(sample_bundle())
+        off = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT)
+        fields = list(struct.unpack_from(qb.FIXUP_FMT, b, off))
+        fields[2] = 4  # physBase as a 4-byte field
+        struct.pack_into(qb.FIXUP_FMT, b, off, *fields)
+        p = self.tmp / "o.bin"
+        p.write_bytes(bytes(b))
+        out = self.run_harness("fixup", str(p), "0x880000000", "0", "0", "0", "0", "0", "0", "0")
+        self.assertEqual(out, "ERR fixup value does not fit in 4 bytes")
+
+
+class TestPacker(unittest.TestCase):
+    def test_elf_extent_includes_bss(self) -> None:
+        elf = minimal_elf([(0x40080000, 0x1E1C, 0x1E1C), (0x40081E40, 0, 0x20160)])
+        self.assertEqual(qb.elf_load_extent(elf), (0x1E1C, 0x21FA0))
+
+    def test_el2_binary_must_match_elf(self) -> None:
+        with self.assertRaises(ValueError):
+            sample_bundle(el2_bin=b"\xaa" * 0x30)
+
+    def test_cmdline_limit(self) -> None:
+        with self.assertRaises(ValueError):
+            sample_bundle(cmdline="x" * 1024)
+        sample_bundle(cmdline="x" * 1023)
+
+    def test_entry_offset_checks(self) -> None:
+        for bad in (2, 256, -4):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                sample_bundle(entry_offset=bad)
+
+    def test_console_specs(self) -> None:
+        self.assertEqual(qb.parse_console("geni:0x884000"), (2, 0x884000))
+        self.assertEqual(qb.parse_console("none"), (0, 0))
+        for bad in ("geni", "uart:0x1", "pl011:"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                qb.parse_console(bad)
+
+    def test_kernel_too_large_for_mem_size(self) -> None:
+        with self.assertRaises(ValueError):
+            sample_bundle(kernel=b"\0" * 0x400000, mem_size=0x400000)
+
+
+@unittest.skipUnless(os.environ.get("MALUM_Q8B_QEMU") == "1", "set MALUM_Q8B_QEMU=1 to run the QEMU smoke test")
+class TestQemuSmoke(unittest.TestCase):
+    def test_smoke(self) -> None:
+        r = subprocess.run([sys.executable, str(Q8B_DIR / "qemu_smoke.py")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

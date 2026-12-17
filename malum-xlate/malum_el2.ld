@@ -12,7 +12,9 @@ PHDRS
 
 SECTIONS
 {
-  . = 0x40080000;
+  /* The Q8B stub is placed at run time; its build links at a second base to prove the binary is
+   * position-independent (build_q8b.py). */
+  . = DEFINED(MALUM_EL2_BASE) ? MALUM_EL2_BASE : 0x40080000;
 
   .text : {
     *(.text.boot)

@@ -1,0 +1,208 @@
+# Radxa Dragon Q8B (SC8280XP) port: platform split and staged bring-up
+
+Date: 2026-12-16. Status: Stage 1a implemented and passing under QEMU (see below). Nothing has run on a Q8B yet.
+
+## Why
+
+Malum boots the stock `vma2` kernelcache on BCM2712. The Q8B (Snapdragon 8cx Gen 3, SC8280XP,
+4× Cortex-X1C + 4× Cortex-A78C, Adreno 690) is a faster ARM64 board with UEFI, PCIe/NVMe, UFS and
+USB 3. This document records which Malum code is BCM2712-specific, what SC8280XP needs instead, and
+the order of a bring-up that can be verified one stage at a time.
+
+## Sources
+
+- Linux `arch/arm64/boot/dts/qcom/sc8280xp.dtsi` (torvalds/linux master, fetched 2026-12-16).
+- Radxa Q8B DTS patch series v4 (`20261029-q8b-dts-v4`, linux-pci patchwork, Tested-by Qualcomm), not yet
+  merged. v1 (2026-09-01) was the first posting.
+- Linux `drivers/tty/serial/qcom_geni_serial.c` and `include/linux/soc/qcom/geni-se.h` for the GENI UART.
+- Radxa firmware `dragon-q8b_flat_build_wp_261015` and its changelog; Radxa OS `rsdk-r8`.
+- ctr54188/radxa-dragon-q8b-fixes (EL2 on the Q8B, ADSP preload with qebspil).
+- PureDarwin's SC8280XP (ThinkPad X13s) target: open-source XNU with its own UEFI loader, `IOGOPFramebuffer`
+  and an Adreno 690 DRM driver. It builds XNU from source, so it does not answer the 16 KiB question below.
+- Web research notes for the GPU and board status: `2026-12-16-q8b-adreno-research.md` (same directory).
+- PAuth (fetched 2026-12-17): FreeBSD review D39748 (PAC disabled on the Windows Dev Kit 2023 because the
+  firmware traps the key registers via `SCR_EL3.APK`/`HCR_EL2.APK`); the Arm A-profile pseudocode
+  `IsAPIBKeyEnabled()`; the Cortex-A78 TRM r1p1 (101430, 4/16/64 KiB granules, `TGran16` = 1).
+- Radxa docs (fetched 2026-12-17): Q8B BIOS menu (`Hypervisor Settings`), UART debug page, SPI/EDL flashing.
+
+## 1. Platform dependency inventory
+
+### `malum-xlate`
+
+| Piece | BCM2712 assumption | Q8B replacement |
+|---|---|---|
+| `malum_pack.py` stage-1 loader (`kernel_2712.img`) | Pi firmware loads a raw image at `0x80000`; VC mailbox framebuffer | UEFI application (PE/COFF) that reads payloads from the ESP and takes the framebuffer from GOP |
+| `malum_pack.py` memory layout | Fixed `PHYS_BASE 0x42F04000`, `EL2_PA 0x40080000`, DT/boot_args/TC/RD PAs | Chosen at run time from the UEFI memory map. DRAM starts at `0x80000000` with firmware carve-outs |
+| `malum_el2.c` (`TARGET_PI5`) | PL011 at `0x1c00030000`, GIC-400 MMIO, PSCI MPIDR Aff1, fixed SMP handoff PAs, GIC-400 IRQ relay | GENI UART TX, GICv3 (no relay needed until proven otherwise), handoff PAs passed in by the loader |
+| `malum_el2.ld` | Linked at `0x40080000`, stacks below it | Position-independent stub or a link address taken from the loader |
+| DeviceTree patches (`malum_pack.py`) | `ARM,gicv2`, GIC-400 regs, RP1 UART0, `arm-io ranges` at `0x1000000000`, Pi display node | Keep stock `vma2` GICv3; GICD `0x17a00000`, GICR `0x17a60000` stride `0x20000`; arm-io below `0x80000000` |
+| `inject_el1_shim.py` / `malum_el1_shim.c` | GICv2 trampolines (they fall through to stock code when ICC sysregs exist) | Unchanged at first. The EL0 PAC emulation path depends on gate G3 |
+| `malum_xlate.py` | Kernelcache-specific, not board-specific | Unchanged |
+
+`boot_vma2_qemu.py` (QEMU `virt`, GICv3, PL011) is the closest existing template: it already boots
+the `vma2` kernel on GICv3 with the stock GIC driver.
+
+`appledt.py` and `nvram.py` are present since `f2e2a71`, and `tests/test_appledt_nvram.py` covers them. The
+"Known gap" note in `README.md` is stale: `python3 -I malum_pack.py` fails only because `-I` drops the script
+directory from `sys.path`.
+
+### `malum-kext`
+
+Every driver is BCM2712/RP1 hardware or the VideoCore mailbox. Nothing ports as-is:
+
+| Driver | Coupling | Q8B |
+|---|---|---|
+| `v3d71_hw`, `malum_v3d_service` | V3D 7.1 | Replaced by Adreno (Stage 3b) |
+| `vc_mailbox`, `rtc_bcm2712`, `status_bcm2712`, `led_bcm2712`, `pwrbtn_bcm2712` | VC firmware mailbox | No equivalent. RTC is the PMK8280 PMIC over SPMI. The fan runs as an ADSP firmware service |
+| `display_bcm2712`, `iomfb_pi5` | Mailbox framebuffer | GOP framebuffer (Stage 3a). The `IOMobileFramebufferLegacy` side of `iomfb_pi5` is reusable |
+| `sdhci_bcm2712`, `sdio_bcm2712`, `wifi_bcm43455` | Broadcom SDHCI/SDIO | SDHCI-MSM (SD), UFS (out of scope, see Non-goals), WCN6855/NFA765 on PCIe |
+| `pcie_bcm2712`, `nvme_bcm2712` | brcmstb RC bring-up, RP1 DMA window | The NVMe queue logic is reusable. The RC is Qualcomm DWC, and UEFI already trains the link it boots from |
+| `xhci_rp1`, `usb_storage_rp1`, `apple_usb` | RP1 DWC3 behind PCIe | SoC DWC3 at `0xa6f8800` (`usb_0`). The xHCI core logic and the Apple-stack approach carry over |
+| `eth_rp1_macb` | Cadence GEM on RP1 | Q8B Ethernet differs (`eth_fw.bin` in firmware); to be identified |
+
+Important difference: on SC8280XP the PCIe, UFS and USB nodes are `dma-coherent` but sit behind
+`apps_smmu` (`0x15000000`, SMMU-500). The BCM2712 cache-maintenance workaround does not apply. In its place,
+the SMMU state UEFI leaves behind (bypass or translating) decides whether device DMA works at all.
+
+### `malum-metal` and `malum-air2v3d`
+
+Both target V3D 7.1 end to end (CLE packets, QPU code, TFU/CSD). Three parts carry over: the architecture
+(Metal plug-in → `malum_gpud` → Mesa Gallium via `libdrm-xnu`), the AIR → NIR front end and the `drm-xnu`
+shim. The V3D backend, the packet layer and the kernel HAL do not.
+
+## 2. Q8B facts used by the plan
+
+| Item | Value | Source |
+|---|---|---|
+| CPUs | 8 (X1C + A78C). Linux enumerates MPIDRs `0x000`…`0x700` (Aff1 = core) | sc8280xp.dtsi |
+| PSCI | 1.0, `smc` | sc8280xp.dtsi |
+| GIC | v3, GICD `0x17a00000` (64 KiB), GICR `0x17a60000`, 8 × `0x20000` | sc8280xp.dtsi |
+| Debug UART | `uart17`, GENI SE at `0x00884000`, `serial0`, compatible `qcom,geni-debug-uart`. Radxa calls it UART0: 40-pin header pin 8 (TX), 10 (RX), 6 (GND), 115200 8N1 | Q8B DTS patch, Radxa UART debug page |
+| DRAM | Starts `0x80000000`. `no-map` carve-outs `0x80000000`–`0x8E400000` and `0xAEB00000`–`0xC5100000` (plus the board's `0x8C600000` video region) | sc8280xp.dtsi, Q8B DTS |
+| GPU / display | Adreno at `0x3d00000`, MDSS0 at `0xae00000`, DP2 on the Q8B display output | sc8280xp.dtsi, Q8B DTS |
+| EL2 | Only with BIOS `Hypervisor Override = Enabled` (menu `Radxa Platform Configuration → Hypervisor Settings`), or `Auto` plus `/chosen/radxa,enable-kvm` in the DTB. At EL2 the firmware no longer preloads ADSP/CDSP, so the firmware fan service stops unless qebspil preloads it. Firmware changelog 260916: "Fix video firmware node for Hypervisor boot" | radxa-dragon-q8b-fixes, Radxa BIOS docs and changelog |
+
+GENI polled TX, as done by Linux `qcom_geni_serial_poll_put_char`:
+`M_IRQ_CLEAR(0x618) = M_CMD_DONE`, `UART_TX_TRANS_LEN(0x270) = n`, `M_CMD0(0x600) = 1 << 27`,
+`TX_FIFOn(0x700) = word`, then poll `M_IRQ_STATUS(0x610)` for bit 0. This assumes UEFI left the SE
+configured as a FIFO-mode UART with its clocks on. Gate G6 checks that.
+
+## 3. Gates measured on the first boot
+
+Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the plan at that point.
+
+| Gate | Check | If it fails |
+|---|---|---|
+| G1 | `CurrentEL == 2` in the loader, before and after `ExitBootServices` | The Malum design needs EL2 (sysreg traps via `HCR_EL2.TIDCP`, PSCI relay). No EL1-only fallback is planned. Untested alternative: Secure Launch via slbounce, as on Windows SC8280XP devices (the flat build ships `devcfg_windows_hyp.mbn`) |
+| G2 | `ID_AA64MMFR0_EL1.TGran16 != 0` on X1C and A78C | The stock `vma2` kernel uses 16 KiB pages. Without TGran16 a shadow MMU is required, a separate project. The porting guide says 8cx is 4 KiB-only, but that row groups 8cx with Oryon. The Arm Cortex-A78 TRM gives an MMFR0 reset value with TGran16 = 1 |
+| G3 | `ID_AA64ISAR1_EL1` APA/API/GPA fields; the stub's PAuth trap message | Expected present (A78C). The kernel's own `SCTLR_EL1.En*` constants are cleared in the bundle (Stage 1b), so PAC HINT instructions stay NOPs. A trap message now means a code path the patch missed. EL0 PAC under the shim is still unreviewed |
+| G4 | `CNTFRQ_EL0` (expected 19.2 MHz) | DT `timebase-frequency` comes from the measured value, never a constant |
+| G5 | UEFI memory map: largest conventional region ≥ 3 GiB that admits `PHYS_BASE ≡ VIRT_BASE (mod 32 MiB)` | Reduce `MEM_SIZE`, or patch the kernel's physmap assumption |
+| G6 | GENI TX works after `ExitBootServices` | Fall back to the GOP framebuffer for the first output (Stage 1b) |
+| G7 | No reset within 60 s of `ExitBootServices` | Pet or disable the APSS watchdog in the EL2 stub |
+
+## 4. Stages
+
+### Stage 1a: UEFI loader and EL2 stub on QEMU (no board needed)
+
+- `malum-xlate/q8b/`: a freestanding UEFI application (C, `clang --target=aarch64-unknown-windows`,
+  `lld-link /subsystem:efi_application`, no gnu-efi). It loads the EL2 stub, kernelcache, DT, TrustCache and
+  boot_args from the ESP. It picks the region from the memory map (G5), records GOP mode and base, and calls
+  `ExitBootServices`. Then it cleans the caches, turns the MMU off and enters the stub with a handoff struct
+  (all PAs, UART base, framebuffer).
+- `malum_el2.c`: a `TARGET_Q8B` build that takes every PA from the handoff struct. Kernel entry and the SMP
+  handoff addresses become `PHYS_BASE`-relative. It uses a GENI `uart_putc` and keeps the existing GICv3 path.
+- Acceptance: under `qemu-system-aarch64 -M virt,virtualization=on,gic-version=3` with edk2, the loader
+  enters the stub at EL2 and the stub reaches `enter_el1_kernel`. QEMU has no GENI model, so this test sets
+  the same stub binary to its PL011 console at run time. Host tests cover memory-map selection, bundle
+  validation and fixups.
+- Result (2026-12-16, QEMU 10.2.2, edk2 from Homebrew, Cortex-A76 model): `qemu_smoke.py` passes all 14
+  checks. Probe mode writes `probe.txt` and `fw.dtb` (with `acpi=off`; with ACPI, edk2 publishes no DTB).
+  Boot mode runs loader → `ExitBootServices` → stub at EL2 → stand-in kernel at EL1. The stand-in reads
+  the boot_args fields (physBase, memSize, topOfKernelData, GOP video) as expected and powers off
+  through the stub's PSCI relay. `tests/test_q8b_loader.py` covers the C layout code (ASan/UBSan) and the
+  packer. The Pi 5 and QEMU stub builds are byte-identical before and after the change.
+- Decisions made in 1a: one bundle file with run-time fixups, so the loader knows neither the Apple DT nor
+  the boot_args layout. The stub is position-independent (stacks in `.bss`), and `build_q8b.py` proves
+  this by linking at two bases. PSCI `CPU_ON` reports NOT_SUPPORTED until Stage 2. `HCR_EL2.API/APK` stay
+  0, so a PAuth trap stops the stub with a G3 message instead of guessing.
+
+### Stage 1b: first output on the Q8B
+
+- Boot the loader from a USB stick (ESP only). Print G1–G7 over GENI on `uart17`. If GENI fails, draw the
+  same lines into the GOP framebuffer.
+- Write the firmware's own DTB (EFI configuration table `EFI_DTB_TABLE_GUID`) and the UEFI memory map to the
+  ESP. Everything in section 2 then gets checked against the board's live DTB instead of the patch series.
+- Then boot the kernelcache single-CPU (`cpus=1`) with the Q8B DT (GICv3 in `arm-io`). The kernel's console
+  is still PL011, so XNU output is relayed to the stub, which writes it to GENI.
+- Acceptance: XNU's banner and `-v` log on the serial adapter, with the raw UART log kept.
+- Host-side result (2026-12-17, QEMU 10.2.2): `qemu_xnu.py` boots the real translated 26B131 kernelcache
+  (`vma2_arm64_e.img`) through `BOOTAA64.EFI` and the Q8B stub. The managed range sits where the UEFI memory
+  map allows (0x48f04000 in QEMU, not the Pi's fixed 0x42f04000). XNU prints its banner, reaches BSD init and
+  waits for the root device (no disk attached). The relay console and direct PL011 produced the same log
+  lines, apart from timestamps and interleaving.
+- Decisions made in 1b:
+  - The bundle carries the TrustCache at phys_base below the kernel. XNU panics early otherwise
+    ("TrustCache region is in an unexpected place", `arm_vm_init.c`).
+  - DT values that depend on phys_base or CNTFRQ_EL0 are written as unique sentinels and turned into
+    loader fixups (`q8b_dt.py`).
+  - Serial relay instead of a GENI driver in the EL1 shim. `serial_putc` and the one-instruction
+    `cons_ops[0].putc` thunk in front of it become `hvc` with `RAVYN_HVC_CONSOLE_PUTC` (0x77770008). Both
+    are found through com.apple.kernel's LC_SYMTAB and `_cons_ops`, and checked against the 26B131 bytes.
+    `uart0` points at a zeroed RAM page below the kernel, so the pl011 driver registers without touching
+    device MMIO. Cost: one EL2 round trip per character, console output only.
+  - PAuth off (`q8b_kernel.patch_pauth_off`, applied by `make_bundle.py`). The translator leaves about 105,000
+    `pacibsp`/`autibsp` HINTs in place but has already turned `retab` into `ret`. XNU sets
+    `SCTLR_EL1.EnIA/EnIB/EnDA/EnDB`: the start-up constant `0x12001000FC14793D`, plus the mask
+    `0xC8002000` on four exception paths (and one BIC). On a PAuth core, signed LRs would then be returned
+    to unchecked. The patch clears those bits in the six constants (12 words). It refuses an image where
+    any `msr sctlr_el1` in `__TEXT_EXEC` does not follow a patched constant. Arm's `IsAPI*KeyEnabled()`
+    tests the enable bit before `HCR_EL2.API`/`SCR_EL3.API`, so nothing traps whatever the firmware sets.
+    The kernel never accesses the key registers, so the SC8280XP firmware's APK trap is not hit. QEMU
+    evidence (`qemu_xnu.py --cpu`): `neoverse-v1,sve=off` and `max,pauth-impdef=on,sme=off,sve=off` stop
+    at the stub's G3 message without the patch, and reach the root-device wait with it. With plain `max`, XNU
+    also uses SME (EC 0x1D trap); X1C/A78C have neither SME nor SVE.
+  - Managed segments may be zero-filled reservations (`file_size` 0); the loader still rejects an empty
+    EL2 segment or `mem_size` 0.
+- Findings outside the Q8B code, recorded rather than fixed here:
+  - `boot_vma2_qemu.py` places the TrustCache above the kernel and uses the image without the shim
+    patches. With the 26B131 kernelcache it panics before serial init (TrustCache placement, and the debug
+    boot-arg check on the unpatched image).
+  - `inject_el1_shim.py` needs GCC: clang rejects `str qN` inline asm under `-mgeneral-regs-only`. On macOS
+    the shim was built with clang using `-mno-implicit-float` plus no vectorizers instead. Its disassembly has
+    SIMD instructions only in `read_qreg`/`write_qreg`. That is a local workaround, not a supported path.
+- Board risks still open: G6 (GENI after `ExitBootServices`), G7 (watchdog), SC8280XP GIC/timer interrupt
+  numbers versus the vma2 tree, and whether one contiguous conventional region of 0xBC000000 bytes exists
+  (G5).
+
+### Stage 2: base peripherals
+
+Order: GICv3 + timer + all 8 CPUs via PSCI (DT `cpus` nodes with real MPIDRs; check heterogeneous MIDR
+handling in `vma2`), then SMMU state (read S2CRs for PCIe/USB SIDs; program bypass only where UEFI left
+translation in place), then NVMe on the UEFI-trained PCIe link (reuse the `nvme_bcm2712` queue code, drop the
+brcmstb RC code), then USB via DWC3/xHCI. The references are the Linux drivers for each block.
+PCIe hazard (DTS v4 notes): config-space reads to a powered-off downstream port of the TC9563 switch raise an
+SError instead of returning all-ones and stop the boot. Never probe disabled TC9563 functions.
+Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained before the loader) or with a
+`cpu max frequency` limit set in BIOS.
+
+### Stage 3: display and graphics
+
+- 3a: GOP framebuffer as the scanout behind the existing `IOMobileFramebufferLegacy` service (no mode
+  setting, fixed resolution). This gives WindowServer a CPU-rendered desktop.
+- 3b (evaluation only): Adreno 690 through Mesa freedreno/turnip via `drm-xnu`. That needs a kernel-side
+  msm-like DRM ABI (GEM, submit, fences), GMU firmware, the zap shader through a TZ SCM call, GPU SMMU
+  page tables, and an AIR → NIR → ir3 path instead of V3D. Firmware: zap shader `qcdxkmsuc8280.mbn` (the
+  `zap-shader` subnode of `gpu@3d00000`), GMU `qcom/a660_gmu.bin`, SQE `qcom/a660_sqe.fw`. PureDarwin's
+  `PDDRMmsm` (Adreno 690) is the reference to study first: PureDarwin documents it as its own clean-room
+  implementation of the msm interface, with an SC8280XP bring-up write-up in
+  `PDDRMmsm/spec/a690-sc8280xp-bringup.md`. Reusing its code is still subject to PureDarwin's license.
+- Risk: kext collection size. With its display driver PureDarwin's kexts outgrew the room below the kernel
+  and other board drivers had to leave the collection. Malum's injected drivers share that constraint.
+
+## Non-goals
+
+- EL1-only operation under Gunyah.
+- UFS (decided 2026-12-17: the board will not use UFS storage; NVMe is the boot and root disk).
+- Windows-style ACPI boot. The plan uses the DTB.
+- Any change to the Pi 5 path. Q8B code lives behind its own target and must not alter `TARGET_PI5` builds.

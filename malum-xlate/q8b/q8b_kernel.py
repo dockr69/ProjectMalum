@@ -1,0 +1,166 @@
+"""Q8B-only patches to the translated vma2 kernelcache (vma2_arm64_e.img).
+
+Console relay: the Q8B has no PL011, and with HCR_EL2.VM = 0 the EL2 stub cannot trap MMIO. XNU's
+serial_putc() is replaced by an HVC to the stub (RAVYN_HVC_CONSOLE_PUTC, x1 = character), which
+writes the character to its own console (GENI on the board, PL011 under QEMU). serial_putc is
+located through com.apple.kernel's LC_SYMTAB and its original prologue is checked before patching.
+The console (cons_ops[0].putc) does not call serial_putc: it points at a one-instruction thunk right
+before it that branches to the internal serial_putc_options(c, poll). That thunk becomes a NOP, so the
+console falls through into the relay too (poll is ignored; the stub's console wait is bounded).
+XNU's serial_init still needs a PL011 to register, so q8b_dt.py points uart0 at an unused RAM page
+below the kernel (q8b_bundle.CONSOLE_PAGE_OFFSET); the pl011 driver's register writes land there.
+
+Pointer authentication off: malum_xlate.py rewrites RETAB/BRAA/AUT*/PAC* (non-HINT) for the PAuth-less
+Cortex-A76, but leaves the HINT-space PACIBSP/AUTIBSP in place (NOPs there). XNU still sets
+SCTLR_EL1.EnIA/EnIB/EnDA/EnDB: once at boot, and on four exception paths. On a core with FEAT_PAuth
+(SC8280XP's Cortex-A78C/X1C), PACIBSP would sign LR and the translated RET would jump to the signed
+address. Clearing those bits in the kernel's own constants makes every PAC HINT a NOP again. In the
+architecture's IsAPI*KeyEnabled(), Enable == 0 is checked before HCR_EL2.API and SCR_EL3.API, so nothing
+traps whatever the firmware sets. The kernel never accesses the key registers (APK traps stay unused).
+"""
+from __future__ import annotations
+
+import struct
+
+FILESET_ENTRY = 0x80000035  # LC_FILESET_ENTRY
+LC_SYMTAB = 0x2
+MH_MAGIC_64 = 0xFEEDFACF
+KERNEL_ENTRY_ID = "com.apple.kernel"
+LINK_BASE = 0xFFFFFE0007004000  # vma2 kernelcache link address; the image is flat (fileoff == vmaddr - base)
+
+HVC_CONSOLE_PUTC = 0x77770008  # malum_el2.c RAVYN_HVC_CONSOLE_PUTC
+NOP = 0xD503201F
+
+# 26B131 serial_putc prologue: pacibsp; stp x22, x21, [sp, #-0x30]!; stp x20, x19, [sp, #0x10];
+# stp x29, x30, [sp, #0x20]; add x29, sp, #0x20
+SERIAL_PUTC_PROLOGUE = (0xD503237F, 0xA9BD57F6, 0xA9014FF4, 0xA9027BFD, 0x910083FD)
+CONSOLE_RELAY = (
+    0xAA0003E1,  # mov  x1, x0
+    0xD2800100,  # movz x0, #0x0008
+    0xF2AEEEE0,  # movk x0, #0x7777, lsl #16
+    0xD4000002,  # hvc  #0
+    0xD65F03C0,  # ret
+)
+
+SCTLR_EL1_PAUTH = (1 << 31) | (1 << 30) | (1 << 27) | (1 << 13)  # EnIA | EnIB | EnDA | EnDB
+SCTLR_EL1_BOOT = 0x12001000FC14793D  # 26B131 start: movk x0 x4; msr sctlr_el1, x0
+PAUTH_MASK_SITES = 5  # 26B131: four exception paths OR SCTLR_EL1_PAUTH in, one BICs it out
+TEXT_EXEC = (0x00F94000, 0x028D0000)  # malum_xlate.VMA2_TEXT_EXEC_OFF / _SIZE (file offset, size)
+MSR_SCTLR_EL1 = 0xD5181000  # | Rt
+SCTLR_WINDOW = 8  # words: a patched constant must end at most this far before each msr sctlr_el1
+
+
+def _movk(rd: int, imm16: int, hw: int) -> int:
+    return 0xF2800000 | (hw << 21) | (imm16 << 5) | rd
+
+
+def _movk_seq(rd: int, value: int) -> tuple[int, ...]:
+    """movk rd, #value[63:48], lsl #48 ... movk rd, #value[15:0], as XNU builds 64-bit constants."""
+    return tuple(_movk(rd, (value >> (16 * hw)) & 0xFFFF, hw) for hw in (3, 2, 1, 0))
+
+
+def _find_words(img: bytes, words: tuple[int, ...], lo: int, hi: int) -> list[int]:
+    needle = struct.pack(f"<{len(words)}I", *words)
+    found, at = [], img.find(needle, lo, hi)
+    while at >= 0:
+        if at % 4 == 0:
+            found.append(at)
+        at = img.find(needle, at + 1, hi)
+    return found
+
+
+def _load_commands(img: bytes, base: int):
+    magic, _, _, _, ncmds, _, _, _ = struct.unpack_from("<8I", img, base)
+    if magic != MH_MAGIC_64:
+        raise ValueError(f"no 64-bit Mach-O header at {base:#x}")
+    off = base + 32
+    for _ in range(ncmds):
+        cmd, size = struct.unpack_from("<II", img, off)
+        if size < 8 or off + size > len(img):
+            raise ValueError("malformed load command")
+        yield cmd, off
+        off += size
+
+
+def kernel_symbol(img: bytes, name: str) -> int:
+    """Address of a defined symbol in the com.apple.kernel fileset entry."""
+    for cmd, off in _load_commands(img, 0):
+        if cmd != FILESET_ENTRY:
+            continue
+        _vmaddr, fileoff, id_off = struct.unpack_from("<QQI", img, off + 8)
+        entry_id = img[off + id_off:img.index(b"\0", off + id_off)].decode()
+        if entry_id != KERNEL_ENTRY_ID:
+            continue
+        for cmd2, off2 in _load_commands(img, fileoff):
+            if cmd2 != LC_SYMTAB:
+                continue
+            symoff, nsyms, stroff, strsize = struct.unpack_from("<4I", img, off2 + 8)
+            want = name.encode()
+            found = []
+            for i in range(nsyms):
+                strx, _ntype, _sect, _desc, value = struct.unpack_from("<IBBHQ", img, symoff + 16 * i)
+                if strx >= strsize:
+                    raise ValueError("symbol name offset outside the string table")
+                s = stroff + strx
+                if img[s:s + len(want) + 1] == want + b"\0" and value:
+                    found.append(value)
+            if len(found) != 1:
+                raise ValueError(f"{name}: expected one definition in {KERNEL_ENTRY_ID}, found {len(found)}")
+            return found[0]
+    raise ValueError(f"{KERNEL_ENTRY_ID} or its LC_SYMTAB not found")
+
+
+def _chained_target(raw: int) -> int:
+    """Target of a kernel-cache chained pointer (DYLD_CHAINED_PTR_64_KERNEL_CACHE: low 30 bits are the
+    offset from the cache base)."""
+    return LINK_BASE + (raw & 0x3FFFFFFF)
+
+
+def patch_console_relay(img: bytearray) -> int:
+    """Rewrites serial_putc and the console thunk to the HVC relay in place; returns serial_putc's address.
+    Refuses an image whose code or cons_ops do not match 26B131."""
+    snapshot = bytes(img)
+    va = kernel_symbol(snapshot, "_serial_putc")
+    off = va - LINK_BASE
+    if not 4 <= off <= len(img) - 4 * len(CONSOLE_RELAY):
+        raise ValueError(f"_serial_putc {va:#x} lies outside the image")
+    got = struct.unpack_from(f"<{len(SERIAL_PUTC_PROLOGUE)}I", img, off)
+    if got != SERIAL_PUTC_PROLOGUE:
+        raise ValueError(f"_serial_putc at {va:#x} does not have the expected 26B131 prologue: "
+                         + " ".join(f"{w:08x}" for w in got))
+    thunk, = struct.unpack_from("<I", img, off - 4)
+    cons_ops_off = kernel_symbol(snapshot, "_cons_ops") - LINK_BASE
+    if not 0 <= cons_ops_off <= len(img) - 8:
+        raise ValueError("_cons_ops lies outside the image")
+    if (thunk & 0xFC000000) != 0x14000000 or _chained_target(struct.unpack_from("<Q", img, cons_ops_off)[0]) != va - 4:
+        raise ValueError(f"cons_ops[0].putc is not the B thunk at {va - 4:#x}")
+    struct.pack_into("<I", img, off - 4, NOP)
+    struct.pack_into(f"<{len(CONSOLE_RELAY)}I", img, off, *CONSOLE_RELAY)
+    return va
+
+
+def patch_pauth_off(img: bytearray, text_exec: tuple[int, int] = TEXT_EXEC) -> list[int]:
+    """Clears EnIA/EnIB/EnDA/EnDB from every SCTLR_EL1 constant XNU builds, in place; returns the patched
+    VAs. Refuses (image unchanged) unless it finds exactly the 26B131 sites and, afterwards, every
+    msr sctlr_el1 in __TEXT_EXEC follows a patched constant."""
+    lo, size = text_exec
+    hi = lo + size
+    if not (0 <= lo <= hi <= len(img) and lo % 4 == 0):
+        raise ValueError("__TEXT_EXEC range lies outside the image")
+    boot = _movk_seq(0, SCTLR_EL1_BOOT) + (MSR_SCTLR_EL1,)
+    boot_sites = _find_words(img, boot, lo, hi)
+    if len(boot_sites) != 1:
+        raise ValueError(f"boot SCTLR_EL1 constant: expected 1 site, found {len(boot_sites)}")
+    mask_sites = [(off, rd) for rd in range(31)
+                  for off in _find_words(img, _movk_seq(rd, SCTLR_EL1_PAUTH), lo, hi)]
+    if len(mask_sites) != PAUTH_MASK_SITES:
+        raise ValueError(f"SCTLR_EL1 PAuth mask: expected {PAUTH_MASK_SITES} sites, found {len(mask_sites)}")
+    ends = [off + 12 for off in boot_sites] + [off + 12 for off, _ in mask_sites]  # last movk
+    for rt in range(32):
+        for msr in _find_words(img, (MSR_SCTLR_EL1 | rt,), lo, hi):
+            if not any(0 < msr - end <= 4 * SCTLR_WINDOW for end in ends):
+                raise ValueError(f"msr sctlr_el1 at {LINK_BASE + msr:#x} does not follow a known constant")
+    struct.pack_into("<4I", img, boot_sites[0], *_movk_seq(0, SCTLR_EL1_BOOT & ~SCTLR_EL1_PAUTH))
+    for off, rd in mask_sites:
+        struct.pack_into("<4I", img, off, *_movk_seq(rd, 0))
+    return sorted(LINK_BASE + off for off in [boot_sites[0]] + [o for o, _ in mask_sites])

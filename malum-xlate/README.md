@@ -157,6 +157,52 @@ sudo reboot '0 tryboot'
 ```
 
 
+## Radxa Dragon Q8B (SC8280XP), experimental
+
+Stages 1a and 1b (host side) of [the Q8B port](../docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md):
+a UEFI loader, a `TARGET_Q8B` build of the EL2 stub, a Q8B DeviceTree and a serial relay for XNU. Tested under
+QEMU `virt` with edk2 at EL2, including the real 26B131 kernelcache up to the root-device wait. Nothing has run
+on a Q8B yet, and the GENI console path is unverified.
+
+| File | Role |
+|---|---|
+| `q8b/efi_loader.c`, `q8b/efi_jump.S` | `BOOTAA64.EFI`: checks gates G1–G5, places the managed range from the UEFI memory map, applies fixups, exits boot services and enters the stub with the MMU off |
+| `q8b/q8b_abi.h`, `q8b/q8b_layout.c` | Bundle and handoff layouts, plus validation, placement and fixups (host-tested by `tests/test_q8b_loader.py`) |
+| `q8b/q8b_bundle.py` | Packs `\malum\bundle.bin` (EL2 stub, kernel, boot_args and run-time fixups) |
+| `q8b/build_q8b.py` | Builds the loader and the stub, and rejects a stub that is not position-independent |
+| `q8b/qemu_smoke.py`, `q8b/qemu_payload.S` | End-to-end check: loader → stub → EL1 stand-in kernel → PSCI power-off |
+| `q8b/q8b_dt.py` | Apple DeviceTree for profile `q8b` (SC8280XP GICv3) or `qemu`; phys_base and CNTFRQ values become loader fixups |
+| `q8b/q8b_kernel.py` | Serial relay: XNU `serial_putc` and the console thunk → HVC → stub console (GENI on the board). PAuth off: clears `SCTLR_EL1.En*` in XNU's constants, because the Q8B cores implement PAuth |
+| `q8b/make_bundle.py` | Packs the real bundle: stub + `vma2_arm64_e.img` + TrustCache + DeviceTree |
+| `q8b/qemu_xnu.py` | Boots the real kernelcache through loader and stub under QEMU; passes when XNU's banner appears |
+
+Build, with LLVM `clang`, `lld-link` and `llvm-objcopy` (Homebrew: `--llvm-bin "$(brew --prefix llvm)/bin"`):
+
+```bash
+python3 malum-xlate/q8b/build_q8b.py --out build/q8b
+python3 malum-xlate/q8b/qemu_smoke.py          # needs qemu-system-aarch64 with edk2
+```
+
+Real kernel under QEMU (inputs from steps 1–2 of the kernelcache preparation above; `tests/test_q8b_stage1b.py`
+covers the host code):
+
+```bash
+python3 malum-xlate/q8b/qemu_xnu.py --kernel build/work/vma2_arm64_e.img \
+    --dt build/downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin \
+    --trustcache build/macos27-rootfs/141-12233-179.dmg.trustcache
+# same, on a PAuth CPU like the Q8B's (add --keep-pauth to see the G3 trap the patch prevents):
+#   ... --cpu neoverse-v1,sve=off
+python3 malum-xlate/q8b/make_bundle.py --el2-elf build/q8b/malum_el2_q8b.elf --el2-bin build/q8b/malum_el2_q8b.bin \
+    --kernel build/work/vma2_arm64_e.img --dt build/downloads/macos27-27.2.1-26B131/DeviceTree.vma2macosap.bin \
+    --trustcache build/macos27-rootfs/141-12233-179.dmg.trustcache -o build/q8b/bundle.bin   # profile q8b
+```
+
+**Probe the board (changes nothing on it):** in the BIOS set `Hypervisor Override = Enabled`. Copy
+`build/q8b/BOOTAA64.EFI` to `EFI/BOOT/BOOTAA64.EFI` on a FAT32 USB stick and boot from it. Without
+`malum/bundle.bin` the loader prints gates G1–G5 and the memory map on screen, writes `malum/probe.txt`
+and the firmware DTB as `malum/fw.dtb` to the stick, and returns to the firmware. Only after the probe has
+passed, copy `build/q8b/bundle.bin` to `malum/bundle.bin` to boot XNU (single CPU, output on GENI `uart17`).
+
 ## Architectural Guarantees
 
 - **Pure EL1 execution:** `HCR_EL2.VM = 0` — macOS owns the MMU, page tables, exceptions, and physical RAM directly at native Cortex-A76 clock speed.

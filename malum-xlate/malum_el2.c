@@ -11,6 +11,12 @@
  */
 #include <stdint.h>
 
+#ifdef TARGET_Q8B
+/* Radxa Dragon Q8B (SC8280XP). Every address comes from the UEFI loader's handoff; see
+ * q8b/q8b_abi.h and docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md. */
+#include "q8b/q8b_abi.h"
+#endif
+
 #ifdef TARGET_PI5
 #ifndef MALUM_UART_BASE
 #define MALUM_UART_BASE 0x1c00030000ULL /* RP1 UART0; malum_pack.py --console */
@@ -18,15 +24,27 @@
 #define UART_BASE MALUM_UART_BASE
 #define GICD_BASE 0x107fff9000ULL
 #define GICC_BASE 0x107fffa000ULL
-#else
+#elif !defined(TARGET_Q8B)
 #define UART_BASE 0x09000000ULL
 #endif
 
+#ifdef TARGET_Q8B
+#define EL2_TAG "[Q8B-EL2] "
+#define MAX_CPUS 8
+#define EL2_STACK_SIZE 0x4000U /* malum_el2.S EL2_STACK_SIZE */
+static struct mq8b_handoff g_handoff;
+/* Per-CPU EL2 stacks; malum_el2.S points SP at the top of slot N for CPU N. */
+uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
+#define KERNEL_ENTRY_PA (g_handoff.kernel_entry_pa)
+#define BOOT_ARGS_PA (g_handoff.boot_args_pa)
+#else
+#define EL2_TAG "[PI5-M27-EL2] "
 #define KERNEL_ENTRY_PA (0x43004000ULL + (0x09ed0480ULL - 0x07004000ULL))
 #define BOOT_ARGS_PA    0x48280000ULL
 #define RAMDISK_PA 0x48400000ULL       /* malum_pack.py RD_PA */
 #define RAMDISK_STAGE_PA 0x08000000ULL /* malum_pack.py INITRD_STAGE_PA */
 #define MAX_CPUS        4
+#endif
 
 #define HCR_IMO   (1ULL << 4)
 #define HCR_VI    (1ULL << 7)
@@ -40,6 +58,7 @@
 #define RAVYN_HVC_EL0_TIER1       0x77770002ULL
 #define RAVYN_HVC_BREADCRUMB      0x77770003ULL
 #define RAVYN_HVC_TIMER_RELAY_ACK 0x77770007ULL
+#define RAVYN_HVC_CONSOLE_PUTC    0x77770008ULL /* Q8B: XNU serial_putc relay, x1 = character */
 
 static volatile uint64_t g_cpu_entry[MAX_CPUS];
 static volatile uint64_t g_cpu_ctx[MAX_CPUS];
@@ -47,12 +66,58 @@ static volatile uint64_t g_relay_hcr[MAX_CPUS];
 static volatile uint32_t g_relay_active[MAX_CPUS];
 static volatile uint64_t g_relay_pulses[MAX_CPUS];
 
+#ifdef TARGET_Q8B
+/* Iteration bound for polled console waits. One character at 115200 baud takes ~87 us, far below this
+ * many MMIO reads; on timeout the console is switched off so a dead UART cannot stall the boot. */
+#define CONSOLE_SPIN_LIMIT 1000000U
+
+static inline uint32_t mmio_read32(uint64_t addr) {
+    return *(volatile uint32_t *)addr;
+}
+static inline void mmio_write32(uint64_t addr, uint32_t v) {
+    *(volatile uint32_t *)addr = v;
+}
+
+/* Polled TX as in Linux qcom_geni_serial_poll_put_char(): the SE stays configured by firmware as a
+ * FIFO-mode UART; each character is one UART_START_TX command of length 1. */
+static void geni_putc(uint64_t base, char c) {
+    mmio_write32(base + 0x618, 1u);       /* SE_GENI_M_IRQ_CLEAR = M_CMD_DONE_EN */
+    mmio_write32(base + 0x270, 1u);       /* SE_UART_TX_TRANS_LEN */
+    mmio_write32(base + 0x600, 1u << 27); /* SE_GENI_M_CMD0 = UART_START_TX << M_OPCODE_SHFT */
+    mmio_write32(base + 0x700, (uint32_t)(unsigned char)c); /* SE_GENI_TX_FIFOn */
+    for (uint32_t i = 0; i < CONSOLE_SPIN_LIMIT; ++i) {
+        if (mmio_read32(base + 0x610) & 1u) { /* SE_GENI_M_IRQ_STATUS & M_CMD_DONE_EN */
+            mmio_write32(base + 0x618, 1u);
+            return;
+        }
+    }
+    g_handoff.console_kind = MQ8B_CONSOLE_NONE;
+}
+
+static void pl011_putc(uint64_t base, char c) {
+    for (uint32_t i = 0; i < CONSOLE_SPIN_LIMIT; ++i) {
+        if ((mmio_read32(base + 0x18) & (1u << 5)) == 0u) { /* UARTFR.TXFF clear */
+            mmio_write32(base, (uint32_t)(unsigned char)c);
+            return;
+        }
+    }
+    g_handoff.console_kind = MQ8B_CONSOLE_NONE;
+}
+
+static void uart_putc(char c) {
+    if (g_handoff.console_kind == MQ8B_CONSOLE_GENI)
+        geni_putc(g_handoff.console_base, c);
+    else if (g_handoff.console_kind == MQ8B_CONSOLE_PL011)
+        pl011_putc(g_handoff.console_base, c);
+}
+#else
 static inline void uart_putc(char c) {
     volatile uint32_t *dr = (volatile uint32_t *)(UART_BASE + 0x00);
     volatile uint32_t *fr = (volatile uint32_t *)(UART_BASE + 0x18);
     while (*fr & (1u << 5)) {}
     *dr = (uint32_t)(unsigned char)c;
 }
+#endif
 
 static void uart_puts(const char *s) {
     while (*s) {
@@ -308,6 +373,13 @@ void el2_handle_sync(TrapFrame *tf) {
         if (fid == RAVYN_HVC_TIMER_RELAY_ACK) {
             el2_relay_clear(el2_current_cpu());
             tf->x[0] = 0ULL;
+#ifdef TARGET_Q8B
+        } else if (fid == 0xc4000003ULL) {
+            /* Secondary CPUs are Stage 2 (MPIDR map, SMP handoff cleaning); report it per the PSCI
+             * contract instead of starting a core we cannot hand off correctly. */
+            uart_puts("[Q8B-EL2] PSCI_CPU_ON not supported yet (boot with cpus=1)\n");
+            tf->x[0] = (uint64_t)-1LL; /* NOT_SUPPORTED */
+#else
         } else if (fid == 0xc4000003ULL) {
             /* PSCI_CPU_ON(target_mpidr, entry_pa, context_id) */
             uint64_t target = tf->x[1] & 0xffULL;
@@ -338,6 +410,12 @@ void el2_handle_sync(TrapFrame *tf) {
             } else {
                 tf->x[0] = (uint64_t)-2LL; /* INVALID_PARAMETERS */
             }
+#endif
+#ifdef TARGET_Q8B
+        } else if (fid == RAVYN_HVC_CONSOLE_PUTC) {
+            uart_putc((char)(tf->x[1] & 0xffU));
+            tf->x[0] = 0ULL;
+#endif
         } else if (fid == RAVYN_HVC_BREADCRUMB) {
             uart_puts("[BREADCRUMB] id="); uart_hex(tf->x[1]);
             uart_puts(" a0="); uart_hex(tf->x[2]);
@@ -369,8 +447,12 @@ void el2_handle_sync(TrapFrame *tf) {
         } else if (fid == 0x84000000ULL) {
             tf->x[0] = 0x00010001ULL; /* PSCI 1.1 */
         } else if (fid == 0x8400000aULL) {
+#ifdef TARGET_Q8B
+            tf->x[0] = (tf->x[1] == 0x84000008ULL || tf->x[1] == 0x84000009ULL) ? 0ULL : (uint64_t)-1LL;
+#else
             tf->x[0] = (tf->x[1] == 0xc4000003ULL || tf->x[1] == 0x84000008ULL ||
                         tf->x[1] == 0x84000009ULL) ? 0ULL : (uint64_t)-1LL;
+#endif
         } else {
             if (g_hvc_logs < 8) {
                 g_hvc_logs++;
@@ -383,6 +465,16 @@ void el2_handle_sync(TrapFrame *tf) {
         return;
     }
 
+#ifdef TARGET_Q8B
+    if (ec == 0x09u) {
+        /* HCR_EL2.API = 0 traps PAuth instructions on cores with FEAT_PAuth (gate G3). */
+        uart_puts("\n[Q8B-EL2] PAuth instruction trapped (gate G3) ELR=");
+        uart_hex(tf->elr);
+        uart_puts("\n");
+        for (;;)
+            __asm__ volatile("wfe");
+    }
+#endif
     uart_puts("\n[EL2 UNEXPECTED SYNC] EC="); uart_hex(ec);
     uart_puts(" ESR="); uart_hex(esr);
     uart_puts(" ELR="); uart_hex(tf->elr);
@@ -461,6 +553,39 @@ void el2_secondary_main(uint64_t cpu_id) {
     enter_el1_kernel(entry, ctx);
 }
 
+void el2_main(void);
+
+#ifdef TARGET_Q8B
+void el2_q8b_main(const struct mq8b_handoff *h) {
+    if (h->magic != MQ8B_HANDOFF_MAGIC || h->version != MQ8B_ABI_VERSION) {
+        for (;;)
+            __asm__ volatile("wfe"); /* no console address to report through */
+    }
+    /* Field by field: a struct copy would become a memcpy call, and the stub has no libc. */
+    g_handoff.magic = h->magic;
+    g_handoff.version = h->version;
+    g_handoff.console_kind = h->console_kind;
+    g_handoff.console_base = h->console_base;
+    g_handoff.kernel_entry_pa = h->kernel_entry_pa;
+    g_handoff.boot_args_pa = h->boot_args_pa;
+    g_handoff.phys_base = h->phys_base;
+    g_handoff.mem_size = h->mem_size;
+    uint64_t el = 0, isar1 = 0;
+    __asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+    __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(isar1));
+    uart_puts("\n[Q8B-EL2] EL2 stub after ExitBootServices: CurrentEL=");
+    uart_hex((el >> 2) & 3);
+    uart_puts(" ISAR1=");
+    uart_hex(isar1);
+    uart_puts("\n[Q8B-EL2] phys_base=");
+    uart_hex(g_handoff.phys_base);
+    uart_puts(" mem_size=");
+    uart_hex(g_handoff.mem_size);
+    uart_puts("\n");
+    el2_main();
+}
+#endif
+
 void el2_main(void) {
     for (int i = 0; i < MAX_CPUS; ++i) {
         g_cpu_entry[i]    = 0ULL;
@@ -478,14 +603,19 @@ void el2_main(void) {
     g_unhandled_el0_logs = 0u;
 
     uart_puts("\n============================================================\n");
+#ifdef TARGET_Q8B
+    uart_puts("[Q8B-EL2] Radxa Dragon Q8B EL2 stub, target macOS 27.2.1 (26B131) vma2\n");
+#else
     uart_puts("[PI5-M27-EL2] 4-Core SMP Cortex-A76 EL2 Micro-Hypervisor Online!\n");
     uart_puts("[PI5-M27-EL2] Target: Apple macOS 27.2.1 (26B131) vma2\n");
+#endif
 
     uint64_t midr = 0, mmfr0 = 0, cntfrq = 0;
     __asm__ volatile("mrs %0, midr_el1" : "=r"(midr));
     __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(mmfr0));
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
-    uart_puts("[PI5-M27-EL2] MIDR="); uart_hex(midr);
+    uart_puts(EL2_TAG "MIDR=");
+    uart_hex(midr);
     uart_puts(" MMFR0="); uart_hex(mmfr0);
     uart_puts(" CNTFRQ="); uart_hex(cntfrq); uart_puts("\n");
 
@@ -494,7 +624,7 @@ void el2_main(void) {
     el2_check_ramdisk();
 #endif
 
-    uart_puts("[PI5-M27-EL2] Entering macOS 27.2.1 (26B131) EL1 @ ");
+    uart_puts(EL2_TAG "Entering macOS 27.2.1 (26B131) EL1 @ ");
     uart_hex(KERNEL_ENTRY_PA);
     uart_puts(" boot_args="); uart_hex(BOOT_ARGS_PA); uart_puts("\n");
     uart_puts("============================================================\n");

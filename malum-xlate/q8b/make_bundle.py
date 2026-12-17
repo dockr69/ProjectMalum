@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Build \\malum\\bundle.bin with the real kernel: EL2 stub + translated vma2 kernelcache + TrustCache
++ q8b_dt.py DeviceTree, for the Q8B (profile q8b, GENI console, serial relay) or for QEMU (qemu_xnu.py).
+
+Inputs come from the documented pipeline: extract_ipsw.py (stock DT, TrustCaches), malum_xlate.py and
+inject_el1_shim.py (vma2_arm64_e.img), build_q8b.py (EL2 stub ELF + flat binary).
+"""
+from __future__ import annotations
+
+import argparse
+import struct
+import sys
+from pathlib import Path
+
+Q8B_DIR = Path(__file__).resolve().parent
+sys.path.insert(0, str(Q8B_DIR))
+sys.path.insert(0, str(Q8B_DIR.parent))
+
+import q8b_bundle as qb  # noqa: E402
+import q8b_dt  # noqa: E402
+import q8b_kernel  # noqa: E402
+from extract_ipsw import unwrap_im4p  # noqa: E402
+
+# vma2 26B131 start: VA 0xfffffe0009ed0480, image linked at 0xfffffe0007004000 (malum_el2.c KERNEL_ENTRY_PA)
+ENTRY_OFFSET = 0x09ED0480 - 0x07004000
+# malum_pack.py's boot-args; cpus=1 until the stub supports PSCI CPU_ON (Stage 2)
+CMDLINE = "debug=0x14e serial=3 -v -noprogressonce keepsyms=1 -vm_compressor_wk_sw cpus=1"
+STUB_CONSOLE = {"q8b": "geni:0x884000", "qemu": "pl011:0x9000000"}
+
+
+def trustcache_blob(path: Path) -> bytes:
+    """Single-module external TrustCache (version 1 header, one module at offset 8)."""
+    raw = path.read_bytes()
+    module = unwrap_im4p(raw) if raw[:1] == b"\x30" else raw
+    if len(module) < 24 or struct.unpack_from("<I", module, 0)[0] not in (1, 2):
+        raise ValueError(f"{path} is not a TrustCache v1/v2 module")
+    return struct.pack("<II", 1, 8) + module
+
+
+def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: bytes, trustcache: bytes,
+                profile: str, console: str, mem_size: int = qb.DEFAULT_MEM_SIZE, cmdline: str = CMDLINE,
+                random_seed: bytes | None = None, pauth_off: bool = True) -> bytes:
+    """console: "relay" (XNU serial_putc -> HVC -> stub console) or "pl011" (XNU drives QEMU's PL011).
+    pauth_off: clear SCTLR_EL1.EnI*/EnD* (needed on PAuth cores such as the Q8B's; RES0 on Cortex-A76)."""
+    img = bytearray(kernel)
+    if pauth_off:
+        q8b_kernel.patch_pauth_off(img)
+    if console == "relay":
+        q8b_kernel.patch_console_relay(img)
+
+    def dt(tc_offset: int, tc_size: int, rd_offset: int, rd_size: int):
+        return q8b_dt.build_dt(stock_dt, profile, console=console, mem_size=mem_size, tc_offset=tc_offset,
+                               tc_size=tc_size, rd_offset=rd_offset, rd_size=rd_size, random_seed=random_seed)
+
+    return qb.build(el2_elf=el2_elf, el2_bin=el2_bin, kernel=bytes(img), entry_offset=ENTRY_OFFSET,
+                    console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=cmdline, trustcache=trustcache,
+                    devicetree=dt, console_page=console == "relay")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--el2-elf", type=Path, required=True)
+    ap.add_argument("--el2-bin", type=Path, required=True)
+    ap.add_argument("--kernel", type=Path, required=True, help="vma2_arm64_e.img")
+    ap.add_argument("--dt", type=Path, required=True, help="stock DeviceTree.vma2macosap.bin")
+    ap.add_argument("--trustcache", type=Path, required=True, help="a vma2 .trustcache file (IM4P or raw)")
+    ap.add_argument("--profile", choices=sorted(q8b_dt.PROFILES), default="q8b")
+    ap.add_argument("--console", choices=("relay", "pl011"), default="relay")
+    ap.add_argument("--cmdline", default=CMDLINE)
+    ap.add_argument("-o", "--output", type=Path, required=True)
+    args = ap.parse_args()
+    blob = make_bundle(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
+                       kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
+                       trustcache=trustcache_blob(args.trustcache), profile=args.profile, console=args.console,
+                       cmdline=args.cmdline)
+    tmp = args.output.with_name(args.output.name + ".tmp")
+    tmp.write_bytes(blob)
+    tmp.replace(args.output)
+    print(f"[Q8B] wrote {args.output} ({len(blob):,} bytes, profile {args.profile}, console {args.console})")
+
+
+if __name__ == "__main__":
+    main()

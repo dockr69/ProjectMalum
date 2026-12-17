@@ -1,0 +1,110 @@
+/* Host driver for malum-xlate/q8b/q8b_layout.c, used by tests/test_q8b_loader.py.
+ *
+ *   abi                         print struct sizes and offsets, one "name value" per line
+ *   validate FILE               print "OK" or "ERR <reason>"
+ *   place MEM ALIGN VIRT S:Z..  merge regions, print the chosen phys_base or "NONE"
+ *   fixup FILE PHYS TIMEBASE FB_BASE FB_SIZE STRIDE WIDTH HEIGHT DEPTH
+ *                               validate, copy segments, apply fixups, print each segment as hex
+ */
+#include <stddef.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "q8b_layout.h"
+
+static unsigned long long num(const char *s) {
+    return strtoull(s, NULL, 0);
+}
+
+static uint8_t *slurp(const char *path, uint64_t *size) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    uint8_t *buf = malloc(n ? (size_t)n : 1);
+    if (buf && fread(buf, 1, (size_t)n, f) != (size_t)n) {
+        free(buf);
+        buf = NULL;
+    }
+    fclose(f);
+    *size = (uint64_t)n;
+    return buf;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && !strcmp(argv[1], "abi")) {
+        printf("header %zu\nsegment %zu\nfixup %zu\nhandoff %zu\n", sizeof(struct mq8b_bundle_header),
+               sizeof(struct mq8b_segment), sizeof(struct mq8b_fixup), sizeof(struct mq8b_handoff));
+        printf("header.console_base %zu\nheader.boot_args_offset %zu\n",
+               offsetof(struct mq8b_bundle_header, console_base),
+               offsetof(struct mq8b_bundle_header, boot_args_offset));
+        printf("fixup.offset %zu\nhandoff.mem_size %zu\n", offsetof(struct mq8b_fixup, offset),
+               offsetof(struct mq8b_handoff, mem_size));
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "validate")) {
+        uint64_t size;
+        uint8_t *b = slurp(argv[2], &size);
+        if (!b) return 2;
+        const char *err = mq8b_validate(b, size);
+        printf(err ? "ERR %s\n" : "OK\n", err);
+        free(b);
+        return 0;
+    }
+    if (argc >= 5 && !strcmp(argv[1], "place")) {
+        size_t n = (size_t)(argc - 5);
+        struct mq8b_region *r = calloc(n ? n : 1, sizeof(*r));
+        for (size_t i = 0; i < n; ++i) {
+            char *colon = strchr(argv[5 + i], ':');
+            if (!colon) return 2;
+            *colon = 0;
+            r[i].start = num(argv[5 + i]);
+            r[i].size = num(colon + 1);
+        }
+        n = mq8b_merge_regions(r, n);
+        uint64_t phys;
+        if (mq8b_place(r, n, num(argv[2]), num(argv[3]), num(argv[4]), &phys) == 0)
+            printf("0x%llx\n", (unsigned long long)phys);
+        else
+            printf("NONE\n");
+        free(r);
+        return 0;
+    }
+    if (argc == 11 && !strcmp(argv[1], "fixup")) {
+        uint64_t size;
+        uint8_t *b = slurp(argv[2], &size);
+        if (!b) return 2;
+        const char *err = mq8b_validate(b, size);
+        if (err) {
+            printf("ERR %s\n", err);
+            return 0;
+        }
+        struct mq8b_bundle_header h = mq8b_header(b);
+        uint8_t *dest[MQ8B_MAX_SEGMENTS];
+        for (uint32_t i = 0; i < h.segment_count; ++i) {
+            struct mq8b_segment s = mq8b_segment_at(b, i);
+            dest[i] = calloc(1, s.mem_size);
+            memcpy(dest[i], b + s.file_offset, s.file_size);
+        }
+        struct mq8b_runtime rt = {num(argv[3]), num(argv[4]), num(argv[5]), num(argv[6]),
+                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10])};
+        err = mq8b_apply_fixups(b, dest, &rt);
+        if (err) {
+            printf("ERR %s\n", err);
+            return 0;
+        }
+        for (uint32_t i = 0; i < h.segment_count; ++i) {
+            struct mq8b_segment s = mq8b_segment_at(b, i);
+            for (uint64_t j = 0; j < s.mem_size; ++j)
+                printf("%02x", dest[i][j]);
+            printf("\n");
+            free(dest[i]);
+        }
+        free(b);
+        return 0;
+    }
+    fprintf(stderr, "usage: see the header comment\n");
+    return 2;
+}

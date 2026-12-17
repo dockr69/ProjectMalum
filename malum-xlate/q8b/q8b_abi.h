@@ -1,0 +1,91 @@
+/* Binary contracts between the Q8B packer (q8b_bundle.py), the UEFI loader and the EL2 stub.
+ *
+ * All fields are little-endian. q8b_bundle.py mirrors these layouts with struct formats, and
+ * tests/test_q8b_loader.py checks both sides against each other; change them together and bump
+ * the version. Offsets named *_offset are relative to phys_base unless stated otherwise.
+ */
+#ifndef MALUM_Q8B_ABI_H
+#define MALUM_Q8B_ABI_H
+
+#include <stdint.h>
+
+#define MQ8B_BUNDLE_MAGIC 0x4238514dU  /* "MQ8B" */
+#define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
+#define MQ8B_ABI_VERSION 1U
+
+enum {
+    MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
+    MQ8B_SEG_MANAGED = 2,  /* copied to phys_base + load_offset */
+};
+
+/* A fixup writes `width` bytes (4 or 8) at segment + offset after the segment is copied. */
+enum {
+    MQ8B_FIX_PHYS = 1,      /* phys_base + addend */
+    MQ8B_FIX_TIMEBASE = 2,  /* CNTFRQ_EL0 as read by the loader, + addend */
+    MQ8B_FIX_FB_BASE = 3,   /* GOP framebuffer physical base (0 without GOP) */
+    MQ8B_FIX_FB_SIZE = 4,   /* GOP framebuffer size in bytes */
+    MQ8B_FIX_FB_STRIDE = 5, /* bytes per scanline */
+    MQ8B_FIX_FB_WIDTH = 6,
+    MQ8B_FIX_FB_HEIGHT = 7,
+    MQ8B_FIX_FB_DEPTH = 8,   /* bits per pixel; GOP modes accepted by the loader are 32 bpp */
+    MQ8B_FIX_FB_PRESENT = 9, /* 1 if a usable GOP framebuffer was found, else 0 */
+};
+
+enum {
+    MQ8B_CONSOLE_NONE = 0,
+    MQ8B_CONSOLE_PL011 = 1,
+    MQ8B_CONSOLE_GENI = 2, /* Qualcomm GENI SE already configured as a FIFO-mode UART by firmware */
+};
+
+struct mq8b_bundle_header {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t header_size; /* sizeof(struct mq8b_bundle_header); segment table starts here */
+    uint32_t segment_count;
+    uint32_t fixup_count; /* fixup table follows the segment table */
+    uint32_t console_kind;
+    uint64_t console_base;
+    uint64_t virt_base;           /* kernel VA that corresponds to phys_base */
+    uint64_t phys_align;          /* phys_base must equal virt_base modulo this (power of two) */
+    uint64_t mem_size;            /* bytes handed to XNU, starting at phys_base */
+    uint64_t kernel_entry_offset; /* must fall inside a managed segment's file data */
+    uint64_t boot_args_offset;    /* must fall inside a managed segment */
+};
+
+struct mq8b_segment {
+    uint32_t kind;
+    uint32_t reserved; /* must be 0 */
+    uint64_t file_offset;
+    uint64_t file_size;
+    uint64_t mem_size; /* >= file_size; the tail is zero-filled (file_size 0: a zeroed reservation) */
+    uint64_t load_offset;
+};
+
+struct mq8b_fixup {
+    uint32_t kind;
+    uint16_t segment; /* index into the segment table */
+    uint8_t width;    /* 4 or 8 */
+    uint8_t reserved; /* must be 0 */
+    uint64_t offset;  /* within the segment's mem_size */
+    uint64_t addend;
+};
+
+/* Passed in x0 to the EL2 stub. Lives in the stub's allocation, outside the managed range. */
+struct mq8b_handoff {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t console_kind;
+    uint32_t reserved;
+    uint64_t console_base;
+    uint64_t kernel_entry_pa;
+    uint64_t boot_args_pa;
+    uint64_t phys_base;
+    uint64_t mem_size;
+};
+
+_Static_assert(sizeof(struct mq8b_bundle_header) == 72, "bundle header layout");
+_Static_assert(sizeof(struct mq8b_segment) == 40, "segment layout");
+_Static_assert(sizeof(struct mq8b_fixup) == 24, "fixup layout");
+_Static_assert(sizeof(struct mq8b_handoff) == 56, "handoff layout");
+
+#endif
