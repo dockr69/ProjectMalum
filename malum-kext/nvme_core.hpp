@@ -1,0 +1,76 @@
+#pragma once
+/* NVMe controller core shared by the board bindings (see nvme_core.cpp). One controller per kext: the
+ * IOBlockStorageDevice thunks carry no context pointer, so the core owns a single instance. */
+
+#include <stdint.h>
+
+#include "malum_platform.hpp"
+
+namespace ravyn::nvme_core {
+
+struct SmartHealth {
+    bool valid;
+    uint8_t critical_warning;
+    uint16_t temperature_k;
+    uint8_t avail_spare;
+    uint8_t avail_spare_thresh;
+    uint8_t pct_used;
+    uint64_t data_units_read;
+    uint64_t data_units_written;
+    uint64_t power_cycles;
+    uint64_t power_on_hours;
+    uint64_t media_errors;
+};
+
+struct ControllerInfo {
+    bool online;
+    uint8_t pcie_gen;
+    uint8_t pcie_width;
+    uint16_t vendor_id;
+    uint16_t device_id;
+    uint32_t nvme_version;
+    uint32_t sector_bytes;
+    uint64_t total_blocks;
+    uint32_t max_transfer_bytes;
+    uint32_t hmpre_pages;
+    uint32_t hmmin_pages;
+    bool supports_trim;
+    bool supports_vwc;
+    char model[41];
+    char serial[21];
+    char firmware[9];
+    SmartHealth smart;
+};
+
+struct Hw {
+    MmioRegion bar0; /* mapped by the binding, at least the registers and the first two doorbell pairs */
+    platform::dma_addr_t (*to_dma)(platform::phys_addr_t phys) noexcept; /* CPU physical -> bus address */
+    bool cache_maintenance;      /* clean+invalidate block buffers around DMA: the device does not snoop */
+    const char *tag;             /* log prefix, e.g. "[PI5-NVME]" */
+    void (*activity)() noexcept; /* per-request activity hook (an LED), or nullptr */
+};
+
+/* What the binding knows about the PCIe function; the core reads nothing from config space. */
+struct Identity {
+    uint8_t pcie_gen, pcie_width; /* 0 when the binding cannot read the link */
+    uint16_t vendor_id, device_id;
+};
+
+struct BlockNames {
+    const char *controller_class, *device_class; /* IORegistry class names */
+    const char *product_fallback, *info;         /* block-device strings when Identify gives no model */
+};
+
+/* Brings the controller up: a controller the firmware left enabled is reset first (CC.EN = 0, CSTS.RDY = 0
+ * within CAP.TO), then admin and I/O queues, Identify and SMART. Every wait is bounded; a failure is logged
+ * with hw.tag and frees what was allocated. Returns true if online (also when already started). */
+bool start(const Hw &hw, const Identity &id) noexcept;
+
+/* Publishes the started controller as an IOService provider with an IOBlockStorageDevice child. */
+bool register_block_device(const BlockNames &names) noexcept;
+
+bool is_online() noexcept;
+void query_info(ControllerInfo &out) noexcept;
+bool trim_range(uint64_t start_lba, uint32_t block_count) noexcept;
+
+} // namespace ravyn::nvme_core
