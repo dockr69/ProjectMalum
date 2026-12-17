@@ -8,6 +8,9 @@
  *   fb BASE SIZE STRIDE WIDTH HEIGHT DEPTH PHYS MEM STUB STUB_BYTES
  *                               print mq8b_fb_usable's "OK" or "ERR <reason>"
  *   gic FILE                    print the FDT's GICv3 distributor address or "ERR <reason>"
+ *   findreg FILE COMPAT [EXCL]  print mq8b_fdt_find_reg's address or "ERR <reason>"
+ *   smmu500 SCR0 SID SMR:S2CR.. print "<bypass|translate|fault> <SMR index or -1>" or "ERR <reason>"
+ *   smmuv3 CR0 GBPA             print "bypass", "translate" or "fault"
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -34,6 +37,10 @@ static uint8_t *slurp(const char *path, uint64_t *size) {
     fclose(f);
     *size = (uint64_t)n;
     return buf;
+}
+
+static const char *kind_name(uint32_t kind) {
+    return kind == MQ8B_SMMU_TRANSLATE ? "translate" : kind == MQ8B_SMMU_BYPASS ? "bypass" : "fault";
 }
 
 int main(int argc, char **argv) {
@@ -64,6 +71,41 @@ int main(int argc, char **argv) {
         else
             printf("%#llx\n", (unsigned long long)gicd);
         free(b);
+        return 0;
+    }
+    if ((argc == 4 || argc == 5) && !strcmp(argv[1], "findreg")) {
+        uint64_t size, base = 0;
+        uint8_t *b = slurp(argv[2], &size);
+        if (!b) return 2;
+        const char *err = mq8b_fdt_find_reg(b, size, argv[3], argc == 5 ? argv[4] : NULL, &base);
+        if (err)
+            printf("ERR %s\n", err);
+        else
+            printf("%#llx\n", (unsigned long long)base);
+        free(b);
+        return 0;
+    }
+    if (argc >= 4 && !strcmp(argv[1], "smmu500")) {
+        uint32_t smr[128], s2cr[128], n = (uint32_t)(argc - 4), kind = 0;
+        int32_t index = 0;
+        if (n > 128) return 2;
+        for (uint32_t i = 0; i < n; ++i) {
+            char *colon = strchr(argv[4 + i], ':');
+            if (!colon) return 2;
+            *colon = 0;
+            smr[i] = (uint32_t)num(argv[4 + i]);
+            s2cr[i] = (uint32_t)num(colon + 1);
+        }
+        const char *err = mq8b_smmu500_route((uint32_t)num(argv[2]), smr, s2cr, n, (uint16_t)num(argv[3]), &kind,
+                                             &index);
+        if (err)
+            printf("ERR %s\n", err);
+        else
+            printf("%s %d\n", kind_name(kind), index);
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "smmuv3")) {
+        printf("%s\n", kind_name(mq8b_smmuv3_global((uint32_t)num(argv[2]), (uint32_t)num(argv[3]))));
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "validate")) {

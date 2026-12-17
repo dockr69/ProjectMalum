@@ -184,6 +184,82 @@ class TestGicFromFdt(HarnessTestCase):
                 self.assertTrue(self.gic(None, bytes(blob)).startswith(("ERR", "0x17a00000")))
 
 
+class TestSmmu(HarnessTestCase):
+    """Gate G9: the SMMU-500 stream routing and SMMUv3 global state decoders, and the FDT reg lookup."""
+
+    EXIDENABLE, USFCFG, CLIENTPD = 1 << 3, 1 << 10, 1 << 0
+
+    @staticmethod
+    def smr(sid: int, mask: int = 0) -> int:
+        return 1 << 31 | mask << 16 | sid
+
+    def route(self, scr0: int, sid: int, pairs: list[tuple[int, int]]) -> str:
+        return self.run_harness("smmu500", hex(scr0), hex(sid), *(f"{s:#x}:{c:#x}" for s, c in pairs))
+
+    def test_smmu500_bypass_match(self) -> None:
+        pairs = [(0, 0), (self.smr(0x800), 0x20005), (0, 0), (self.smr(0x820), 1 << 16)]
+        self.assertEqual(self.route(self.USFCFG, 0x820, pairs), "bypass 3")
+
+    def test_smmu500_translate_cb(self) -> None:
+        pairs = [(self.smr(0x860), 0x00005)]
+        self.assertEqual(self.route(self.USFCFG, 0x860, pairs), "translate 0")
+
+    def test_smmu500_mask_matches(self) -> None:
+        self.assertEqual(self.route(0, 0x861, [(self.smr(0x860, mask=0x1), 1 << 16)]), "bypass 0")
+
+    def test_smmu500_unmatched_follows_usfcfg(self) -> None:
+        pairs = [(self.smr(0x800), 1 << 16), (0x820, 1 << 16)]  # second SMR has VALID clear
+        self.assertEqual(self.route(self.USFCFG, 0x820, pairs), "fault -1")
+        self.assertEqual(self.route(0, 0x820, pairs), "bypass -1")
+
+    def test_smmu500_clientpd_bypasses_all(self) -> None:
+        pairs = [(self.smr(0x820), 2 << 16)]
+        self.assertEqual(self.route(self.CLIENTPD | self.USFCFG, 0x820, pairs), "bypass -1")
+
+    def test_smmu500_double_match_rejected(self) -> None:
+        pairs = [(self.smr(0x800, mask=0x7F), 1 << 16), (self.smr(0x820), 0)]
+        self.assertEqual(self.route(0, 0x820, pairs), "ERR stream matches more than one SMR")
+
+    def test_smmu500_reserved_type_rejected(self) -> None:
+        self.assertEqual(self.route(0, 0x820, [(self.smr(0x820), 3 << 16)]), "ERR S2CR TYPE is reserved")
+
+    def test_smmu500_extended_ids(self) -> None:
+        # EXIDENABLE: ID is bits 15:0, MASK 31:16, validity is S2CR.EXIDVALID (bit 10), not SMR bit 31
+        exid_valid = 1 << 10
+        pairs = [(0x8000_0820, 1 << 16), (0x0000_0820, exid_valid | 2 << 16)]
+        self.assertEqual(self.route(self.EXIDENABLE, 0x820, pairs), "fault 1")
+        self.assertEqual(self.route(self.EXIDENABLE | self.USFCFG, 0x8820, [(0x8820, exid_valid | 1 << 16)]),
+                         "bypass 0")
+
+    def test_smmuv3_global(self) -> None:
+        self.assertEqual(self.run_harness("smmuv3", "0x1", "0x100000"), "translate")
+        self.assertEqual(self.run_harness("smmuv3", "0x0", "0x100000"), "fault")
+        self.assertEqual(self.run_harness("smmuv3", "0x0", "0x0"), "bypass")
+
+    def board(self) -> tuple:
+        # firmware DTB order: the Adreno SMMU shares apps_smmu's first compatible and comes first
+        adreno = ("iommu@3da0000", [("compatible", b"qcom,sc8280xp-smmu-500\0qcom,adreno-smmu\0qcom,smmu-500\0"
+                                                   b"arm,mmu-500\0"), ("reg", cells(0, 0x3DA0000, 0, 0x20000))], [])
+        v3 = ("iommu@14f80000", [("compatible", b"arm,smmu-v3\0"), ("reg", cells(0, 0x14F80000, 0, 0x80000)),
+                                 ("status", b"reserved\0")], [])
+        apps = ("iommu@15000000", [("compatible", b"qcom,sc8280xp-smmu-500\0arm,mmu-500\0"),
+                                   ("reg", cells(0, 0x15000000, 0, 0x100000))], [])
+        props = [("#address-cells", cells(2)), ("#size-cells", cells(2))]
+        soc = ("soc@0", [("ranges", b""), *props], [adreno, v3, apps])
+        return ("", props, [soc])
+
+    def find(self, *args: str) -> str:
+        path = self.tmp / "smmu.dtb"
+        path.write_bytes(fdt_blob(self.board()))
+        return self.run_harness("findreg", str(path), *args)
+
+    def test_find_reg_by_compatible(self) -> None:
+        self.assertEqual(self.find("qcom,sc8280xp-smmu-500", "qcom,adreno-smmu"), "0x15000000")
+        self.assertEqual(self.find("qcom,sc8280xp-smmu-500"), "0x3da0000")
+        self.assertEqual(self.find("arm,smmu-v3"), "0x14f80000")
+        self.assertEqual(self.find("qcom,sc8280xp-gpucc"), "ERR no node with that compatible")
+
+
 class TestFramebufferCheck(HarnessTestCase):
     """mq8b_fb_usable: which GOP framebuffers the loader hands to the EL2 stub's screen console."""
 

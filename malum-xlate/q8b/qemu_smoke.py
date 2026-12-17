@@ -115,6 +115,10 @@ def probe_run(esp: Path, work: Path, c: Checks) -> None:
     # QEMU virt without secure=on has a GIC with one security state, so the gate must pass
     c.check("G8 GICD_CTLR=" in out and "at 0x0000000008000000 DS=1 PASS" in out,
             "probe: G8 finds the GICv3 distributor in the DTB and reads DS=1")
+    # virt without iommu= has no SMMU; on the board G9 reads MMIO, so probe.txt must hold G8 before it
+    c.check("[Q8B] G9 not checked: no SMMU in the firmware DTB" in out, "probe: G9 finds no SMMU on QEMU virt")
+    saved = (esp / "malum" / "probe.txt").read_text("utf-8", "replace") if (esp / "malum" / "probe.txt").is_file() else ""
+    c.check(-1 < saved.find("[Q8B] G8 ") < saved.find("[Q8B] G9 "), "probe: probe.txt has the G8 line before G9")
 
 
 def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: Checks) -> None:

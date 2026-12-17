@@ -228,7 +228,7 @@ const char *mq8b_fb_usable(const struct mq8b_runtime *rt, uint64_t mem_size, uin
     return NULL;
 }
 
-/* --- flattened device tree: locate the GICv3 distributor (gate G8) --- */
+/* --- flattened device tree: locate a node's registers (gates G8, G9) --- */
 
 #define FDT_MAGIC 0xd00dfeedU
 #define FDT_BEGIN_NODE 1U
@@ -275,7 +275,7 @@ struct fdt_node {
     uint32_t addr_cells, size_cells; /* for this node's children */
     const uint8_t *ranges, *reg;
     uint32_t ranges_len, reg_len;
-    int gic, identity; /* identity: this node's own address space maps 1:1 to the CPU's */
+    int match, identity; /* identity: this node's own address space maps 1:1 to the CPU's */
 };
 
 /* Whether node n's ranges translate child addresses to identical parent addresses. */
@@ -293,7 +293,12 @@ static int fdt_ranges_identity(const struct fdt_node *n, const struct fdt_node *
     return 1;
 }
 
-const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gicd) {
+struct fdt_errors {
+    const char *none, *behind_ranges, *no_reg;
+};
+
+static const char *fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *compatible, const char *exclude,
+                                const struct fdt_errors *e, uint64_t *base) {
     if (!fdt || size < 40 || be32(fdt) != FDT_MAGIC) return "not an FDT";
     uint64_t total = be32(fdt + 4), so = be32(fdt + 8), str = be32(fdt + 12);
     uint64_t str_size = be32(fdt + 32), so_size = be32(fdt + 36);
@@ -335,18 +340,18 @@ const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gic
             else if (str_eq(nm, nm_avail, "reg"))
                 n->reg = v, n->reg_len = len;
             else if (str_eq(nm, nm_avail, "compatible"))
-                n->gic = stringlist_has(v, len, "arm,gic-v3");
+                n->match = stringlist_has(v, len, compatible) && !(exclude && stringlist_has(v, len, exclude));
             pos = (pos + len + 3) & ~3ULL;
         } else if (tok == FDT_END_NODE) {
             if (depth == 0) return "unbalanced FDT end node";
             struct fdt_node *n = &nodes[depth], *parent = &nodes[depth - 1];
             /* children of node `parent` live in its address space; identity was set when the first child began */
             int parent_identity = depth == 1 || parent->identity;
-            if (n->gic) {
-                if (!parent_identity) return "GICv3 node sits behind a non-identity ranges";
+            if (n->match) {
+                if (!parent_identity) return e->behind_ranges;
                 if (!n->reg || n->reg_len < parent->addr_cells * 4U ||
-                    fdt_cells(n->reg, parent->addr_cells, gicd))
-                    return "GICv3 node has no usable reg";
+                    fdt_cells(n->reg, parent->addr_cells, base))
+                    return e->no_reg;
                 return NULL;
             }
             --depth;
@@ -356,5 +361,59 @@ const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gic
             return "unknown FDT token";
         }
     }
-    return "no arm,gic-v3 node";
+    return e->none;
+}
+
+const char *mq8b_fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *compatible, const char *exclude,
+                              uint64_t *base) {
+    static const struct fdt_errors e = {MQ8B_FDT_NOT_FOUND, "node sits behind a non-identity ranges",
+                                        "node has no usable reg"};
+    return fdt_find_reg(fdt, size, compatible, exclude, &e, base);
+}
+
+const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gicd) {
+    static const struct fdt_errors e = {"no arm,gic-v3 node", "GICv3 node sits behind a non-identity ranges",
+                                        "GICv3 node has no usable reg"};
+    return fdt_find_reg(fdt, size, "arm,gic-v3", NULL, &e, gicd);
+}
+
+/* --- SMMU state (gate G9) --- */
+
+#define SCR0_CLIENTPD (1U << 0)
+#define SCR0_EXIDENABLE (1U << 3)
+#define SCR0_USFCFG (1U << 10)
+#define SMR_VALID (1U << 31)
+#define S2CR_EXIDVALID (1U << 10)
+#define SMMUV3_CR0_SMMUEN (1U << 0)
+#define SMMUV3_GBPA_ABORT (1U << 20)
+
+const char *mq8b_smmu500_route(uint32_t scr0, const uint32_t *smr, const uint32_t *s2cr, uint32_t count,
+                               uint16_t sid, uint32_t *kind, int32_t *index) {
+    *index = -1;
+    if (scr0 & SCR0_CLIENTPD) {
+        *kind = MQ8B_SMMU_BYPASS;
+        return NULL;
+    }
+    int ext = (scr0 & SCR0_EXIDENABLE) != 0;
+    uint32_t id_mask = ext ? 0xffffU : 0x7fffU;
+    for (uint32_t i = 0; i < count; ++i) {
+        int valid = ext ? (s2cr[i] & S2CR_EXIDVALID) != 0 : (smr[i] & SMR_VALID) != 0;
+        uint32_t id = smr[i] & id_mask, mask = (smr[i] >> 16) & id_mask;
+        if (!valid || ((sid ^ id) & id_mask & ~mask)) continue;
+        if (*index >= 0) return "stream matches more than one SMR";
+        *index = (int32_t)i;
+    }
+    if (*index < 0) {
+        *kind = (scr0 & SCR0_USFCFG) ? MQ8B_SMMU_FAULT : MQ8B_SMMU_BYPASS;
+        return NULL;
+    }
+    uint32_t type = (s2cr[*index] >> 16) & 3U;
+    if (type == 3) return "S2CR TYPE is reserved";
+    *kind = type; /* 0 translate, 1 bypass, 2 fault: the MQ8B_SMMU_* values */
+    return NULL;
+}
+
+uint32_t mq8b_smmuv3_global(uint32_t cr0, uint32_t gbpa) {
+    if (cr0 & SMMUV3_CR0_SMMUEN) return MQ8B_SMMU_TRANSLATE;
+    return (gbpa & SMMUV3_GBPA_ABORT) ? MQ8B_SMMU_FAULT : MQ8B_SMMU_BYPASS;
 }

@@ -1,6 +1,6 @@
 /* Malum Q8B UEFI loader (BOOTAA64.EFI).
  *
- * Without \malum\bundle.bin on the boot volume it only probes: it prints the bring-up gates (G1-G5, G8 of
+ * Without \malum\bundle.bin on the boot volume it only probes: it prints the bring-up gates (G1-G5, G8-G9 of
  * docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md), the memory map and GOP mode,
  * writes \malum\probe.txt and \malum\fw.dtb, and returns to the firmware. Nothing is changed on the
  * board.
@@ -408,6 +408,104 @@ static uint32_t gic_relay_on(uint32_t mode, int ds) {
     return on;
 }
 
+static int same_text(const char *a, const char *b) {
+    while (*a && *a == *b)
+        ++a, ++b;
+    return *a == *b;
+}
+
+static void report_apps_smmu(uint64_t base) {
+    static const uint16_t usb_sids[] = {0x800, 0x820, 0x860}; /* usb@a400000, a600000, a800000 (fw DTB) */
+    static const char *const names[] = {"translate", "bypass", "fault"};
+    volatile const uint32_t *gr0 = (volatile const uint32_t *)(uintptr_t)base;
+    uint32_t smr[128], s2cr[128], scr0 = gr0[0], count = gr0[0x20 / 4] & 0xff; /* sCR0, sIDR0.NUMSMRG */
+    if (count > 128) count = 128; /* the SMMUv2 architecture allows at most 128 groups */
+    for (uint32_t i = 0; i < count; ++i) {
+        smr[i] = gr0[(0x800 + 4 * i) / 4];
+        s2cr[i] = gr0[(0xc00 + 4 * i) / 4];
+    }
+    for (uint32_t k = 0; k < sizeof(usb_sids) / sizeof(usb_sids[0]); ++k) {
+        uint32_t kind;
+        int32_t index;
+        const char *err = mq8b_smmu500_route(scr0, smr, s2cr, count, usb_sids[k], &kind, &index);
+        out("[Q8B] G9 apps_smmu sCR0=");
+        out_hex(scr0);
+        out(" SID ");
+        out_hex(usb_sids[k]);
+        if (err) {
+            out(" ");
+            out(err);
+            out("\n");
+            continue;
+        }
+        out(" ");
+        out(names[kind]);
+        if (kind == MQ8B_SMMU_TRANSLATE) {
+            out(" cb=");
+            out_dec(s2cr[index] & 0xff);
+        }
+        if (index >= 0) {
+            out(" (SMR ");
+            out_dec((uint64_t)index);
+            out(")\n");
+        } else {
+            out(scr0 & 1 ? " (sCR0.CLIENTPD)\n" : " (unmatched)\n");
+        }
+    }
+}
+
+static void report_pcie_smmu(uint64_t base) {
+    static const char *const names[] = {"per-stream", "bypass", "abort"};
+    volatile const uint32_t *r = (volatile const uint32_t *)(uintptr_t)base;
+    uint32_t cr0 = r[0x20 / 4], gbpa = r[0x44 / 4];
+    out("[Q8B] G9 pcie_smmu CR0=");
+    out_hex(cr0);
+    out(" GBPA=");
+    out_hex(gbpa);
+    out(" ");
+    out(names[mq8b_smmuv3_global(cr0, gbpa)]);
+    out("\n");
+}
+
+/* Gate G9: does device DMA reach memory? apps_smmu (SMMU-500) routes the USB controllers' streams; the
+ * PCIe SMMUv3 is "reserved" for a hypervisor that does not exist at EL2. Read-only. The SMMUs may be
+ * protected (XPU), so the caller saves the log first: a fault here keeps G1-G8 on the stick. */
+static void report_smmu(const struct cpu_ids *ids) {
+    uint32_t size;
+    const char *why = "not at EL2 (gate G1), so a hypervisor may own the SMMUs";
+    const uint8_t *fdt = NULL;
+    if (ids->current_el == 2) fdt = firmware_dtb(&size, &why);
+    if (!fdt) {
+        out("[Q8B] G9 not checked: ");
+        out(why);
+        out("\n");
+        return;
+    }
+    uint64_t apps = 0, pcie = 0;
+    /* the Adreno SMMU shares apps_smmu's first compatible and comes first in the firmware DTB */
+    const char *apps_why = mq8b_fdt_find_reg(fdt, size, "qcom,sc8280xp-smmu-500", "qcom,adreno-smmu", &apps);
+    const char *pcie_why = mq8b_fdt_find_reg(fdt, size, "arm,smmu-v3", 0, &pcie);
+    if (apps_why && pcie_why && same_text(apps_why, MQ8B_FDT_NOT_FOUND) &&
+        same_text(pcie_why, MQ8B_FDT_NOT_FOUND)) {
+        out("[Q8B] G9 not checked: no SMMU in the firmware DTB\n");
+        return;
+    }
+    if (apps_why) {
+        out("[Q8B] G9 apps_smmu not checked: ");
+        out(apps_why);
+        out("\n");
+    } else {
+        report_apps_smmu(apps);
+    }
+    if (pcie_why) {
+        out("[Q8B] G9 pcie_smmu not checked: ");
+        out(pcie_why);
+        out("\n");
+    } else {
+        report_pcie_smmu(pcie);
+    }
+}
+
 static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
     efi_memory_descriptor *map;
     uint64_t map_size, capacity, key, desc_size;
@@ -430,6 +528,8 @@ static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
     /* G8 reads MMIO the firmware may not have mapped; save everything gathered so far first */
     save_log(root, u"\\malum\\probe.txt");
     report_gic_security(ids);
+    save_log(root, u"\\malum\\probe.txt");
+    report_smmu(ids);
     out("[Q8B] probe done; log saved to \\malum\\probe.txt\n");
     save_log(root, u"\\malum\\probe.txt");
     return EFI_SUCCESS;

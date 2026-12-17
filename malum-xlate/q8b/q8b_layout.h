@@ -57,9 +57,30 @@ const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest, c
 const char *mq8b_fb_usable(const struct mq8b_runtime *rt, uint64_t mem_size, uint64_t stub_pa,
                            uint64_t stub_bytes);
 
-/* Finds the first node compatible with "arm,gic-v3" in a flattened device tree of `size` bytes and stores
- * the CPU physical address of its first reg entry (the distributor). Every ancestor's ranges must be empty
- * or identity, so the reg address is the physical one. Returns NULL on success or a static reason. */
+/* Finds the first node compatible with `compatible` and not with `exclude` (NULL: no exclusion) in a
+ * flattened device tree of `size` bytes and stores the CPU physical address of its first reg entry. Every
+ * ancestor's ranges must be empty or identity, so the reg address is the physical one. Returns NULL on
+ * success or a static reason, MQ8B_FDT_NOT_FOUND when no node matches. */
+#define MQ8B_FDT_NOT_FOUND "no node with that compatible"
+const char *mq8b_fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *compatible, const char *exclude,
+                              uint64_t *base);
+
+/* mq8b_fdt_find_reg for "arm,gic-v3": the distributor (gate G8). */
 const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gicd);
+
+/* Gate G9: where an SMMU sends a stream's DMA. */
+enum { MQ8B_SMMU_TRANSLATE = 0, MQ8B_SMMU_BYPASS = 1, MQ8B_SMMU_FAULT = 2 };
+
+/* Arm SMMUv2 (MMU-500) stream matching for `sid`, from sCR0 and `count` SMR/S2CR pairs as read. Stores the
+ * route in *kind and the matching SMR in *index, or -1 when no SMR matches (the kind then follows
+ * sCR0.USFCFG) or sCR0.CLIENTPD bypasses every stream. With sCR0.EXIDENABLE an SMR's ID is bits 15:0, its
+ * mask bits 31:16, and its validity S2CR.EXIDVALID. Returns NULL, or a static reason when the stream matches
+ * several SMRs or the S2CR type is reserved. */
+const char *mq8b_smmu500_route(uint32_t scr0, const uint32_t *smr, const uint32_t *s2cr, uint32_t count,
+                               uint16_t sid, uint32_t *kind, int32_t *index);
+
+/* Arm SMMUv3 global state: SMMUEN gives TRANSLATE (per-stream STEs decide), else GBPA.ABORT gives FAULT,
+ * else BYPASS. */
+uint32_t mq8b_smmuv3_global(uint32_t cr0, uint32_t gbpa);
 
 #endif
