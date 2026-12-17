@@ -11,6 +11,7 @@
  *   findreg FILE COMPAT [EXCL]  print mq8b_fdt_find_reg's address or "ERR <reason>"
  *   smmu500 SCR0 SID SMR:S2CR.. print "<bypass|translate|fault> <SMR index or -1>" or "ERR <reason>"
  *   smmuv3 CR0 GBPA             print "bypass", "translate" or "fault"
+ *   gdsc STATUS                 print "on" or "off" (gate G11)
  */
 #include <stddef.h>
 #include <stdio.h>
@@ -113,6 +114,10 @@ int main(int argc, char **argv) {
     }
     if (argc == 4 && !strcmp(argv[1], "smmuv3")) {
         printf("%s\n", kind_name(mq8b_smmuv3_global((uint32_t)num(argv[2]), (uint32_t)num(argv[3]))));
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "gdsc")) {
+        printf("%s\n", mq8b_gdsc_on((uint32_t)num(argv[2])) ? "on" : "off");
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "validate")) {

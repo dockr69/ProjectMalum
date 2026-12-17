@@ -115,6 +115,7 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
 | G8 | `GICD_CTLR.DS` = 1: XNU makes the virtual timer (INTID 27) Group 0 and takes it as FIQ, which Non-secure software can only do on a GIC with one security state. The loader finds the distributor in the firmware DTB and reads `GICD_CTLR` (bit 6 reads 0 in the Non-secure view when DS = 0) | Stub relays the virtual timer: physical IRQ to EL2, virtual FIQ to XNU (as the Pi 5 relay does for IRQs) |
 | G9 | SMMU state, read in the probe after the log is saved: `apps_smmu` (SMMU-500 at `0x15000000`) stream routing for the USB SIDs `0x800`/`0x820`/`0x860` (SMR/S2CR match, `sCR0.CLIENTPD`/`USFCFG`), and the PCIe SMMUv3 at `0x14f80000` (`CR0.SMMUEN`, `GBPA.ABORT`). The Adreno SMMU carries the same first compatible and comes first in the firmware DTB, so the lookup excludes `qcom,adreno-smmu`. QEMU: `virt` has no SMMU-500; with `iommu=smmuv3` the probe reads `CR0=0 GBPA=0x1000 bypass` | A translating or faulting USB stream needs its own bypass S2CR (USB plan). A PCIe SMMUv3 that aborts is put into global bypass by the stub (Stage 2) |
 | G10 | NVMe controllers (class 01/08/02) that UEFI enumerated, found only through `EFI_PCI_IO_PROTOCOL` handles (config reads of a powered-off TC9563 port raise an SError). BAR0 comes from `GetBarAttributes`, whose `AddrRangeMin` is already the CPU address (UEFI 2.7, edk2 `PciIoGetBarAttributes`: host = device - translation); the board's 32-bit PCIe window is translated (PCI `0x40000000` → CPU `0x4_10000000` on `pcie@1c00000`), so the offset is printed too. In boot mode the first one gets memory decode and bus mastering and its BAR0 goes to XNU as `/chosen/malum-nvme` `reg` (ABI 5 fixups). QEMU: `1b36:0010` with BAR0 `0x8000008000` | No NVMe for the kext: the boot goes on without one |
+| G11 | GPU power state, read in the probe after G9 and a log save: the gpucc (`qcom,sc8280xp-gpucc`, `0x3d90000`) GDSC words, CX from `gds_hw_ctrl` `+0x1540` and GX from GDSCR `+0x100c`, on when bit 31 (`PWR_ON`) is set (Linux `gpucc-sc8280xp.c`, `gdsc.c`). No GPU or GMU register is read: their clocks may be off. Prints `G11 gpucc … CX GDSC=… on\|off GX GDSC=… on\|off`; QEMU `virt`: `G11 not checked: no Adreno in the firmware DTB` | Where the A690 bring-up starts (`2026-12-17-q8b-a690-bringup.md`); the spike (display/GPU plan Task 4) reads only what G11 shows readable |
 
 ## 4. Stages
 
@@ -318,6 +319,10 @@ Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained b
   sign the UART can give that the buffer is live memory; whether the DP output keeps scanning it out after
   `ExitBootServices` (gate G6) only a person at the monitor can confirm. The display registers before the
   NVMe stage, so its OSMetaClass registration also runs before any slow bring-up.
+- 3b bring-up notes: `docs/superpowers/specs/2026-12-17-q8b-a690-bringup.md` (desk research from upstream
+  Linux: power state, GMU start, HFI, GX out-of-band request, the zap-less `RBBM_SECVID_TRUST_CNTL = 0`
+  path, SQE start, and the open RPMh/cmd-db, bandwidth and GPU-SMMU questions). PureDarwin's `PDDRMmsm`
+  was not publicly reachable on 2026-12-17, so nothing there is taken from it.
 - 3b (evaluation only): Adreno 690 through Mesa freedreno/turnip via `drm-xnu`. That needs a kernel-side
   msm-like DRM ABI (GEM, submit, fences), GMU firmware, the zap shader through a TZ SCM call, GPU SMMU
   page tables, and an AIR → NIR → ir3 path instead of V3D. Firmware: zap shader `qcdxkmsuc8280.mbn` (the

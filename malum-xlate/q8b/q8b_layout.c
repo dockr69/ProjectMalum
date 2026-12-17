@@ -425,6 +425,10 @@ const char *mq8b_smmu500_route(uint32_t scr0, const uint32_t *smr, const uint32_
     return NULL;
 }
 
+uint32_t mq8b_gdsc_on(uint32_t status) {
+    return status >> 31;
+}
+
 uint32_t mq8b_smmuv3_global(uint32_t cr0, uint32_t gbpa) {
     if (cr0 & SMMUV3_CR0_SMMUEN) return MQ8B_SMMU_TRANSLATE;
     return (gbpa & SMMUV3_GBPA_ABORT) ? MQ8B_SMMU_FAULT : MQ8B_SMMU_BYPASS;

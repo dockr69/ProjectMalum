@@ -166,8 +166,8 @@ on a Q8B yet, and the GENI console path is unverified.
 
 | File | Role |
 |---|---|
-| `q8b/efi_loader.c`, `q8b/efi_jump.S` | `BOOTAA64.EFI`: checks gates G1–G5, places the managed range from the UEFI memory map, applies fixups, exits boot services and enters the stub with the MMU off |
-| `q8b/q8b_abi.h`, `q8b/q8b_layout.c` | Bundle and handoff layouts, plus validation, placement, fixups, the FDT register lookup (GICv3 distributor for gate G8, SMMUs for G9) and the SMMU state decoders for G9 (host-tested by `tests/test_q8b_loader.py`) |
+| `q8b/efi_loader.c`, `q8b/efi_jump.S` | `BOOTAA64.EFI`: checks gates G1–G5 and G8–G11, places the managed range from the UEFI memory map, applies fixups, exits boot services and enters the stub with the MMU off |
+| `q8b/q8b_abi.h`, `q8b/q8b_layout.c` | Bundle and handoff layouts, plus validation, placement, fixups, the FDT register lookup (GICv3 distributor for gate G8, SMMUs for G9, gpucc for G11), the SMMU state decoders for G9 and the GDSC decoder for G11 (host-tested by `tests/test_q8b_loader.py`) |
 | `q8b/q8b_vgic.c` | EL2 stub's GIC relay for gate G8: with `GICD_CTLR.DS = 0` it takes the physical interrupts at EL2 and injects them through the GICv3 list registers, the virtual timer as a vFIQ; `--gic-relay auto` (q8b default) turns it on only then. QEMU-tested with `qemu_xnu.py --gic-relay` and `--ds0` |
 | `q8b/q8b_fbcon.c`, `q8b/q8b_font8x8.h` | EL2 stub console mirrored to the GOP framebuffer, the fallback when GENI stays silent (gate G6). 8x8 public-domain font (font8x8 by Daniel Hepper), host-tested by `tests/test_q8b_fbcon.py` |
 | `q8b/q8b_bundle.py` | Packs `\malum\bundle.bin` (EL2 stub, kernel, boot_args and run-time fixups) |
@@ -219,7 +219,7 @@ first one changes nothing on the board.
 2. **Firmware.** In the BIOS, under `Radxa Platform Configuration → Hypervisor Settings`, set
    `Hypervisor Override = Enabled`. Set it back to `Auto` to boot Radxa OS or Windows again.
 3. **Probe.** Copy `build/q8b/BOOTAA64.EFI` to `EFI/BOOT/BOOTAA64.EFI` on a FAT32 USB stick with no
-   `malum/bundle.bin` and boot from it. The loader prints gates G1–G5 and G8–G10 and the memory map, writes
+   `malum/bundle.bin` and boot from it. The loader prints gates G1–G5 and G8–G11 and the memory map, writes
    `malum/probe.txt` and the firmware DTB as `malum/fw.dtb` to the stick, and returns to the firmware.
    Every gate should read `PASS`. If G1 reports EL1, the hypervisor setting did not take. G5 should
    place the managed range above 4 GiB, because the board's carve-outs leave less than 1 GiB free below it.
@@ -229,7 +229,9 @@ first one changes nothing on the board.
    cb=N` or `fault`) and one `pcie_smmu` line (`bypass`, `abort` or `per-stream`). It decides whether USB and
    NVMe DMA can reach memory. If the probe stops right after G8, the firmware protects an SMMU: `probe.txt`
    still holds G1–G8. G10 lists every NVMe controller UEFI enumerated (`SSSS:BB:DD.F VVVV:DDDD BAR0=…`);
-   `no NVMe controller` means UEFI did not train the M.2 link or no SSD is fitted. Keep `probe.txt` and `fw.dtb`: they are the evidence for the board.
+   `no NVMe controller` means UEFI did not train the M.2 link or no SSD is fitted. G11 reads the GPU's power
+   domains (`G11 gpucc … CX GDSC=… on|off GX GDSC=… on|off`), where the Adreno bring-up would start; if the
+   probe stops right after G9, the gpucc is protected and `probe.txt` still holds everything before it. Keep `probe.txt` and `fw.dtb`: they are the evidence for the board.
 4. **First XNU boot, one CPU.** Copy the `make_bundle.py` output to `malum/bundle.bin` and boot again. On
    the UART and on screen, look for these in order:
    - the loader's gates;

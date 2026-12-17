@@ -128,6 +128,8 @@ def probe_run(esp: Path, work: Path, c: Checks) -> None:
     c.check("[Q8B] G9 not checked: no SMMU in the firmware DTB" in out, "probe: G9 finds no SMMU on QEMU virt")
     saved = (esp / "malum" / "probe.txt").read_text("utf-8", "replace") if (esp / "malum" / "probe.txt").is_file() else ""
     c.check(-1 < saved.find("[Q8B] G8 ") < saved.find("[Q8B] G9 "), "probe: probe.txt has the G8 line before G9")
+    c.check("[Q8B] G11 not checked: no Adreno in the firmware DTB" in out, "probe: G11 finds no Adreno on QEMU virt")
+    c.check(-1 < saved.find("[Q8B] G9 ") < saved.find("[Q8B] G11 "), "probe: probe.txt has the G9 line before G11")
 
 
 def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: Checks) -> None:

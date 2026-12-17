@@ -195,6 +195,16 @@ class TestGicFromFdt(HarnessTestCase):
                 self.assertTrue(self.gic(None, bytes(blob)).startswith(("ERR", "0x17a00000")))
 
 
+class TestGpuState(HarnessTestCase):
+    """Gate G11: a gpucc GDSC is on when PWR_ON (bit 31) is set (Linux drivers/clk/qcom/gdsc.c)."""
+
+    def test_gdsc_on_bit(self) -> None:
+        self.assertEqual(self.run_harness("gdsc", "0x80000000"), "on")
+        self.assertEqual(self.run_harness("gdsc", "0x00000001"), "off")
+        self.assertEqual(self.run_harness("gdsc", "0xffffffff"), "on")
+        self.assertEqual(self.run_harness("gdsc", "0x7fffffff"), "off")
+
+
 class TestSmmu(HarnessTestCase):
     """Gate G9: the SMMU-500 stream routing and SMMUv3 global state decoders, and the FDT reg lookup."""
 

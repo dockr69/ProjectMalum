@@ -1,6 +1,6 @@
 /* Malum Q8B UEFI loader (BOOTAA64.EFI).
  *
- * Without \malum\bundle.bin on the boot volume it only probes: it prints the bring-up gates (G1-G5, G8-G10 of
+ * Without \malum\bundle.bin on the boot volume it only probes: it prints the bring-up gates (G1-G5, G8-G11 of
  * docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md), the memory map and GOP mode,
  * writes \malum\probe.txt and \malum\fw.dtb, and returns to the firmware. Nothing is changed on the
  * board.
@@ -467,6 +467,35 @@ static void report_apps_smmu(uint64_t base) {
     }
 }
 
+/* Gate G11: the GPU power state, read-only. Only the gpucc GDSC words: GPU and GMU registers may sit behind
+ * clocks that are off (docs/superpowers/specs/2026-12-17-q8b-a690-bringup.md). The caller saves the log
+ * first, as for G9: a protected gpucc faults here with G1-G10 already on the stick. */
+static void report_gpu(const struct cpu_ids *ids) {
+    uint32_t size;
+    const char *why = "not at EL2 (gate G1), so a hypervisor may own the GPU";
+    const uint8_t *fdt = NULL;
+    uint64_t gpu = 0, gpucc = 0;
+    if (ids->current_el == 2) fdt = firmware_dtb(&size, &why);
+    if (fdt) why = mq8b_fdt_find_reg(fdt, size, "qcom,adreno", 0, &gpu);
+    if (why && same_text(why, MQ8B_FDT_NOT_FOUND)) why = "no Adreno in the firmware DTB";
+    if (!why) why = mq8b_fdt_find_reg(fdt, size, "qcom,sc8280xp-gpucc", 0, &gpucc);
+    if (why) {
+        out("[Q8B] G11 not checked: ");
+        out(why);
+        out("\n");
+        return;
+    }
+    volatile const uint32_t *cc = (volatile const uint32_t *)(uintptr_t)gpucc;
+    uint32_t cx = cc[MQ8B_GPUCC_CX_GDS_HW_CTRL / 4], gx = cc[MQ8B_GPUCC_GX_GDSCR / 4];
+    out("[Q8B] G11 gpucc ");
+    out_hex(gpucc);
+    out(" CX GDSC=");
+    out_hex(cx);
+    out(mq8b_gdsc_on(cx) ? " on GX GDSC=" : " off GX GDSC=");
+    out_hex(gx);
+    out(mq8b_gdsc_on(gx) ? " on\n" : " off\n");
+}
+
 static void report_pcie_smmu(uint64_t base) {
     static const char *const names[] = {"per-stream", "bypass", "abort"};
     volatile const uint32_t *r = (volatile const uint32_t *)(uintptr_t)base;
@@ -639,6 +668,8 @@ static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
     report_gic_security(ids);
     save_log(root, u"\\malum\\probe.txt");
     report_smmu(ids);
+    save_log(root, u"\\malum\\probe.txt");
+    report_gpu(ids);
     out("[Q8B] probe done; log saved to \\malum\\probe.txt\n");
     save_log(root, u"\\malum\\probe.txt");
     return EFI_SUCCESS;
