@@ -3,13 +3,18 @@
 + q8b_dt.py DeviceTree, for the Q8B (profile q8b, GENI console, serial relay) or for QEMU (qemu_xnu.py).
 
 Inputs come from the documented pipeline: extract_ipsw.py (stock DT, TrustCaches), malum_xlate.py and
-inject_el1_shim.py (vma2_arm64_e.img), build_q8b.py (EL2 stub ELF + flat binary).
+inject_el1_shim.py (vma2_arm64_e.img), build_q8b.py (EL2 stub ELF + flat binary). --kext also builds the
+q8b Malum kext into the kernel (malum-kext/build_malum_kext.py --target q8b; needs clang++, ld.lld,
+llvm-objcopy and llvm-nm on PATH) and adds the boot-arg malum_q8b=1 that enables it.
 """
 from __future__ import annotations
 
 import argparse
 import struct
+import subprocess
 import sys
+import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 Q8B_DIR = Path(__file__).resolve().parent
@@ -30,6 +35,7 @@ APSS_WDT = 0x17C10000  # SC8280XP watchdog@17c10000, "qcom,apss-wdt-sc8280xp", "
 STUB_WATCHDOG = {"q8b": f"report:{APSS_WDT:#x}", "qemu": "none", "qemu-aff1": "none"}
 # Timer relay through the virtual GIC (gate G8): auto on the board (on exactly when GICD_CTLR.DS = 0)
 GIC_RELAY = {"q8b": "auto", "qemu": "off", "qemu-aff1": "off"}
+KEXT_BUILD = Q8B_DIR.parent.parent / "malum-kext" / "build_malum_kext.py"
 
 
 def trustcache_blob(path: Path) -> bytes:
@@ -41,19 +47,36 @@ def trustcache_blob(path: Path) -> bytes:
     return struct.pack("<II", 1, 8) + module
 
 
+def inject_q8b_kext(kernel: bytes, kc_ref: Path) -> bytes:
+    """The kernel with the q8b kext linked into FairPlayIOKit's dead RX/RW space and bsd_init's
+    IOFindBSDRoot call hooked (build_malum_kext.py --target q8b). kc_ref supplies the KPI addresses."""
+    with tempfile.TemporaryDirectory(prefix="malum-q8b-kext-") as tmp:
+        kc_in, kc_out = Path(tmp) / "in.img", Path(tmp) / "out.img"
+        kc_in.write_bytes(kernel)
+        subprocess.run([sys.executable, str(KEXT_BUILD), "--target", "q8b", "--kc-ref", str(kc_ref),
+                        "--kc-in", str(kc_in), "--kc-out", str(kc_out), "--build-dir", str(Path(tmp) / "build")],
+                       check=True)
+        return kc_out.read_bytes()
+
+
 def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: bytes, trustcache: bytes,
                 profile: str, console: str, mem_size: int = qb.DEFAULT_MEM_SIZE, cmdline: str = CMDLINE,
                 random_seed: bytes | None = None, pauth_off: bool = True, watchdog: str | None = None,
-                cpus: int = 1, gic_relay: str | None = None) -> bytes:
+                cpus: int = 1, gic_relay: str | None = None,
+                kext: Callable[[bytes], bytes] | None = None) -> bytes:
     """console: "relay" (XNU serial_putc -> HVC -> stub console) or "pl011" (XNU drives QEMU's PL011).
     pauth_off: clear SCTLR_EL1.EnI*/EnD* (needed on PAuth cores such as the Q8B's; RES0 on Cortex-A76).
     cpus: CPUs in the DT and in boot-args cpus=; above 1 the stub relays PSCI CPU_ON (Stage 2).
-    gic_relay: off, auto or force (default per profile); the redistributor region comes from the profile."""
+    gic_relay: off, auto or force (default per profile); the redistributor region comes from the profile.
+    kext: builds the q8b kext into the untouched kernel (inject_q8b_kext) before the Q8B patches; the boot-arg
+    malum_q8b=1 then enables it."""
     relay = GIC_RELAY[profile] if gic_relay is None else gic_relay
     if relay != "off":
         gicr_base, gicr_size = q8b_dt.PROFILES[profile].gic[2:4]
         relay = f"{relay}:{gicr_base:#x}:{gicr_size:#x}"
-    img = bytearray(kernel)
+    img = bytearray(kext(kernel) if kext else kernel)
+    if kext:
+        cmdline = f"{cmdline} malum_q8b=1"
     if pauth_off:
         q8b_kernel.patch_pauth_off(img)
     q8b_kernel.patch_reset_mpidr(img)  # cpuN reg / MPIDR carry Aff1 on the Q8B
@@ -89,12 +112,15 @@ def main() -> None:
     ap.add_argument("--gic-relay", choices=("off", "auto", "force"),
                     help="timer relay through the virtual GIC (gate G8): auto (q8b default) turns it on when "
                          "GICD_CTLR.DS = 0, force always (QEMU test), off never (qemu default)")
+    ap.add_argument("--kext", action="store_true", help="build the q8b Malum kext (NVMe) into the kernel")
+    ap.add_argument("--kc-ref", type=Path, help="kernel for the kext's KPI addresses (default: --kernel)")
     ap.add_argument("-o", "--output", type=Path, required=True)
     args = ap.parse_args()
     blob = make_bundle(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
                        kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
                        trustcache=trustcache_blob(args.trustcache), profile=args.profile, console=args.console,
                        cmdline=args.cmdline, cpus=args.cpus, gic_relay=args.gic_relay,
+                       kext=(lambda k: inject_q8b_kext(k, args.kc_ref or args.kernel)) if args.kext else None,
                        watchdog=None if args.watchdog is None else
                        "none" if args.watchdog == "none" else f"{args.watchdog}:{APSS_WDT:#x}")
     tmp = args.output.with_name(args.output.name + ".tmp")

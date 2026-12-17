@@ -61,7 +61,7 @@ Every driver is BCM2712/RP1 hardware or the VideoCore mailbox. Nothing ports as-
 | `vc_mailbox`, `rtc_bcm2712`, `status_bcm2712`, `led_bcm2712`, `pwrbtn_bcm2712` | VC firmware mailbox | No equivalent. RTC is the PMK8280 PMIC over SPMI. The fan runs as an ADSP firmware service |
 | `display_bcm2712`, `iomfb_pi5` | Mailbox framebuffer | GOP framebuffer (Stage 3a). The `IOMobileFramebufferLegacy` side of `iomfb_pi5` is reusable |
 | `sdhci_bcm2712`, `sdio_bcm2712`, `wifi_bcm43455` | Broadcom SDHCI/SDIO | SDHCI-MSM (SD), UFS (out of scope, see Non-goals), WCN6855/NFA765 on PCIe |
-| `pcie_bcm2712`, `nvme_bcm2712` | brcmstb RC bring-up, RP1 DMA window | The NVMe queue logic is reusable. The RC is Qualcomm DWC, and UEFI already trains the link it boots from |
+| `pcie_bcm2712`, `nvme_bcm2712` | brcmstb RC bring-up, RP1 DMA window | Split: the queue, Identify and block-device code is `nvme_core` (bus-independent: BAR0 mapping, DMA address translation, cache maintenance and log tag come from the binding); `nvme_bcm2712` keeps the RC bring-up and the RP1 DMA window; `nvme_q8b` binds the core to the BAR0 UEFI enumerated. The RC is Qualcomm DWC, and UEFI already trains the link it boots from |
 | `xhci_rp1`, `usb_storage_rp1`, `apple_usb` | RP1 DWC3 behind PCIe | SoC DWC3 at `0xa6f8800` (`usb_0`). The xHCI core logic and the Apple-stack approach carry over |
 | `eth_rp1_macb` | Cadence GEM on RP1 | Q8B Ethernet differs (`eth_fw.bin` in firmware); to be identified |
 
@@ -269,6 +269,21 @@ in the `--aff1` layout (7 of 7 secondaries; IPIs through the trapped `ICC_SGI1R`
 XNU makes the timer Group 0, so no timer interrupt arrives; XNU stops after the `stf0` attach messages, far
 short of the root-device wait. Not covered by QEMU: an EL3 that routes FIQs to itself, and the SC8280XP GIC's
 own behaviour.
+NVMe (built, QEMU-tested): the loader's gate G10 lists the NVMe controllers UEFI enumerated through
+`EFI_PCI_IO_PROTOCOL` and, in boot mode, enables memory decode and bus mastering on the first one and hands
+its BAR0 (CPU address; edk2 `GetBarAttributes` already subtracts the window translation) to XNU as
+`/chosen/malum-nvme reg = <base, size>` (ABI 5 fixups `NVME_BAR0`/`NVME_BAR0_SIZE`, little-endian u64
+pair, zero without a controller). The q8b kext (`build_malum_kext.py --target q8b`, enabled by boot-arg
+`malum_q8b=1` from `make_bundle.py --kext`) reads it from the IORegistry DeviceTree plane, maps BAR0, resets
+the controller UEFI left enabled, and runs the shared `nvme_core` with bus address = CPU address, no cache
+maintenance (the SC8280XP PCIe nodes are `dma-coherent`) and polled completions; it touches no root-complex
+register and no config space. QEMU evidence (`qemu_xnu.py --cpus 8 --aff1 --ds0 --kext --nvme`, 64 MiB GPT
+image, `neoverse-v1,sve=off`): G10 hands BAR0 `0x8000008000` (size `0x4000`, above 4 GiB) to XNU, the kext
+resets the controller edk2 left enabled, Identify reads `QEMU NVMe Ctrl`, LBA 1 reads `EFI PART`,
+`MalumQ8BNVMe` registers, and XNU reaches the root-device wait with no panic; without `--nvme` the kext
+reports `no NVMe in the DeviceTree` and boots on. Open on the board: whether the PCIe SMMUv3 lets the SSD's
+DMA through (gate G9; the stub's global bypass is the next step), whether the link stays up after
+`ExitBootServices`, and MSI through the ITS (completions are polled until then).
 Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained before the loader) or with a
 `cpu max frequency` limit set in BIOS.
 

@@ -14,6 +14,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 Q8B_DIR = REPO_ROOT / "malum-xlate" / "q8b"
@@ -352,6 +353,80 @@ class TestEmulateDs0Patch(unittest.TestCase):
         words = [int.from_bytes(bytes(int(b, 16) for b in enc.split(",")), "little")
                  for enc in re.findall(r"encoding: \[([^\]]+)\]", r.stdout)]
         self.assertEqual(words, [qk.MOV_W9_IGROUPR0, qk.MOV_W9_ALL_GROUP1])
+
+
+class TestMakeBundleKext(unittest.TestCase):
+    """make_bundle --kext: the q8b kext goes into the kernel before the Q8B patches, and boot-args enable it."""
+
+    def run_make_bundle(self, kext) -> tuple[list[str], dict]:
+        import make_bundle as mb
+        calls: list[str] = []
+        captured: dict = {}
+
+        def patch(name: str):
+            return lambda img, *a, **k: calls.append(f"{name}:{bytes(img[:4]).hex()}")
+
+        def kext_step(kernel: bytes) -> bytes:
+            calls.append(f"kext:{kernel[:4].hex()}")
+            return b"KEXT" + kernel[4:]
+
+        with mock.patch.object(mb.q8b_kernel, "patch_pauth_off", patch("pauth")), \
+                mock.patch.object(mb.q8b_kernel, "patch_reset_mpidr", patch("mpidr")), \
+                mock.patch.object(mb.q8b_kernel, "patch_console_relay", patch("relay")), \
+                mock.patch.object(mb.qb, "build", lambda **kw: captured.update(kw) or b""):
+            mb.make_bundle(el2_elf=b"", el2_bin=b"", kernel=b"\0" * 16, stock_dt=b"", trustcache=b"",
+                           profile="qemu", console="relay", kext=kext_step if kext else None)
+        return calls, captured
+
+    def test_cmdline_has_malum_q8b_with_kext(self) -> None:
+        calls, captured = self.run_make_bundle(kext=True)
+        self.assertEqual(calls[0], "kext:00000000")  # the kext build sees the unpatched kernel
+        self.assertTrue(all(c.endswith(":4b455854") for c in calls[1:]))  # patches run on its output
+        self.assertIn(" malum_q8b=1", captured["cmdline"])
+        self.assertEqual(captured["kernel"][:4], b"KEXT")
+
+    def test_no_kext_no_boot_arg(self) -> None:
+        calls, captured = self.run_make_bundle(kext=False)
+        self.assertNotIn("malum_q8b", captured["cmdline"])
+        self.assertFalse(any(c.startswith("kext") for c in calls))
+
+
+class TestQemuXnuKext(unittest.TestCase):
+    """qemu_xnu.py --kext/--nvme: the QEMU arguments and the log checks (lines from a real --nvme run)."""
+
+    LOG = "\n".join([
+        "[Q8B] G10 NVMe 0000:00:03.0 1b36:0010 BAR0=0x0000008000008000 size=0x0000000000004000 "
+        "xlat=0x0000000000000000 -> handed to XNU (memory + bus master on)",
+        "[MALUM-Q8B] SC8280XP driver suite starting",
+        "[Q8B-NVME] controller was enabled by firmware; reset",
+        "[Q8B-NVME] Online! 1b36:0000 'QEMU NVMe Ctrl' fw=10.2.2 131072 blks x 512B (64 MiB) TRIM=1",
+        "[Q8B-NVME] block device MalumQ8BNVMe registered",
+        '[Q8B-NVME] LBA1 signature "EFI PART"',
+    ])
+
+    def test_nvme_args(self) -> None:
+        import qemu_xnu
+        self.assertEqual(qemu_xnu.nvme_args(None), ())
+        args = qemu_xnu.nvme_args(Path("/tmp/disk.img"))
+        self.assertIn("nvme,serial=malum,drive=nvm", args)
+        self.assertTrue(any(a.startswith("if=none,id=nvm,format=raw,file=") for a in args))
+
+    def test_kext_checks_pass_on_a_full_log(self) -> None:
+        import qemu_xnu
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.kext_checks(self.LOG, nvme=True)))
+
+    def test_kext_checks_fail_per_missing_line(self) -> None:
+        import qemu_xnu
+        for line in self.LOG.splitlines():
+            with self.subTest(line=line[:40]):
+                log = self.LOG.replace(line, "")
+                self.assertFalse(all(ok for ok, _ in qemu_xnu.kext_checks(log, nvme=True)))
+
+    def test_kext_checks_without_nvme(self) -> None:
+        import qemu_xnu
+        log = "[MALUM-Q8B] SC8280XP driver suite starting\n[Q8B-NVME] no NVMe in the DeviceTree\n"
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.kext_checks(log, nvme=False)))
+        self.assertFalse(all(ok for ok, _ in qemu_xnu.kext_checks(log.splitlines()[0], nvme=False)))
 
 
 class TestBundleLayout(HarnessTestCase):

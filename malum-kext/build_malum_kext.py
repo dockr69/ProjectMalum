@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""Build and inject the clean-room C++20 Raspberry Pi 5 (BCM2712) hardware driver
-suite (`pi5_kext`) into macOS 27.2.1 `vma2_arm64_e.img`.
+"""Build and inject the clean-room C++20 Malum driver suite into macOS 27.2.1 `vma2_arm64_e.img`:
+`--target pi5` (default) for the Raspberry Pi 5 (BCM2712), `--target q8b` for the Radxa Dragon Q8B
+(SC8280XP: NVMe on the BAR0 the UEFI loader found). Both targets use the same placement and hook.
 
 Memory placement inside dead FairPlayIOKit cipher regions (zero live symbol overlap):
   - RX (.text + .rodata): 0xfffffe0008d88000 .. 0xfffffe0008df7000 (444 KiB max)
   - RW (.data + .bss)   : 0xfffffe000ad1e000 .. 0xfffffe000ad24000 ( 24 KiB max)
 
 Single-instruction hook in bsd_init:
-  - 0xfffffe000a474e8c: `bl _IOFindBSDRoot` -> `bl ravyn_pi5_before_find_bsd_root`
+  - 0xfffffe000a474e8c: `bl _IOFindBSDRoot` -> `bl <target entry>` (ENTRY_SYMBOL)
 """
 
 from __future__ import annotations
@@ -29,6 +30,7 @@ HOOK_BL_VA = 0xfffffe000a474e8c
 HOOK_EXPECTED_INSN = 0x940d1847  # bl 0xfffffe000a7bafa8 (_IOFindBSDRoot)
 
 SOURCES = [
+    "kext_runtime.cpp",
     "vc_mailbox.cpp",
     "status_bcm2712.cpp",
     "led_bcm2712.cpp",
@@ -50,6 +52,9 @@ SOURCES = [
     "apple_usb.cpp",
     "malum_pi5_entry.cpp",
 ]
+SOURCES_Q8B = ["kext_runtime.cpp", "nvme_core.cpp", "nvme_q8b.cpp", "malum_q8b_entry.cpp"]
+TARGET_SOURCES = {"pi5": SOURCES, "q8b": SOURCES_Q8B}
+ENTRY_SYMBOL = {"pi5": "ravyn_pi5_before_find_bsd_root", "q8b": "malum_q8b_before_find_bsd_root"}
 
 
 def enc_bl(pc: int, target: int) -> int:
@@ -74,11 +79,16 @@ def main() -> None:
                     help="Compile and link ELF without modifying kernelcache")
     ap.add_argument("--synthetic-kpi", action="store_true",
                     help="Use synthetic KPI stubs for CI/host -Werror compile checks without Apple kernelcache")
+    ap.add_argument("--target", choices=sorted(TARGET_SOURCES), default="pi5",
+                    help="board driver set: pi5 (default) or q8b")
     ap.add_argument("--apple-usb", action="store_true",
                     help="Hand the RP1 xHCI controllers to Apple's USB stack (docs/APPLE-USB-STACK.md); "
                          "the boot image also needs apple_usb_dt.py")
     args = ap.parse_args()
 
+    if args.apple_usb and args.target != "pi5":
+        raise SystemExit("ERROR: --apple-usb hands the Pi 5's RP1 xHCIs to Apple's stack; it needs --target pi5")
+    entry_symbol, tag = ENTRY_SYMBOL[args.target], f"[{args.target.upper()}-KEXT]"
     if args.synthetic_kpi and not args.compile_only:
         raise SystemExit(
             'ERROR: --synthetic-kpi is restricted to --compile-only verification '
@@ -127,16 +137,16 @@ def main() -> None:
         f"-I{here}",
         f"-I{build}",
     ]
-    for src_name in SOURCES:
+    for src_name in TARGET_SOURCES[args.target]:
         obj = build / (Path(src_name).stem + ".o")
         subprocess.run([*cflags, "-c", str(here / src_name), "-o", str(obj)], check=True)
         objs.append(obj)
 
     # 3. Link into exact RX (FairPlayIOKit __TEXT_EXEC) and RW (FairPlayIOKit __DATA) addresses
-    ld_path = build / "pi5_kext.ld"
+    ld_path = build / f"{args.target}_kext.ld"
     ld_path.write_text(f"""
 INCLUDE "{build / 'vma2_kpi_addrs.ld'}"
-ENTRY(ravyn_pi5_before_find_bsd_root)
+ENTRY({entry_symbol})
 SECTIONS {{
   . = {KEXT_RX_VA:#x};
   .text : ALIGN(16) {{
@@ -164,7 +174,7 @@ SECTIONS {{
 }}
 """)
 
-    elf_name = "pi5_kext_SYNTHETIC_DO_NOT_DEPLOY.elf" if args.synthetic_kpi else "pi5_kext.elf"
+    elf_name = f"{args.target}_kext_SYNTHETIC_DO_NOT_DEPLOY.elf" if args.synthetic_kpi else f"{args.target}_kext.elf"
     elf_path = build / elf_name
     subprocess.run(
         ["ld.lld", "-T", str(ld_path), "--gc-sections", "-z", "max-page-size=16384",
@@ -173,8 +183,8 @@ SECTIONS {{
     )
 
     # 4. Extract RX and RW payloads and verify symbol & size invariants
-    rx_bin = build / ("pi5_kext_rx.synthetic.tmp" if args.synthetic_kpi else "pi5_kext_rx.bin")
-    rw_bin = build / ("pi5_kext_rw.synthetic.tmp" if args.synthetic_kpi else "pi5_kext_rw.bin")
+    rx_bin = build / (f"{args.target}_kext_rx.synthetic.tmp" if args.synthetic_kpi else f"{args.target}_kext_rx.bin")
+    rw_bin = build / (f"{args.target}_kext_rw.synthetic.tmp" if args.synthetic_kpi else f"{args.target}_kext_rw.bin")
     subprocess.run(
         ["llvm-objcopy", "-O", "binary", "-j", ".text", "-j", ".rodata", str(elf_path), str(rx_bin)],
         check=True,
@@ -201,7 +211,7 @@ SECTIONS {{
         rw_bin.unlink(missing_ok=True)
     rx_span = syms["_rx_end"] - KEXT_RX_VA
     rw_span = syms["_rw_end"] - KEXT_RW_VA
-    entry_va = syms["ravyn_pi5_before_find_bsd_root"]
+    entry_va = syms[entry_symbol]
 
     assert 0 < len(rx_bytes) <= KEXT_RX_MAX and rx_span <= KEXT_RX_MAX, (
         f"RX overflow: {rx_span:#x} > {KEXT_RX_MAX:#x}"
@@ -209,7 +219,7 @@ SECTIONS {{
     assert rw_span <= KEXT_RW_MAX, f"RW overflow: {rw_span:#x} > {KEXT_RW_MAX:#x}"
 
     print(
-        f"[PI5-KEXT] Built clean C++20 suite: RX={len(rx_bytes)}B @ {KEXT_RX_VA:#x} | "
+        f"{tag} Built clean C++20 suite: RX={len(rx_bytes)}B @ {KEXT_RX_VA:#x} | "
         f"RW(data+bss)={rw_span}B ({len(rw_bytes)}B init) @ {KEXT_RW_VA:#x} | "
         f"entry={entry_va:#x}"
     )
@@ -256,7 +266,7 @@ SECTIONS {{
         print(f"[PI5-KEXT] apple-usb MSI frame @ {layout['msi_frame_va']} -> {build / 'apple_usb.json'}")
 
     args.kc_out.write_bytes(kc)
-    print(f"[PI5-KEXT] Injected into {args.kc_out} | hook {HOOK_BL_VA:#x} -> {entry_va:#x}")
+    print(f"{tag} Injected into {args.kc_out} | hook {HOOK_BL_VA:#x} -> {entry_va:#x}")
 
 
 if __name__ == "__main__":

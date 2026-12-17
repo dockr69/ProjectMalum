@@ -69,6 +69,10 @@ bool start(const Hw &hw, const Identity &id) noexcept;
 /* Publishes the started controller as an IOService provider with an IOBlockStorageDevice child. */
 bool register_block_device(const BlockNames &names) noexcept;
 
+/* Reads logical block `lba` through the I/O queue into the core's scratch page and copies up to out_bytes
+ * of it (bring-up checks; block I/O goes through the IOBlockStorageDevice). */
+bool read_block(uint64_t lba, uint8_t *out, uint32_t out_bytes) noexcept;
+
 bool is_online() noexcept;
 void query_info(ControllerInfo &out) noexcept;
 bool trim_range(uint64_t start_lba, uint32_t block_count) noexcept;

@@ -6,7 +6,10 @@ This exercises everything the board run needs except GENI and SC8280XP addresses
 from the UEFI memory map, TrustCache below the kernel, DT and boot_args fixups (phys_base, CNTFRQ),
 ExitBootServices, the EL2 -> EL1 entry and (default) the serial relay the Q8B depends on. Inputs come
 from the documented pipeline (see make_bundle.py). Prints the serial log; exit status 0 means XNU's
-version banner appeared.
+version banner appeared (plus the checks the options below add).
+
+--kext builds the q8b Malum kext into the kernel (make_bundle.py --kext); --nvme FILE attaches FILE as a
+QEMU NVMe controller, which gate G10 hands to XNU and the kext's NVMe driver brings up.
 """
 from __future__ import annotations
 
@@ -35,6 +38,29 @@ def qemu_ram_gib(min_phys: int) -> int:
     return max(4, (min_phys + 0x140000000 - 0x40000000 + (1 << 30) - 1) >> 30)
 
 
+def nvme_args(image: Path | None) -> tuple[str, ...]:
+    if image is None:
+        return ()
+    return ("-drive", f"if=none,id=nvm,format=raw,file={image.resolve()}", "-device", "nvme,serial=malum,drive=nvm")
+
+
+def kext_checks(log: str, nvme: bool) -> list[tuple[bool, str]]:
+    """(passed, description) for the q8b kext's log lines, in boot order."""
+    checks = [("[MALUM-Q8B] SC8280XP driver suite starting" in log, "kext entered (malum_q8b=1)")]
+    if not nvme:
+        checks.append(("[Q8B-NVME] no NVMe in the DeviceTree" in log, "no NVMe reported without a controller"))
+        return checks
+    checks += [
+        (re.search(r"G10 NVMe \S+ \S+ BAR0=\S+ size=\S+ xlat=\S+ -> handed to XNU", log) is not None,
+         "gate G10 handed the NVMe BAR0 to XNU"),
+        ("[Q8B-NVME] controller was enabled by firmware; reset" in log, "controller left enabled by UEFI was reset"),
+        (re.search(r"\[Q8B-NVME\] Online! \S+ 'QEMU NVMe Ctrl'", log) is not None, "Identify read the model"),
+        ('[Q8B-NVME] LBA1 signature "EFI PART"' in log, "LBA 1 holds the GPT header"),
+        ("[Q8B-NVME] block device MalumQ8BNVMe registered" in log, "block device registered"),
+    ]
+    return checks
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--kernel", type=Path, required=True, help="vma2_arm64_e.img (translated, shim injected)")
@@ -60,6 +86,9 @@ def main() -> int:
     ap.add_argument("--ds0", action="store_true",
                     help="emulate the board's likely GIC (DS = 0) for the relay: XNU's Group 0 setting is patched out, "
                          "the firmware DTB is withheld so the loader cannot read DS; implies --gic-relay")
+    ap.add_argument("--kext", action="store_true", help="build the q8b Malum kext into the kernel")
+    ap.add_argument("--kc-ref", type=Path, help="kernel for the kext's KPI addresses (default: --kernel)")
+    ap.add_argument("--nvme", type=Path, help="raw disk image to attach as a QEMU NVMe controller")
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--llvm-bin", type=Path)
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
@@ -81,7 +110,9 @@ def main() -> int:
                                          trustcache=make_bundle.trustcache_blob(args.trustcache),
                                          profile="qemu-aff1" if args.aff1 else "qemu", console=args.console,
                                          pauth_off=not args.keep_pauth,
-                                         cpus=args.cpus, gic_relay="force" if args.gic_relay else None)
+                                         cpus=args.cpus, gic_relay="force" if args.gic_relay else None,
+                                         kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel))
+                                         if args.kext else None)
         esp = work / "esp"
         (esp / "EFI" / "BOOT").mkdir(parents=True)
         (esp / "malum").mkdir()
@@ -91,7 +122,8 @@ def main() -> int:
         # edk2 passes its DTB, which gate G8 reads, only without ACPI: --gic-relay sees DS = 1, --ds0 nothing
         log, _ = qemu_smoke.run_qemu(esp, work, expect_exit=False, cpu=args.cpu,
                                      acpi=not args.gic_relay or args.ds0,
-                                     mem=f"{qemu_ram_gib(args.min_phys)}G", smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus)
+                                     mem=f"{qemu_ram_gib(args.min_phys)}G", smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus,
+                                     extra=nvme_args(args.nvme))
         (work / "xnu-serial.log").write_text(log)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True,
@@ -106,6 +138,13 @@ def main() -> int:
         smp_ok = online == args.cpus - 1
         print(f"[xnu] {'PASS' if smp_ok else 'FAIL'}: {online} of {args.cpus - 1} secondary CPUs entered EL1")
         ok = ok and smp_ok
+    if args.kext:
+        for passed, what in kext_checks(log, args.nvme is not None):
+            print(f"[xnu] {'PASS' if passed else 'FAIL'}: {what}")
+            ok = ok and passed
+        panics = log.count("panic(cpu")
+        print(f"[xnu] {'PASS' if panics == 0 else 'FAIL'}: {panics} kernel panics")
+        ok = ok and panics == 0
     if args.gic_relay:
         relayed = len(re.findall(r"G8 GIC relay cpu=\S+ on", log))
         relay_ok = relayed == args.cpus

@@ -15,6 +15,10 @@
 | `rtc_bcm2712.cpp/.hpp` | **Real-Time Clock (`IORTC`)** | Native macOS RTC backed by the DA9091 PMIC RTC through VideoCore mailbox tags: read/set epoch, alarm, and RTC battery voltage reporting |
 | `pwrbtn_bcm2712.cpp/.hpp` | **Power Button** | Polls the on-board/J2 power button (gio bank 0 pin 20, active-low, 50 ms debounce) and publishes it as a HID Consumer Control Power key (`0x0C/0x30`) so macOS treats it as a keyboard power key: holding it ~2 s shows the shut-down dialog, a short tap does nothing. The PMIC's long-press hard power-off doesn't use this pin |
 | `apple_usb.cpp/.hpp`, `apple_usb_patches.py`, `apple_usb_dt.py` | **Apple USB stack (experimental, `--apple-usb`)** | Hands both RP1 xHCIs to Apple's own `AppleUSBXHCIPCI` through the `vma2` virtual PCIe bridge: emulated config space, INTx resolver + polled GIC pend, DWC3 host setup, RC_BAR4 DMA addressing, write-combine rings and non-coherent `IODMACommand` for data. Not yet run on hardware; see [`docs/APPLE-USB-STACK.md`](../docs/APPLE-USB-STACK.md) |
+| `nvme_core.cpp/.hpp` | **NVMe 1.4 core** | Admin and I/O queues, Identify, SMART, TRIM, polled completions and the `IOBlockStorageDevice`; the binding supplies BAR0, DMA address translation, cache maintenance and the log tag |
+| `nvme_bcm2712.cpp/.hpp` | **Pi 5 NVMe binding** | PCIe1 bring-up (`pcie_bcm2712`), RP1 DMA window and cache maintenance for `nvme_core` |
+| `nvme_q8b.cpp/.hpp`, `q8b_devtree.hpp`, `malum_q8b_entry.cpp` | **Radxa Dragon Q8B target (`--target q8b`)** | Binds `nvme_core` to the BAR0 the Q8B UEFI loader enumerated (`/chosen/malum-nvme`, read from the IORegistry DeviceTree plane); identity DMA, no cache maintenance. Entry `malum_q8b_before_find_bsd_root`, enabled by boot-arg `malum_q8b=1` (`malum-xlate/q8b/make_bundle.py --kext`) |
+| `kext_runtime.cpp` | **Shared runtime** | `memcpy`/`memset` for `-mstrict-align` and the Darwin variadic `IOLog` trampoline, linked into both targets |
 | `gen_vma2_kpi.py` / `vma2_kpi.hpp` | **KPI Linker Generator** | Automatically extracts 88 XNU KPIs and 53 IOKit vtable slot offsets directly from the user's `vma2` kernelcache |
 | `build_malum_kext.py` | **Builder & Injector** | Compiles, links (`ld.lld`), verifies RX/RW bounds, and patches the single `bsd_init` entry hook |
 
@@ -52,6 +56,9 @@ in bits 0–3 for the rest of the boot. They represent under-voltage, ARM cappin
 soft temperature limit, respectively. A zero validity flag means the most recent read failed.
 
 ## Building
+
+`--target pi5` (default) builds the Raspberry Pi 5 suite, `--target q8b` the Radxa Dragon Q8B one; both use the
+same placement and the same `bsd_init` hook.
 
 ```bash
 python3 malum-kext/build_malum_kext.py \

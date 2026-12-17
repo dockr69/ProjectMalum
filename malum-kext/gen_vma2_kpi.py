@@ -48,6 +48,12 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_OSObject_retain", "__ZNK8OSObject6retainEv"),
     ("kpi_OSObject_release", "__ZNK8OSObject7releaseEv"),
     ("kpi_OSData_withBytes", "__ZN6OSData9withBytesEPKvj"),
+    ("kpi_gMetaClass_OSData", "__ZN6OSData10gMetaClassE"),
+    ("kpi_OSMetaClassBase_safeMetaCast", "__ZN15OSMetaClassBase12safeMetaCastEPKS_PK11OSMetaClass"),
+    # DeviceTree plane lookups (the q8b kext reads the loader's /chosen/malum-* nodes)
+    ("kpi_IORegistryEntry_fromPath", "__ZN15IORegistryEntry8fromPathEPKcPK15IORegistryPlanePcPiPS_"),
+    ("kpi_IORegistryEntry_getProperty", "__ZNK15IORegistryEntry11getPropertyEPKc"),
+    ("kpi_gIODTPlane", "_gIODTPlane"),
     # IORegistryEntry & IOService
     ("kpi_IOService_getResourceService", "__ZN9IOService18getResourceServiceEv"),
     ("kpi_IOService_getPlatform", "__ZN9IOService11getPlatformEv"),

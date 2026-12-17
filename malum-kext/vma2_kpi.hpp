@@ -194,6 +194,15 @@ void kpi_OSMetaClass_instanceConstructed(const ravyn::OSMetaClass *self);
 void kpi_OSObject_retain(const ravyn::OSObject *self);
 void kpi_OSObject_release(const ravyn::OSObject *self);
 ravyn::OSData *kpi_OSData_withBytes(const void *bytes, unsigned int numBytes);
+extern const ravyn::OSMetaClass kpi_gMetaClass_OSData;
+/* OSMetaClassBase::safeMetaCast: `me` if it is an instance of `to_type` (or a subclass), else nullptr. */
+const ravyn::OSObject *kpi_OSMetaClassBase_safeMetaCast(const ravyn::OSObject *me,
+                                                        const ravyn::OSMetaClass *to_type);
+/* IORegistryEntry::fromPath (static) returns a retained entry or nullptr; getProperty does not retain. */
+void *kpi_IORegistryEntry_fromPath(const char *path, const ravyn::IORegistryPlane *plane, char *residual_path,
+                                   int *residual_length, void *from_entry);
+const ravyn::OSObject *kpi_IORegistryEntry_getProperty(const void *self, const char *key);
+extern const ravyn::IORegistryPlane *const kpi_gIODTPlane;
 
 /* IORegistryEntry / IOService / Display */
 struct PE_Video {

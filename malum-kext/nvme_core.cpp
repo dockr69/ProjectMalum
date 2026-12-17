@@ -340,6 +340,7 @@ bool nvme_identify_and_smart(NvmeDriver &d) noexcept {
     trim_ascii(d.info.serial, ctrl + 4u, 20u);
     trim_ascii(d.info.model, ctrl + 24u, 40u);
     trim_ascii(d.info.firmware, ctrl + 64u, 8u);
+    if (d.info.vendor_id == 0u) d.info.vendor_id = read_le16(ctrl + 0u); /* VID: the PCI vendor ID */
     const uint8_t mdts = ctrl[77u];
     d.info.hmpre_pages = read_le32(ctrl + 272u);
     d.info.hmmin_pages = read_le32(ctrl + 276u);
@@ -703,6 +704,25 @@ bool start(const Hw &hw, const Identity &id) noexcept {
          (drv->info.total_blocks * drv->info.sector_bytes) >> 20, drv->info.supports_trim ? 1u : 0u,
          drv->info.hmpre_pages, drv->info.smart.valid ? 1u : 0u,
          drv->info.smart.temperature_k > 273u ? (drv->info.smart.temperature_k - 273u) : 0u);
+    return true;
+}
+
+bool read_block(uint64_t lba, uint8_t *out, uint32_t out_bytes) noexcept {
+    if (!g_nvme || !g_nvme->online || !out || g_nvme->info.sector_bytes > g_nvme->scratch_dma.size_bytes ||
+        lba >= g_nvme->info.total_blocks) {
+        return false;
+    }
+    platform::ScopedIoLock guard(g_nvme->lock);
+    NvmeSqe rd{};
+    rd.opc = kIoRead;
+    rd.nsid = 1u;
+    rd.prp1 = g_nvme->to_dma(g_nvme->scratch_dma.phys);
+    rd.cdw10 = static_cast<uint32_t>(lba & 0xFFFFFFFFULL);
+    rd.cdw11 = static_cast<uint32_t>(lba >> 32);
+    if (!submit_io_cmd_locked(*g_nvme, rd, 5000000ULL)) return false;
+    ++g_nvme->read_ops;
+    mem_copy(out, g_nvme->scratch_dma.as<const uint8_t>(),
+             out_bytes < g_nvme->info.sector_bytes ? out_bytes : g_nvme->info.sector_bytes);
     return true;
 }
 
