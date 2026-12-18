@@ -228,6 +228,12 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_gMetaClass_IOMobileFramebufferLegacy", "__ZN25IOMobileFramebufferLegacy10gMetaClassE"),
     ("kpi_gMetaClass_IOEthernetInterface", "__ZN19IOEthernetInterface10gMetaClassE"),
     ("kpi_gMetaClass_IOHIDDevice", "__ZN11IOHIDDevice10gMetaClassE"),
+    # IOUSBDeviceFamily device controller (usbdev_q8b.cpp)
+    ("kpi_vtable_IOUSBDeviceController", "__ZTV21IOUSBDeviceController"),
+    ("kpi_gMetaClass_IOUSBDeviceController", "__ZN21IOUSBDeviceController10gMetaClassE"),
+    ("kpi_IOUSBDeviceController_ctor", "__ZN21IOUSBDeviceControllerC2EPK11OSMetaClass"),
+    ("kpi_IOUSBDeviceController_completeEndpointIO",
+     "__ZN21IOUSBDeviceController18completeEndpointIOEP24_IOUSBDeviceIORequestTag"),
 ]
 
 
@@ -311,6 +317,66 @@ def find_slot_exact(slots: list[int], addr2sym: dict[int, list[str]], name: str)
         if name in addr2sym.get(val, ()):
             return idx
     raise RuntimeError(f"Could not find vtable slot {name!r}")
+
+
+# IOUSBDeviceController hardware hooks: the base class's pure virtuals, each found by name in
+# AppleVirtIOUSBDeviceController's vtable (constant suffix, mangled name part after the class).
+USB_DEVICE_HOOKS: list[tuple[str, str]] = [
+    ("SoftDisconnect", "14softDisconnectE"),
+    ("GoOnBus", "7goOnBusEb"),
+    ("ConnectedWithAccessoryCable", "27connectedWithAccessoryCableEv"),
+    ("HandleStallEndpoint", "19handleStallEndpointE"),
+    ("HandleAbortEndpoint", "19handleAbortEndpointE"),
+    ("SetAddressPre", "30handleSetAddressPreStatusPhaseE"),
+    ("SetAddressPost", "31handleSetAddressPostStatusPhaseE"),
+    ("GetConnectionSpeed", "18getConnectionSpeedEv"),
+    ("ProvideEndpointIDs", "34provideEndpointIDsForConfigurationE"),
+    ("PrepareConfiguration", "20prepareConfigurationE"),
+    ("ActivateEndpoint", "16activateEndpointE"),
+    ("DeactivateEndpoint", "18deactivateEndpointE"),
+    ("CreateIOBuffer", "14createIOBufferE"),
+    ("IsEndpointStalled", "17isEndpointStalledE"),
+    ("ResetEndpointDataToggle", "23resetEndpointDataToggleE"),
+    ("ForceReEnumeration", "18forceReEnumerationEv"),
+    ("DoRemoteWakeGated", "17doRemoteWakeGatedEv"),
+    ("IoGated", "7ioGatedE"),
+]
+
+# Base-class methods the controller calls to report bus events (looked up in the base vtable).
+USB_DEVICE_UPCALLS: list[tuple[str, str]] = [
+    ("HandleUSBReset", "14handleUSBResetEv"),
+    ("HandleUSBConnectionDone", "23handleUSBConnectionDoneEv"),
+    ("HandleUSBCableConnect", "21handleUSBCableConnectEv"),
+    ("HandleUSBCableDisconnect", "24handleUSBCableDisconnectEv"),
+    ("HandleUSBSuspend", "16handleUSBSuspendEv"),
+    ("HandleUSBResume", "15handleUSBResumeEv"),
+]
+
+
+def usb_device_slot(base: list[int], virt: list[int], addr2sym: dict[int, list[str]], part: str) -> int:
+    """Slot of one hook: named in the VirtIO controller's vtable, and a controller method (or pure) in the base."""
+    idx = find_slot(virt, addr2sym, "30AppleVirtIOUSBDeviceController" + part)
+    names = addr2sym.get(base[idx], ()) if idx < len(base) else ()
+    if not any("21IOUSBDeviceController" in n or n == "___cxa_pure_virtual" for n in names):
+        raise RuntimeError(f"IOUSBDeviceController slot {idx} for {part!r} is {list(names)}, not a controller method")
+    return idx
+
+
+def uncovered_pure_slots(base: list[int], addr2sym: dict[int, list[str]], covered: set[int]) -> list[int]:
+    """Pure-virtual slots of the base that no hook fills (each would be a call to ___cxa_pure_virtual)."""
+    return [i for i, v in enumerate(base) if "___cxa_pure_virtual" in addr2sym.get(v, ()) and i not in covered]
+
+
+def usb_device_slots(raw: bytes, syms: dict[str, int], addr2sym: dict[int, list[str]]) -> list[tuple[str, int]]:
+    base = vtable_slots(raw, syms["__ZTV21IOUSBDeviceController"])
+    virt = vtable_slots(raw, syms["__ZTV30AppleVirtIOUSBDeviceController"])
+    hooks = [(f"kSlotUsbDev{name}", usb_device_slot(base, virt, addr2sym, part)) for name, part in USB_DEVICE_HOOKS]
+    missing = uncovered_pure_slots(base, addr2sym, {idx for _name, idx in hooks})
+    if missing:
+        raise RuntimeError(f"IOUSBDeviceController pure-virtual slots without a hook: {missing}")
+    upcalls = [(f"kSlotUsbDev{name}", find_slot(base, addr2sym, "21IOUSBDeviceController" + part))
+               for name, part in USB_DEVICE_UPCALLS]
+    return [("kVtableSlotsIOUSBDeviceController", len(base)), *hooks, *upcalls]
 
 
 def find_clock_initialize_calendar(raw: bytes) -> int:
@@ -541,7 +607,10 @@ def main() -> None:
             ("kSlotMfbSetDigitalOutMode", 291),
             ("kSlotMfbHotPlugNotify", 382),
             ("kSlotMdGetPhysicalSegment", 43), ("kSlotMdGetLength", 62),
+            ("kVtableSlotsIOUSBDeviceController", 400),
         ]
+        synth_slots += [(f"kSlotUsbDev{name}", 300 + i)
+                        for i, (name, _part) in enumerate(USB_DEVICE_HOOKS + USB_DEVICE_UPCALLS)]
         hpp_lines = [
             "#pragma once",
             "/* MALUM_SYNTHETIC_KPI_DO_NOT_DEPLOY — CI/host -Werror verification only */",
@@ -715,6 +784,8 @@ def main() -> None:
         # IOMemoryDescriptor (apple_usb.cpp incoherent-IO walk)
         ("kSlotMdGetPhysicalSegment", find_slot(vt_gmd, addr2sym, "18getPhysicalSegmentEyPyj")),
         ("kSlotMdGetLength", find_slot(vt_gmd, addr2sym, "18IOMemoryDescriptor9getLengthEv")),
+        # IOUSBDeviceController hooks (usbdev_q8b.cpp)
+        *usb_device_slots(raw, syms, addr2sym),
     ]
 
     hpp_lines = [

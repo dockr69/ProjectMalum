@@ -191,5 +191,59 @@ class TestKextLock(unittest.TestCase):
             self.assertIn("PROVIDE(kpi_sKextLock = ", (Path(td) / "vma2_kpi_addrs.ld").read_text())
 
 
+class TestUsbDeviceSlots(unittest.TestCase):
+    """IOUSBDeviceController hook slots, found by name in AppleVirtIOUSBDeviceController's vtable."""
+
+    BASE = 0xfffffe0007100000
+    PURE = 0xfffffe0007200000
+    VIRT_ACT = 0xfffffe0007300000
+
+    def _vtables(self, base_slot5: int) -> tuple[list[int], list[int], dict[int, list[str]]]:
+        base = [self.BASE + i * 0x10 for i in range(8)]
+        base[5] = base_slot5
+        virt = list(base)
+        virt[5] = self.VIRT_ACT
+        addr2sym = {a: [f"__ZN21IOUSBDeviceController{i}fooEv"] for i, a in enumerate(base)}
+        addr2sym[self.PURE] = ["___cxa_pure_virtual"]
+        addr2sym[self.VIRT_ACT] = [
+            "__ZN30AppleVirtIOUSBDeviceController16activateEndpointEiiii33tIOUSBDeviceInterfacePipeProperty"]
+        return base, virt, addr2sym
+
+    def test_usb_slot_lookup_is_by_name(self) -> None:
+        base, virt, addr2sym = self._vtables(self.PURE)
+        self.assertEqual(gen_vma2_kpi.usb_device_slot(base, virt, addr2sym, "16activateEndpointE"), 5)
+        with self.assertRaises(RuntimeError):
+            gen_vma2_kpi.usb_device_slot(base, virt, addr2sym, "7ioGatedE")
+
+    def test_slot_must_be_a_controller_method_in_the_base(self) -> None:
+        base, virt, addr2sym = self._vtables(0xfffffe0007400000)
+        addr2sym[0xfffffe0007400000] = ["__ZN9IOService5startEP9IOService"]
+        with self.assertRaises(RuntimeError):
+            gen_vma2_kpi.usb_device_slot(base, virt, addr2sym, "16activateEndpointE")
+
+    def test_every_pure_slot_needs_a_hook(self) -> None:
+        base, _virt, addr2sym = self._vtables(self.PURE)
+        self.assertEqual(gen_vma2_kpi.uncovered_pure_slots(base, addr2sym, {5}), [])
+        self.assertEqual(gen_vma2_kpi.uncovered_pure_slots(base, addr2sym, {4}), [5])
+
+    def test_synthetic_mode_emits_usb_device_slots(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run([sys.executable, str(REPO_ROOT / "malum-kext" / "gen_vma2_kpi.py"), "--synthetic",
+                            "--out-dir", td], check=True, capture_output=True)
+            hpp = (Path(td) / "vma2_kpi_slots.hpp").read_text()
+            ld = (Path(td) / "vma2_kpi_addrs.ld").read_text()
+        for hook in ("SoftDisconnect", "GoOnBus", "ConnectedWithAccessoryCable", "HandleStallEndpoint",
+                     "HandleAbortEndpoint", "SetAddressPre", "SetAddressPost", "GetConnectionSpeed",
+                     "ProvideEndpointIDs", "PrepareConfiguration", "ActivateEndpoint", "DeactivateEndpoint",
+                     "CreateIOBuffer", "IsEndpointStalled", "ResetEndpointDataToggle", "ForceReEnumeration",
+                     "DoRemoteWakeGated", "IoGated", "HandleUSBReset", "HandleUSBConnectionDone",
+                     "HandleUSBCableConnect", "HandleUSBCableDisconnect", "HandleUSBSuspend", "HandleUSBResume"):
+            self.assertIn(f"kSlotUsbDev{hook} = ", hpp)
+        self.assertIn("kVtableSlotsIOUSBDeviceController = ", hpp)
+        for kpi in ("kpi_vtable_IOUSBDeviceController", "kpi_gMetaClass_IOUSBDeviceController",
+                    "kpi_IOUSBDeviceController_ctor", "kpi_IOUSBDeviceController_completeEndpointIO"):
+            self.assertIn(f"PROVIDE({kpi} = ", ld)
+
+
 if __name__ == "__main__":
     unittest.main()
