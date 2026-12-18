@@ -5,7 +5,11 @@
 
 #include "display_q8b.hpp"
 #include "nvme_q8b.hpp"
+#include "usbdev_q8b.hpp"
 #include "vma2_kpi.hpp"
+#ifdef MALUM_USB_LOOPBACK
+#include "usb_loopback.hpp"
+#endif
 
 extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootNameSize, uint32_t *rootDev,
                                               uint32_t *flags) {
@@ -16,15 +20,23 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
         if (kpi_PE_parse_boot_argn("malum_q8b", &is_q8b, sizeof(is_q8b)) && is_q8b == 1) {
             ravyn::klog("[MALUM-Q8B] SC8280XP driver suite starting\n");
             /* Every OSMetaClass first, so a failure shows before any stage has registered a service */
-            const bool classes =
-                ravyn::nvme_q8b::register_classes() && ravyn::display_q8b::register_classes();
+            const bool classes = ravyn::nvme_q8b::register_classes() &&
+                                 ravyn::display_q8b::register_classes() &&
+                                 ravyn::usbdev_q8b::register_classes();
             ravyn::klog("[MALUM-Q8B] OSMetaClasses registered (ok=%u)\n", classes ? 1u : 0u);
             ravyn::klog("[MALUM-Q8B] Stage 3a: GOP framebuffer display...\n");
             const bool display = ravyn::display_q8b::register_display();
             ravyn::klog("[MALUM-Q8B] Stage 2: NVMe on the BAR0 UEFI enumerated...\n");
             const bool nvme = ravyn::nvme_q8b::register_nvme();
-            ravyn::klog("[MALUM-Q8B] bring-up complete (display=%u nvme=%u) -> entering IOFindBSDRoot\n",
-                        display ? 1u : 0u, nvme ? 1u : 0u);
+#ifdef MALUM_USB_LOOPBACK
+            ravyn::klog("[MALUM-Q8B] Stage U: USB gadget on the QEMU loopback host (test build)...\n");
+            const bool usb = ravyn::usbdev_q8b::start(ravyn::usb_loopback::backend());
+#else
+            const bool usb = false;
+#endif
+            ravyn::klog(
+                "[MALUM-Q8B] bring-up complete (display=%u nvme=%u usb=%u) -> entering IOFindBSDRoot\n",
+                display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u);
         }
     }
     return kpi_IOFindBSDRoot(rootName, rootNameSize, rootDev, flags);

@@ -267,6 +267,17 @@ void kpi_IOMobileFramebuffer_ctor(void *self, const ravyn::OSMetaClass *mc);
 void kpi_IOMobileFramebufferLegacy_ctor(void *self, const ravyn::OSMetaClass *mc);
 void kpi_IOEthernetInterface_ctor(void *self, const ravyn::OSMetaClass *mc);
 
+/* IOUSBDeviceFamily device controller (usbdev_q8b.cpp); `self` is the controller or its control request */
+void kpi_IOUSBDeviceController_ctor(void *self, const ravyn::OSMetaClass *mc);
+void kpi_IOUSBDeviceController_completeEndpointIO(void *self, void *request);
+void kpi_IOUSBDeviceController_readyForHost(void *self);
+void kpi_IOUSBDeviceControlRequest_inputSetupPacket(void *self, uint8_t *setup);
+void kpi_IOUSBDeviceControlRequest_processSetupPacket(void *self);
+void kpi_IOUSBDeviceControlRequest_inputDataPacket(void *self, uint8_t *data, uint64_t length);
+using IOWorkLoopAction = ravyn::IOReturn (*)(ravyn::OSObject *target, void *a0, void *a1, void *a2, void *a3);
+ravyn::IOReturn kpi_IOWorkLoop_runAction(void *work_loop, IOWorkLoopAction action, ravyn::OSObject *target,
+                                         void *a0, void *a1, void *a2, void *a3);
+
 /* IOMobileFramebufferLegacy display driver (iomfb_pi5.cpp) */
 bool kpi_IOMobileFramebufferLegacy_init(void *self, ravyn::OSDictionary *props);
 void kpi_IOMFBLegacy_update_swap_info_state_gated(void *self, void *swap_request, uint32_t state);
@@ -415,6 +426,9 @@ extern const uint64_t kpi_vtable_IOMobileFramebufferLegacy[];
 extern const uint64_t kpi_vtable_IOEthernetInterface[];
 extern const uint64_t kpi_vtable_IOHIDDevice[];
 extern const uint64_t kpi_vtable_IORTC[];
+extern const uint64_t kpi_vtable_IOUSBDeviceController[];
+extern const uint64_t kpi_vtable_AppleVirtIOUSBDeviceController[];
+extern const ravyn::OSMetaClass kpi_gMetaClass_IOUSBDeviceController;
 extern const ravyn::OSMetaClass kpi_gMetaClass_IOService;
 extern const ravyn::OSMetaClass kpi_gMetaClass_IOBlockStorageDevice;
 extern const ravyn::OSMetaClass kpi_gMetaClass_IOUserClient;

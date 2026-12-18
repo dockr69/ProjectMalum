@@ -60,9 +60,21 @@ class TestDwc3Proto(unittest.TestCase):
         self.run_case("zlp_needed")
 
 
+class TestUsbMac(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.exe = build_driver(cls)
+
+    def test_mac_is_stable_and_local(self):
+        result = subprocess.run([self.exe, "mac"], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
 IO = "__ZN21IOUSBDeviceController2ioEiP18IOMemoryDescriptoryP21IOUSBDeviceCompletionPyj"
 SETUP = ("__ZN30AppleVirtIOUSBDeviceController18handleSetupRequestEN7libkern17bounded_array_ref"
          "IKhN9os_detail21panic_trapping_policyEEE")
+STATE_CHANGE = ("__ZN30AppleVirtIOUSBDeviceController31handleControlRequestStateChangeEN25IOUSBDeviceControlRequest"
+                "20tControlRequestStateES1_")
 
 # (constant in usbdev_abi.hpp, value, function, byte offset, instruction word that encodes the value there)
 ABI_EVIDENCE = [
@@ -83,6 +95,8 @@ ABI_EVIDENCE = [
      "CompletionP18IOMemoryDescriptor", 0x188, 0x528000a8),  # mov w8, #5
     ("kCrStateInDataDone", 8, "__ZN25IOUSBDeviceControlRequest24dataStageWriteCompletionEPvij",
      0x1e4, 0x52800108),  # mov w8, #8
+    ("kCrStateInData", 3, STATE_CHANGE, 0x70, 0x71000ebf),  # cmp w21, #3 (old state)
+    ("kCrStateInDataDone", 8, STATE_CHANGE, 0x78, 0x7100229f),  # cmp w20, #8 (new state)
     ("kSpeedHigh", 2, "__ZN30AppleVirtIOUSBDeviceController18getConnectionSpeedEv", 0x4, 0x52800040),
     ("kSpeedSuper", 3, "__ZN21IOUSBDeviceController23handleUSBConnectionDoneEv",
      0x108, 0x71000ebf),  # cmp w21, #3 before bcdUSB 0x320
@@ -93,7 +107,7 @@ ABI_EVIDENCE = [
 ABI_STRINGS = [
     ("kDeviceMacKey", "device-mac-address"),
     ("kHostMacKey", "host-mac-address"),
-    ("kSetDeviceDescriptionKey", "SetDeviceDescription"),
+    ("kDeviceDescriptionKey", "DeviceDescription"),
     ("kConfigurationDescriptorsKey", "ConfigurationDescriptors"),
     ("kInterfacesKey", "Interfaces"),
     ("kNcmControlFunction", "AppleUSBNCMControl"),
@@ -104,7 +118,7 @@ ABI_STRINGS = [
 def abi_header():
     text = (KEXT / "usbdev_abi.hpp").read_text()
     nums = {m.group(1): int(m.group(2), 0)
-            for m in re.finditer(r"inline constexpr \w+ (k\w+) = (0x[0-9a-fA-F]+|\d+)u?;", text)}
+            for m in re.finditer(r"inline constexpr \w+ (k\w+) =\s*(0x[0-9a-fA-F]+|\d+)u?;", text)}
     strs = dict(re.findall(r'inline constexpr char (k\w+)\[\] = "([^"]*)";', text))
     return nums, strs
 

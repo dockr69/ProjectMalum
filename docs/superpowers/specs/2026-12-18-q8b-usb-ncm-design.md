@@ -152,8 +152,9 @@ the instruction it came from by `tests/test_q8b_usb.py` (`MALUM_KC_REF`).
 - **Endpoints.** `activateEndpoint(address, type, maxPacketSize, interval, pipeProperty)`; VirtIO indexes its
   endpoints as `2 × number + IN`, as DWC3 does. Speed values: 2 high speed, ≥ 3 SuperSpeed; full speed = 1 is
   inferred, not read.
-- **Description.** `setProperties({SetDeviceDescription: dict})` → `createUSBDevice(dict)`; a kernel caller
-  skips the entitlement check. Keys: `vendorID`, `productID`, `deviceID`, `deviceClass`/`SubClass`/`Protocol`,
+- **Description.** `readyForHost()` reads the controller's `DeviceDescription` property, creates the control
+  request tracker (this+488), calls `createUSBDevice(dict)`, then `registerService`. `goOnBus` is called only
+  from `handleUSBCableConnect`, so the backend reports the cable after `readyForHost`. Keys: `vendorID`, `productID`, `deviceID`, `deviceClass`/`SubClass`/`Protocol`,
   `manufacturerString`, `productString`, `serialNumber`, `ConfigurationDescriptors` (array of `Description`,
   `Attributes`, `MaxPower`, `Interfaces` = function names, optional `InterfaceAssociation`),
   `DefaultConfiguration`. The family's own fallback description is one configuration with

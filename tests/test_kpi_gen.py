@@ -236,12 +236,17 @@ class TestUsbDeviceSlots(unittest.TestCase):
                      "HandleAbortEndpoint", "SetAddressPre", "SetAddressPost", "GetConnectionSpeed",
                      "ProvideEndpointIDs", "PrepareConfiguration", "ActivateEndpoint", "DeactivateEndpoint",
                      "CreateIOBuffer", "IsEndpointStalled", "ResetEndpointDataToggle", "ForceReEnumeration",
-                     "DoRemoteWakeGated", "IoGated", "HandleUSBReset", "HandleUSBConnectionDone",
+                     "DoRemoteWakeGated", "IoGated", "HandleControlRequestStateChange", "HandleUSBReset", "HandleUSBConnectionDone",
                      "HandleUSBCableConnect", "HandleUSBCableDisconnect", "HandleUSBSuspend", "HandleUSBResume"):
             self.assertIn(f"kSlotUsbDev{hook} = ", hpp)
         self.assertIn("kVtableSlotsIOUSBDeviceController = ", hpp)
         for kpi in ("kpi_vtable_IOUSBDeviceController", "kpi_gMetaClass_IOUSBDeviceController",
-                    "kpi_IOUSBDeviceController_ctor", "kpi_IOUSBDeviceController_completeEndpointIO"):
+                    "kpi_IOUSBDeviceController_ctor", "kpi_IOUSBDeviceController_completeEndpointIO",
+                    "kpi_IOUSBDeviceController_readyForHost",
+                    "kpi_IOUSBDeviceControlRequest_inputSetupPacket",
+                    "kpi_IOUSBDeviceControlRequest_processSetupPacket",
+                    "kpi_IOUSBDeviceControlRequest_inputDataPacket", "kpi_IOWorkLoop_runAction",
+                    "kpi_vtable_AppleVirtIOUSBDeviceController"):
             self.assertIn(f"PROVIDE({kpi} = ", ld)
 
 

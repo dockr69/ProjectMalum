@@ -13,7 +13,9 @@ QEMU NVMe controller, which gate G10 hands to XNU and the kext's NVMe driver bri
 PCIe bus behind QEMU's SMMUv3, which the stub switches to global bypass as on the board; --smmu-abort-test
 builds a stub that sets GBPA.ABORT instead (negative control: NVMe admin commands must time out). With
 --kext the kext also drives QEMU's ramfb, which edk2 offers as the GOP, as the macOS display; --no-gop
-leaves ramfb out, and the kext must then register no display.
+leaves ramfb out, and the kext must then register no display. --usb-loopback builds the kext with a scripted
+USB host (usb_loopback.cpp) behind its IOUSBDeviceController: Apple's device stack and NCM function must come
+up and attach a network interface (no USB hardware is involved).
 """
 from __future__ import annotations
 
@@ -83,6 +85,18 @@ def display_checks(log: str, gop: bool) -> list[tuple[bool, str]]:
     ]
 
 
+def usb_checks(log: str) -> list[tuple[bool, str]]:
+    """(passed, description) for the USB gadget under the loopback host (--usb-loopback): Apple's device stack
+    on the kext's IOUSBDeviceController, configured by scripted setup packets, with Apple's NCM function."""
+    return [
+        ("[Q8B-USB] controller registered" in log, "IOUSBDeviceController subclass registered"),
+        ("[Q8B-USB] configured (configuration 1)" in log, "SET_CONFIGURATION 1 went through the family"),
+        ("[Q8B-USB] function AppleUSBDeviceNCMControl attached" in log, "Apple's NCM function attached"),
+        (re.search(r"\[Q8B-USB\] network interface (en\d+|\(BSD name pending\)) attached", log) is not None, "NCM network interface attached"),
+        ("panic(cpu" not in log, "no kernel panic"),
+    ]
+
+
 def smmu_checks(log: str, abort_test: bool) -> list[tuple[bool, str]]:
     """(passed, description) for the stub's PCIe SMMUv3 line and, in the abort control, the NVMe timeout."""
     want = "-> abort (test build)" if abort_test else "-> bypass"
@@ -125,6 +139,8 @@ def main() -> int:
     ap.add_argument("--kext", action="store_true", help="build the q8b Malum kext into the kernel")
     ap.add_argument("--kc-ref", type=Path, help="kernel for the kext's KPI addresses (default: --kernel)")
     ap.add_argument("--nvme", type=Path, help="raw disk image to attach as a QEMU NVMe controller")
+    ap.add_argument("--usb-loopback", action="store_true",
+                    help="kext test build whose USB gadget runs on a scripted host (implies --kext)")
     ap.add_argument("--no-gop", action="store_true", help="no ramfb, so UEFI has no GOP framebuffer")
     ap.add_argument("--smmuv3", action="store_true", help="PCIe behind QEMU's SMMUv3; the stub bypasses it")
     ap.add_argument("--smmu-abort-test", action="store_true",
@@ -134,6 +150,7 @@ def main() -> int:
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
     args = ap.parse_args()
     args.gic_relay = args.gic_relay or args.ds0
+    args.kext = args.kext or args.usb_loopback
     if args.smmu_abort_test and not (args.smmuv3 and args.kext and args.nvme):
         ap.error("--smmu-abort-test needs --smmuv3 --kext --nvme")
     kernel = bytearray(args.kernel.read_bytes())
@@ -155,7 +172,8 @@ def main() -> int:
                                          pauth_off=not args.keep_pauth,
                                          cpus=args.cpus, gic_relay="force" if args.gic_relay else None,
                                          pcie_smmu=f"bypass:{QEMU_SMMUV3:#x}" if args.smmuv3 else None,
-                                         kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel))
+                                         kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel,
+                                                                                     args.usb_loopback))
                                          if args.kext else None)
         esp = work / "esp"
         (esp / "EFI" / "BOOT").mkdir(parents=True)
@@ -189,6 +207,7 @@ def main() -> int:
             checks = checks[:1]  # the kext runs; the NVMe bring-up must fail instead
         checks += smmu_checks(log, args.smmu_abort_test) if args.smmuv3 else []
         checks += display_checks(log, not args.no_gop) if args.kext else []
+        checks += usb_checks(log) if args.usb_loopback else []
         for passed, what in checks:
             print(f"[xnu] {'PASS' if passed else 'FAIL'}: {what}")
             ok = ok and passed

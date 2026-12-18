@@ -234,6 +234,13 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOUSBDeviceController_ctor", "__ZN21IOUSBDeviceControllerC2EPK11OSMetaClass"),
     ("kpi_IOUSBDeviceController_completeEndpointIO",
      "__ZN21IOUSBDeviceController18completeEndpointIOEP24_IOUSBDeviceIORequestTag"),
+    ("kpi_IOUSBDeviceController_readyForHost", "__ZN21IOUSBDeviceController12readyForHostEv"),
+    ("kpi_IOUSBDeviceControlRequest_inputSetupPacket", "__ZN25IOUSBDeviceControlRequest16inputSetupPacketEPh"),
+    ("kpi_IOUSBDeviceControlRequest_processSetupPacket", "__ZN25IOUSBDeviceControlRequest18processSetupPacketEv"),
+    ("kpi_IOUSBDeviceControlRequest_inputDataPacket", "__ZN25IOUSBDeviceControlRequest15inputDataPacketEPhy"),
+    ("kpi_IOWorkLoop_runAction", "__ZN10IOWorkLoop9runActionEPFiP8OSObjectPvS2_S2_S2_ES1_S2_S2_S2_S2_"),
+    # Apple's virtual controller: its endpoint-ID and buffer hooks do not use the object (usbdev_q8b.cpp)
+    ("kpi_vtable_AppleVirtIOUSBDeviceController", "__ZTV30AppleVirtIOUSBDeviceController"),
 ]
 
 
@@ -340,6 +347,8 @@ USB_DEVICE_HOOKS: list[tuple[str, str]] = [
     ("ForceReEnumeration", "18forceReEnumerationEv"),
     ("DoRemoteWakeGated", "17doRemoteWakeGatedEv"),
     ("IoGated", "7ioGatedE"),
+    # not pure: VirtIO's override drives the control endpoint from the control-request state
+    ("HandleControlRequestStateChange", "31handleControlRequestStateChangeE"),
 ]
 
 # Base-class methods the controller calls to report bus events (looked up in the base vtable).

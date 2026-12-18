@@ -488,6 +488,21 @@ class TestQemuXnuKext(unittest.TestCase):
         self.assertFalse(all(ok for ok, _ in qemu_xnu.display_checks(log + "[Q8B-DISP] IOBootFramebuffer attached\n",
                                                                      gop=False)))
 
+    def test_usb_checks(self) -> None:
+        import qemu_xnu
+        log = ("[Q8B-USB] controller registered\n"
+               "[Q8B-USB] configured (configuration 1)\n"
+               "[Q8B-USB] function AppleUSBDeviceNCMControl attached\n"
+               "[Q8B-USB] network interface en1 attached\n")
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.usb_checks(log)))
+        for line in log.splitlines():
+            with self.subTest(line=line[:30]):
+                self.assertFalse(all(ok for ok, _ in qemu_xnu.usb_checks(log.replace(line, ""))))
+        self.assertFalse(all(ok for ok, _ in qemu_xnu.usb_checks(log + "panic(cpu 0 caller 0x0): x\n")))
+        # Before userland (configd names interfaces) the interface exists without a BSD name.
+        pending = log.replace("network interface en1 attached", "network interface (BSD name pending) attached")
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.usb_checks(pending)))
+
     def test_kext_checks_without_nvme(self) -> None:
         import qemu_xnu
         log = "[MALUM-Q8B] SC8280XP driver suite starting\n[Q8B-NVME] no NVMe in the DeviceTree\n"

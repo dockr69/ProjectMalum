@@ -49,14 +49,15 @@ def trustcache_blob(path: Path) -> bytes:
     return struct.pack("<II", 1, 8) + module
 
 
-def inject_q8b_kext(kernel: bytes, kc_ref: Path) -> bytes:
+def inject_q8b_kext(kernel: bytes, kc_ref: Path, usb_loopback: bool = False) -> bytes:
     """The kernel with the q8b kext linked into FairPlayIOKit's dead RX/RW space and bsd_init's
     IOFindBSDRoot call hooked (build_malum_kext.py --target q8b). kc_ref supplies the KPI addresses."""
     with tempfile.TemporaryDirectory(prefix="malum-q8b-kext-") as tmp:
         kc_in, kc_out = Path(tmp) / "in.img", Path(tmp) / "out.img"
         kc_in.write_bytes(kernel)
         subprocess.run([sys.executable, str(KEXT_BUILD), "--target", "q8b", "--kc-ref", str(kc_ref),
-                        "--kc-in", str(kc_in), "--kc-out", str(kc_out), "--build-dir", str(Path(tmp) / "build")],
+                        "--kc-in", str(kc_in), "--kc-out", str(kc_out), "--build-dir", str(Path(tmp) / "build"),
+                        *(["--usb-loopback"] if usb_loopback else [])],
                        check=True)
         return kc_out.read_bytes()
 

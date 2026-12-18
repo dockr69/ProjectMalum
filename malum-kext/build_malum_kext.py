@@ -53,7 +53,7 @@ SOURCES = [
     "malum_pi5_entry.cpp",
 ]
 SOURCES_Q8B = ["kext_runtime.cpp", "nvme_core.cpp", "nvme_q8b.cpp", "iomfb_pi5.cpp", "display_q8b.cpp",
-               "malum_q8b_entry.cpp"]
+               "usbdev_q8b.cpp", "malum_q8b_entry.cpp"]
 TARGET_SOURCES = {"pi5": SOURCES, "q8b": SOURCES_Q8B}
 ENTRY_SYMBOL = {"pi5": "ravyn_pi5_before_find_bsd_root", "q8b": "malum_q8b_before_find_bsd_root"}
 
@@ -82,11 +82,15 @@ def main() -> None:
                     help="Use synthetic KPI stubs for CI/host -Werror compile checks without Apple kernelcache")
     ap.add_argument("--target", choices=sorted(TARGET_SOURCES), default="pi5",
                     help="board driver set: pi5 (default) or q8b")
+    ap.add_argument("--usb-loopback", action="store_true",
+                    help="q8b test build: the USB gadget runs on a scripted host (usb_loopback.cpp) under QEMU")
     ap.add_argument("--apple-usb", action="store_true",
                     help="Hand the RP1 xHCI controllers to Apple's USB stack (docs/APPLE-USB-STACK.md); "
                          "the boot image also needs apple_usb_dt.py")
     args = ap.parse_args()
 
+    if args.usb_loopback and args.target != "q8b":
+        raise SystemExit("ERROR: --usb-loopback is a q8b test build")
     if args.apple_usb and args.target != "pi5":
         raise SystemExit("ERROR: --apple-usb hands the Pi 5's RP1 xHCIs to Apple's stack; it needs --target pi5")
     entry_symbol, tag = ENTRY_SYMBOL[args.target], f"[{args.target.upper()}-KEXT]"
@@ -138,7 +142,11 @@ def main() -> None:
         f"-I{here}",
         f"-I{build}",
     ]
-    for src_name in TARGET_SOURCES[args.target]:
+    sources = list(TARGET_SOURCES[args.target])
+    if args.usb_loopback:
+        cflags.append("-DMALUM_USB_LOOPBACK=1")
+        sources.insert(-1, "usb_loopback.cpp")
+    for src_name in sources:
         obj = build / (Path(src_name).stem + ".o")
         subprocess.run([*cflags, "-c", str(here / src_name), "-o", str(obj)], check=True)
         objs.append(obj)
