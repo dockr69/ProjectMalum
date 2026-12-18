@@ -90,17 +90,16 @@ Three layers in the q8b kext, each its own file under 1000 lines:
    DeviceTree like `/chosen/malum-nvme`; a probe gate reports `GCTL`, `DSTS`, the qscratch PHY control words
    and the SID's apps_smmu route. If G9 shows that SID translating or faulting, the EL2 stub gives it a
    bypass S2CR (the "USB plan" the port spec already names); in bypass, DMA addresses are physical.
-   As built (bundle ABI 6): `make_bundle.py --usb-gadget usb0|usb1|none` (default none) puts the SID in the
+   As built (bundle ABI 8): `make_bundle.py --usb-gadget usb0|usb1|none` (default none) puts the SID in the
    bundle header and `/chosen/malum-usb` (`reg` = core, 0xcd00, qscratch, 0x400; `sid`; `dma`) in the DT. The
-   loader reads the SID's apps_smmu route before ExitBootServices (log saved first) and decides with
-   `mq8b_usb_dma_plan`: a matching SMR that translates or faults is handed to the stub, which rewrites that
-   S2CR's TYPE to bypass after ExitBootServices; an unmatched stream under `sCR0.USFCFG` = fault, or an
-   unroutable one, turns the gadget off. The loader writes the outcome into `dma` (fixup 12), which the kext
-   checks before it starts the controller. Probe gate G12 prints usb0/usb1 `GSNPSID`, `GCTL`, `DSTS` and the
-   qscratch PHY words, last in the probe with the log saved before each controller.
-   Bundle ABI 7 adds the address of that `dma` cell to the handoff: if the stub's S2CR write does not take,
-   the stub clears the cell (and cleans its cache line), so the kext never starts DMA through a translating
-   or faulting route.
+   loader takes apps_smmu's base from the firmware DTB and hands it, the SID and the address of the `dma` cell
+   (fixup 12, loaded as 0) to the stub; it reads no SMMU register, because before ExitBootServices it may run at
+   EL1 under the firmware's hypervisor, which owns the SMMU. The stub resolves the route at EL2
+   (`mq8b_usb_route`, the same matching rule as gate G9): a group that translates or faults gets a bypass S2CR,
+   an unmatched stream under `sCR0.USFCFG` = fault, a multiple match or a reserved type leaves the gadget off.
+   Only once the stream bypasses does the stub set `dma` to 1 (and clean its cache line); the kext checks it
+   before it starts the controller. Probe gate G12 prints usb0/usb1 `GSNPSID`, `GCTL`, `DSTS` and the qscratch
+   PHY words, last in the probe with the log saved before each controller.
 
 Addressing: the MAC address of both ends is derived from a stable board value (the NVMe serial or the
 SoC serial) so the Mac sees the same interface across boots.
@@ -136,6 +135,12 @@ and `AppleUSBDeviceNCM` attaches and creates its interface. It cannot prove the 
   be the iOS CoreDevice variant); settled in U2 by trying the plain `AppleUSBNCMControl`/`Data` pair first.
 - Without userland (before the NVMe root) nothing assigns an IP address, so U2 shows link and traffic
   counters but no `ping`; a kext-set static address is a possible later aid, not part of this design.
+- **[open]** The Type-C side. Schematic v1.30 puts each data port's VBUS, CC and VCONN on its own Qualcomm
+  SMB2351 (USB0_VBUS/USB1_VBUS, CC1/CC2), controlled over SPMI, normally by pmic-glink firmware on the ADSP;
+  the board's power comes in through a separate USB-C input (J11, CH224D PD sink) or 12 V. After UEFI the
+  ports likely stay host and source VBUS, and at EL2 the firmware no longer starts the ADSP. Candidates: start
+  the ADSP with qebspil so its Type-C policy runs, or drive the SMB2351 over SPMI (no public register map).
+  The first board test connects the Mac through a USB-C power meter until it is known which side sources VBUS.
 - **[open]** Cable pull. With VBUS forced valid in qscratch, a high-speed device sees no detach: the
   controller reports suspend or a link-state change, not Disconnect. Until the board shows which events
   arrive, a pull leaves queued transfers and the family's link up until the next host's bus reset recovers

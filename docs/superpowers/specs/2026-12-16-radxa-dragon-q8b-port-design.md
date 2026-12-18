@@ -63,7 +63,7 @@ Every driver is BCM2712/RP1 hardware or the VideoCore mailbox. Nothing ports as-
 | `sdhci_bcm2712`, `sdio_bcm2712`, `wifi_bcm43455` | Broadcom SDHCI/SDIO | SDHCI-MSM (SD), UFS (out of scope, see Non-goals), WCN6855/NFA765 on PCIe |
 | `pcie_bcm2712`, `nvme_bcm2712` | brcmstb RC bring-up, RP1 DMA window | Split: the queue, Identify and block-device code is `nvme_core` (bus-independent: BAR0 mapping, DMA address translation, cache maintenance and log tag come from the binding); `nvme_bcm2712` keeps the RC bring-up and the RP1 DMA window; `nvme_q8b` binds the core to the BAR0 UEFI enumerated. The RC is Qualcomm DWC, and UEFI already trains the link it boots from |
 | `xhci_rp1`, `usb_storage_rp1`, `apple_usb` | RP1 DWC3 behind PCIe | SoC DWC3 at `0xa6f8800` (`usb_0`). The xHCI core logic and the Apple-stack approach carry over |
-| `eth_rp1_macb` | Cadence GEM on RP1 | Q8B Ethernet differs (`eth_fw.bin` in firmware); to be identified |
+| `eth_rp1_macb` | Cadence GEM on RP1 | Q8B Ethernet differs: QPS615 (TC956x, PCI `1179:0623`) on pcie3a with two Synopsys XGMAC 3.01 MACs (`1179:0220`), SGMII to Qualcomm QEP8121 PHYs (`ethernet-phy-id004d.d101`), per schematic v1.30 and the Armbian DTS; the `RTL8261` string in `eth_fw.bin` does not match this revision |
 
 Important difference: on SC8280XP the PCIe, UFS and USB nodes are `dma-coherent` but sit behind
 `apps_smmu` (`0x15000000`, SMMU-500). The BCM2712 cache-maintenance workaround does not apply. In its place,
@@ -105,7 +105,8 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
 
 | Gate | Check | If it fails |
 |---|---|---|
-| G1 | `CurrentEL == 2` in the loader, before and after `ExitBootServices` | The Malum design needs EL2 (sysreg traps via `HCR_EL2.TIDCP`, PSCI relay). No EL1-only fallback is planned. Untested alternative: Secure Launch via slbounce, as on Windows SC8280XP devices (the flat build ships `devcfg_windows_hyp.mbn`) |
+| G1 | `CurrentEL` 2, or 1 under the firmware's hypervisor, before `ExitBootServices` (Gunyah hands over EL2 at `ExitBootServices`: EnvDxe issues SMC `0x2000121` per the Qcom-Secure-Launch analysis); `CurrentEL == 2` after it, else the loader powers the board off through `ResetSystem` | The Malum design needs EL2 (sysreg traps via `HCR_EL2.TIDCP`, PSCI relay). No EL1-only fallback is planned. Untested alternative: Secure Launch via slbounce, as on Windows SC8280XP devices (the flat build ships `devcfg_windows_hyp.mbn`) |
+| G1a | qebspil (GPL-2.0, stephan-gh) to start the ADSP before `ExitBootServices`: the fan service and, likely, the Type-C policy for the USB gadget run on it. It acts only when the bootloader installs a DTB and starts only remoteprocs enabled there (`qcom,broken-reset`, or all with `QEBSPIL_ALWAYS_START=1`), with firmware from `/firmware` on the ESP. Planned after the first probe run shows whether the firmware DTB (`\\malum\\fw.dtb`) has the remoteproc nodes; `efi_loader.c` must be split first (1000-line limit) |
 | G2 | `ID_AA64MMFR0_EL1.TGran16 != 0` on X1C and A78C | The stock `vma2` kernel uses 16 KiB pages. Without TGran16 a shadow MMU is required, a separate project. The porting guide says 8cx is 4 KiB-only, but that row groups 8cx with Oryon. The Arm Cortex-A78 TRM gives an MMFR0 reset value with TGran16 = 1 |
 | G3 | `ID_AA64ISAR1_EL1` APA/API/GPA fields; the stub's PAuth trap message | Expected present (A78C). The kernel's own `SCTLR_EL1.En*` constants are cleared in the bundle (Stage 1b), so PAC HINT instructions stay NOPs. A trap message now means a code path the patch missed. EL0 PAC under the shim is still unreviewed |
 | G4 | `CNTFRQ_EL0` (expected 19.2 MHz) | DT `timebase-frequency` comes from the measured value, never a constant |

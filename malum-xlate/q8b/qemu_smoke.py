@@ -59,7 +59,8 @@ def fat_image(esp: Path, work: Path) -> Path | None:
 
 def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True, cpu: str = "cortex-a76",
              mem: str = "4G", smp: int = 1, writable_esp: bool = False,
-             extra: tuple[str, ...] = (), machine: str = "", ramfb: bool = True) -> tuple[str, int | None]:
+             extra: tuple[str, ...] = (), machine: str = "", ramfb: bool = True,
+             el2: bool = True) -> tuple[str, int | None]:
     """writable_esp: boot from a FAT image and copy its \\malum directory back into esp afterwards.
     machine: extra -M virt options, e.g. ",iommu=smmuv3". ramfb: offer QEMU's ramfb, which edk2 drives as the GOP."""
     fw = edk2_dir()
@@ -67,7 +68,8 @@ def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True, cpu: s
     drive = f"file={img},format=raw" if img else f"file=fat:rw:{esp},format=raw"
     vars_fd = work / "vars.fd"
     shutil.copyfile(fw / "edk2-arm-vars.fd", vars_fd)
-    cmd = ["qemu-system-aarch64", "-M", "virt,virtualization=on,gic-version=3" + ("" if acpi else ",acpi=off") + machine, "-cpu", cpu,
+    virt = "virt,virtualization=on" if el2 else "virt,virtualization=off"
+    cmd = ["qemu-system-aarch64", "-M", virt + ",gic-version=3" + ("" if acpi else ",acpi=off") + machine, "-cpu", cpu,
            "-smp", str(smp), "-m", mem, "-nographic", "-no-reboot", *(("-device", "ramfb") if ramfb else ()),
            "-drive", f"if=pflash,format=raw,readonly=on,file={fw / 'edk2-aarch64-code.fd'}",
            "-drive", f"if=pflash,format=raw,file={vars_fd}",
@@ -172,6 +174,18 @@ def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: C
     c.check("[EL2] PSCI SYSTEM_OFF" in out and rc == 0, "boot: PSCI SYSTEM_OFF relayed, QEMU exited cleanly")
 
 
+def el1_run(esp: Path, work: Path, c: Checks) -> None:
+    """UEFI at EL1, as Radxa's firmware runs it under Gunyah: the loader must still boot (EL2 is handed over at
+    ExitBootServices there), and with no EL2 after it (QEMU hands none over) power the machine off cleanly."""
+    out, rc = run_qemu(esp, work, expect_exit=True, writable_esp=True, el2=False)
+    (work / "el1-serial.log").write_text(out)
+    c.check("[Q8B] G1 CurrentEL=1 (EL1 under the firmware's hypervisor" in out, "el1: G1 accepts EL1 before EBS")
+    c.check("gate G1 or G2 failed" not in out, "el1: the loader does not stop at G1")
+    c.check("exiting boot services" in out, "el1: the loader reaches ExitBootServices")
+    c.check("[EL2]" not in out and "[Q8B-EL2]" not in out, "el1: the EL2 stub is not entered without EL2")
+    c.check(rc == 0, "el1: the loader powers the machine off (ResetSystem), QEMU exited cleanly")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--llvm-bin", type=Path)
@@ -198,6 +212,7 @@ def main() -> int:
         shutil.copyfile(efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
         probe_run(esp, work, c)
         boot_run(esp, work, (out / "qemu_payload.bin").read_bytes(), el2, c)
+        el1_run(esp, work, c)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True)
     print(f"[smoke] {'ALL PASSED' if not c.failed else f'{c.failed} CHECK(S) FAILED'}")

@@ -102,14 +102,14 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["header.usb_sid"]), 120)
         self.assertEqual(int(got["handoff.apps_smmu_base"]), 144)
         self.assertEqual(int(got["handoff.usb_sid"]), 152)
-        self.assertEqual(int(got["handoff.usb_s2cr_index"]), 156)
+        self.assertEqual(int(got["handoff.usb_reserved"]), 156)
         self.assertEqual(int(got["handoff.usb_dma_cell"]), 160)
         self.assertEqual(int(got["handoff"]), 168)
 
-    def test_abi_version_7(self) -> None:
+    def test_abi_version_8(self) -> None:
         got = dict(line.split() for line in self.run_harness("abi").splitlines())
-        self.assertEqual(int(got["version"]), 7)
-        self.assertEqual(qb.ABI_VERSION, 7)
+        self.assertEqual(int(got["version"]), 8)
+        self.assertEqual(qb.ABI_VERSION, 8)
         self.assertEqual((int(got["fix.nvme_bar0"]), int(got["fix.nvme_bar0_size"]), int(got["fix.usb_dma"])),
                          (qb.FIX_NVME_BAR0, qb.FIX_NVME_BAR0_SIZE, qb.FIX_USB_DMA))
 
@@ -618,7 +618,7 @@ class TestUsbGadget(HarnessTestCase):
     """USB gadget: the apps_smmu route of the chosen controller's stream, the stub's bypass S2CR, and the
     DT's dma flag (docs/superpowers/specs/2026-12-18-q8b-usb-ncm-design.md, Bring-up and loader)."""
 
-    USFCFG, CLIENTPD = 1 << 10, 1 << 0
+    EXIDENABLE, USFCFG, CLIENTPD = 1 << 3, 1 << 10, 1 << 0
 
     def test_s2cr_bypass_for_sid(self) -> None:
         self.assertEqual(self.run_harness("s2cr_bypass", "0x3"), "0x10003 changed")  # translate, cb 3
@@ -627,7 +627,9 @@ class TestUsbGadget(HarnessTestCase):
         self.assertEqual(self.run_harness("s2cr_bypass", "0x403"), "0x10403 changed")  # EXIDVALID kept
 
     def plan(self, scr0: int, pairs: list[tuple[int, int]], sid: int = 0x820) -> str:
-        return self.run_harness("usbplan", hex(scr0), hex(sid), *(f"{s:#x}:{c:#x}" for s, c in pairs))
+        """The EL2 stub's route for the gadget's stream, read from a GR0 register image (sCR0, sIDR0.NUMSMRG,
+        SMRs at 0x800, S2CRs at 0xc00) as the stub reads it after ExitBootServices."""
+        return self.run_harness("usbroute", hex(scr0), hex(sid), *(f"{s:#x}:{c:#x}" for s, c in pairs))
 
     def test_usb_dma_plan(self) -> None:
         smr = 1 << 31 | 0x820
@@ -636,9 +638,28 @@ class TestUsbGadget(HarnessTestCase):
         self.assertEqual(self.plan(self.USFCFG, [(smr, 1 << 16)]), "ready")
         self.assertEqual(self.plan(0, []), "ready")
         self.assertEqual(self.plan(self.CLIENTPD | self.USFCFG, [(smr, 2 << 16)]), "ready")
-        self.assertEqual(self.plan(self.USFCFG, []), "off unmatched stream faults (sCR0.USFCFG)")
-        self.assertEqual(self.plan(0, [(1 << 31 | 0x800 | 0x7F << 16, 0), (smr, 0)]),
-                         "off stream matches more than one SMR")
+        self.assertEqual(self.plan(self.USFCFG, []), "off unmatched")
+        self.assertEqual(self.plan(0, [(1 << 31 | 0x800 | 0x7F << 16, 0), (smr, 0)]), "off multiple")
+        self.assertEqual(self.plan(0, [(smr, 3 << 16)]), "off reserved")
+
+    def test_usb_route_agrees_with_the_g9_report(self) -> None:
+        """One matching rule for the loader's G9 report and the stub's route."""
+        smr = 1 << 31 | 0x820
+        cases = [(self.USFCFG, [(0, 0), (smr, 0x3)]), (self.USFCFG, [(smr, 1 << 16)]), (0, []),
+                 (self.EXIDENABLE, [(0x820, 1 << 10 | 2 << 16)]), (self.EXIDENABLE, [(0x820, 2 << 16)])]
+        for scr0, pairs in cases:
+            with self.subTest(scr0=scr0, pairs=pairs):
+                g9 = self.run_harness("smmu500", hex(scr0), "0x820", *(f"{s:#x}:{c:#x}" for s, c in pairs))
+                kind, index = g9.split()
+                want = "ready" if kind == "bypass" else f"switch {index}" if int(index) >= 0 else "off unmatched"
+                self.assertEqual(self.plan(scr0, pairs), want)
+
+    def test_el1_before_exit_boot_services_does_not_stop_the_boot(self) -> None:
+        """Radxa's firmware runs UEFI at EL1 under Gunyah and hands over EL2 at ExitBootServices."""
+        self.assertEqual(self.run_harness("elgate", "2"), "boot")
+        self.assertEqual(self.run_harness("elgate", "1"), "boot")
+        self.assertEqual(self.run_harness("elgate", "0"), "stop")
+        self.assertEqual(self.run_harness("elgate", "3"), "stop")
 
     def test_dwc3_decoders(self) -> None:
         # GCTL.PRTCAPDIR bits 13:12 (1 host, 2 device, 3 OTG); DSTS.CONNECTSPD bits 2:0 (Linux dwc3 core.h)

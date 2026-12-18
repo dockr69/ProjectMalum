@@ -140,6 +140,23 @@ static void read_cpu_ids(struct cpu_ids *c) {
     c->current_el = (c->current_el >> 2) & 3;
 }
 
+static uint64_t current_el(void) {
+    uint64_t el;
+    __asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
+    return (el >> 2) & 3;
+}
+
+/* EFI_RUNTIME_SERVICES.ResetSystem: the 11th function after the 24-byte table header; usable after
+ * ExitBootServices. */
+#define EFI_RESET_SHUTDOWN 2
+static void reset_system(uint32_t type) {
+    typedef void (*reset_fn)(uint32_t type, efi_status status, uint64_t size, void *data);
+    const uint8_t *rs = (const uint8_t *)g_st->runtime_services;
+    (*(const reset_fn *)(rs + 24 + 10 * 8))(type, 0, 0, 0);
+    for (;;)
+        __asm__ volatile("wfe");
+}
+
 static int tgran16_supported(const struct cpu_ids *c) {
     uint64_t t = (c->mmfr0 >> 20) & 0xf; /* 0: absent, 1: 16 KiB, 2: 16 KiB with 52-bit addresses */
     return t == 1 || t == 2;
@@ -151,7 +168,10 @@ static void report_cpu_gates(const struct cpu_ids *c) {
     out_kv(" MPIDR=", c->mpidr);
     out("\n[Q8B] G1 CurrentEL=");
     out_dec(c->current_el);
-    out(c->current_el == 2 ? " PASS\n" : " FAIL (needs EL2: BIOS Hypervisor Override = Enabled)\n");
+    out(c->current_el == 2   ? " PASS\n"
+        : c->current_el == 1 ? " (EL1 under the firmware's hypervisor: it hands over EL2 at ExitBootServices with BIOS"
+                               " Hypervisor Override = Enabled; checked again there)\n"
+                             : " FAIL\n");
     out_kv("[Q8B] G2 ID_AA64MMFR0_EL1=", c->mmfr0);
     out(" TGran16=");
     out_dec((c->mmfr0 >> 20) & 0xf);
@@ -549,52 +569,29 @@ static void report_smmu(const struct cpu_ids *ids) {
     }
 }
 
-/* USB gadget (ABI 6): the gadget stream's apps_smmu route, read as G9 reads it after the log is saved (a
- * protected SMMU faults with the log on the stick). Returns the S2CR index the EL2 stub switches to bypass, or
- * -1; *apps is the SMMU base for the stub and *dma the DT flag that tells the kext DMA will reach memory. */
-static int32_t usb_gadget_route(efi_file *root, uint32_t sid, uint64_t *apps, uint64_t *dma) {
-    uint32_t size, smr[128], s2cr[128], scr0, kind = 0;
-    int32_t index = -1;
+/* USB gadget (ABI 8): apps_smmu's base from the firmware DTB. The EL2 stub reads the stream's route after
+ * ExitBootServices (before it the loader may run at EL1, where the firmware's hypervisor owns the SMMU) and sets
+ * the DT's dma cell once DMA bypasses it. *dma is set here only when the DTB has no apps_smmu. */
+static void usb_gadget_route(uint32_t sid, uint64_t *apps, uint64_t *dma) {
+    uint32_t size;
     const char *why = 0;
     *apps = *dma = 0;
-    if (sid == 0) return -1;
+    if (sid == 0) return;
     const uint8_t *fdt = firmware_dtb(&size, &why);
     if (fdt) why = mq8b_fdt_find_reg(fdt, size, "qcom,sc8280xp-smmu-500", "qcom,adreno-smmu", apps);
     out("[Q8B] USB gadget SID ");
     out_hex(sid);
-    if (why) {
-        *apps = 0;
-        *dma = same_text(why, MQ8B_FDT_NOT_FOUND); /* no apps_smmu: nothing translates the stream */
-        out(*dma ? ": no apps_smmu in the firmware DTB, DMA untranslated\n" : ": apps_smmu not found: ");
-        if (!*dma) {
-            out(why);
-            out("; USB gadget off\n");
-        }
-        return -1;
+    if (!why) {
+        out(": the EL2 stub resolves its apps_smmu route after ExitBootServices\n");
+        return;
     }
-    out(": reading apps_smmu\n");
-    save_log(root, u"\\malum\\boot.txt");
-    uint32_t count = read_apps_smmu(*apps, &scr0, smr, s2cr);
-    const char *err = mq8b_smmu500_route(scr0, smr, s2cr, count, (uint16_t)sid, &kind, &index);
-    int32_t plan = mq8b_usb_dma_plan(err, kind, index, &why);
-    out("[Q8B] USB gadget SID ");
-    out_hex(sid);
-    out(" ");
-    out(err ? "unroutable" : g_smmu_kinds[kind]);
-    if (plan >= 0) {
-        out(" (SMR ");
-        out_dec((uint64_t)plan);
-        out(") -> the EL2 stub switches its S2CR to bypass\n");
-    } else {
-        out(plan == MQ8B_USB_READY ? " -> DMA untranslated\n" : " -> USB gadget off: ");
-        if (plan == MQ8B_USB_OFF) {
-            out(why);
-            out("\n");
-            *apps = 0;
-        }
+    *apps = 0;
+    *dma = same_text(why, MQ8B_FDT_NOT_FOUND); /* no apps_smmu: nothing translates the stream */
+    out(*dma ? ": no apps_smmu in the firmware DTB, DMA untranslated\n" : ": apps_smmu not found: ");
+    if (!*dma) {
+        out(why);
+        out("; USB gadget off\n");
     }
-    *dma = plan != MQ8B_USB_OFF;
-    return plan >= 0 ? plan : -1;
 }
 
 /* Gate G12: the device-capable DWC3s (usb_0, usb_1; Linux sc8280xp.dtsi) as the firmware left them. Their
@@ -797,7 +794,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         out("\n");
         return EFI_LOAD_ERROR;
     }
-    if (ids->current_el != 2 || !tgran16_supported(ids)) {
+    if (!mq8b_el_gate_ok(ids->current_el) || !tgran16_supported(ids)) {
         out("[Q8B] ERROR: gate G1 or G2 failed; not booting\n");
         return EFI_UNSUPPORTED;
     }
@@ -867,11 +864,11 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     rt.fb_depth = fb.depth;
     mq8b_rt_set_nvme(&rt, nvme_count ? &nvme[0] : 0);
     uint64_t apps_smmu = 0;
-    int32_t usb_s2cr = usb_gadget_route(root, h.usb_sid, &apps_smmu, &rt.usb_dma);
+    usb_gadget_route(h.usb_sid, &apps_smmu, &rt.usb_dma);
     err = mq8b_apply_fixups(bundle, seg_dest, &rt);
     uint32_t cell_seg = 0;
     uint64_t cell_off = 0, usb_cell = 0;
-    if (!err && rt.usb_dma && usb_s2cr >= 0 && mq8b_fixup_find(bundle, MQ8B_FIX_USB_DMA, &cell_seg, &cell_off))
+    if (!err && apps_smmu && mq8b_fixup_find(bundle, MQ8B_FIX_USB_DMA, &cell_seg, &cell_off))
         usb_cell = (uint64_t)(uintptr_t)seg_dest[cell_seg] + cell_off;
     if (err) {
         out("[Q8B] ERROR: fixup: ");
@@ -908,7 +905,6 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         .pcie_smmu_mode = h.pcie_smmu_mode,
         .apps_smmu_base = apps_smmu,
         .usb_sid = apps_smmu ? h.usb_sid : 0,
-        .usb_s2cr_index = usb_s2cr,
         .usb_dma_cell = usb_cell,
     };
     out("[Q8B] G6 screen fallback: ");
@@ -922,7 +918,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     out_hex(ho->kernel_entry_pa);
     out(" boot_args ");
     out_hex(ho->boot_args_pa);
-    out("\n[Q8B] exiting boot services; further output comes from the EL2 stub console\n");
+    out("\n[Q8B] exiting boot services; further output comes from the EL2 stub console. If the board powers off"
+        " instead, the firmware kept it at EL1: set BIOS Hypervisor Override = Enabled\n");
     save_log(root, u"\\malum\\boot.txt");
 
     /* The map buffer is allocated before the final GetMemoryMap so the key stays valid; on a stale
@@ -948,6 +945,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     /* No boot services from here on. Clean the whole managed range, not only the copied segments:
      * XNU starts with its MMU off, and dirty lines left by firmware could otherwise be evicted over
      * memory the kernel has already written. */
+    if (current_el() != 2) /* no EL2 handed over: the stub cannot run, and nothing can report it */
+        reset_system(EFI_RESET_SHUTDOWN);
     clean_inval_to_poc(stub_pa, stub_bytes);
     clean_inval_to_poc(rt.phys_base, h.mem_size);
     __asm__ volatile("ic iallu\ndsb sy\nisb" ::: "memory");

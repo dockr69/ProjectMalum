@@ -93,10 +93,9 @@ enum { MQ8B_SMMU_TRANSLATE = 0, MQ8B_SMMU_BYPASS = 1, MQ8B_SMMU_FAULT = 2 };
 const char *mq8b_smmu500_route(uint32_t scr0, const uint32_t *smr, const uint32_t *s2cr, uint32_t count,
                                uint16_t sid, uint32_t *kind, int32_t *index);
 
-/* USB gadget (ABI 6): from mq8b_smmu500_route's result for the gadget's stream. Returns the SMR index whose
- * S2CR the stub switches to bypass (translate or fault), MQ8B_USB_READY when the stream already bypasses, or
- * MQ8B_USB_OFF with *why set when no S2CR write can give it a bypass route. */
-enum { MQ8B_USB_READY = -1, MQ8B_USB_OFF = -2 };
+/* Gate G1 before ExitBootServices: EL2, or EL1 under the firmware's hypervisor, which hands EL2 over at
+ * ExitBootServices (Radxa: BIOS Hypervisor Override = Enabled). The loader checks EL2 again after it. */
+int mq8b_el_gate_ok(uint64_t current_el);
 
 /* Gate G12, DWC3 (Linux drivers/usb/dwc3/core.h): GCTL.PRTCAPDIR (bits 13:12) as "unset", "host", "device" or
  * "otg"; DSTS.CONNECTSPD (bits 2:0) as "hs", "fs", "ss", "ssp", else "speed<n>". */
@@ -107,7 +106,6 @@ enum { MQ8B_USB_READY = -1, MQ8B_USB_OFF = -2 };
 #define MQ8B_QSCRATCH_SS_PHY_CTRL 0x30U
 const char *mq8b_dwc3_mode(uint32_t gctl);
 const char *mq8b_dwc3_speed(uint32_t dsts, char buf[8]);
-int32_t mq8b_usb_dma_plan(const char *route_err, uint32_t kind, int32_t index, const char **why);
 
 /* Arm SMMUv3 global state: SMMUEN gives TRANSLATE (per-stream STEs decide), else GBPA.ABORT gives FAULT,
  * else BYPASS. */

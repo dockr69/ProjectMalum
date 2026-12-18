@@ -13,7 +13,7 @@
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
 /* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout; 4: GIC timer relay (G8);
  * 5: NVMe BAR0 fixups (G10), PCIe SMMUv3 mode; 6: USB gadget stream (apps_smmu S2CR bypass, DT dma flag) */
-#define MQ8B_ABI_VERSION 7U
+#define MQ8B_ABI_VERSION 8U
 
 enum {
     MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
@@ -139,13 +139,13 @@ struct mq8b_handoff {
     uint64_t pcie_smmu_base; /* copied from the bundle header */
     uint32_t pcie_smmu_mode;
     uint32_t pcie_smmu_reserved; /* 0 */
-    /* USB gadget: the loader resolves the stream's apps_smmu route; the stub switches S2CR[usb_s2cr_index] to
-     * bypass. usb_s2cr_index -1: nothing to switch (apps_smmu_base 0 too when there is no gadget). */
+    /* USB gadget: apps_smmu from the firmware DTB and the gadget's stream ID (both 0 without a gadget, or when
+     * the DTB has no apps_smmu and the loader set the dma cell itself). */
     uint64_t apps_smmu_base;
     uint32_t usb_sid;
-    int32_t usb_s2cr_index;
-    /* Address of the DT's /chosen/malum-usb dma cell (fixup 12) when the stub has an S2CR to switch, else 0:
-     * if the write does not take, the stub clears the cell so the kext leaves the controller's DMA off. */
+    uint32_t usb_reserved; /* 0 */
+    /* Address of the DT's /chosen/malum-usb dma cell (fixup 12, loaded as 0), else 0. The stub resolves the
+     * stream's route in apps_smmu after ExitBootServices and sets the cell to 1 only once the stream bypasses. */
     uint64_t usb_dma_cell;
 };
 

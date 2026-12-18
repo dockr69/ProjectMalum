@@ -821,8 +821,10 @@ static void q8b_pcie_smmu(void) {
     uart_puts("\n");
 }
 
-/* USB gadget: the loader found the stream's SMR translating or faulting (q8b_layout.c mq8b_usb_dma_plan); its
- * S2CR becomes bypass so the controller's DMA addresses are physical. UEFI's own USB stack is stopped now. */
+/* USB gadget: the stream's route in apps_smmu, read here at EL2 (before ExitBootServices the loader may run at EL1
+ * under the firmware's hypervisor, which owns the SMMU). A translating or faulting group's S2CR becomes bypass so
+ * the controller's DMA addresses are physical; only then does the DT's dma cell become 1 and the kext start the
+ * controller. UEFI's own USB stack is stopped now. */
 /* One string at a fixed stride, indexed: clang turns any choice between string literals (switch or if chain)
  * into a pointer table, an absolute address, and the stub must stay position-free. */
 static void q8b_put_s2cr_type(uint32_t s2cr) {
@@ -830,32 +832,48 @@ static void q8b_put_s2cr_type(uint32_t s2cr) {
     uart_puts(names + 10u * ((s2cr >> SMMU500_S2CR_TYPE_SHIFT) & 3u));
 }
 
+static void q8b_usb_dma_on(void) {
+    *(volatile uint32_t *)g_handoff.usb_dma_cell = 1u; /* Apple DT: little-endian, as fixup 12 writes it */
+    el2_clean_poc_range(g_handoff.usb_dma_cell, 4u);
+    uart_puts(", USB DMA on\n");
+}
+
 static void q8b_usb_smmu(void) {
-    if (g_handoff.usb_sid == 0u || g_handoff.apps_smmu_base == 0u || g_handoff.usb_s2cr_index < 0) return;
-    const uint64_t reg = g_handoff.apps_smmu_base + SMMU500_GR0_S2CR((uint32_t)g_handoff.usb_s2cr_index);
-    const uint32_t s2cr = mmio_read32(reg);
-    uint32_t want;
+    if (g_handoff.usb_sid == 0u || g_handoff.apps_smmu_base == 0u || g_handoff.usb_dma_cell == 0u) return;
+    static const char off[] = "unmatched stream faults\0multiple SMRs match\0\0\0\0\0S2CR TYPE reserved";
+    const int32_t route = mq8b_usb_route((const volatile uint32_t *)g_handoff.apps_smmu_base,
+                                         (uint16_t)g_handoff.usb_sid);
     uart_puts("[Q8B-EL2] usb SID ");
     uart_hex(g_handoff.usb_sid);
-    uart_puts(" S2CR[");
-    uart_hex((uint32_t)g_handoff.usb_s2cr_index);
-    uart_puts("] TYPE ");
-    q8b_put_s2cr_type(s2cr);
-    if (!mq8b_s2cr_bypass(s2cr, &want)) {
-        uart_puts(" already bypass\n");
+    if (route == MQ8B_USB_READY) {
+        uart_puts(" bypasses apps_smmu");
+        q8b_usb_dma_on();
         return;
     }
+    if (route < 0) {
+        uart_puts(": ");
+        uart_puts(off + 24u * (uint32_t)(-route - 2));
+        uart_puts(", USB DMA stays off\n");
+        return;
+    }
+    const uint64_t reg = g_handoff.apps_smmu_base + SMMU500_GR0_S2CR((uint32_t)route);
+    const uint32_t s2cr = mmio_read32(reg);
+    uint32_t want;
+    uart_puts(" S2CR[");
+    uart_hex((uint32_t)route);
+    uart_puts("] TYPE ");
+    q8b_put_s2cr_type(s2cr);
+    (void)mq8b_s2cr_bypass(s2cr, &want);
     mmio_write32(reg, want);
     const uint32_t now = mmio_read32(reg);
-    uart_puts(now == want ? " -> bypass\n" : " -> FAIL: write did not take, S2CR=");
-    if (now != want) {
-        uart_hex(now);
-        uart_puts(", USB DMA stays off\n");
-        if (g_handoff.usb_dma_cell) { /* the kext reads dma 0 and leaves the controller alone */
-            *(volatile uint32_t *)g_handoff.usb_dma_cell = 0u;
-            el2_clean_poc_range(g_handoff.usb_dma_cell, 4u);
-        }
+    if (now == want) {
+        uart_puts(" -> bypass");
+        q8b_usb_dma_on();
+        return;
     }
+    uart_puts(" -> FAIL: write did not take, S2CR=");
+    uart_hex(now);
+    uart_puts(", USB DMA stays off\n");
 }
 
 void el2_q8b_main(const struct mq8b_handoff *h) {
@@ -888,7 +906,6 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     g_handoff.pcie_smmu_mode = h->pcie_smmu_mode;
     g_handoff.apps_smmu_base = h->apps_smmu_base;
     g_handoff.usb_sid = h->usb_sid;
-    g_handoff.usb_s2cr_index = h->usb_s2cr_index;
     g_handoff.usb_dma_cell = h->usb_dma_cell;
     mq8b_fbcon_init(&g_fbcon, g_handoff.fb_base, g_handoff.fb_stride, g_handoff.fb_width,
                     g_handoff.fb_height);

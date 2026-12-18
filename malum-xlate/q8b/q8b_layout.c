@@ -1,4 +1,5 @@
 #include "q8b_layout.h"
+#include "q8b_smmu500.h"
 
 static void copy_bytes(void *dst, const void *src, size_t n) {
     uint8_t *d = (uint8_t *)dst;
@@ -406,32 +407,23 @@ const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gic
 
 /* --- SMMU state (gate G9) --- */
 
-#define SCR0_CLIENTPD (1U << 0)
-#define SCR0_EXIDENABLE (1U << 3)
-#define SCR0_USFCFG (1U << 10)
-#define SMR_VALID (1U << 31)
-#define S2CR_EXIDVALID (1U << 10)
 #define SMMUV3_CR0_SMMUEN (1U << 0)
 #define SMMUV3_GBPA_ABORT (1U << 20)
 
 const char *mq8b_smmu500_route(uint32_t scr0, const uint32_t *smr, const uint32_t *s2cr, uint32_t count,
                                uint16_t sid, uint32_t *kind, int32_t *index) {
     *index = -1;
-    if (scr0 & SCR0_CLIENTPD) {
+    if (scr0 & SMMU500_SCR0_CLIENTPD) {
         *kind = MQ8B_SMMU_BYPASS;
         return NULL;
     }
-    int ext = (scr0 & SCR0_EXIDENABLE) != 0;
-    uint32_t id_mask = ext ? 0xffffU : 0x7fffU;
     for (uint32_t i = 0; i < count; ++i) {
-        int valid = ext ? (s2cr[i] & S2CR_EXIDVALID) != 0 : (smr[i] & SMR_VALID) != 0;
-        uint32_t id = smr[i] & id_mask, mask = (smr[i] >> 16) & id_mask;
-        if (!valid || ((sid ^ id) & id_mask & ~mask)) continue;
+        if (!mq8b_smr_matches(scr0, smr[i], s2cr[i], sid)) continue;
         if (*index >= 0) return "stream matches more than one SMR";
         *index = (int32_t)i;
     }
     if (*index < 0) {
-        *kind = (scr0 & SCR0_USFCFG) ? MQ8B_SMMU_FAULT : MQ8B_SMMU_BYPASS;
+        *kind = (scr0 & SMMU500_SCR0_USFCFG) ? MQ8B_SMMU_FAULT : MQ8B_SMMU_BYPASS;
         return NULL;
     }
     uint32_t type = (s2cr[*index] >> 16) & 3U;
@@ -440,13 +432,8 @@ const char *mq8b_smmu500_route(uint32_t scr0, const uint32_t *smr, const uint32_
     return NULL;
 }
 
-int32_t mq8b_usb_dma_plan(const char *route_err, uint32_t kind, int32_t index, const char **why) {
-    *why = route_err;
-    if (route_err) return MQ8B_USB_OFF;
-    if (kind == MQ8B_SMMU_BYPASS) return MQ8B_USB_READY;
-    if (index >= 0) return index; /* translate or fault through its own SMR: the stub rewrites that S2CR */
-    *why = "unmatched stream faults (sCR0.USFCFG)";
-    return MQ8B_USB_OFF;
+int mq8b_el_gate_ok(uint64_t current_el) {
+    return current_el == 1 || current_el == 2;
 }
 
 const char *mq8b_dwc3_mode(uint32_t gctl) {

@@ -75,9 +75,9 @@ int main(int argc, char **argv) {
                offsetof(struct mq8b_bundle_header, pcie_smmu_base));
         printf("handoff.pcie_smmu_base %zu\nhandoff.pcie_smmu_mode %zu\n", offsetof(struct mq8b_handoff, pcie_smmu_base),
                offsetof(struct mq8b_handoff, pcie_smmu_mode));
-        printf("header.usb_sid %zu\nhandoff.apps_smmu_base %zu\nhandoff.usb_sid %zu\nhandoff.usb_s2cr_index %zu\n",
+        printf("header.usb_sid %zu\nhandoff.apps_smmu_base %zu\nhandoff.usb_sid %zu\nhandoff.usb_reserved %zu\n",
                offsetof(struct mq8b_bundle_header, usb_sid), offsetof(struct mq8b_handoff, apps_smmu_base),
-               offsetof(struct mq8b_handoff, usb_sid), offsetof(struct mq8b_handoff, usb_s2cr_index));
+               offsetof(struct mq8b_handoff, usb_sid), offsetof(struct mq8b_handoff, usb_reserved));
         printf("fix.usb_dma %d\nhandoff.usb_dma_cell %zu\n", MQ8B_FIX_USB_DMA,
                offsetof(struct mq8b_handoff, usb_dma_cell));
         return 0;
@@ -117,7 +117,34 @@ int main(int argc, char **argv) {
         printf("%#x %s\n", v, changed ? "changed" : "already");
         return 0;
     }
-    if (argc >= 4 && (!strcmp(argv[1], "smmu500") || !strcmp(argv[1], "usbplan"))) {
+    if (argc == 3 && !strcmp(argv[1], "elgate")) {
+        printf("%s\n", mq8b_el_gate_ok(num(argv[2])) ? "boot" : "stop");
+        return 0;
+    }
+    if (argc >= 4 && !strcmp(argv[1], "usbroute")) {
+        static uint32_t gr0[1024]; /* GR0 page as the stub reads it */
+        uint32_t n = (uint32_t)(argc - 4);
+        if (n > 128) return 2;
+        gr0[0] = (uint32_t)num(argv[2]);
+        gr0[0x20 / 4] = n; /* sIDR0.NUMSMRG */
+        for (uint32_t i = 0; i < n; ++i) {
+            char *colon = strchr(argv[4 + i], ':');
+            if (!colon) return 2;
+            *colon = 0;
+            gr0[(0x800 + 4 * i) / 4] = (uint32_t)num(argv[4 + i]);
+            gr0[(0xc00 + 4 * i) / 4] = (uint32_t)num(colon + 1);
+        }
+        static const char *const off[] = {"", "", "unmatched", "multiple", "reserved"};
+        int32_t plan = mq8b_usb_route(gr0, (uint16_t)num(argv[3]));
+        if (plan >= 0)
+            printf("switch %d\n", plan);
+        else if (plan == MQ8B_USB_READY)
+            printf("ready\n");
+        else
+            printf("off %s\n", off[-plan]);
+        return 0;
+    }
+    if (argc >= 4 && !strcmp(argv[1], "smmu500")) {
         uint32_t smr[128], s2cr[128], n = (uint32_t)(argc - 4), kind = 0;
         int32_t index = 0;
         if (n > 128) return 2;
@@ -130,17 +157,6 @@ int main(int argc, char **argv) {
         }
         const char *err = mq8b_smmu500_route((uint32_t)num(argv[2]), smr, s2cr, n, (uint16_t)num(argv[3]), &kind,
                                              &index);
-        if (!strcmp(argv[1], "usbplan")) {
-            const char *why;
-            int32_t plan = mq8b_usb_dma_plan(err, kind, index, &why);
-            if (plan >= 0)
-                printf("switch %d\n", plan);
-            else if (plan == MQ8B_USB_READY)
-                printf("ready\n");
-            else
-                printf("off %s\n", why);
-            return 0;
-        }
         if (err)
             printf("ERR %s\n", err);
         else
