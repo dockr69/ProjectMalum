@@ -5,6 +5,7 @@
 
 #include "display_q8b.hpp"
 #include "nvme_q8b.hpp"
+#include "usb_q8b.hpp"
 #include "usbdev_q8b.hpp"
 #include "vma2_kpi.hpp"
 #ifdef MALUM_USB_LOOPBACK
@@ -32,7 +33,7 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             ravyn::klog("[MALUM-Q8B] Stage U: USB gadget on the QEMU loopback host (test build)...\n");
             const bool usb = ravyn::usbdev_q8b::start(ravyn::usb_loopback::backend());
 #else
-            const bool usb = false;
+            const bool usb = ravyn::usb_q8b::start_gadget(); /* silent without /chosen/malum-usb */
 #endif
             ravyn::klog(
                 "[MALUM-Q8B] bring-up complete (display=%u nvme=%u usb=%u) -> entering IOFindBSDRoot\n",

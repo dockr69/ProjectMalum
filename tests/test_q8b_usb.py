@@ -29,6 +29,52 @@ def build_driver(test_class):
     return exe
 
 
+def build_dev_driver(test_class):
+    """dwc3_dev against the register model in tests/dwc3_dev_driver.cpp."""
+    cxx = shutil.which("clang++") or shutil.which("g++")
+    if not cxx:
+        raise unittest.SkipTest("no host C++ compiler")
+    tmp = tempfile.TemporaryDirectory()
+    test_class.addClassCleanup(tmp.cleanup)
+    exe = Path(tmp.name) / "dwc3_dev_driver"
+    subprocess.run(
+        [cxx, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-I", KEXT,
+         TESTS / "dwc3_dev_driver.cpp", KEXT / "dwc3_dev.cpp", KEXT / "dwc3_proto.cpp", "-o", exe],
+        check=True,
+    )
+    return exe
+
+
+class TestDwc3Dev(unittest.TestCase):
+    """The device-mode driver's register sequences and event handling (plan Task 6)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.exe = build_dev_driver(cls)
+
+    def run_case(self, name):
+        result = subprocess.run([self.exe, name], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_init_sequence(self):
+        self.run_case("init_sequence")
+
+    def test_soft_reset_timeout_is_bounded(self):
+        self.run_case("soft_reset_timeout_is_bounded")
+
+    def test_full_speed_uses_mps_64(self):
+        self.run_case("full_speed_uses_mps_64")
+
+    def test_reset_returns_ep0_to_setup(self):
+        self.run_case("reset_returns_ep0_to_setup")
+
+    def test_disconnect_ends_transfers(self):
+        self.run_case("disconnect_ends_transfers")
+
+    def test_control_in_transfer(self):
+        self.run_case("control_in_transfer")
+
+
 class TestDwc3Proto(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

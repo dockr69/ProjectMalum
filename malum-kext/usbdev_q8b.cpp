@@ -118,6 +118,8 @@ void kick(uint8_t addr) noexcept {
     }
     if (in && len != 0u)
         kpi_IOMemoryDescriptor_readBytes(at<IOMemoryDescriptor *>(tag, abi::kReqBuffer), 0u, e.va, len);
+    /* The controller is not DMA-coherent: IN data reaches memory, OUT data finds no dirty line over it. */
+    if (len != 0u) cpu_cache_clean_inv(e.va, len);
     const bool zlp = in && e.type == 2u && e.mps != 0u && len != 0u && len % e.mps == 0u;
     e.busy = true;
     if (!g_hw.queue(addr, e.pa, len, zlp)) {
@@ -135,6 +137,8 @@ void finish_head(uint8_t addr, uint32_t actual, IOReturn status, bool next) noex
     --e.count;
     e.busy = false;
     void *cr = control_request();
+    if (!(addr & 0x80u) && actual != 0u)
+        cpu_cache_clean_inv(e.va, actual); /* drop lines read before the DMA */
     if (tag == kTagCtrlOutData) {
         if (status == kIOReturnSuccess && cr) kpi_IOUSBDeviceControlRequest_inputDataPacket(cr, e.va, actual);
     } else if (tag == kTagCtrlOutStatus) {
