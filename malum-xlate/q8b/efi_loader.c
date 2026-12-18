@@ -83,6 +83,12 @@ static void out_hex(uint64_t v) {
     out(b);
 }
 
+/* " NAME=0x..." in one call */
+static void out_kv(const char *name, uint64_t v) {
+    out(name);
+    out_hex(v);
+}
+
 /* `digits` hex digits without a prefix, for PCI locations and IDs. */
 static void out_hexw(uint64_t v, int digits) {
     static const char hex[] = "0123456789abcdef";
@@ -141,24 +147,19 @@ static int tgran16_supported(const struct cpu_ids *c) {
 
 /* Gates G1-G4 for the boot CPU only; the other cluster is checked when SMP comes up (Stage 2). */
 static void report_cpu_gates(const struct cpu_ids *c) {
-    out("[Q8B] boot CPU MIDR=");
-    out_hex(c->midr);
-    out(" MPIDR=");
-    out_hex(c->mpidr);
+    out_kv("[Q8B] boot CPU MIDR=", c->midr);
+    out_kv(" MPIDR=", c->mpidr);
     out("\n[Q8B] G1 CurrentEL=");
     out_dec(c->current_el);
     out(c->current_el == 2 ? " PASS\n" : " FAIL (needs EL2: BIOS Hypervisor Override = Enabled)\n");
-    out("[Q8B] G2 ID_AA64MMFR0_EL1=");
-    out_hex(c->mmfr0);
+    out_kv("[Q8B] G2 ID_AA64MMFR0_EL1=", c->mmfr0);
     out(" TGran16=");
     out_dec((c->mmfr0 >> 20) & 0xf);
     out(tgran16_supported(c) ? " PASS\n" : " FAIL (no 16 KiB granule)\n");
     uint64_t apa = (c->isar1 >> 4) & 0xf, api = (c->isar1 >> 8) & 0xf;
     uint64_t gpa = (c->isar1 >> 24) & 0xf, gpi = (c->isar1 >> 28) & 0xf, apa3 = (c->isar2 >> 12) & 0xf;
-    out("[Q8B] G3 ID_AA64ISAR1_EL1=");
-    out_hex(c->isar1);
-    out(" ISAR2=");
-    out_hex(c->isar2);
+    out_kv("[Q8B] G3 ID_AA64ISAR1_EL1=", c->isar1);
+    out_kv(" ISAR2=", c->isar2);
     out((apa | api | gpa | gpi | apa3) ? " FEAT_PAuth present (review EL0 PAC path)\n" : " no FEAT_PAuth\n");
     out("[Q8B] G4 CNTFRQ_EL0=");
     out_dec(c->cntfrq);
@@ -207,10 +208,8 @@ static size_t collect_regions(efi_memory_descriptor *map, uint64_t map_size, uin
         if (print) {
             out("[Q8B]   ");
             out_hex(d->physical_start);
-            out(" pages=");
-            out_hex(d->number_of_pages);
-            out(" attr=");
-            out_hex(d->attribute);
+            out_kv(" pages=", d->number_of_pages);
+            out_kv(" attr=", d->attribute);
             out(" ");
             out(memory_type_name(d->type));
             out("\n");
@@ -322,10 +321,8 @@ static void query_gop(struct framebuffer *fb) {
     out_dec(info->pixels_per_scan_line);
     out(" format=");
     out_dec(info->pixel_format);
-    out(" base=");
-    out_hex(gop->mode->frame_buffer_base);
-    out(" size=");
-    out_hex(gop->mode->frame_buffer_size);
+    out_kv(" base=", gop->mode->frame_buffer_base);
+    out_kv(" size=", gop->mode->frame_buffer_size);
     if (info->pixel_format != EFI_PIXEL_RGBX_8BPC && info->pixel_format != EFI_PIXEL_BGRX_8BPC) {
         out(" (not a 32-bpp direct format; not passed on)\n");
         return;
@@ -392,8 +389,7 @@ static int report_gic_security(const struct cpu_ids *ids) {
         return -1;
     }
     uint32_t ctlr = *(volatile const uint32_t *)(uintptr_t)gicd;
-    out("[Q8B] G8 GICD_CTLR=");
-    out_hex(ctlr);
+    out_kv("[Q8B] G8 GICD_CTLR=", ctlr);
     out(" at ");
     out_hex(gicd);
     if (ctlr & (1U << 6)) {
@@ -427,22 +423,30 @@ static int same_text(const char *a, const char *b) {
     return *a == *b;
 }
 
-static void report_apps_smmu(uint64_t base) {
-    static const uint16_t usb_sids[] = {0x800, 0x820, 0x860}; /* usb@a400000, a600000, a800000 (fw DTB) */
-    static const char *const names[] = {"translate", "bypass", "fault"};
+static const char *const g_smmu_kinds[] = {"translate", "bypass", "fault"};
+
+/* sCR0 and the stream-match groups (sIDR0.NUMSMRG, at most 128 in SMMUv2) of an SMMU-500; returns the count. */
+static uint32_t read_apps_smmu(uint64_t base, uint32_t *scr0, uint32_t smr[128], uint32_t s2cr[128]) {
     volatile const uint32_t *gr0 = (volatile const uint32_t *)(uintptr_t)base;
-    uint32_t smr[128], s2cr[128], scr0 = gr0[0], count = gr0[0x20 / 4] & 0xff; /* sCR0, sIDR0.NUMSMRG */
-    if (count > 128) count = 128; /* the SMMUv2 architecture allows at most 128 groups */
+    uint32_t count = gr0[0x20 / 4] & 0xff;
+    if (count > 128) count = 128;
+    *scr0 = gr0[0];
     for (uint32_t i = 0; i < count; ++i) {
         smr[i] = gr0[(0x800 + 4 * i) / 4];
         s2cr[i] = gr0[(0xc00 + 4 * i) / 4];
     }
+    return count;
+}
+
+static void report_apps_smmu(uint64_t base) {
+    static const uint16_t usb_sids[] = {0x800, 0x820, 0x860}; /* usb@a400000, a600000, a800000 (fw DTB) */
+    uint32_t smr[128], s2cr[128], scr0;
+    uint32_t count = read_apps_smmu(base, &scr0, smr, s2cr);
     for (uint32_t k = 0; k < sizeof(usb_sids) / sizeof(usb_sids[0]); ++k) {
         uint32_t kind;
         int32_t index;
         const char *err = mq8b_smmu500_route(scr0, smr, s2cr, count, usb_sids[k], &kind, &index);
-        out("[Q8B] G9 apps_smmu sCR0=");
-        out_hex(scr0);
+        out_kv("[Q8B] G9 apps_smmu sCR0=", scr0);
         out(" SID ");
         out_hex(usb_sids[k]);
         if (err) {
@@ -452,7 +456,7 @@ static void report_apps_smmu(uint64_t base) {
             continue;
         }
         out(" ");
-        out(names[kind]);
+        out(g_smmu_kinds[kind]);
         if (kind == MQ8B_SMMU_TRANSLATE) {
             out(" cb=");
             out_dec(s2cr[index] & 0xff);
@@ -489,8 +493,7 @@ static void report_gpu(const struct cpu_ids *ids) {
     uint32_t cx = cc[MQ8B_GPUCC_CX_GDS_HW_CTRL / 4], gx = cc[MQ8B_GPUCC_GX_GDSCR / 4];
     out("[Q8B] G11 gpucc ");
     out_hex(gpucc);
-    out(" CX GDSC=");
-    out_hex(cx);
+    out_kv(" CX GDSC=", cx);
     out(mq8b_gdsc_on(cx) ? " on GX GDSC=" : " off GX GDSC=");
     out_hex(gx);
     out(mq8b_gdsc_on(gx) ? " on\n" : " off\n");
@@ -500,10 +503,8 @@ static void report_pcie_smmu(uint64_t base) {
     static const char *const names[] = {"per-stream", "bypass", "abort"};
     volatile const uint32_t *r = (volatile const uint32_t *)(uintptr_t)base;
     uint32_t cr0 = r[0x20 / 4], gbpa = r[0x44 / 4];
-    out("[Q8B] G9 pcie_smmu CR0=");
-    out_hex(cr0);
-    out(" GBPA=");
-    out_hex(gbpa);
+    out_kv("[Q8B] G9 pcie_smmu CR0=", cr0);
+    out_kv(" GBPA=", gbpa);
     out(" ");
     out(names[mq8b_smmuv3_global(cr0, gbpa)]);
     out("\n");
@@ -545,6 +546,93 @@ static void report_smmu(const struct cpu_ids *ids) {
         out("\n");
     } else {
         report_pcie_smmu(pcie);
+    }
+}
+
+/* USB gadget (ABI 6): the gadget stream's apps_smmu route, read as G9 reads it after the log is saved (a
+ * protected SMMU faults with the log on the stick). Returns the S2CR index the EL2 stub switches to bypass, or
+ * -1; *apps is the SMMU base for the stub and *dma the DT flag that tells the kext DMA will reach memory. */
+static int32_t usb_gadget_route(efi_file *root, uint32_t sid, uint64_t *apps, uint64_t *dma) {
+    uint32_t size, smr[128], s2cr[128], scr0, kind = 0;
+    int32_t index = -1;
+    const char *why = 0;
+    *apps = *dma = 0;
+    if (sid == 0) return -1;
+    const uint8_t *fdt = firmware_dtb(&size, &why);
+    if (fdt) why = mq8b_fdt_find_reg(fdt, size, "qcom,sc8280xp-smmu-500", "qcom,adreno-smmu", apps);
+    out("[Q8B] USB gadget SID ");
+    out_hex(sid);
+    if (why) {
+        *apps = 0;
+        *dma = same_text(why, MQ8B_FDT_NOT_FOUND); /* no apps_smmu: nothing translates the stream */
+        out(*dma ? ": no apps_smmu in the firmware DTB, DMA untranslated\n" : ": apps_smmu not found: ");
+        if (!*dma) {
+            out(why);
+            out("; USB gadget off\n");
+        }
+        return -1;
+    }
+    out(": reading apps_smmu\n");
+    save_log(root, u"\\malum\\boot.txt");
+    uint32_t count = read_apps_smmu(*apps, &scr0, smr, s2cr);
+    const char *err = mq8b_smmu500_route(scr0, smr, s2cr, count, (uint16_t)sid, &kind, &index);
+    int32_t plan = mq8b_usb_dma_plan(err, kind, index, &why);
+    out("[Q8B] USB gadget SID ");
+    out_hex(sid);
+    out(" ");
+    out(err ? "unroutable" : g_smmu_kinds[kind]);
+    if (plan >= 0) {
+        out(" (SMR ");
+        out_dec((uint64_t)plan);
+        out(") -> the EL2 stub switches its S2CR to bypass\n");
+    } else {
+        out(plan == MQ8B_USB_READY ? " -> DMA untranslated\n" : " -> USB gadget off: ");
+        if (plan == MQ8B_USB_OFF) {
+            out(why);
+            out("\n");
+            *apps = 0;
+        }
+    }
+    *dma = plan != MQ8B_USB_OFF;
+    return plan >= 0 ? plan : -1;
+}
+
+/* Gate G12: the device-capable DWC3s (usb_0, usb_1; Linux sc8280xp.dtsi) as the firmware left them. Their
+ * registers may sit behind clocks that are off, which hangs the bus: read last, the log saved before each. */
+static void report_usb(efi_file *root, const struct cpu_ids *ids) {
+    static const struct { const char *name; uint64_t core, qscratch; } ctl[] = {
+        {"usb0", 0xa600000, 0xa6f8800}, {"usb1", 0xa800000, 0xa8f8800}};
+    uint32_t size;
+    uint64_t glue = 0;
+    const char *why = "not at EL2 (gate G1)";
+    const uint8_t *fdt = ids->current_el == 2 ? firmware_dtb(&size, &why) : 0;
+    if (fdt) why = mq8b_fdt_find_reg(fdt, size, "qcom,sc8280xp-dwc3", 0, &glue);
+    if (why && same_text(why, MQ8B_FDT_NOT_FOUND)) why = "no DWC3 in the firmware DTB";
+    if (!why && glue != ctl[0].qscratch) why = "the firmware DTB places usb_0 elsewhere";
+    if (why) {
+        out("[Q8B] G12 not checked: ");
+        out(why);
+        out("\n");
+        return;
+    }
+    for (unsigned i = 0; i < 2; ++i) {
+        save_log(root, u"\\malum\\probe.txt");
+        volatile const uint32_t *core = (volatile const uint32_t *)(uintptr_t)ctl[i].core;
+        volatile const uint32_t *qs = (volatile const uint32_t *)(uintptr_t)ctl[i].qscratch;
+        char buf[8];
+        uint32_t gctl = core[MQ8B_DWC3_GCTL / 4], dsts = core[MQ8B_DWC3_DSTS / 4];
+        out("[Q8B] G12 ");
+        out(ctl[i].name);
+        out_kv(" GSNPSID=", core[MQ8B_DWC3_GSNPSID / 4]);
+        out_kv(" GCTL=", gctl);
+        out_kv(" DSTS=", dsts);
+        out_kv(" HS_PHY_CTRL=", qs[MQ8B_QSCRATCH_HS_PHY_CTRL / 4]);
+        out_kv(" SS_PHY_CTRL=", qs[MQ8B_QSCRATCH_SS_PHY_CTRL / 4]);
+        out(" (");
+        out(mq8b_dwc3_mode(gctl));
+        out(", ");
+        out(mq8b_dwc3_speed(dsts, buf));
+        out(")\n");
     }
 }
 
@@ -624,8 +712,7 @@ static size_t nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_firs
         if (bar == MQ8B_BAR_MISMATCH) {
             out(" BAR0 ");
             out_hex(reported);
-            out(" xlat=");
-            out_hex(xlat);
+            out_kv(" xlat=", xlat);
             out(" disagrees with config space ");
             out_hex(cfg_lo);
             out("/");
@@ -634,12 +721,9 @@ static size_t nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_firs
             continue;
         }
         if (bar == MQ8B_BAR_CORRECTED) out(" (AddrRangeMin was the device address: corrected)");
-        out(" BAR0=");
-        out_hex(c.bar0);
-        out(" size=");
-        out_hex(c.bar0_size);
-        out(" xlat=");
-        out_hex(xlat);
+        out_kv(" BAR0=", c.bar0);
+        out_kv(" size=", c.bar0_size);
+        out_kv(" xlat=", xlat);
         if (enable_first && n == 0) {
             /* no I/O decode: NVMe needs only BAR0, and edk2 refuses attributes a function does not support */
             st = io->attributes(io, EFI_PCI_IO_ATTRIBUTE_OPERATION_ENABLE,
@@ -688,6 +772,8 @@ static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
     report_smmu(ids);
     save_log(root, u"\\malum\\probe.txt");
     report_gpu(ids);
+    save_log(root, u"\\malum\\probe.txt");
+    report_usb(root, ids);
     out("[Q8B] probe done; log saved to \\malum\\probe.txt\n");
     save_log(root, u"\\malum\\probe.txt");
     return EFI_SUCCESS;
@@ -780,6 +866,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     rt.fb_height = fb.height;
     rt.fb_depth = fb.depth;
     mq8b_rt_set_nvme(&rt, nvme_count ? &nvme[0] : 0);
+    uint64_t apps_smmu = 0;
+    int32_t usb_s2cr = usb_gadget_route(root, h.usb_sid, &apps_smmu, &rt.usb_dma);
     err = mq8b_apply_fixups(bundle, seg_dest, &rt);
     if (err) {
         out("[Q8B] ERROR: fixup: ");
@@ -814,6 +902,9 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         .gic_ds = gic_ds == 1,
         .pcie_smmu_base = h.pcie_smmu_base,
         .pcie_smmu_mode = h.pcie_smmu_mode,
+        .apps_smmu_base = apps_smmu,
+        .usb_sid = apps_smmu ? h.usb_sid : 0,
+        .usb_s2cr_index = usb_s2cr,
     };
     out("[Q8B] G6 screen fallback: ");
     out(fb_err ? fb_err : "EL2 stub console mirrored to the GOP framebuffer");

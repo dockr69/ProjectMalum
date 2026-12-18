@@ -68,7 +68,7 @@ def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.Devic
     out = bytearray(blob)
     for kind, width, off, addend in fixups:
         value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE, qb.FIX_NVME_BAR0: NVME_BAR0,
-                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, **FB}[kind]
+                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, **FB}[kind]
         out[off:off + width] = value.to_bytes(width, "little")
     return appledt.DeviceTree(bytes(out))
 
@@ -118,6 +118,38 @@ class TestDeviceTree(unittest.TestCase):
         self.assertEqual(dt.get("/device-tree/chosen/malum-nvme", "name"), b"malum-nvme\0")
         self.assertEqual(struct.unpack("<QQ", dt.get("/device-tree/chosen/malum-nvme", "reg")),
                          (NVME_BAR0, NVME_SIZE))
+
+    def test_dt_has_malum_usb_node(self) -> None:
+        blob, fixups = build(usb_gadget=qb.parse_usb_gadget("usb0"))
+        self.assertIn((qb.FIX_USB_DMA, 4), {(k, w) for k, w, *_ in fixups})
+        dt = apply(blob, fixups)
+        node = "/device-tree/chosen/malum-usb"
+        self.assertEqual(dt.get(node, "name"), b"malum-usb\0")
+        self.assertEqual(struct.unpack("<4Q", dt.get(node, "reg")), (0xA600000, 0xCD00, 0xA6F8800, 0x400))
+        self.assertEqual(struct.unpack("<I", dt.get(node, "sid"))[0], 0x820)
+        self.assertEqual(struct.unpack("<I", dt.get(node, "dma"))[0], 1)
+        self.assertNotIn(node, apply(*build()).nodes)
+
+    def test_make_bundle_usb_gadget_reaches_header_and_dt(self) -> None:
+        from unittest import mock
+        import make_bundle
+        seen = {}
+
+        def fake_build(**kw):
+            seen.update(kw)
+            return b""
+
+        with mock.patch.object(make_bundle.qb, "build", fake_build), \
+                mock.patch.multiple(make_bundle.q8b_kernel, patch_pauth_off=mock.DEFAULT,
+                                    patch_reset_mpidr=mock.DEFAULT, patch_console_relay=mock.DEFAULT):
+            common = dict(el2_elf=b"", el2_bin=b"", kernel=b"", stock_dt=stock_dt(), trustcache=b"",
+                          profile="q8b", console="relay", mem_size=0xBC000000, random_seed=bytes(256))
+            make_bundle.make_bundle(**common)
+            self.assertIsNone(seen["usb_gadget"])
+            make_bundle.make_bundle(**common, usb_gadget="usb1")
+        self.assertEqual(seen["usb_gadget"], qb.UsbGadget(0xA800000, 0xA8F8800, 0x860))
+        dt = apply(*seen["devicetree"](0, 0x5000, 0, 0))
+        self.assertEqual(struct.unpack("<I", dt.get("/device-tree/chosen/malum-usb", "sid"))[0], 0x860)
 
     def test_dt_has_malum_fb_node(self) -> None:
         dt = apply(*build())

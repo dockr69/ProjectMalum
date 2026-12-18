@@ -30,6 +30,7 @@ struct mq8b_runtime {
     uint64_t fb_height;
     uint64_t fb_depth;
     uint64_t nvme_bar0, nvme_bar0_size; /* set through mq8b_rt_set_nvme */
+    uint64_t usb_dma; /* MQ8B_FIX_USB_DMA: 1 when the gadget's stream will bypass apps_smmu */
 };
 
 /* An NVMe controller (class 01/08/02) as UEFI enumerated it (gate G10). bar0 is a CPU physical address. */
@@ -89,6 +90,22 @@ enum { MQ8B_SMMU_TRANSLATE = 0, MQ8B_SMMU_BYPASS = 1, MQ8B_SMMU_FAULT = 2 };
  * several SMRs or the S2CR type is reserved. */
 const char *mq8b_smmu500_route(uint32_t scr0, const uint32_t *smr, const uint32_t *s2cr, uint32_t count,
                                uint16_t sid, uint32_t *kind, int32_t *index);
+
+/* USB gadget (ABI 6): from mq8b_smmu500_route's result for the gadget's stream. Returns the SMR index whose
+ * S2CR the stub switches to bypass (translate or fault), MQ8B_USB_READY when the stream already bypasses, or
+ * MQ8B_USB_OFF with *why set when no S2CR write can give it a bypass route. */
+enum { MQ8B_USB_READY = -1, MQ8B_USB_OFF = -2 };
+
+/* Gate G12, DWC3 (Linux drivers/usb/dwc3/core.h): GCTL.PRTCAPDIR (bits 13:12) as "unset", "host", "device" or
+ * "otg"; DSTS.CONNECTSPD (bits 2:0) as "hs", "fs", "ss", "ssp", else "speed<n>". */
+#define MQ8B_DWC3_GSNPSID 0xc120U
+#define MQ8B_DWC3_GCTL 0xc110U
+#define MQ8B_DWC3_DSTS 0xc70cU
+#define MQ8B_QSCRATCH_HS_PHY_CTRL 0x10U
+#define MQ8B_QSCRATCH_SS_PHY_CTRL 0x30U
+const char *mq8b_dwc3_mode(uint32_t gctl);
+const char *mq8b_dwc3_speed(uint32_t dsts, char buf[8]);
+int32_t mq8b_usb_dma_plan(const char *route_err, uint32_t kind, int32_t index, const char **why);
 
 /* Arm SMMUv3 global state: SMMUEN gives TRANSLATE (per-stream STEs decide), else GBPA.ABORT gives FAULT,
  * else BYPASS. */

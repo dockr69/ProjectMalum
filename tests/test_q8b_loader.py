@@ -81,7 +81,7 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["header"]), struct.calcsize(qb.HEADER_FMT))
         self.assertEqual(int(got["segment"]), struct.calcsize(qb.SEGMENT_FMT))
         self.assertEqual(int(got["fixup"]), struct.calcsize(qb.FIXUP_FMT))
-        self.assertEqual(int(got["handoff"]), 144)
+        self.assertEqual(int(got["handoff"]), 160)
         self.assertEqual(int(got["header.console_base"]), 24)
         self.assertEqual(int(got["header.boot_args_offset"]), 64)
         self.assertEqual(int(got["fixup.offset"]), 8)
@@ -98,13 +98,18 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["header.pcie_smmu_base"]), 112)
         self.assertEqual(int(got["handoff.pcie_smmu_base"]), 128)
         self.assertEqual(int(got["handoff.pcie_smmu_mode"]), 136)
+        self.assertEqual(int(got["header"]), 128)
+        self.assertEqual(int(got["header.usb_sid"]), 120)
+        self.assertEqual(int(got["handoff.apps_smmu_base"]), 144)
+        self.assertEqual(int(got["handoff.usb_sid"]), 152)
+        self.assertEqual(int(got["handoff.usb_s2cr_index"]), 156)
 
-    def test_abi_version_5(self) -> None:
+    def test_abi_version_6(self) -> None:
         got = dict(line.split() for line in self.run_harness("abi").splitlines())
-        self.assertEqual(int(got["version"]), 5)
-        self.assertEqual(qb.ABI_VERSION, 5)
-        self.assertEqual((int(got["fix.nvme_bar0"]), int(got["fix.nvme_bar0_size"])),
-                         (qb.FIX_NVME_BAR0, qb.FIX_NVME_BAR0_SIZE))
+        self.assertEqual(int(got["version"]), 6)
+        self.assertEqual(qb.ABI_VERSION, 6)
+        self.assertEqual((int(got["fix.nvme_bar0"]), int(got["fix.nvme_bar0_size"]), int(got["fix.usb_dma"])),
+                         (qb.FIX_NVME_BAR0, qb.FIX_NVME_BAR0_SIZE, qb.FIX_USB_DMA))
 
 
 def fdt_blob(root: tuple) -> bytes:
@@ -502,7 +507,7 @@ class TestValidate(HarnessTestCase):
         off = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT)
         orig = struct.unpack_from(qb.FIXUP_FMT, good, off)
         cases = [
-            ((0, 12), "ERR unknown fixup kind"),
+            ((0, qb.FIX_USB_DMA + 1), "ERR unknown fixup kind"),
             ((1, 3), "ERR fixup names a missing segment"),
             ((2, 3), "ERR fixup width is not 4 or 8"),
             ((3, 1), "ERR fixup reserved field is not zero"),
@@ -605,6 +610,60 @@ class TestFixups(HarnessTestCase):
         p.write_bytes(bytes(b))
         out = self.run_harness("fixup", str(p), "0x880000000", "0", "0", "0", "0", "0", "0", "0")
         self.assertEqual(out, "ERR fixup value does not fit in 4 bytes")
+
+
+class TestUsbGadget(HarnessTestCase):
+    """USB gadget: the apps_smmu route of the chosen controller's stream, the stub's bypass S2CR, and the
+    DT's dma flag (docs/superpowers/specs/2026-12-18-q8b-usb-ncm-design.md, Bring-up and loader)."""
+
+    USFCFG, CLIENTPD = 1 << 10, 1 << 0
+
+    def test_s2cr_bypass_for_sid(self) -> None:
+        self.assertEqual(self.run_harness("s2cr_bypass", "0x3"), "0x10003 changed")  # translate, cb 3
+        self.assertEqual(self.run_harness("s2cr_bypass", "0x20000"), "0x10000 changed")  # fault
+        self.assertEqual(self.run_harness("s2cr_bypass", "0x10005"), "0x10005 already")
+        self.assertEqual(self.run_harness("s2cr_bypass", "0x403"), "0x10403 changed")  # EXIDVALID kept
+
+    def plan(self, scr0: int, pairs: list[tuple[int, int]], sid: int = 0x820) -> str:
+        return self.run_harness("usbplan", hex(scr0), hex(sid), *(f"{s:#x}:{c:#x}" for s, c in pairs))
+
+    def test_usb_dma_plan(self) -> None:
+        smr = 1 << 31 | 0x820
+        self.assertEqual(self.plan(self.USFCFG, [(0, 0), (smr, 0x3)]), "switch 1")
+        self.assertEqual(self.plan(self.USFCFG, [(smr, 2 << 16)]), "switch 0")
+        self.assertEqual(self.plan(self.USFCFG, [(smr, 1 << 16)]), "ready")
+        self.assertEqual(self.plan(0, []), "ready")
+        self.assertEqual(self.plan(self.CLIENTPD | self.USFCFG, [(smr, 2 << 16)]), "ready")
+        self.assertEqual(self.plan(self.USFCFG, []), "off unmatched stream faults (sCR0.USFCFG)")
+        self.assertEqual(self.plan(0, [(1 << 31 | 0x800 | 0x7F << 16, 0), (smr, 0)]),
+                         "off stream matches more than one SMR")
+
+    def test_dwc3_decoders(self) -> None:
+        # GCTL.PRTCAPDIR bits 13:12 (1 host, 2 device, 3 OTG); DSTS.CONNECTSPD bits 2:0 (Linux dwc3 core.h)
+        self.assertEqual(self.run_harness("dwc3", "0x2000", "0x0"), "device hs")
+        self.assertEqual(self.run_harness("dwc3", "0x1000", "0x4"), "host ss")
+        self.assertEqual(self.run_harness("dwc3", "0x3000", "0x1"), "otg fs")
+        self.assertEqual(self.run_harness("dwc3", "0x0", "0x5"), "unset ssp")
+        self.assertEqual(self.run_harness("dwc3", "0x2000", "0x2"), "device speed2")
+
+    def test_usb_sid_must_fit_16_bits(self) -> None:
+        b = bytearray(sample_bundle())
+        struct.pack_into("<I", b, 120, 0x10000)
+        p = self.tmp / "usbsid.bin"
+        p.write_bytes(bytes(b))
+        self.assertEqual(self.run_harness("validate", str(p)), "ERR USB gadget stream ID is not a 16-bit SID")
+
+    def test_usb_gadget_default_none(self) -> None:
+        self.assertIsNone(qb.parse_usb_gadget("none"))
+        self.assertEqual(qb.parse_usb_gadget("usb0"), qb.UsbGadget(0xA600000, 0xA6F8800, 0x820))
+        self.assertEqual(qb.parse_usb_gadget("usb1"), qb.UsbGadget(0xA800000, 0xA8F8800, 0x860))
+        for bad in ("usb2", "", "usb"):
+            with self.subTest(bad), self.assertRaises(ValueError):
+                qb.parse_usb_gadget(bad)
+        hdr = struct.unpack_from(qb.HEADER_FMT, sample_bundle())
+        self.assertEqual(hdr[-2:], (0, 0))
+        hdr = struct.unpack_from(qb.HEADER_FMT, sample_bundle(usb_gadget=qb.parse_usb_gadget("usb0")))
+        self.assertEqual(hdr[-2:], (0x820, 0))
 
 
 class TestPacker(unittest.TestCase):

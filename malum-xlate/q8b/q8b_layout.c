@@ -108,6 +108,7 @@ const char *mq8b_validate(const uint8_t *bundle, uint64_t size) {
     if (h.pcie_smmu_mode > MQ8B_PSMMU_BYPASS) return "unknown PCIe SMMU mode";
     if ((h.pcie_smmu_mode == MQ8B_PSMMU_NONE) != (h.pcie_smmu_base == 0) || (h.pcie_smmu_base & 0xffffULL))
         return "PCIe SMMU base does not match its mode";
+    if (h.usb_sid > 0xffffU || h.usb_reserved != 0) return "USB gadget stream ID is not a 16-bit SID";
     if (!is_pow2(h.phys_align) || h.phys_align < MQ8B_XNU_PAGE)
         return "phys_align is not a power of two >= 16 KiB";
     if (h.mem_size == 0 || (h.mem_size % MQ8B_XNU_PAGE) != 0)
@@ -122,7 +123,7 @@ const char *mq8b_validate(const uint8_t *bundle, uint64_t size) {
 
     for (uint32_t i = 0; i < h.fixup_count; ++i) {
         struct mq8b_fixup f = fixup_at(bundle, &h, i);
-        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_NVME_BAR0_SIZE) return "unknown fixup kind";
+        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_USB_DMA) return "unknown fixup kind";
         if (f.segment >= h.segment_count) return "fixup names a missing segment";
         if (f.width != 4 && f.width != 8) return "fixup width is not 4 or 8";
         if (f.reserved != 0) return "fixup reserved field is not zero";
@@ -195,6 +196,8 @@ static uint64_t fixup_value(uint32_t kind, const struct mq8b_runtime *rt) {
         return rt->nvme_bar0;
     case MQ8B_FIX_NVME_BAR0_SIZE:
         return rt->nvme_bar0_size;
+    case MQ8B_FIX_USB_DMA:
+        return rt->usb_dma;
     default: /* MQ8B_FIX_FB_PRESENT; other kinds were rejected by mq8b_validate */
         return rt->fb_base != 0;
     }
@@ -423,6 +426,32 @@ const char *mq8b_smmu500_route(uint32_t scr0, const uint32_t *smr, const uint32_
     if (type == 3) return "S2CR TYPE is reserved";
     *kind = type; /* 0 translate, 1 bypass, 2 fault: the MQ8B_SMMU_* values */
     return NULL;
+}
+
+int32_t mq8b_usb_dma_plan(const char *route_err, uint32_t kind, int32_t index, const char **why) {
+    *why = route_err;
+    if (route_err) return MQ8B_USB_OFF;
+    if (kind == MQ8B_SMMU_BYPASS) return MQ8B_USB_READY;
+    if (index >= 0) return index; /* translate or fault through its own SMR: the stub rewrites that S2CR */
+    *why = "unmatched stream faults (sCR0.USFCFG)";
+    return MQ8B_USB_OFF;
+}
+
+const char *mq8b_dwc3_mode(uint32_t gctl) {
+    static const char *const modes[] = {"unset", "host", "device", "otg"};
+    return modes[(gctl >> 12) & 3U];
+}
+
+const char *mq8b_dwc3_speed(uint32_t dsts, char buf[8]) {
+    static const char *const names[] = {"hs", "fs", 0, 0, "ss", "ssp", 0, 0};
+    uint32_t spd = dsts & 7U;
+    if (names[spd]) return names[spd];
+    const char *p = "speed";
+    for (int i = 0; i < 5; ++i)
+        buf[i] = p[i];
+    buf[5] = (char)('0' + spd);
+    buf[6] = 0;
+    return buf;
 }
 
 uint32_t mq8b_gdsc_on(uint32_t status) {

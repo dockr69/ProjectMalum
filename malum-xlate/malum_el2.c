@@ -16,6 +16,7 @@
  * q8b/q8b_abi.h and docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md. */
 #include "q8b/q8b_abi.h"
 #include "q8b/q8b_fbcon.h"
+#include "q8b/q8b_smmu500.h"
 #include "q8b/q8b_smmuv3.h"
 #include "q8b/q8b_vgic.h"
 #endif
@@ -820,6 +821,39 @@ static void q8b_pcie_smmu(void) {
     uart_puts("\n");
 }
 
+/* USB gadget: the loader found the stream's SMR translating or faulting (q8b_layout.c mq8b_usb_dma_plan); its
+ * S2CR becomes bypass so the controller's DMA addresses are physical. UEFI's own USB stack is stopped now. */
+/* One string at a fixed stride, indexed: clang turns any choice between string literals (switch or if chain)
+ * into a pointer table, an absolute address, and the stub must stay position-free. */
+static void q8b_put_s2cr_type(uint32_t s2cr) {
+    static const char names[] = "translate\0bypass\0\0\0\0fault\0\0\0\0\0reserved";
+    uart_puts(names + 10u * ((s2cr >> SMMU500_S2CR_TYPE_SHIFT) & 3u));
+}
+
+static void q8b_usb_smmu(void) {
+    if (g_handoff.usb_sid == 0u || g_handoff.apps_smmu_base == 0u || g_handoff.usb_s2cr_index < 0) return;
+    const uint64_t reg = g_handoff.apps_smmu_base + SMMU500_GR0_S2CR((uint32_t)g_handoff.usb_s2cr_index);
+    const uint32_t s2cr = mmio_read32(reg);
+    uint32_t want;
+    uart_puts("[Q8B-EL2] usb SID ");
+    uart_hex(g_handoff.usb_sid);
+    uart_puts(" S2CR[");
+    uart_hex((uint32_t)g_handoff.usb_s2cr_index);
+    uart_puts("] TYPE ");
+    q8b_put_s2cr_type(s2cr);
+    if (!mq8b_s2cr_bypass(s2cr, &want)) {
+        uart_puts(" already bypass\n");
+        return;
+    }
+    mmio_write32(reg, want);
+    const uint32_t now = mmio_read32(reg);
+    uart_puts(now == want ? " -> bypass\n" : " -> FAIL: write did not take, S2CR=");
+    if (now != want) {
+        uart_hex(now);
+        uart_puts("\n");
+    }
+}
+
 void el2_q8b_main(const struct mq8b_handoff *h) {
     if (h->magic != MQ8B_HANDOFF_MAGIC || h->version != MQ8B_ABI_VERSION) {
         for (;;)
@@ -848,6 +882,9 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     g_handoff.gic_ds = h->gic_ds;
     g_handoff.pcie_smmu_base = h->pcie_smmu_base;
     g_handoff.pcie_smmu_mode = h->pcie_smmu_mode;
+    g_handoff.apps_smmu_base = h->apps_smmu_base;
+    g_handoff.usb_sid = h->usb_sid;
+    g_handoff.usb_s2cr_index = h->usb_s2cr_index;
     mq8b_fbcon_init(&g_fbcon, g_handoff.fb_base, g_handoff.fb_stride, g_handoff.fb_width,
                     g_handoff.fb_height);
     uint64_t el = 0, isar1 = 0;
@@ -870,6 +907,7 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     uart_puts("\n");
     q8b_watchdog();
     q8b_pcie_smmu();
+    q8b_usb_smmu();
     el2_main();
 }
 #endif

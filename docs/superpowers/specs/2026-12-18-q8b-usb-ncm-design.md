@@ -90,6 +90,14 @@ Three layers in the q8b kext, each its own file under 1000 lines:
    DeviceTree like `/chosen/malum-nvme`; a probe gate reports `GCTL`, `DSTS`, the qscratch PHY control words
    and the SID's apps_smmu route. If G9 shows that SID translating or faulting, the EL2 stub gives it a
    bypass S2CR (the "USB plan" the port spec already names); in bypass, DMA addresses are physical.
+   As built (bundle ABI 6): `make_bundle.py --usb-gadget usb0|usb1|none` (default none) puts the SID in the
+   bundle header and `/chosen/malum-usb` (`reg` = core, 0xcd00, qscratch, 0x400; `sid`; `dma`) in the DT. The
+   loader reads the SID's apps_smmu route before ExitBootServices (log saved first) and decides with
+   `mq8b_usb_dma_plan`: a matching SMR that translates or faults is handed to the stub, which rewrites that
+   S2CR's TYPE to bypass after ExitBootServices; an unmatched stream under `sCR0.USFCFG` = fault, or an
+   unroutable one, turns the gadget off. The loader writes the outcome into `dma` (fixup 12), which the kext
+   checks before it starts the controller. Probe gate G12 prints usb0/usb1 `GSNPSID`, `GCTL`, `DSTS` and the
+   qscratch PHY words, last in the probe with the log saved before each controller.
 
 Addressing: the MAC address of both ends is derived from a stable board value (the NVMe serial or the
 SoC serial) so the Mac sees the same interface across boots.

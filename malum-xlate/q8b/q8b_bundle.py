@@ -26,9 +26,9 @@ from typing import Callable
 # DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size) -> (blob, [(kind, width, offset, addend)])
 DtFactory = Callable[[int, int, int, int], tuple[bytes, list[tuple[int, int, int, int]]]]
 
-ABI_VERSION = 5
+ABI_VERSION = 6
 BUNDLE_MAGIC = 0x4238514D
-HEADER_FMT = "<6I6Q2IQ2Q2IQ"
+HEADER_FMT = "<6I6Q2IQ2Q2IQ2I"
 SEGMENT_FMT = "<IIQQQQ"
 FIXUP_FMT = "<IHBBQQ"
 
@@ -46,6 +46,21 @@ FIX_FB_DEPTH = 8
 FIX_FB_PRESENT = 9
 FIX_NVME_BAR0 = 10
 FIX_NVME_BAR0_SIZE = 11
+FIX_USB_DMA = 12
+
+
+@dataclass(frozen=True)
+class UsbGadget:
+    """A device-capable SC8280XP DWC3 (Linux sc8280xp.dtsi): core MMIO, Qualcomm qscratch glue, apps_smmu SID."""
+    core: int
+    qscratch: int
+    sid: int
+
+
+USB_CORE_SIZE = 0xCD00
+USB_QSCRATCH_SIZE = 0x400
+# usb_2 (0xa400000, multiport) is host-only
+USB_GADGETS = {"usb0": UsbGadget(0xA600000, 0xA6F8800, 0x820), "usb1": UsbGadget(0xA800000, 0xA8F8800, 0x860)}
 
 CONSOLE_KINDS = {"none": 0, "pl011": 1, "geni": 2}
 WATCHDOG_MODES = {"none": 0, "report": 1, "disable": 2}  # q8b_abi.h MQ8B_WDT_*
@@ -86,7 +101,7 @@ def pack_bundle(*, segments: list[Segment], fixups: list[Fixup], console_kind: i
                 virt_base: int, phys_align: int, mem_size: int, kernel_entry_offset: int,
                 boot_args_offset: int, wdt_mode: int = 0, wdt_base: int = 0, cpu_aff_shift: int = 0,
                 gic_relay: int = 0, gicr_base: int = 0, gicr_size: int = 0, pcie_smmu_mode: int = 0,
-                pcie_smmu_base: int = 0) -> bytes:
+                pcie_smmu_base: int = 0, usb_sid: int = 0) -> bytes:
     header_size = struct.calcsize(HEADER_FMT)
     data_off = align_up(header_size + len(segments) * struct.calcsize(SEGMENT_FMT)
                         + len(fixups) * struct.calcsize(FIXUP_FMT), 16)
@@ -102,7 +117,7 @@ def pack_bundle(*, segments: list[Segment], fixups: list[Fixup], console_kind: i
     header = struct.pack(HEADER_FMT, BUNDLE_MAGIC, ABI_VERSION, header_size, len(segments), len(fixups),
                          console_kind, console_base, virt_base, phys_align, mem_size, kernel_entry_offset,
                          boot_args_offset, wdt_mode, cpu_aff_shift, wdt_base, gicr_base, gicr_size, gic_relay,
-                         pcie_smmu_mode, pcie_smmu_base)
+                         pcie_smmu_mode, pcie_smmu_base, usb_sid, 0)
     tables = header + seg_table + fix_table
     return tables + bytes(data_off - len(tables)) + payload
 
@@ -218,11 +233,20 @@ def parse_pcie_smmu(spec: str) -> tuple[int, int]:
     return PCIE_SMMU_MODES[mode], value
 
 
+def parse_usb_gadget(spec: str) -> UsbGadget | None:
+    """none, usb0 or usb1 -> the controller the kext runs as a USB gadget (None: no gadget)."""
+    if spec == "none":
+        return None
+    if spec not in USB_GADGETS:
+        raise ValueError(f"unknown USB gadget {spec!r}; expected none, {', '.join(sorted(USB_GADGETS))}")
+    return USB_GADGETS[spec]
+
+
 def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, console: str,
           mem_size: int = DEFAULT_MEM_SIZE, virt_base: int = DEFAULT_VIRT_BASE, cmdline: str = "",
           trustcache: bytes = b"", ramdisk: bytes = b"", devicetree: DtFactory | None = None,
           console_page: bool = False, watchdog: str = "none", cpu_aff_shift: int = 0,
-          gic_relay: str = "off", pcie_smmu: str = "none") -> bytes:
+          gic_relay: str = "off", pcie_smmu: str = "none", usb_gadget: UsbGadget | None = None) -> bytes:
     file_bytes, mem_bytes = elf_load_extent(el2_elf)
     psmmu_mode, psmmu_base = parse_pcie_smmu(pcie_smmu)
     wdt_mode, wdt_base = parse_watchdog(watchdog)
@@ -267,7 +291,7 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
         phys_align=PHYS_ALIGN, mem_size=mem_size, kernel_entry_offset=KERNEL_OFFSET + entry_offset,
         boot_args_offset=ba_offset, wdt_mode=wdt_mode, wdt_base=wdt_base, cpu_aff_shift=cpu_aff_shift,
         gic_relay=relay_mode, gicr_base=gicr_base, gicr_size=gicr_size, pcie_smmu_mode=psmmu_mode,
-        pcie_smmu_base=psmmu_base)
+        pcie_smmu_base=psmmu_base, usb_sid=usb_gadget.sid if usb_gadget else 0)
 
 
 def main() -> None:

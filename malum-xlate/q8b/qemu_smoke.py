@@ -130,6 +130,8 @@ def probe_run(esp: Path, work: Path, c: Checks) -> None:
     c.check(-1 < saved.find("[Q8B] G8 ") < saved.find("[Q8B] G9 "), "probe: probe.txt has the G8 line before G9")
     c.check("[Q8B] G11 not checked: no Adreno in the firmware DTB" in out, "probe: G11 finds no Adreno on QEMU virt")
     c.check(-1 < saved.find("[Q8B] G9 ") < saved.find("[Q8B] G11 "), "probe: probe.txt has the G9 line before G11")
+    c.check("[Q8B] G12 not checked: no DWC3 in the firmware DTB" in out, "probe: G12 finds no DWC3 on QEMU virt")
+    c.check(-1 < saved.find("[Q8B] G11 ") < saved.find("[Q8B] G12 "), "probe: probe.txt has the G11 line before G12")
 
 
 def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: Checks) -> None:

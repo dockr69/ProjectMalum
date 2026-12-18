@@ -12,8 +12,8 @@
 #define MQ8B_BUNDLE_MAGIC 0x4238514dU  /* "MQ8B" */
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
 /* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout; 4: GIC timer relay (G8);
- * 5: NVMe BAR0 fixups (G10), PCIe SMMUv3 mode */
-#define MQ8B_ABI_VERSION 5U
+ * 5: NVMe BAR0 fixups (G10), PCIe SMMUv3 mode; 6: USB gadget stream (apps_smmu S2CR bypass, DT dma flag) */
+#define MQ8B_ABI_VERSION 6U
 
 enum {
     MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
@@ -33,6 +33,7 @@ enum {
     MQ8B_FIX_FB_PRESENT = 9, /* 1 if a usable GOP framebuffer was found, else 0 */
     MQ8B_FIX_NVME_BAR0 = 10,      /* CPU physical base of the first UEFI-enumerated NVMe BAR0, 0 if none */
     MQ8B_FIX_NVME_BAR0_SIZE = 11, /* its size in bytes, 0 if none */
+    MQ8B_FIX_USB_DMA = 12,        /* 1 when the gadget's stream reaches memory untranslated after the stub, else 0 */
 };
 
 enum {
@@ -87,6 +88,8 @@ struct mq8b_bundle_header {
     uint32_t gic_relay;      /* MQ8B_RELAY_* */
     uint32_t pcie_smmu_mode; /* MQ8B_PSMMU_* */
     uint64_t pcie_smmu_base; /* SMMUv3 MMIO base, 64 KiB aligned; 0 exactly when pcie_smmu_mode is NONE */
+    uint32_t usb_sid;        /* apps_smmu stream ID of the USB gadget's controller; 0: no gadget */
+    uint32_t usb_reserved;   /* 0 */
 };
 
 struct mq8b_segment {
@@ -136,11 +139,16 @@ struct mq8b_handoff {
     uint64_t pcie_smmu_base; /* copied from the bundle header */
     uint32_t pcie_smmu_mode;
     uint32_t pcie_smmu_reserved; /* 0 */
+    /* USB gadget: the loader resolves the stream's apps_smmu route; the stub switches S2CR[usb_s2cr_index] to
+     * bypass. usb_s2cr_index -1: nothing to switch (apps_smmu_base 0 too when there is no gadget). */
+    uint64_t apps_smmu_base;
+    uint32_t usb_sid;
+    int32_t usb_s2cr_index;
 };
 
-_Static_assert(sizeof(struct mq8b_bundle_header) == 120, "bundle header layout");
+_Static_assert(sizeof(struct mq8b_bundle_header) == 128, "bundle header layout");
 _Static_assert(sizeof(struct mq8b_segment) == 40, "segment layout");
 _Static_assert(sizeof(struct mq8b_fixup) == 24, "fixup layout");
-_Static_assert(sizeof(struct mq8b_handoff) == 144, "handoff layout");
+_Static_assert(sizeof(struct mq8b_handoff) == 160, "handoff layout");
 
 #endif

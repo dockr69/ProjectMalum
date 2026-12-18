@@ -120,7 +120,7 @@ def _add_node(dt: DeviceTree, parent: str, name: str) -> str:
 
 def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offset: int, tc_size: int,
              cpus: int = 1, rd_offset: int = 0, rd_size: int = 0,
-             random_seed: bytes | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
+             random_seed: bytes | None = None, usb_gadget: qb.UsbGadget | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
     """Returns the serialized DT and its fixups as (kind, width, offset_in_blob, addend)."""
     p = PROFILES[profile]
     if not 1 <= cpus <= 8:
@@ -167,6 +167,15 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
     for name, kind in (("stride", qb.FIX_FB_STRIDE), ("width", qb.FIX_FB_WIDTH), ("height", qb.FIX_FB_HEIGHT),
                        ("depth", qb.FIX_FB_DEPTH)):
         dt.set(fb, name, struct.pack("<I", fx.u32(kind)))
+
+    # USB gadget (ABI 6): the controller the kext runs under IOUSBDeviceFamily, and whether its stream reaches
+    # memory untranslated after the EL2 stub (the loader's apps_smmu check, fixup 12). Absent: no gadget.
+    if usb_gadget is not None:
+        usb = _add_node(dt, "/device-tree/chosen", "malum-usb")
+        dt.set(usb, "reg", struct.pack("<4Q", usb_gadget.core, qb.USB_CORE_SIZE, usb_gadget.qscratch,
+                                       qb.USB_QSCRATCH_SIZE))
+        dt.set(usb, "sid", struct.pack("<I", usb_gadget.sid))
+        dt.set(usb, "dma", struct.pack("<I", fx.u32(qb.FIX_USB_DMA)))
 
     dt.set("/device-tree/product", "product-name", p.product.encode() + b"\0")
     dt.put("/device-tree/product", "product-soc-name", p.soc.encode() + b"\0")
