@@ -399,6 +399,30 @@ const char *mq8b_fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *com
     return fdt_find_reg(fdt, size, compatible, exclude, &e, base);
 }
 
+int mq8b_fdt_root_compatible(const uint8_t *fdt, uint64_t size, const char *compatible) {
+    if (!fdt || size < 40 || be32(fdt) != FDT_MAGIC) return 0;
+    uint64_t total = be32(fdt + 4), so = be32(fdt + 8), str = be32(fdt + 12);
+    uint64_t str_size = be32(fdt + 32), so_size = be32(fdt + 36);
+    if (total > size || so % 4 || so + so_size > total || str + str_size > total) return 0;
+    uint64_t pos = so, end = so + so_size;
+    if (pos + 4 > end || be32(fdt + pos) != FDT_BEGIN_NODE) return 0;
+    for (pos += 4; pos < end && fdt[pos]; ++pos) {
+    }
+    pos = (pos + 4) & ~3ULL;
+    while (pos + 4 <= end) { /* the root's own properties come before its first child */
+        uint32_t tok = be32(fdt + pos);
+        pos += 4;
+        if (tok == FDT_NOP) continue;
+        if (tok != FDT_PROP || pos + 8 > end) return 0;
+        uint32_t len = be32(fdt + pos), name = be32(fdt + pos + 4);
+        pos += 8;
+        if (len > end - pos || name >= str_size) return 0;
+        if (str_eq(fdt + str + name, str_size - name, "compatible")) return stringlist_has(fdt + pos, len, compatible);
+        pos = (pos + len + 3) & ~3ULL;
+    }
+    return 0;
+}
+
 const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gicd) {
     static const struct fdt_errors e = {"no arm,gic-v3 node", "GICv3 node sits behind a non-identity ranges",
                                         "GICv3 node has no usable reg"};

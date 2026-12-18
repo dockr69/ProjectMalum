@@ -11,6 +11,7 @@
  */
 #include "efi.h"
 #include "q8b_abi.h"
+#include "q8b_gunyah.h"
 #include "q8b_layout.h"
 
 void mq8b_enter_stub(uint64_t entry_pa, uint64_t handoff_pa) __attribute__((noreturn));
@@ -138,23 +139,6 @@ static void read_cpu_ids(struct cpu_ids *c) {
     __asm__ volatile("mrs %0, S3_0_C0_C6_2" : "=r"(c->isar2)); /* ID_AA64ISAR2_EL1 */
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(c->cntfrq));
     c->current_el = (c->current_el >> 2) & 3;
-}
-
-static uint64_t current_el(void) {
-    uint64_t el;
-    __asm__ volatile("mrs %0, CurrentEL" : "=r"(el));
-    return (el >> 2) & 3;
-}
-
-/* EFI_RUNTIME_SERVICES.ResetSystem: the 11th function after the 24-byte table header; usable after
- * ExitBootServices. */
-#define EFI_RESET_SHUTDOWN 2
-static void reset_system(uint32_t type) {
-    typedef void (*reset_fn)(uint32_t type, efi_status status, uint64_t size, void *data);
-    const uint8_t *rs = (const uint8_t *)g_st->runtime_services;
-    (*(const reset_fn *)(rs + 24 + 10 * 8))(type, 0, 0, 0);
-    for (;;)
-        __asm__ volatile("wfe");
 }
 
 static int tgran16_supported(const struct cpu_ids *c) {
@@ -918,6 +902,12 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     out_hex(ho->kernel_entry_pa);
     out(" boot_args ");
     out_hex(ho->boot_args_pa);
+    uint32_t dtb_size;
+    const char *dtb_why;
+    const uint8_t *fw_dtb = firmware_dtb(&dtb_size, &dtb_why);
+    const int gunyah_exit =
+        q8b_current_el() == 1 && fw_dtb && mq8b_fdt_root_compatible(fw_dtb, dtb_size, "qcom,sc8280xp");
+    if (gunyah_exit) out("\n[Q8B] G1 EL1 on SC8280XP: without EL2 after ExitBootServices the loader leaves Gunyah (SMC)");
     out("\n[Q8B] exiting boot services; further output comes from the EL2 stub console. If the board powers off"
         " instead, the firmware kept it at EL1: set BIOS Hypervisor Override = Enabled\n");
     save_log(root, u"\\malum\\boot.txt");
@@ -945,8 +935,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     /* No boot services from here on. Clean the whole managed range, not only the copied segments:
      * XNU starts with its MMU off, and dirty lines left by firmware could otherwise be evicted over
      * memory the kernel has already written. */
-    if (current_el() != 2) /* no EL2 handed over: the stub cannot run, and nothing can report it */
-        reset_system(EFI_RESET_SHUTDOWN);
+    if (q8b_current_el() == 1 && gunyah_exit) q8b_gunyah_exit(); /* the firmware did not hand EL2 over */
+    if (q8b_current_el() != 2) q8b_reset_system(g_st->runtime_services, 2); /* stub cannot run: power off */
     clean_inval_to_poc(stub_pa, stub_bytes);
     clean_inval_to_poc(rt.phys_base, h.mem_size);
     __asm__ volatile("ic iallu\ndsb sy\nisb" ::: "memory");

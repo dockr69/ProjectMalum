@@ -80,6 +80,8 @@ const char *mq8b_fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *com
                               uint64_t *base);
 
 /* mq8b_fdt_find_reg for "arm,gic-v3": the distributor (gate G8). */
+/* 1 if the FDT's root node lists `compatible` (a whole string) in its compatible property, else 0. */
+int mq8b_fdt_root_compatible(const uint8_t *fdt, uint64_t size, const char *compatible);
 const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gicd);
 
 /* Gate G9: where an SMMU sends a stream's DMA. */

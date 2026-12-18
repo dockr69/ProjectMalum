@@ -151,6 +151,25 @@ def cells(*values: int) -> bytes:
     return struct.pack(f">{len(values)}I", *values)
 
 
+class TestRootCompatible(HarnessTestCase):
+    """mq8b_fdt_root_compatible: the loader leaves Gunyah itself (SMC 0x02000121) only on an SC8280XP firmware DTB."""
+
+    def has(self, root: tuple | None, compat: str = "qcom,sc8280xp", blob: bytes | None = None) -> str:
+        path = self.tmp / "root.dtb"
+        path.write_bytes(fdt_blob(root) if blob is None else blob)
+        return self.run_harness("rootcompat", str(path), compat)
+
+    def test_root_compatible(self) -> None:
+        q8b = ("", [("model", b"Radxa Dragon Q8B\0"), ("compatible", b"radxa,dragon-q8b\0qcom,sc8280xp\0")],
+               [("cpus", [], [])])
+        self.assertEqual(self.has(q8b), "yes")
+        self.assertEqual(self.has(("", [("compatible", b"linux,dummy-virt\0")], [])), "no")
+        child_only = ("", [("compatible", b"radxa,other\0")], [("soc", [("compatible", b"qcom,sc8280xp\0")], [])])
+        self.assertEqual(self.has(child_only), "no")
+        self.assertEqual(self.has(None, blob=b"\0" * 64), "no")
+        self.assertEqual(self.has(q8b, compat="qcom,sc8280"), "no")  # whole strings only
+
+
 class TestGicFromFdt(HarnessTestCase):
     """mq8b_fdt_gicv3_dist: the probe's GICv3 distributor lookup (gate G8)."""
 

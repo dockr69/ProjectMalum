@@ -117,6 +117,14 @@ int main(int argc, char **argv) {
         printf("%#x %s\n", v, changed ? "changed" : "already");
         return 0;
     }
+    if (argc == 4 && !strcmp(argv[1], "rootcompat")) {
+        uint64_t size;
+        uint8_t *b = slurp(argv[2], &size);
+        if (!b) return 2;
+        printf("%s\n", mq8b_fdt_root_compatible(b, size, argv[3]) ? "yes" : "no");
+        free(b);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "elgate")) {
         printf("%s\n", mq8b_el_gate_ok(num(argv[2])) ? "boot" : "stop");
         return 0;
