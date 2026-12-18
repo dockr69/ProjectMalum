@@ -1,5 +1,4 @@
 /* Raspberry Pi 5 HDMI as a native macOS display (IOMobileFramebufferLegacy subclass); see iomfb_pi5.hpp.
- *
  * Every hook below mirrors what AppleParavirtDisplay (macOS 27.2.1 vma2) does in the same slot, with the
  * paravirtual host replaced by a CPU copy into the VideoCore scanout buffer. Field offsets inside Apple's
  * objects come from that driver's code and are listed in one place (namespace off). */
@@ -17,8 +16,7 @@ inline constexpr uint32_t kFourccRGhA = 0x52476841u;  // 'RGhA': 64-bit RGBA, IE
 inline constexpr uint32_t kSwapStateProgramming = 2u; // IOMFBSwapCompletionState while the swap is on screen
 
 namespace off {
-/* IOMobileFramebufferLegacy */
-inline constexpr uint32_t kVblTime = 264;          // u64, last VBL absolute time (note_vbl_ISR)
+inline constexpr uint32_t kVblTime = 264;          // IOMobileFramebufferLegacy: u64, last VBL time (note_vbl_ISR)
 inline constexpr uint32_t kCurrentSwap = 6720;     // IOMFBSwapIORequest* being programmed
 inline constexpr uint32_t kQueueFirst = 6728;      // TAILQ of queued swaps: first element
 inline constexpr uint32_t kQueueLast = 6736;       //   and address of the last element's next pointer
@@ -29,8 +27,7 @@ inline constexpr uint32_t kPowerRequested = 7184;  // u32, nonzero: a client pow
 inline constexpr uint32_t kNotifyDeferred = 7642;  // u16, nonzero: hold swap-done notifications
 inline constexpr uint32_t kHardwareUp = 140;       // u8, set once start_hardware has the display
 inline constexpr uint32_t kPowerFields = 7180;     // 4 x u32 that start_hardware sets to 1 (7180..7192)
-/* IOMFBSwapIORequest */
-inline constexpr uint32_t kCursorX = 97;         // s32 (unaligned): cursor surface top-left on screen
+inline constexpr uint32_t kCursorX = 97;         // IOMFBSwapIORequest: s32 (unaligned), cursor top-left on screen
 inline constexpr uint32_t kCursorY = 101;        // s32 (unaligned)
 inline constexpr uint32_t kSwapId = 912;         // u64
 inline constexpr uint32_t kSwapInfo = 976;       // u32
@@ -1063,6 +1060,15 @@ void start_thread(void *) noexcept {
 
 } // namespace
 
+bool register_class() noexcept {
+    if (g_meta.vptr) return true; /* once; the Q8B entry calls it before anything is registered */
+    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    const bool ok = g_meta.init("MalumHDMIFramebuffer", &kpi_gMetaClass_IOMobileFramebufferLegacy, kInstanceSize,
+                                [](const OSMetaClass *) noexcept -> OSObject * { return nullptr; });
+    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    return ok;
+}
+
 IOService *start(IOService *provider, const Scanout &scanout) noexcept {
     if (g_self || !provider || !scanout.pixels || !scanout.width || !scanout.height) return nullptr;
     g_out = scanout;
@@ -1078,13 +1084,7 @@ IOService *start(IOService *provider, const Scanout &scanout) noexcept {
         g_period_us = g_period_ns / 1000u;
     }
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
-    const bool meta_ok =
-        g_meta.init("MalumHDMIFramebuffer", &kpi_gMetaClass_IOMobileFramebufferLegacy, kInstanceSize,
-                    [](const OSMetaClass *) noexcept -> OSObject * { return nullptr; });
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
-    if (!meta_ok) return nullptr;
-
+    if (!register_class()) return nullptr;
     g_vptr = clone_vtable(kpi_vtable_IOMobileFramebufferLegacy, kpi::kVtableSlotsIOMobileFramebufferLegacy);
     g_self = kpi_IOMallocData(kInstanceSize);
     if (!g_vptr || !g_self) {

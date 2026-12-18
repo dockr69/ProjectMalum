@@ -429,6 +429,15 @@ uint32_t mq8b_gdsc_on(uint32_t status) {
     return status >> 31;
 }
 
+int mq8b_bar0_cpu(uint32_t cfg_lo, uint32_t cfg_hi, uint64_t range_min, uint64_t xlat, uint64_t *cpu) {
+    if (cfg_lo & 1u) return MQ8B_BAR_MISMATCH; /* an I/O BAR */
+    const uint64_t device = ((cfg_lo & 6u) == 4u ? (uint64_t)cfg_hi << 32 : 0) | (cfg_lo & ~0xfu);
+    *cpu = device - xlat;
+    if (range_min == *cpu) return MQ8B_BAR_OK;
+    /* a pre-2.7 firmware reports the device address in AddrRangeMin */
+    return xlat && range_min == device ? MQ8B_BAR_CORRECTED : MQ8B_BAR_MISMATCH;
+}
+
 uint32_t mq8b_smmuv3_global(uint32_t cr0, uint32_t gbpa) {
     if (cr0 & SMMUV3_CR0_SMMUEN) return MQ8B_SMMU_TRANSLATE;
     return (gbpa & SMMUV3_GBPA_ABORT) ? MQ8B_SMMU_FAULT : MQ8B_SMMU_BYPASS;

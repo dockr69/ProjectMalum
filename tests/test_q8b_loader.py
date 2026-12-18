@@ -195,6 +195,33 @@ class TestGicFromFdt(HarnessTestCase):
                 self.assertTrue(self.gic(None, bytes(blob)).startswith(("ERR", "0x17a00000")))
 
 
+class TestBar0Address(HarnessTestCase):
+    """G10: GetBarAttributes' AddrRangeMin is cross-checked against the BAR in config space (UEFI 2.7:
+    host = device - AddrTranslationOffset), so a firmware that reports the device address cannot hand XNU
+    an address in the wrong window."""
+
+    def bar0(self, lo: int, hi: int, range_min: int, xlat: int) -> str:
+        return self.run_harness("bar0", hex(lo), hex(hi), hex(range_min), hex(xlat))
+
+    def test_untranslated_64bit_bar(self) -> None:
+        self.assertEqual(self.bar0(0x10000004, 0x80, 0x8010000000, 0), "ok 0x8010000000")
+
+    def test_translated_window_conforming_firmware(self) -> None:
+        xlat = (0x40000000 - 0x410000000) % 2**64  # fw DTB: PCI 0x40000000 -> CPU 0x4_10000000
+        self.assertEqual(self.bar0(0x40100004, 0, 0x410100000, xlat), "ok 0x410100000")
+
+    def test_translated_window_device_address_is_corrected(self) -> None:
+        xlat = (0x40000000 - 0x410000000) % 2**64
+        self.assertEqual(self.bar0(0x40100004, 0, 0x40100000, xlat), "corrected 0x410100000")
+
+    def test_32bit_bar_ignores_the_next_dword(self) -> None:
+        self.assertEqual(self.bar0(0x40100000, 0xDEAD, 0x40100000, 0), "ok 0x40100000")
+
+    def test_disagreeing_or_io_bar_is_refused(self) -> None:
+        self.assertEqual(self.bar0(0x40100004, 0, 0x50000000, 0), "mismatch")
+        self.assertEqual(self.bar0(0x40100001, 0, 0x40100000, 0), "mismatch")
+
+
 class TestGpuState(HarnessTestCase):
     """Gate G11: a gpucc GDSC is on when PWR_ON (bit 31) is set (Linux drivers/clk/qcom/gdsc.c)."""
 
@@ -251,6 +278,22 @@ class TestSmmu(HarnessTestCase):
         self.assertEqual(self.route(self.EXIDENABLE, 0x820, pairs), "fault 1")
         self.assertEqual(self.route(self.EXIDENABLE | self.USFCFG, 0x8820, [(0x8820, exid_valid | 1 << 16)]),
                          "bypass 0")
+
+    def test_gbpa_bypass_write_uses_incoming_attributes(self) -> None:
+        # ABORT and UPDATE cleared then UPDATE set; SHCFG=01, MTCFG=0, ALLOCCFG=0 ("use incoming", so a
+        # dma-coherent master stays coherent); PRIVCFG, INSTCFG and MemAttr kept as read
+        self.assertEqual(self.run_harness("gbpa_write", "0x100000", "0"), "0x80001000")
+        self.assertEqual(self.run_harness("gbpa_write", "0x1000", "0"), "0x80001000")
+        self.assertEqual(self.run_harness("gbpa_write", "0x3f3f1f", "0"), "0x802f100f")
+        self.assertEqual(self.run_harness("gbpa_write", "0x0", "1"), "0x80101000")
+
+    def test_gbpa_readback_decides_success(self) -> None:
+        # a write-ignored GBPA reads back with ABORT still set: that is a failure, not "bypass"
+        self.assertEqual(self.run_harness("gbpa_took", "0x0", "0x100000", "0"), "no")
+        self.assertEqual(self.run_harness("gbpa_took", "0x1", "0x1000", "0"), "no")
+        self.assertEqual(self.run_harness("gbpa_took", "0x0", "0x1000", "0"), "yes")
+        self.assertEqual(self.run_harness("gbpa_took", "0x0", "0x101000", "1"), "yes")
+        self.assertEqual(self.run_harness("gbpa_took", "0x0", "0x1000", "1"), "no")
 
     def test_smmuv3_global(self) -> None:
         self.assertEqual(self.run_harness("smmuv3", "0x1", "0x100000"), "translate")

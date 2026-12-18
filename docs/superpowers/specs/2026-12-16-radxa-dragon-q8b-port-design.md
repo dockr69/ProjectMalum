@@ -114,7 +114,7 @@ Each gate is a line the Stage 1 loader or stub prints. A failed gate stops the p
 | G7 | No reset within 60 s of `ExitBootServices`. The stub prints the APSS watchdog's EN/STS/BARK/BITE (bundle default `report`) | Rebuild with `make_bundle.py --watchdog disable`: the stub then clears WDT_EN as `qcom_wdt_stop()` does |
 | G8 | `GICD_CTLR.DS` = 1: XNU makes the virtual timer (INTID 27) Group 0 and takes it as FIQ, which Non-secure software can only do on a GIC with one security state. The loader finds the distributor in the firmware DTB and reads `GICD_CTLR` (bit 6 reads 0 in the Non-secure view when DS = 0) | Stub relays the virtual timer: physical IRQ to EL2, virtual FIQ to XNU (as the Pi 5 relay does for IRQs) |
 | G9 | SMMU state, read in the probe after the log is saved: `apps_smmu` (SMMU-500 at `0x15000000`) stream routing for the USB SIDs `0x800`/`0x820`/`0x860` (SMR/S2CR match, `sCR0.CLIENTPD`/`USFCFG`), and the PCIe SMMUv3 at `0x14f80000` (`CR0.SMMUEN`, `GBPA.ABORT`). The Adreno SMMU carries the same first compatible and comes first in the firmware DTB, so the lookup excludes `qcom,adreno-smmu`. QEMU: `virt` has no SMMU-500; with `iommu=smmuv3` the probe reads `CR0=0 GBPA=0x1000 bypass` | A translating or faulting USB stream needs its own bypass S2CR (USB plan). A PCIe SMMUv3 that aborts is put into global bypass by the stub (Stage 2) |
-| G10 | NVMe controllers (class 01/08/02) that UEFI enumerated, found only through `EFI_PCI_IO_PROTOCOL` handles (config reads of a powered-off TC9563 port raise an SError). BAR0 comes from `GetBarAttributes`, whose `AddrRangeMin` is already the CPU address (UEFI 2.7, edk2 `PciIoGetBarAttributes`: host = device - translation); the board's 32-bit PCIe window is translated (PCI `0x40000000` → CPU `0x4_10000000` on `pcie@1c00000`), so the offset is printed too. In boot mode the first one gets memory decode and bus mastering and its BAR0 goes to XNU as `/chosen/malum-nvme` `reg` (ABI 5 fixups). QEMU: `1b36:0010` with BAR0 `0x8000008000` | No NVMe for the kext: the boot goes on without one |
+| G10 | NVMe controllers (class 01/08/02) that UEFI enumerated, found only through `EFI_PCI_IO_PROTOCOL` handles (config reads of a powered-off TC9563 port raise an SError). BAR0 comes from `GetBarAttributes`, whose `AddrRangeMin` is already the CPU address (UEFI 2.7, edk2 `PciIoGetBarAttributes`: host = device - translation). The loader cross-checks it against BAR0/BAR1 in config space: a firmware that reports the device address instead (pre-2.7) is corrected and logged `(AddrRangeMin was the device address: corrected)`, any other disagreement skips the controller; the board's 32-bit PCIe window is translated (PCI `0x40000000` → CPU `0x4_10000000` on `pcie@1c00000`), so the offset is printed too. In boot mode the first one gets memory decode and bus mastering and its BAR0 goes to XNU as `/chosen/malum-nvme` `reg` (ABI 5 fixups). QEMU: `1b36:0010` with BAR0 `0x8000008000` | No NVMe for the kext: the boot goes on without one |
 | G11 | GPU power state, read in the probe after G9 and a log save: the gpucc (`qcom,sc8280xp-gpucc`, `0x3d90000`) GDSC words, CX from `gds_hw_ctrl` `+0x1540` and GX from GDSCR `+0x100c`, on when bit 31 (`PWR_ON`) is set (Linux `gpucc-sc8280xp.c`, `gdsc.c`). No GPU or GMU register is read: their clocks may be off. Prints `G11 gpucc … CX GDSC=… on\|off GX GDSC=… on\|off`; QEMU `virt`: `G11 not checked: no Adreno in the firmware DTB` | Where the A690 bring-up starts (`2026-12-17-q8b-a690-bringup.md`); the spike (display/GPU plan Task 4) reads only what G11 shows readable |
 
 ## 4. Stages
@@ -284,16 +284,24 @@ resets the controller edk2 left enabled, Identify reads `QEMU NVMe Ctrl`, LBA 1 
 `MalumQ8BNVMe` registers, and XNU reaches the root-device wait with no panic; without `--nvme` the kext
 reports `no NVMe in the DeviceTree` and boots on. Open on the board: whether the link stays up after
 `ExitBootServices`, and MSI through the ITS (completions are polled until then).
-The kext registers its OSMetaClasses before it resets the controller: `OSMetaClass::postModLoad` looks the
-kext up under the kext lock while holding the stalled-classes lock, the reverse of a kext load's order. Run
-after the slower SMMUv3-path controller reset, it deadlocked under QEMU against a kext load (every CPU idle,
-no panic); the Pi 5 drivers share the pattern, so this is a known latent race, not a fix of its cause.
+Open: an OSMetaClass lock-order deadlock. `OSMetaClass::postModLoad` looks the kext up under the kext lock
+while holding the stalled-classes lock, the reverse of a kext load's order, so registering a class while
+another thread loads a kext can hang every CPU (no panic; the AppleImage4 lines stop). The q8b entry
+registers all its classes (NVMe, display provider, iomfb) before any stage, which only narrows the window:
+under QEMU with `--cpus 8 --smmuv3` it hung once at that very first registration (2026-12-18), after an
+earlier identical run had passed. The Pi 5 drivers share the pattern. The structural fix (taking the kext
+lock, a recursive lock, before `preModLoad`, so both orders agree) needs the lock's address, which no
+symbol exports; it is not done.
 PCIe SMMUv3 (built, QEMU-tested): nothing at EL2 owns the SMMUv3 in front of the PCIe root complexes, and
 XNU does not drive it, so the stub puts it into global bypass before XNU runs (`make_bundle.py --pcie-smmu`,
 q8b default `bypass` at `0x14f80000`; bundle header and handoff carry the base and mode, ABI 5 extended in
 place). Arm SMMUv3 sequence: if `CR0.SMMUEN`, clear it and poll `CR0ACK`; then write `GBPA` with `UPDATE`
-set and `ABORT` clear, keeping the attribute fields as read, and poll `UPDATE` back to 0. Each poll is
-bounded by 10 ms of `CNTPCT`; a timeout prints `FAIL` and the boot goes on. It prints
+set, `ABORT` clear and the attributes set to "use incoming" (`SHCFG = 01`, `MTCFG = 0`, `ALLOCCFG = 0`, so
+the dma-coherent root complexes stay coherent and the kext's `cache_maintenance = false` holds whatever
+overrides the firmware left), and poll `UPDATE` back to 0. Each poll is bounded by 10 ms of `CNTPCT`; a
+timeout prints `FAIL` and the boot goes on. Success is decided by the readback (`SMMUEN` clear, `ABORT`
+clear), so a `GBPA` the non-secure side cannot write prints `FAIL: writes did not take` instead of
+`bypass`. QEMU never sets `SMMUEN`, so the `CR0`/`CR0ACK` branch has no QEMU evidence. It prints
 `[Q8B-EL2] G9 pcie_smmu CR0=… GBPA=… -> bypass` (`-> left as found` with `leave`). QEMU evidence
 (`qemu_xnu.py --smmuv3`, PCIe behind QEMU's SMMUv3): QEMU resets `GBPA` to bypass (`0x1000`), so the stub
 finds it open; with `--kext --nvme` the NVMe lines above all appear, with 1 CPU and with `--cpus 8 --aff1

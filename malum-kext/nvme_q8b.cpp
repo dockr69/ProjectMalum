@@ -44,6 +44,10 @@ void log_lba1_signature() noexcept {
 
 } // namespace
 
+bool register_classes() noexcept {
+    return nvme_core::register_block_classes(kNames);
+}
+
 bool register_nvme() noexcept {
     if (nvme_core::is_online()) return true;
     uint64_t reg[2] = {};
@@ -56,7 +60,7 @@ bool register_nvme() noexcept {
         klog("[Q8B-NVME] BAR0 0x%llx size 0x%llx is unusable\n", reg[0], reg[1]);
         return false;
     }
-    if (!nvme_core::register_block_classes(kNames)) {
+    if (!register_classes()) {
         klog("[Q8B-NVME] OSMetaClass registration failed\n");
         return false;
     }

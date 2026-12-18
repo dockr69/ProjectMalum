@@ -556,7 +556,8 @@ static uint64_t le64_at(const uint8_t *p) {
 }
 
 /* BAR0 from GetBarAttributes: an ACPI QWORD address space descriptor (tag 0x8a, length 43, ResType 0 =
- * memory; AddrRangeMin at 14 is already the CPU address, AddrTranslationOffset at 30, AddrLen at 38). */
+ * memory; AddrRangeMin at 14 is the CPU address from UEFI 2.7 on, AddrTranslationOffset at 30, AddrLen at
+ * 38). nvme_inventory cross-checks it against the BAR in config space (mq8b_bar0_cpu). */
 static int pci_bar0(efi_pci_io *io, uint64_t *base, uint64_t *size, uint64_t *xlat) {
     void *res = 0;
     if (io->get_bar_attributes(io, 0, 0, &res) || !res) return -1;
@@ -612,10 +613,27 @@ static size_t nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_firs
         c = (struct mq8b_nvme){.seg = (uint32_t)seg, .bus = (uint32_t)bus, .dev = (uint32_t)dev,
                                .fn = (uint32_t)fn, .vendor = (uint16_t)id, .device = (uint16_t)(id >> 16)};
         out_pci_function(&c);
-        if (pci_bar0(io, &c.bar0, &c.bar0_size, &xlat)) {
+        uint32_t cfg_lo = 0, cfg_hi = 0;
+        if (pci_bar0(io, &c.bar0, &c.bar0_size, &xlat) || io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x10, 1, &cfg_lo) ||
+            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x14, 1, &cfg_hi)) {
             out(" BAR0 not a memory BAR: skipped\n");
             continue;
         }
+        const uint64_t reported = c.bar0;
+        const int bar = mq8b_bar0_cpu(cfg_lo, cfg_hi, reported, xlat, &c.bar0);
+        if (bar == MQ8B_BAR_MISMATCH) {
+            out(" BAR0 ");
+            out_hex(reported);
+            out(" xlat=");
+            out_hex(xlat);
+            out(" disagrees with config space ");
+            out_hex(cfg_lo);
+            out("/");
+            out_hex(cfg_hi);
+            out(": skipped\n");
+            continue;
+        }
+        if (bar == MQ8B_BAR_CORRECTED) out(" (AddrRangeMin was the device address: corrected)");
         out(" BAR0=");
         out_hex(c.bar0);
         out(" size=");

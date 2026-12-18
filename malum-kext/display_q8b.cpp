@@ -77,11 +77,17 @@ void log_live_memory(uint8_t *pixels) noexcept {
          readback, readback == ~before ? "live memory" : "NOT memory");
 }
 
-IOService *make_provider(const Gop &g) noexcept {
+bool register_provider_class() noexcept {
+    if (g_prov_meta.vptr) return true;
     void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
-    const bool meta_ok =
+    const bool ok =
         g_prov_meta.init("MalumQ8BDisplay", &kpi_gMetaClass_IOService, kProvInstanceSize, meta_alloc_null);
     if (mod) kpi_OSMetaClass_postModLoad(mod);
+    return ok;
+}
+
+IOService *make_provider(const Gop &g) noexcept {
+    const bool meta_ok = register_provider_class();
     g_prov_vptr = meta_ok ? clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService) : nullptr;
     g_prov_inst = g_prov_vptr ? kpi_IOMallocData(kProvInstanceSize) : nullptr;
     if (!g_prov_inst) return nullptr;
@@ -151,6 +157,11 @@ bool load_mobile_graphics() noexcept {
 }
 
 } // namespace
+
+bool register_classes() noexcept {
+    const bool prov = register_provider_class();
+    return display::iomfb::register_class() && prov;
+}
 
 bool register_display() noexcept {
     if (g_mfb || g_boot_fb) return true;

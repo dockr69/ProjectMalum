@@ -16,6 +16,7 @@
  * q8b/q8b_abi.h and docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md. */
 #include "q8b/q8b_abi.h"
 #include "q8b/q8b_fbcon.h"
+#include "q8b/q8b_smmuv3.h"
 #include "q8b/q8b_vgic.h"
 #endif
 
@@ -761,14 +762,6 @@ static void q8b_watchdog(void) {
     uart_puts("\n");
 }
 
-/* The PCIe SMMUv3 (Arm IHI 0070: SMMU_CR0/CR0ACK/GBPA). No hypervisor owns it at EL2 and XNU does not
- * drive it, so PCIe DMA reaches memory only in global bypass: SMMUEN = 0 and GBPA.ABORT = 0. */
-#define SMMU_CR0 0x20U
-#define SMMU_CR0ACK 0x24U
-#define SMMU_GBPA 0x44U
-#define SMMU_CR0_SMMUEN 1U
-#define SMMU_GBPA_ABORT (1U << 20)
-#define SMMU_GBPA_UPDATE (1U << 31)
 
 /* Polls until (reg & mask) == want, for at most 10 ms of the system counter. */
 static int q8b_poll32(uint64_t addr, uint32_t mask, uint32_t want) {
@@ -807,18 +800,23 @@ static void q8b_pcie_smmu(void) {
 #else
     const uint32_t abort = 0u;
 #endif
-    /* An earlier GBPA update must have completed; the new one keeps every attribute field as read */
+    /* An earlier GBPA update must have completed before the new one (q8b_smmuv3.h) is written */
     int done = q8b_poll32(base + SMMU_GBPA, SMMU_GBPA_UPDATE, 0u);
     if (done) {
-        mmio_write32(base + SMMU_GBPA, (gbpa & ~(SMMU_GBPA_UPDATE | SMMU_GBPA_ABORT)) | abort | SMMU_GBPA_UPDATE);
+        mmio_write32(base + SMMU_GBPA, mq8b_gbpa_bypass_write(mmio_read32(base + SMMU_GBPA), abort));
         done = q8b_poll32(base + SMMU_GBPA, SMMU_GBPA_UPDATE, 0u);
     }
     if (!done) {
         uart_puts(" -> FAIL: GBPA.UPDATE still set after 10 ms\n");
         return;
     }
-    uart_puts(abort ? " -> abort (test build), GBPA=" : " -> bypass, GBPA=");
-    uart_hex(mmio_read32(base + SMMU_GBPA));
+    /* Only the readback says whether the writes took: a write-ignored GBPA keeps ABORT with UPDATE at 0 */
+    const uint32_t gbpa_now = mmio_read32(base + SMMU_GBPA);
+    if (!mq8b_gbpa_took(mmio_read32(base + SMMU_CR0), gbpa_now, abort))
+        uart_puts(" -> FAIL: writes did not take, GBPA=");
+    else
+        uart_puts(abort ? " -> abort (test build), GBPA=" : " -> bypass, GBPA=");
+    uart_hex(gbpa_now);
     uart_puts("\n");
 }
 

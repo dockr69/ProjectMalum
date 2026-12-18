@@ -457,9 +457,22 @@ class TestQemuXnuKext(unittest.TestCase):
         self.assertFalse(all(ok for ok, _ in qemu_xnu.smmu_checks(blocked + self.LOG, abort_test=True)))
         self.assertFalse(all(ok for ok, _ in qemu_xnu.smmu_checks(blocked.splitlines()[0], abort_test=True)))
 
+    # every OSMetaClass is registered before the first stage (lock-order race, see nvme_core)
+    CLASSES = "[MALUM-Q8B] OSMetaClasses registered (ok=1)\n[MALUM-Q8B] Stage 3a: GOP framebuffer display...\n"
+
+    def test_display_checks_need_classes_before_the_first_stage(self) -> None:
+        import qemu_xnu
+        tail = "[Q8B-DISP] no usable GOP framebuffer: none (headless boot?)\n"
+        swapped = "\n".join(reversed(self.CLASSES.splitlines())) + "\n"
+        failed = self.CLASSES.replace("ok=1", "ok=0")
+        for log in (swapped + tail, failed + tail, tail):
+            with self.subTest(log=log[:40]):
+                self.assertFalse(all(ok for ok, _ in qemu_xnu.display_checks(log, gop=False)))
+
     def test_display_checks_with_gop(self) -> None:
         import qemu_xnu
-        log = ("[Q8B-DISP] GOP 1280x800 stride 5120 @ 0x7e000000\n"
+        log = (self.CLASSES +
+               "[Q8B-DISP] GOP 1280x800 stride 5120 @ 0x7e000000\n"
                "[Q8B-DISP] framebuffer word 0 = 0x00000000; test write 0xffffffff read back 0xffffffff (live memory)\n"
                "[Q8B-DISP] IOBootFramebuffer attached\n"
                "[MALUM-IOMFB] MalumHDMIFramebuffer created (1280x800 stride 5120), starting\n")
@@ -470,7 +483,7 @@ class TestQemuXnuKext(unittest.TestCase):
 
     def test_display_checks_without_gop(self) -> None:
         import qemu_xnu
-        log = "[Q8B-DISP] no usable GOP framebuffer: none (headless boot?)\n"
+        log = self.CLASSES + "[Q8B-DISP] no usable GOP framebuffer: none (headless boot?)\n"
         self.assertTrue(all(ok for ok, _ in qemu_xnu.display_checks(log, gop=False)))
         self.assertFalse(all(ok for ok, _ in qemu_xnu.display_checks(log + "[Q8B-DISP] IOBootFramebuffer attached\n",
                                                                      gop=False)))

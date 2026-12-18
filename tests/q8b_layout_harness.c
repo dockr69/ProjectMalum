@@ -11,6 +11,9 @@
  *   findreg FILE COMPAT [EXCL]  print mq8b_fdt_find_reg's address or "ERR <reason>"
  *   smmu500 SCR0 SID SMR:S2CR.. print "<bypass|translate|fault> <SMR index or -1>" or "ERR <reason>"
  *   smmuv3 CR0 GBPA             print "bypass", "translate" or "fault"
+ *   bar0 LO HI RANGE_MIN XLAT    print "ok ADDR", "corrected ADDR" or "mismatch" (gate G10)
+ *   gbpa_write GBPA ABORT       print the stub's GBPA bypass write (ABORT 1: the test build's abort)
+ *   gbpa_took CR0 GBPA ABORT    print "yes" when the stub's readback counts as done
  *   gdsc STATUS                 print "on" or "off" (gate G11)
  */
 #include <stddef.h>
@@ -19,6 +22,7 @@
 #include <string.h>
 
 #include "q8b_layout.h"
+#include "q8b_smmuv3.h"
 
 static unsigned long long num(const char *s) {
     return strtoull(s, NULL, 0);
@@ -110,6 +114,24 @@ int main(int argc, char **argv) {
             printf("ERR %s\n", err);
         else
             printf("%s %d\n", kind_name(kind), index);
+        return 0;
+    }
+    if (argc == 6 && !strcmp(argv[1], "bar0")) {
+        uint64_t cpu = 0;
+        const int r = mq8b_bar0_cpu((uint32_t)num(argv[2]), (uint32_t)num(argv[3]), num(argv[4]), num(argv[5]), &cpu);
+        if (r == MQ8B_BAR_MISMATCH)
+            printf("mismatch\n");
+        else
+            printf("%s 0x%llx\n", r == MQ8B_BAR_OK ? "ok" : "corrected", (unsigned long long)cpu);
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "gbpa_write")) {
+        printf("0x%x\n", mq8b_gbpa_bypass_write((uint32_t)num(argv[2]), num(argv[3]) ? SMMU_GBPA_ABORT : 0u));
+        return 0;
+    }
+    if (argc == 5 && !strcmp(argv[1], "gbpa_took")) {
+        const uint32_t abort = num(argv[4]) ? SMMU_GBPA_ABORT : 0u;
+        printf("%s\n", mq8b_gbpa_took((uint32_t)num(argv[2]), (uint32_t)num(argv[3]), abort) ? "yes" : "no");
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "smmuv3")) {

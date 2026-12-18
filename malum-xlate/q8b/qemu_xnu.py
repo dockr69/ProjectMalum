@@ -67,11 +67,14 @@ def kext_checks(log: str, nvme: bool) -> list[tuple[bool, str]]:
 
 
 def display_checks(log: str, gop: bool) -> list[tuple[bool, str]]:
-    """(passed, description) for the kext's GOP display (Stage 3a)."""
+    """(passed, description) for the kext's GOP display (Stage 3a), and the OSMetaClass registration that
+    must come before it and every other stage (the lock-order race in nvme_core::register_block_classes)."""
+    classes = log.find("[MALUM-Q8B] OSMetaClasses registered (ok=1)")
+    first = [(-1 < classes < log.find("[MALUM-Q8B] Stage 3a"), "OSMetaClasses registered before the first stage")]
     if not gop:
-        return [("[Q8B-DISP] no usable GOP framebuffer" in log, "no display without a GOP framebuffer"),
+        return first + [("[Q8B-DISP] no usable GOP framebuffer" in log, "no display without a GOP framebuffer"),
                 ("[Q8B-DISP] IOBootFramebuffer attached" not in log, "no IOBootFramebuffer without a GOP")]
-    return [
+    return first + [
         (re.search(r"\[Q8B-DISP\] GOP \d+x\d+ stride \d+ @ 0x[0-9a-f]+", log) is not None, "GOP framebuffer read from the DT"),
         ("(live memory)" in log, "framebuffer test write read back"),
         ("[Q8B-DISP] IOBootFramebuffer attached" in log, "IOBootFramebuffer attached"),
