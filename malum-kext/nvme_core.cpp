@@ -735,12 +735,12 @@ bool register_block_classes(const BlockNames &names) noexcept {
     static bool s_ready = false;
     if (s_ready) return true;
     g_names = names;
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     s_ready = g_prov_meta.init(names.controller_class, &kpi_gMetaClass_IOService, kProvInstanceSize,
                                meta_alloc_null) &&
               g_blk_meta.init(names.device_class, &kpi_gMetaClass_IOBlockStorageDevice, kBlkInstanceSize,
                               meta_alloc_null);
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     return s_ready;
 }
 

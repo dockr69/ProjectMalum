@@ -9,8 +9,7 @@ namespace ravyn::display_q8b {
  * not 32 bpp, stride below width * 4, or smaller than stride * height). */
 bool register_display() noexcept;
 
-/* Registers the display's OSMetaClasses (the provider and iomfb's framebuffer class), once. The entry calls
- * it before any stage registers a service or loads a kext (see nvme_core::register_block_classes). */
+/* Registers the display's OSMetaClasses (the provider and iomfb's framebuffer class), once. */
 bool register_classes() noexcept;
 
 } // namespace ravyn::display_q8b

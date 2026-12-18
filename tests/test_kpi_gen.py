@@ -125,5 +125,71 @@ class TestChainedVtables(unittest.TestCase):
             gen_vma2_kpi.chained_pointer_format(chained_image(2, self.targets))
 
 
+def _bl(at: int, to: int) -> int:
+    return 0x94000000 | (((to - at) >> 2) & 0x3FFFFFF)
+
+
+def _adrp(rd: int, at: int, target: int) -> int:
+    imm = ((target & ~0xFFF) - (at & ~0xFFF)) >> 12
+    return 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5) | rd
+
+
+def _ldr_x(rt: int, rn: int, off: int) -> int:
+    return 0xF9400000 | ((off // 8) << 10) | (rn << 5) | rt
+
+
+class TestKextLock(unittest.TestCase):
+    """sKextLock has no symbol; OSMetaClass::postModLoad's kext lookup takes it (IORecursiveLockLock on an
+    adrp+ldr-loaded global), which is how the generator finds the variable."""
+
+    V = gen_vma2_kpi.VIRT_BASE
+    POST, LOOKUP, OTHER, LOCK = V + 0x1000, V + 0x2000, V + 0x2800, V + 0x3000
+    GLOBAL = V + 0x8B08
+
+    def image(self, callees: list[tuple[int, int | None]]) -> tuple[bytes, dict[str, int]]:
+        raw = bytearray(0x10000)
+
+        def put(va: int, words: list[int]) -> None:
+            for i, w in enumerate(words):
+                struct.pack_into("<I", raw, va - self.V + 4 * i, w)
+
+        put(self.POST, [_bl(self.POST + 4 * i, fn) for i, (fn, _) in enumerate(callees)] + [0xD65F03C0])
+        for fn, glob in callees:
+            if glob is None:
+                put(fn, [0xD503201F, _bl(fn + 4, self.LOCK), 0xD65F03C0])  # x0 not from a global
+            else:
+                put(fn, [_adrp(8, fn, glob), _ldr_x(0, 8, glob & 0xFFF), _bl(fn + 8, self.LOCK), 0xD65F03C0])
+        syms = {"__ZN11OSMetaClass11postModLoadEPv": self.POST, "_IORecursiveLockLock": self.LOCK,
+                "__next": self.POST + 0x40}
+        return bytes(raw), syms
+
+    def test_finds_the_global_the_lookup_locks(self) -> None:
+        raw, syms = self.image([(self.LOOKUP, self.GLOBAL), (self.OTHER, self.GLOBAL)])
+        self.assertEqual(gen_vma2_kpi.find_kext_lock(raw, syms), self.GLOBAL)
+
+    def test_two_different_locks_are_refused(self) -> None:
+        raw, syms = self.image([(self.LOOKUP, self.GLOBAL), (self.OTHER, self.GLOBAL + 8)])
+        with self.assertRaises(RuntimeError):
+            gen_vma2_kpi.find_kext_lock(raw, syms)
+
+    def test_no_lock_is_refused(self) -> None:
+        raw, syms = self.image([(self.LOOKUP, None)])
+        with self.assertRaises(RuntimeError):
+            gen_vma2_kpi.find_kext_lock(raw, syms)
+
+    def test_drivers_register_classes_only_under_the_kext_lock(self) -> None:
+        # a bare preModLoad/postModLoad pair can deadlock against a concurrent kext load (vma2_kpi.hpp)
+        bare = [f"{src.name}:{n}" for src in sorted((REPO_ROOT / "malum-kext").glob("*.cpp"))
+                for n, line in enumerate(src.read_text().splitlines(), 1)
+                if "kpi_OSMetaClass_preModLoad(" in line or "kpi_OSMetaClass_postModLoad(" in line]
+        self.assertEqual(bare, [])
+
+    def test_synthetic_mode_provides_the_kext_lock(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run([sys.executable, str(REPO_ROOT / "malum-kext" / "gen_vma2_kpi.py"), "--synthetic",
+                            "--out-dir", td], check=True, capture_output=True)
+            self.assertIn("PROVIDE(kpi_sKextLock = ", (Path(td) / "vma2_kpi_addrs.ld").read_text())
+
+
 if __name__ == "__main__":
     unittest.main()

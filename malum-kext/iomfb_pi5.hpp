@@ -37,9 +37,7 @@ struct Scanout {
 
 /* Create and attach the framebuffer service under `provider`, then start it on its own thread (start waits for
  * IOSurfaceRoot). Returns the service, or null if it could not be created. */
-/* Registers the MalumHDMIFramebuffer OSMetaClass (OSMetaClass::preModLoad/postModLoad) once; start calls
- * it too. A caller that registers services first calls it before them: see nvme_core::register_block_classes
- * for the lock-order race. */
+/* Registers the MalumHDMIFramebuffer OSMetaClass once (mod_load_begin/end); start calls it too. */
 bool register_class() noexcept;
 IOService *start(IOService *provider, const Scanout &scanout) noexcept;
 

@@ -124,12 +124,12 @@ bool publish_hid() noexcept {
     IOService *resources = kpi_IOService_getResourceService();
     if (!resources) return false;
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     const bool ok1 =
         g_st->prov_meta.init("RavynPi5PowerButtonHost", &kpi_gMetaClass_IOService, kProviderSz, alloc_null);
     const bool ok2 =
         g_st->hid_meta.init("RavynPi5PowerButton", &kpi_gMetaClass_IOHIDDevice, kInstanceSz, alloc_null);
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     if (!ok1 || !ok2) return false;
 
     uint64_t *prov_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);

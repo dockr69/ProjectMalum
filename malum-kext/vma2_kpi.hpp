@@ -184,8 +184,12 @@ int kpi_thread_policy_set(void *thread, uint32_t flavor, const uint32_t *policy_
 void kpi_nanoseconds_to_absolutetime(uint64_t nanoseconds, uint64_t *result);
 int kpi_IOFindBSDRoot(char *rootName, unsigned int rootNameSize, uint32_t *rootDev, uint32_t *flags);
 int kpi_OSKextLoadKextWithIdentifier(const char *kext_id);
+void kpi_IORecursiveLockLock(void *lock);
+void kpi_IORecursiveLockUnlock(void *lock);
+/* OSKext's `IORecursiveLock *sKextLock`; no symbol, gen_vma2_kpi.find_kext_lock derives its address */
+extern void *kpi_sKextLock;
 
-/* OSMetaClass / OSObject */
+/* OSMetaClass / OSObject. Drivers call ravyn::mod_load_begin/end below, never these two directly. */
 void *kpi_OSMetaClass_preModLoad(const char *kmodName);
 int kpi_OSMetaClass_postModLoad(void *loadHandle);
 void kpi_OSMetaClass_ctor(ravyn::OSMetaClass *self, const char *className,
@@ -585,6 +589,20 @@ inline void set_vslot(uint64_t *vptr, uint32_t slot, Fn fn) noexcept {
 
 inline void install_vptr(void *obj, const uint64_t *vptr) noexcept {
     *reinterpret_cast<const uint64_t **>(obj) = vptr;
+}
+
+/* OSMetaClass::preModLoad/postModLoad in the kext loader's lock order. preModLoad takes the stalled-classes
+ * lock and postModLoad looks the kext up under OSKext's sKextLock before releasing it; a kext load holds
+ * sKextLock when its constructors call preModLoad. A bare pair therefore deadlocks against a concurrent kext
+ * load (every CPU idle, seen under QEMU with 8 CPUs). sKextLock is recursive: taking it first makes both
+ * orders agree, and postModLoad's own lookup re-enters it. */
+inline void *mod_load_begin(const char *kext_id) noexcept {
+    kpi_IORecursiveLockLock(kpi_sKextLock);
+    return kpi_OSMetaClass_preModLoad(kext_id);
+}
+inline void mod_load_end(void *handle) noexcept {
+    if (handle) kpi_OSMetaClass_postModLoad(handle);
+    kpi_IORecursiveLockUnlock(kpi_sKextLock);
 }
 
 /* Custom runtime OSMetaClass storage (sizeof(OSMetaClass) == 40B; we reserve 64B). */

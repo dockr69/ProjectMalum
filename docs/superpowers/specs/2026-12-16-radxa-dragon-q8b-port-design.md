@@ -284,14 +284,16 @@ resets the controller edk2 left enabled, Identify reads `QEMU NVMe Ctrl`, LBA 1 
 `MalumQ8BNVMe` registers, and XNU reaches the root-device wait with no panic; without `--nvme` the kext
 reports `no NVMe in the DeviceTree` and boots on. Open on the board: whether the link stays up after
 `ExitBootServices`, and MSI through the ITS (completions are polled until then).
-Open: an OSMetaClass lock-order deadlock. `OSMetaClass::postModLoad` looks the kext up under the kext lock
-while holding the stalled-classes lock, the reverse of a kext load's order, so registering a class while
-another thread loads a kext can hang every CPU (no panic; the AppleImage4 lines stop). The q8b entry
-registers all its classes (NVMe, display provider, iomfb) before any stage, which only narrows the window:
-under QEMU with `--cpus 8 --smmuv3` it hung once at that very first registration (2026-12-18), after an
-earlier identical run had passed. The Pi 5 drivers share the pattern. The structural fix (taking the kext
-lock, a recursive lock, before `preModLoad`, so both orders agree) needs the lock's address, which no
-symbol exports; it is not done.
+OSMetaClass lock order (fixed): `OSMetaClass::postModLoad` looks the kext up under OSKext's `sKextLock`
+while it holds the stalled-classes lock that `preModLoad` took; a kext load holds `sKextLock` when its
+constructors call `preModLoad`. A bare pair therefore deadlocked against a concurrent kext load: under QEMU
+with `--cpus 8 --smmuv3` every CPU went idle at the kext's first registration (no panic; the AppleImage4
+lines stop), even with all classes registered before any stage. Every driver now registers through
+`mod_load_begin`/`mod_load_end` (`vma2_kpi.hpp`), which take `sKextLock` (a recursive lock) first, so both
+orders agree. `sKextLock` has no symbol: `gen_vma2_kpi.find_kext_lock` derives it as the one global the
+functions `postModLoad` calls pass to `IORecursiveLockLock` (vma2: `0xfffffe000ac7cb08`) and fails the build
+if that is not unique. QEMU evidence: `--cpus 8 --aff1 --ds0 --kext --nvme --smmuv3` passed twice in a row
+with the display on. The Pi 5 drivers use the same helpers; that side is built, not booted.
 PCIe SMMUv3 (built, QEMU-tested): nothing at EL2 owns the SMMUv3 in front of the PCIe root complexes, and
 XNU does not drive it, so the stub puts it into global bypass before XNU runs (`make_bundle.py --pcie-smmu`,
 q8b default `bypass` at `0x14f80000`; bundle header and handoff carry the base and mode, ABI 5 extended in

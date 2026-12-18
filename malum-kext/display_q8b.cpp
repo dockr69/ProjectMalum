@@ -79,10 +79,10 @@ void log_live_memory(uint8_t *pixels) noexcept {
 
 bool register_provider_class() noexcept {
     if (g_prov_meta.vptr) return true;
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     const bool ok =
         g_prov_meta.init("MalumQ8BDisplay", &kpi_gMetaClass_IOService, kProvInstanceSize, meta_alloc_null);
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     return ok;
 }
 

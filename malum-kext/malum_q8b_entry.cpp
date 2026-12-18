@@ -15,8 +15,7 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
         int is_q8b = 0;
         if (kpi_PE_parse_boot_argn("malum_q8b", &is_q8b, sizeof(is_q8b)) && is_q8b == 1) {
             ravyn::klog("[MALUM-Q8B] SC8280XP driver suite starting\n");
-            /* Every OSMetaClass first, before any stage registers a service, loads a kext or resets a
-             * controller: see nvme_core::register_block_classes for the lock-order race this avoids. */
+            /* Every OSMetaClass first, so a failure shows before any stage has registered a service */
             const bool classes =
                 ravyn::nvme_q8b::register_classes() && ravyn::display_q8b::register_classes();
             ravyn::klog("[MALUM-Q8B] OSMetaClasses registered (ok=%u)\n", classes ? 1u : 0u);

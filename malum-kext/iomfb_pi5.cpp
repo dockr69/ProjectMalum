@@ -1062,10 +1062,10 @@ void start_thread(void *) noexcept {
 
 bool register_class() noexcept {
     if (g_meta.vptr) return true; /* once; the Q8B entry calls it before anything is registered */
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     const bool ok = g_meta.init("MalumHDMIFramebuffer", &kpi_gMetaClass_IOMobileFramebufferLegacy, kInstanceSize,
                                 [](const OSMetaClass *) noexcept -> OSObject * { return nullptr; });
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     return ok;
 }
 

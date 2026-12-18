@@ -203,9 +203,9 @@ bool register_rtc() noexcept {
 
     retire_virtual_rtcs();
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     const bool meta_ok = g_rtc_meta.init("RavynPi5RTC", &kpi_gMetaClass_IORTC, kRtcInstanceSize, rtc_alloc);
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     if (!meta_ok) return false;
 
     g_rtc_vptr = clone_vtable(kpi_vtable_IORTC, kpi::kVtableSlotsIORTC);

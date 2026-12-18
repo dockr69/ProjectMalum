@@ -305,14 +305,14 @@ bool register_service() noexcept {
     const uint64_t *base_vtable  = has_iogpu ? kpi_vtable_IOGPU : kpi_vtable_IOAccelerator;
     const uint32_t base_vslots   = has_iogpu ? kpi::kVtableSlotsIOGPU : kpi::kVtableSlotsIOAccelerator;
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     if (!g_uc_meta.init("IOAccelV3DUserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize, uc_alloc) ||
         !g_svc_meta.init("RavynV3DAccelerator", base_meta, kSvcInstanceSize, svc_alloc)) {
-        if (mod) kpi_OSMetaClass_postModLoad(mod);
+        mod_load_end(mod);
         klog("[RAVYN-V3D] failed to init OSMetaClass\n");
         return false;
     }
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
 
     g_uc_vptr = clone_vtable(kpi_vtable_IOUserClient, kpi::kVtableSlotsIOUserClient);
     g_svc_vptr = clone_vtable(base_vtable, base_vslots);

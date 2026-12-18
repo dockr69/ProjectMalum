@@ -607,12 +607,12 @@ void register_timesync_ethernet_stub(IOService *resources) noexcept {
         return;
     }
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     const bool ok = g_eth_ctrl_meta.init("RavynPi5EtherCtrl", &kpi_gMetaClass_IOService,
                                          kProvInstanceSize, alloc_null) &&
                     g_eth_if_meta.init("RavynPi5EthernetStub", &kpi_gMetaClass_IOEthernetInterface,
                                        kEthInstanceSize, alloc_null);
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     if (!ok) return;
 
     g_eth_ctrl_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
@@ -731,12 +731,12 @@ void register_mobile_framebuffer(IOService *prov) noexcept {
         klog("[RAVYN-IOMFB] native framebuffer could not be created; using the user-client path\n");
     }
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     const bool ok = g_mfb_uc_meta.init("IOMobileFramebufferRavynUserClient", &kpi_gMetaClass_IOUserClient,
                                        kUcInstanceSize, alloc_null) &&
                     g_mfb_meta.init("RavynPi5MobileFramebuffer", &kpi_gMetaClass_IOMobileFramebufferLegacy,
                                     kMfbInstanceSize, alloc_null);
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     if (!ok) return;
 
     g_mfb_uc_vptr = clone_vtable(kpi_vtable_IOUserClient, kpi::kVtableSlotsIOUserClient);
@@ -871,13 +871,13 @@ bool register_display() noexcept {
         return false;
     }
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     if (!g_prov_meta.init("RavynPi5Display", &kpi_gMetaClass_IOService, kProvInstanceSize, alloc_null)) {
-        if (mod) kpi_OSMetaClass_postModLoad(mod);
+        mod_load_end(mod);
         klog("[RAVYN-DISP] failed to init RavynPi5Display OSMetaClass\n");
         return false;
     }
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
 
     g_prov_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
     g_prov_instance = kpi_IOMallocData(kProvInstanceSize);

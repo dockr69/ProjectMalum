@@ -1654,12 +1654,12 @@ IOReturn svc_newUserClient4(void *self, task_t owning_task, void *sec, uint32_t 
 }
 
 bool register_service_iokit() noexcept {
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     const bool ok_m =
         g_svc_meta.init("RavynPi5WiFi", &kpi_gMetaClass_IOService, kSvcInstanceSize, obj_alloc_null) &&
         g_uc_meta.init("RavynPi5WiFiUserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize,
                        obj_alloc_null);
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     if (!ok_m) return false;
 
     g_svc_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);

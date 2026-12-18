@@ -399,10 +399,10 @@ bool ensure_hid_classes() noexcept {
     IOService *resources = kpi_IOService_getResourceService();
     if (!resources) return false;
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     const bool ok1 = g_usb->prov_meta.init("RavynRP1USBHost", &kpi_gMetaClass_IOService, 0x180u, alloc_null);
     const bool ok2 = g_usb->hid_meta.init("RavynUSBHIDDevice", &kpi_gMetaClass_IOHIDDevice, kHidInstanceSz, alloc_null);
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     if (!ok1 || !ok2) return false;
 
     g_usb->prov_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);

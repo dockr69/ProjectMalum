@@ -1259,13 +1259,13 @@ bool register_service() noexcept {
              mbr_sig, static_cast<unsigned long long>(gpt_sig));
     }
 
-    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     if (!g_meta.init("RavynPi5SDHCI", &kpi_gMetaClass_IOBlockStorageDevice, kInstanceSize, mc_alloc)) {
-        if (mod) kpi_OSMetaClass_postModLoad(mod);
+        mod_load_end(mod);
         klog("[RAVYN-SDHCI] failed to initialize OSMetaClass\n");
         return false;
     }
-    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    mod_load_end(mod);
     g_vptr = clone_vtable(kpi_vtable_IOBlockStorageDevice, kpi::kVtableSlotsIOBlockStorageDevice);
     g_instance = kpi_IOMallocData(kInstanceSize);
     if (!g_vptr || !g_instance) {

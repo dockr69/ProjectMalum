@@ -43,6 +43,8 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     # OSMetaClass & OSObject
     ("kpi_OSMetaClass_preModLoad", "__ZN11OSMetaClass10preModLoadEPKc"),
     ("kpi_OSMetaClass_postModLoad", "__ZN11OSMetaClass11postModLoadEPv"),
+    ("kpi_IORecursiveLockLock", "_IORecursiveLockLock"),
+    ("kpi_IORecursiveLockUnlock", "_IORecursiveLockUnlock"),
     ("kpi_OSMetaClass_ctor", "__ZN11OSMetaClassC2EPKcPKS_j"),
     ("kpi_OSMetaClass_instanceConstructed", "__ZNK11OSMetaClass19instanceConstructedEv"),
     ("kpi_OSObject_retain", "__ZNK8OSObject6retainEv"),
@@ -393,6 +395,50 @@ def first_bl_target(raw: bytes, func_va: int, max_bytes: int = 0x100) -> int | N
     return None
 
 
+def _sx(value: int, bits: int) -> int:
+    return value - (1 << bits) if value >> (bits - 1) else value
+
+
+def _locked_global(raw: bytes, func_va: int, lock_va: int, max_bytes: int = 0x200) -> set[int]:
+    """Globals whose value a function passes to lock_va: `adrp Xn, page; ldr x0, [Xn, #off]` right before
+    `bl lock_va`."""
+    pages: dict[int, int] = {}
+    x0: tuple[int, int] | None = None
+    found = set()
+    for off in range(0, max_bytes, 4):
+        pc = func_va + off
+        w = struct.unpack_from("<I", raw, pc - VIRT_BASE)[0]
+        if (w & 0x9F000000) == 0x90000000:  # adrp
+            pages[w & 31] = (pc & ~0xFFF) + (_sx(((w >> 29) & 3) | (((w >> 5) & 0x7FFFF) << 2), 21) << 12)
+        elif (w & 0xFFC0001F) == 0xF9400000 and (w >> 5) & 31 in pages:  # ldr x0, [Xn, #imm]
+            x0 = (pages[(w >> 5) & 31] + ((w >> 10) & 0xFFF) * 8, pc)
+        elif (w & 0xFC000000) == 0x94000000 and pc + (_sx(w & 0x3FFFFFF, 26) << 2) == lock_va:
+            if x0 is not None and pc - x0[1] <= 8:
+                found.add(x0[0])
+        elif w in (0xD65F03C0, 0xD65F0FFF, 0xD65F0BFF):  # ret, retaa, retab
+            break
+    return found
+
+
+def find_kext_lock(raw: bytes, syms: dict[str, int]) -> int:
+    """The address of OSKext's `IORecursiveLock *sKextLock`, which has no symbol. OSMetaClass::postModLoad
+    looks the kext up while it holds the stalled-classes lock, and that lookup takes sKextLock; a kext load
+    takes the two in the reverse order. The kext takes sKextLock itself before preModLoad (vma2_kpi.hpp
+    ModLoad), so it needs the variable: the one global every function postModLoad calls directly locks
+    with IORecursiveLockLock."""
+    post = syms["__ZN11OSMetaClass11postModLoadEPv"]
+    lock = syms["_IORecursiveLockLock"]
+    end = min((va for va in syms.values() if va > post), default=post + 0x1000)
+    found: set[int] = set()
+    for pc in range(post, end, 4):
+        w = struct.unpack_from("<I", raw, pc - VIRT_BASE)[0]
+        if (w & 0xFC000000) == 0x94000000:
+            found |= _locked_global(raw, pc + (_sx(w & 0x3FFFFFF, 26) << 2), lock)
+    if len(found) != 1:
+        raise RuntimeError(f"sKextLock not resolved from OSMetaClass::postModLoad: {sorted(hex(g) for g in found)}")
+    return found.pop()
+
+
 def find_iodmacommand_set_specification(raw: bytes, syms: dict[str, int]) -> int:
     """IODMACommand::setSpecification has no symbol. Both exported SegmentOptions entry points call it
     first; require that they agree."""
@@ -422,6 +468,7 @@ def main() -> None:
             ld_lines.append(f"PROVIDE({ld_name} = {base_addr + idx * 0x100:#018x});")
         ld_lines.append("PROVIDE(kpi_clock_initialize_calendar = 0xfffffe00071f0000);")
         ld_lines.append("PROVIDE(kpi_IODMACommand_setSpecification = 0xfffffe00071f0100);")
+        ld_lines.append("PROVIDE(kpi_sKextLock = 0xfffffe00071f0200);")
         (args.out_dir / "vma2_kpi_addrs.ld").write_text("\n".join(ld_lines) + "\n")
 
         synth_slots = [
@@ -525,6 +572,7 @@ def main() -> None:
     ld_lines.append(f"PROVIDE(kpi_clock_initialize_calendar = {clk_init_cal:#018x});")
     set_spec = find_iodmacommand_set_specification(raw, syms)
     ld_lines.append(f"PROVIDE(kpi_IODMACommand_setSpecification = {set_spec:#018x});")
+    ld_lines.append(f"PROVIDE(kpi_sKextLock = {find_kext_lock(raw, syms):#018x});")
     (args.out_dir / "vma2_kpi_addrs.ld").write_text("\n".join(ld_lines) + "\n")
 
     # 2. Compute and verify exact vtable sizes & slot indices
