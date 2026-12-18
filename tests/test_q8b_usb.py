@@ -1,12 +1,17 @@
 """Host tests for the Q8B USB gadget: DWC3 device-mode primitives and driver (malum-kext/dwc3_*)."""
+import os
+import re
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 KEXT = TESTS.parent / "malum-kext"
+sys.path.insert(0, str(KEXT))
 
 
 def build_driver(test_class):
@@ -53,6 +58,79 @@ class TestDwc3Proto(unittest.TestCase):
 
     def test_zlp_needed(self):
         self.run_case("zlp_needed")
+
+
+IO = "__ZN21IOUSBDeviceController2ioEiP18IOMemoryDescriptoryP21IOUSBDeviceCompletionPyj"
+SETUP = ("__ZN30AppleVirtIOUSBDeviceController18handleSetupRequestEN7libkern17bounded_array_ref"
+         "IKhN9os_detail21panic_trapping_policyEEE")
+
+# (constant in usbdev_abi.hpp, value, function, byte offset, instruction word that encodes the value there)
+ABI_EVIDENCE = [
+    ("kReqEndpoint", 0, IO, 0xb8, 0xb9000019),  # str w25, [x0]: endpoint address
+    ("kReqBuffer", 8, IO, 0xbc, 0xf9000418),  # str x24, [x0, #8]: IOMemoryDescriptor
+    ("kReqStatus", 40, "__ZN21IOUSBDeviceController18completeEndpointIOEP24_IOUSBDeviceIORequestTag",
+     0x64, 0xb9402a62),  # ldr w2, [x19, #40]
+    ("kReqTimeoutMs", 44, IO, 0xe4, 0xb9002eb6),  # str w22, [x21, #44]
+    ("kReqLength", 64, IO, 0xdc, 0xf90022b7),  # str x23, [x21, #64]
+    ("kReqActual", 72, "__ZN30AppleVirtIOUSBDeviceController20startNonIsocEndpointEi",
+     0xf8, 0xf9002708),  # str x8, [x24, #72]
+    ("kReqCompletion", 80, IO, 0xf4, 0x3d8016a0),  # str q0, [x21, #80]
+    ("kCtrlControlRequest", 488, SETUP, 0x74, 0xf940f660),  # ldr x0, [x19, #488]
+    ("kCrState", 12, SETUP, 0x78, 0xb9400c08),  # ldr w8, [x0, #12]
+    ("kCrStateIdle", 1, "__ZN25IOUSBDeviceControlRequest26statusStageWriteCompletionEPvij",
+     0x50, 0x52800028),  # mov w8, #1
+    ("kCrStateOutData", 5, "__ZN25IOUSBDeviceControlRequest21receiveControlOutDataEyPK28IOUSBDeviceControl"
+     "CompletionP18IOMemoryDescriptor", 0x188, 0x528000a8),  # mov w8, #5
+    ("kCrStateInDataDone", 8, "__ZN25IOUSBDeviceControlRequest24dataStageWriteCompletionEPvij",
+     0x1e4, 0x52800108),  # mov w8, #8
+    ("kSpeedHigh", 2, "__ZN30AppleVirtIOUSBDeviceController18getConnectionSpeedEv", 0x4, 0x52800040),
+    ("kSpeedSuper", 3, "__ZN21IOUSBDeviceController23handleUSBConnectionDoneEv",
+     0x108, 0x71000ebf),  # cmp w21, #3 before bcdUSB 0x320
+    ("kNcmPropertySearch", 3, "__ZN24AppleUSBDeviceNCMControl5startEP9IOService",
+     0x220, 0x52800063),  # mov w3, #3: getProperty(.., recursive | parents)
+]
+
+ABI_STRINGS = [
+    ("kDeviceMacKey", "device-mac-address"),
+    ("kHostMacKey", "host-mac-address"),
+    ("kSetDeviceDescriptionKey", "SetDeviceDescription"),
+    ("kConfigurationDescriptorsKey", "ConfigurationDescriptors"),
+    ("kInterfacesKey", "Interfaces"),
+    ("kNcmControlFunction", "AppleUSBNCMControl"),
+    ("kNcmDataFunction", "AppleUSBNCMData"),
+]
+
+
+def abi_header():
+    text = (KEXT / "usbdev_abi.hpp").read_text()
+    nums = {m.group(1): int(m.group(2), 0)
+            for m in re.finditer(r"inline constexpr \w+ (k\w+) = (0x[0-9a-fA-F]+|\d+)u?;", text)}
+    strs = dict(re.findall(r'inline constexpr char (k\w+)\[\] = "([^"]*)";', text))
+    return nums, strs
+
+
+class TestUsbDevAbi(unittest.TestCase):
+    """Recovered IOUSBDeviceController contract: header values against the code they were read from."""
+
+    def test_header_matches_evidence(self):
+        nums, strs = abi_header()
+        for name, value, *_ in ABI_EVIDENCE:
+            self.assertEqual(nums.get(name), value, name)
+        for name, value in ABI_STRINGS:
+            self.assertEqual(strs.get(name), value, name)
+
+    def test_offsets_match_kernelcache_code(self):
+        kc = os.environ.get("MALUM_KC_REF")
+        if not kc:
+            self.skipTest("MALUM_KC_REF names no kernelcache")
+        import gen_vma2_kpi
+        syms, _ = gen_vma2_kpi.load_symbols(Path(kc))
+        raw = Path(kc).read_bytes()
+        for name, _value, func, off, word in ABI_EVIDENCE:
+            at = syms[func] + off - gen_vma2_kpi.VIRT_BASE
+            self.assertEqual(struct.unpack_from("<I", raw, at)[0], word, name)
+        for name, value in ABI_STRINGS:
+            self.assertIn(b"\0" + value.encode() + b"\0", raw, name)
 
 
 if __name__ == "__main__":

@@ -128,6 +128,39 @@ and `AppleUSBDeviceNCM` attaches and creates its interface. It cannot prove the 
 - SuperSpeed needs the QMP combo PHY in the right cable orientation, normally told by pmic-glink; without
   it, trying both orientations is the plan for U4.
 
+## Recovered contract
+
+**[KC]** read from the vma2 kernelcache; offsets and values in `malum-kext/usbdev_abi.hpp`, each checked against
+the instruction it came from by `tests/test_q8b_usb.py` (`MALUM_KC_REF`).
+
+- **Hooks.** `IOUSBDeviceController` has 18 pure virtuals (vtable slots 279–339): `softDisconnect`,
+  `goOnBus(bool)`, `connectedWithAccessoryCable`, `handleStallEndpoint`, `handleAbortEndpoint`, the two
+  set-address phases, `getConnectionSpeed`, `provideEndpointIDsForConfiguration`, `prepareConfiguration`,
+  `activateEndpoint`, `deactivateEndpoint`, `createIOBuffer`, `isEndpointStalled`, `resetEndpointDataToggle`,
+  `forceReEnumeration`, `doRemoteWakeGated`, `ioGated`. VirtIO overrides exactly these plus `start`, `stop`,
+  `setProperties`, `handleUSBReset` and `handleControlRequestStateChange`. The controller reports bus events
+  through the base's `handleUSBReset`, `handleUSBConnectionDone` (builds the configurations for the reported
+  speed), `handleUSBCableConnect`/`Disconnect`, `handleUSBSuspend`/`Resume`.
+- **Transfers.** `io()` fills a request tag (endpoint address, memory descriptor, length, timeout, completion)
+  and calls `ioGated` on the work loop. The controller sets bytes moved and status, then calls
+  `completeEndpointIO(tag)`, which runs the completion with them.
+- **Control endpoint.** The controller owns the setup stage: a setup packet goes to the family's
+  `IOUSBDeviceControlRequest` (`inputSetupPacket`, `processSetupPacket`). IN data and the IN status stage come
+  back as `io()` on endpoint `0x80` (zero length for status); OUT data goes in with `inputDataPacket(buf, len)`
+  when the request's state is 5 or 6; after an IN data stage (state 8) the host's OUT status goes in as
+  `inputDataPacket(0, 0)`; back in state 1 the next setup is armed. A stall comes as `stallEndpoint(ep, true)`.
+- **Endpoints.** `activateEndpoint(address, type, maxPacketSize, interval, pipeProperty)`; VirtIO indexes its
+  endpoints as `2 × number + IN`, as DWC3 does. Speed values: 2 high speed, ≥ 3 SuperSpeed; full speed = 1 is
+  inferred, not read.
+- **Description.** `setProperties({SetDeviceDescription: dict})` → `createUSBDevice(dict)`; a kernel caller
+  skips the entitlement check. Keys: `vendorID`, `productID`, `deviceID`, `deviceClass`/`SubClass`/`Protocol`,
+  `manufacturerString`, `productString`, `serialNumber`, `ConfigurationDescriptors` (array of `Description`,
+  `Attributes`, `MaxPower`, `Interfaces` = function names, optional `InterfaceAssociation`),
+  `DefaultConfiguration`. The family's own fallback description is one configuration with
+  `AppleUSBNCMControlAux` + `AppleUSBNCMDataAux`, which supports the NCM pair as a configuration of its own.
+- **MAC addresses.** `AppleUSBDeviceNCMControl::start` reads `device-mac-address` and `host-mac-address` (6-byte
+  data) from itself and its parents, so the controller sets both.
+
 ## Constraints
 
 - Until U0 names the port, the controller is a bundle option (`make_bundle.py --usb-gadget usb0|usb1|none`,
