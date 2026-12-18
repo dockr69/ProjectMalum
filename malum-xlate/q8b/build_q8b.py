@@ -60,18 +60,26 @@ def build_stub(out: Path, clang: str, objcopy: str, defines: tuple[str, ...] = (
     return elf, binary
 
 
-def build_loader(out: Path, clang: str, lld_link: str, min_phys: int = 0) -> Path:
-    """min_phys: QEMU-only test hook (MQ8B_TEST_MIN_PHYS); never set for the board."""
+def build_efi(out: Path, clang: str, lld_link: str, sources: list[str], name: str,
+              subsystem: str = "efi_application", defines: tuple[str, ...] = ()) -> Path:
+    """A freestanding PE/COFF UEFI image from sources in this directory."""
     flags = ["--target=aarch64-unknown-windows", "-ffreestanding", "-fno-stack-protector", "-fno-builtin",
-             "-std=c11", "-Os", *WARN] + ([f"-DMQ8B_TEST_MIN_PHYS={min_phys:#x}ULL"] if min_phys else [])
+             "-std=c11", "-Os", *WARN, *(f"-D{d}" for d in defines)]
     objs = []
-    for src in ("efi_loader.c", "q8b_layout.c", "efi_jump.S"):
+    for src in sources:
         obj = out / (Path(src).stem + ".obj")
         run([clang, *flags, "-c", str(Q8B_DIR / src), "-o", str(obj)])
         objs.append(str(obj))
-    efi = out / "BOOTAA64.EFI"
-    run([lld_link, "/nologo", "/subsystem:efi_application", "/entry:efi_main", "/nodefaultlib",
+    efi = out / name
+    run([lld_link, "/nologo", f"/subsystem:{subsystem}", "/entry:efi_main", "/nodefaultlib",
          "/machine:arm64", f"/out:{efi}", *objs])
+    return efi
+
+
+def build_loader(out: Path, clang: str, lld_link: str, min_phys: int = 0) -> Path:
+    """min_phys: QEMU-only test hook (MQ8B_TEST_MIN_PHYS); never set for the board."""
+    efi = build_efi(out, clang, lld_link, ["efi_loader.c", "efi_out.c", "efi_rproc.c", "q8b_layout.c", "efi_jump.S"],
+                    "BOOTAA64.EFI", defines=(f"MQ8B_TEST_MIN_PHYS={min_phys:#x}ULL",) if min_phys else ())
     print(f"[Q8B] UEFI loader {efi} ({efi.stat().st_size} bytes)")
     return efi
 

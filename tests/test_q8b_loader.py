@@ -170,6 +170,74 @@ class TestRootCompatible(HarnessTestCase):
         self.assertEqual(self.has(q8b, compat="qcom,sc8280"), "no")  # whole strings only
 
 
+class TestReservedMemory(HarnessTestCase):
+    """The managed range never overlaps the firmware DTB's /reserved-memory (DSP firmware qebspil starts lives
+    there): mq8b_fdt_reserved_memory lists the regions, mq8b_subtract_regions cuts them out page-aligned."""
+
+    def reserved(self, root: tuple, blob: bytes | None = None) -> str:
+        path = self.tmp / "rsv.dtb"
+        path.write_bytes(fdt_blob(root) if blob is None else blob)
+        return self.run_harness("reserved", str(path))
+
+    @staticmethod
+    def board(children: list) -> tuple:
+        rsv = ("reserved-memory", [("#address-cells", cells(2)), ("#size-cells", cells(2)), ("ranges", b"")],
+               children)
+        return ("", [("#address-cells", cells(2)), ("#size-cells", cells(2))], [("cpus", [], []), rsv])
+
+    def test_lists_every_reg_entry(self) -> None:
+        adsp = ("memory@86c00000", [("no-map", b""), ("reg", cells(0, 0x86C00000, 0, 0x2000000))], [])
+        two = ("memory@90000000", [("reg", cells(0, 0x90000000, 0, 0x1000, 0, 0x90100000, 0, 0x2000))], [])
+        cma = ("linux,cma", [("size", cells(0, 0x8000000)), ("reusable", b"")], [])  # dynamic: no reg
+        self.assertEqual(self.reserved(self.board([adsp, two, cma])),
+                         "0x86c00000+0x2000000 0x90000000+0x1000 0x90100000+0x2000")
+
+    def test_no_reserved_memory_node_is_empty(self) -> None:
+        qemu = ("", [("#address-cells", cells(2))], [("memory@40000000", [("reg", cells(0, 0x40000000, 1, 0))],
+                                                       [])])
+        self.assertEqual(self.reserved(qemu), "")
+
+    def test_cell_counts_come_from_the_reserved_memory_node(self) -> None:
+        rsv = ("reserved-memory", [("#address-cells", cells(1)), ("#size-cells", cells(1)), ("ranges", b"")],
+               [("fw@80000000", [("reg", cells(0x80000000, 0x100000))], [])])
+        self.assertEqual(self.reserved(("", [], [rsv])), "0x80000000+0x100000")
+
+    def test_rejections(self) -> None:
+        many = [(f"m@{i:x}", [("reg", cells(0, i << 20, 0, 0x1000))], []) for i in range(1, 70)]
+        cases = {
+            "not an FDT": self.reserved(("", [], []), blob=b"\0" * 64),
+            "too many /reserved-memory regions": self.reserved(self.board(many)),
+            "/reserved-memory reg is malformed":
+                self.reserved(self.board([("m@1", [("reg", cells(0, 1, 0))], [])])),
+        }
+        for reason, got in cases.items():
+            with self.subTest(reason):
+                self.assertEqual(got, f"ERR {reason}")
+
+    def subtract(self, regions: str, holes: str) -> str:
+        return self.run_harness("subtract", regions, holes)
+
+    def test_subtract_cuts_holes_out(self) -> None:
+        self.assertEqual(self.subtract("0x80000000+0x10000000", "0x84000000+0x1000000"),
+                         "0x80000000+0x4000000 0x85000000+0xb000000")
+        self.assertEqual(self.subtract("0x80000000+0x100000", "0x7ff00000+0x200000"), "")  # swallowed
+        self.assertEqual(self.subtract("0x80000000+0x100000", "0x7ff00000+0x180000"),
+                         "0x80080000+0x80000")  # front cut
+        self.assertEqual(self.subtract("0x80000000+0x100000", "0x900000000+0x1000"),
+                         "0x80000000+0x100000")  # elsewhere
+        self.assertEqual(self.subtract("0x80000000+0x100000 0x90000000+0x100000",
+                                       "0x80080000+0x1000 0x90000000+0x1000"),
+                         "0x80000000+0x80000 0x80081000+0x7f000 0x90001000+0xff000")
+
+    def test_holes_are_widened_to_whole_pages(self) -> None:
+        self.assertEqual(self.subtract("0x80000000+0x10000", "0x80001800+0x100"),
+                         "0x80000000+0x1000 0x80002000+0xe000")
+
+    def test_subtract_overflow_is_reported(self) -> None:
+        holes = " ".join(f"{0x80000000 + i * 0x2000:#x}+0x1000" for i in range(1, 600))
+        self.assertEqual(self.subtract("0x80000000+0x10000000", holes), "ERR too many regions")
+
+
 class TestGicFromFdt(HarnessTestCase):
     """mq8b_fdt_gicv3_dist: the probe's GICv3 distributor lookup (gate G8)."""
 

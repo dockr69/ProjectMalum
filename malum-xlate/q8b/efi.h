@@ -65,7 +65,11 @@ typedef struct {
     efi_status (*handle_protocol)(efi_handle handle, const efi_guid *protocol, void **interface);
     void *reserved, *register_protocol_notify, *locate_handle, *locate_device_path;
     void *install_configuration_table;
-    void *load_image, *start_image, *exit, *unload_image;
+    efi_status (*load_image)(uint8_t boot_policy, efi_handle parent, void *device_path, void *source,
+                             uint64_t source_size, efi_handle *image);
+    efi_status (*start_image)(efi_handle image, uint64_t *exit_data_size, char16 **exit_data);
+    void *exit;
+    efi_status (*unload_image)(efi_handle image);
     efi_status (*exit_boot_services)(efi_handle image, uint64_t map_key);
     void *get_next_monotonic_count;
     efi_status (*stall)(uint64_t microseconds);

@@ -10,27 +10,13 @@
  * enters the EL2 stub with the MMU off (mq8b_enter_stub, efi_jump.S).
  */
 #include "efi.h"
+#include "efi_out.h"
+#include "efi_rproc.h"
 #include "q8b_abi.h"
 #include "q8b_gunyah.h"
 #include "q8b_layout.h"
 
 void mq8b_enter_stub(uint64_t entry_pa, uint64_t handoff_pa) __attribute__((noreturn));
-
-/* clang emits calls to these for struct copies and zero-initialisation even with -ffreestanding. */
-void *memcpy(void *dst, const void *src, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    const uint8_t *s = (const uint8_t *)src;
-    while (n--)
-        *d++ = *s++;
-    return dst;
-}
-
-void *memset(void *dst, int c, size_t n) {
-    uint8_t *d = (uint8_t *)dst;
-    while (n--)
-        *d++ = (uint8_t)c;
-    return dst;
-}
 
 static const efi_guid kLoadedImageGuid = {
     0x5b1b31a1, 0x9562, 0x11d2, {0x8e, 0x3f, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
@@ -45,86 +31,12 @@ static const efi_guid kDtbTableGuid = {
 static const efi_guid kPciIoGuid = {
     0x4cf5b200, 0x68b8, 0x4ca5, {0x9e, 0xec, 0xb2, 0x3e, 0x3f, 0x50, 0x02, 0x9a}};
 
-#define LOG_CAPACITY 65536U
 #define MAX_REGIONS 512U
 #define MAX_DTB_BYTES (4U << 20)
 #define MAX_NVME 8U
+#define MAX_RESERVED 128U
 
-static efi_system_table *g_st;
-static efi_boot_services *g_bs;
-static char g_log[LOG_CAPACITY];
-static uint32_t g_log_len;
 static struct mq8b_region g_regions[MAX_REGIONS];
-
-static void out(const char *s) {
-    char16 buf[130];
-    uint32_t n = 0;
-    for (; *s; ++s) {
-        if (g_log_len < LOG_CAPACITY) g_log[g_log_len++] = *s;
-        if (*s == '\n') buf[n++] = '\r';
-        buf[n++] = (char16)(uint8_t)*s;
-        if (n >= 126) {
-            buf[n] = 0;
-            g_st->con_out->output_string(g_st->con_out, buf);
-            n = 0;
-        }
-    }
-    if (n) {
-        buf[n] = 0;
-        g_st->con_out->output_string(g_st->con_out, buf);
-    }
-}
-
-static void out_hex(uint64_t v) {
-    static const char digits[] = "0123456789abcdef";
-    char b[19] = "0x";
-    for (int i = 0; i < 16; ++i)
-        b[2 + i] = digits[(v >> (60 - 4 * i)) & 0xf];
-    b[18] = 0;
-    out(b);
-}
-
-/* " NAME=0x..." in one call */
-static void out_kv(const char *name, uint64_t v) {
-    out(name);
-    out_hex(v);
-}
-
-/* `digits` hex digits without a prefix, for PCI locations and IDs. */
-static void out_hexw(uint64_t v, int digits) {
-    static const char hex[] = "0123456789abcdef";
-    char b[17];
-    for (int i = 0; i < digits; ++i)
-        b[i] = hex[(v >> (4 * (digits - 1 - i))) & 0xf];
-    b[digits] = 0;
-    out(b);
-}
-
-static void out_dec(uint64_t v) {
-    char b[21];
-    int i = 20;
-    b[i] = 0;
-    do {
-        b[--i] = (char)('0' + v % 10);
-        v /= 10;
-    } while (v);
-    out(&b[i]);
-}
-
-static void out_status(const char *what, efi_status st) {
-    out("[Q8B] ERROR: ");
-    out(what);
-    out(" failed, status ");
-    out_hex(st);
-    out("\n");
-}
-
-static int guid_eq(const efi_guid *a, const efi_guid *b) {
-    const uint8_t *x = (const uint8_t *)a, *y = (const uint8_t *)b;
-    for (unsigned i = 0; i < sizeof(*a); ++i)
-        if (x[i] != y[i]) return 0;
-    return 1;
-}
 
 struct cpu_ids {
     uint64_t current_el, midr, mpidr, mmfr0, isar1, isar2, cntfrq;
@@ -769,6 +681,28 @@ static void clean_inval_to_poc(uint64_t start, uint64_t size) {
     __asm__ volatile("dsb sy" ::: "memory");
 }
 
+/* Cuts the firmware DTB's /reserved-memory out of g_regions (gate G5): DSP firmware qebspil starts lives there,
+ * and UEFI may list it as conventional memory. Returns the new count, or (size_t)-1 after printing why. */
+static size_t exclude_reserved(size_t n) {
+    static struct mq8b_region holes[MAX_RESERVED];
+    uint32_t size;
+    const char *why;
+    size_t nh = 0;
+    const uint8_t *fdt = firmware_dtb(&size, &why);
+    const char *err = fdt ? mq8b_fdt_reserved_memory(fdt, size, holes, MAX_RESERVED, &nh) : 0;
+    if (!err) n = mq8b_subtract_regions(g_regions, n, MAX_REGIONS, holes, nh);
+    if (err || n == (size_t)-1) {
+        out("[Q8B] G5 FAIL: firmware DTB /reserved-memory: ");
+        out(err ? err : "too many regions after excluding it");
+        out("\n");
+        return (size_t)-1;
+    }
+    out("[Q8B] G5 ");
+    out_dec(nh);
+    out(" /reserved-memory regions excluded\n");
+    return n;
+}
+
 static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, uint64_t bundle_size,
                        const struct cpu_ids *ids) {
     const char *err = mq8b_validate(bundle, bundle_size);
@@ -790,6 +724,12 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
 
     struct framebuffer fb;
     query_gop(&fb);
+    uint8_t *drv;
+    uint64_t drv_size;
+    efi_status drv_st = read_file(root, u"\\malum\\qebspilaa64.efi", &drv, &drv_size);
+    if (drv_st == EFI_NOT_FOUND) out("[Q8B] G1a skipped: no \\malum\\qebspilaa64.efi, the DSPs stay off\n");
+    else if (drv_st) out_status("reading \\malum\\qebspilaa64.efi", drv_st);
+    else mq8b_start_qebspil(image, drv, drv_size);
 
     efi_memory_descriptor *map;
     uint64_t map_size, capacity, key, desc_size;
@@ -797,6 +737,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     if (st) return out_status("GetMemoryMap", st), st;
     size_t n = collect_regions(map, map_size, desc_size, 0);
     g_bs->free_pool(map);
+    if ((n = exclude_reserved(n)) == (size_t)-1) return EFI_UNSUPPORTED;
 
     struct mq8b_runtime rt = {0};
     if (mq8b_place(g_regions, n, h.mem_size, h.phys_align, h.virt_base, &rt.phys_base) != 0) {

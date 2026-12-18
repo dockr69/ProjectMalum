@@ -172,6 +172,11 @@ def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: C
     else:
         c.check(video == (0, 0), "boot: no GOP, Video display off")
     c.check("[EL2] PSCI SYSTEM_OFF" in out and rc == 0, "boot: PSCI SYSTEM_OFF relayed, QEMU exited cleanly")
+    c.check("[Q8B] G1a starting qebspil" in out and "[Q8B] G1a qebspil resident" in out,
+            "boot: G1a starts \\malum\\qebspilaa64.efi as a driver (QEMU stand-in)")
+    c.check("[QEBSPIL-STANDIN] read \\firmware\\standin.txt: fw-ok" in out,
+            "boot: G1a the driver reads \\firmware from the boot volume via its LoadedImage->DeviceHandle")
+    c.check("[Q8B] G5 0 /reserved-memory regions excluded" in out, "boot: G5 QEMU's DTB reserves no memory")
 
 
 def el1_run(esp: Path, work: Path, c: Checks) -> None:
@@ -182,6 +187,7 @@ def el1_run(esp: Path, work: Path, c: Checks) -> None:
     c.check("[Q8B] G1 CurrentEL=1 (EL1 under the firmware's hypervisor" in out, "el1: G1 accepts EL1 before EBS")
     c.check("gate G1 or G2 failed" not in out, "el1: the loader does not stop at G1")
     c.check("exiting boot services" in out, "el1: the loader reaches ExitBootServices")
+    c.check("[Q8B] G1a skipped: no \\malum\\qebspilaa64.efi" in out, "el1: G1a without qebspil is skipped")
     c.check("[EL2]" not in out and "[Q8B-EL2]" not in out, "el1: the EL2 stub is not entered without EL2")
     c.check(rc == 0, "el1: the loader powers the machine off (ResetSystem), QEMU exited cleanly")
 
@@ -211,7 +217,13 @@ def main() -> int:
         (esp / "malum").mkdir()
         shutil.copyfile(efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
         probe_run(esp, work, c)
+        standin = build_q8b.build_efi(out, clang, build_q8b.find_tool("lld-link", args.llvm_bin),
+                                      ["qebspil_standin.c"], "qebspil_standin.efi", "efi_boot_service_driver")
+        shutil.copyfile(standin, esp / "malum" / "qebspilaa64.efi")
+        (esp / "firmware").mkdir()
+        (esp / "firmware" / "standin.txt").write_bytes("fw-ok".encode("utf-16-le"))
         boot_run(esp, work, (out / "qemu_payload.bin").read_bytes(), el2, c)
+        (esp / "malum" / "qebspilaa64.efi").unlink()
         el1_run(esp, work, c)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True)

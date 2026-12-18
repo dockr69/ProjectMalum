@@ -161,6 +161,33 @@ size_t mq8b_merge_regions(struct mq8b_region *r, size_t count) {
     return out;
 }
 
+size_t mq8b_subtract_regions(struct mq8b_region *r, size_t count, size_t cap, const struct mq8b_region *holes,
+                             size_t nholes) {
+    for (size_t h = 0; h < nholes; ++h) {
+        if (holes[h].size == 0 || holes[h].start > UINT64_MAX - holes[h].size - 0xfff) continue;
+        uint64_t lo = holes[h].start & ~0xfffULL, hi = (holes[h].start + holes[h].size + 0xfff) & ~0xfffULL;
+        for (size_t i = 0; i < count;) {
+            uint64_t start = r[i].start, end = start + r[i].size;
+            if (hi <= start || lo >= end) {
+                ++i;
+                continue;
+            }
+            if (lo > start && hi < end) { /* hole in the middle: keep the head here, append the tail */
+                if (count == cap) return (size_t)-1;
+                r[count++] = (struct mq8b_region){.start = hi, .size = end - hi};
+                r[i++].size = lo - start;
+            } else if (lo > start) {
+                r[i++].size = lo - start;
+            } else if (hi < end) {
+                r[i++] = (struct mq8b_region){.start = hi, .size = end - hi};
+            } else {
+                r[i] = r[--count]; /* swallowed; re-examine the entry moved here */
+            }
+        }
+    }
+    return mq8b_merge_regions(r, count);
+}
+
 int mq8b_place(const struct mq8b_region *regions, size_t count, uint64_t mem_size, uint64_t align,
                uint64_t virt_base, uint64_t *phys_base) {
     if (!is_pow2(align) || mem_size == 0) return -1;
@@ -397,6 +424,60 @@ const char *mq8b_fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *com
     static const struct fdt_errors e = {MQ8B_FDT_NOT_FOUND, "node sits behind a non-identity ranges",
                                         "node has no usable reg"};
     return fdt_find_reg(fdt, size, compatible, exclude, &e, base);
+}
+
+const char *mq8b_fdt_reserved_memory(const uint8_t *fdt, uint64_t size, struct mq8b_region *out, size_t cap,
+                                     size_t *count) {
+    *count = 0;
+    if (!fdt || size < 40 || be32(fdt) != FDT_MAGIC) return "not an FDT";
+    uint64_t total = be32(fdt + 4), so = be32(fdt + 8), str = be32(fdt + 12);
+    uint64_t str_size = be32(fdt + 32), so_size = be32(fdt + 36);
+    if (total > size || so % 4 || so + so_size > total || str + str_size > total) return "FDT header out of bounds";
+    uint32_t depth = 0, in_rsv = 0, ac = 2, sc = 1;
+    uint64_t pos = so, end = so + so_size;
+    while (pos + 4 <= end) {
+        uint32_t tok = be32(fdt + pos);
+        pos += 4;
+        if (tok == FDT_BEGIN_NODE) {
+            uint64_t name = pos;
+            while (pos < end && fdt[pos])
+                ++pos;
+            if (pos >= end) return "FDT node name runs past the structure block";
+            ++depth;
+            if (depth == 2 && str_eq(fdt + name, pos + 1 - name, "reserved-memory")) in_rsv = 1, ac = 2, sc = 1;
+            pos = (pos + 4) & ~3ULL;
+        } else if (tok == FDT_PROP) {
+            if (depth == 0 || pos + 8 > end) return "FDT property outside a node";
+            uint32_t len = be32(fdt + pos), name = be32(fdt + pos + 4);
+            pos += 8;
+            if (len > end - pos || name >= str_size) return "FDT property out of bounds";
+            const uint8_t *v = fdt + pos, *nm = fdt + str + name;
+            uint64_t nm_avail = str_size - name;
+            if (in_rsv && depth == 2 && len == 4 && str_eq(nm, nm_avail, "#address-cells")) ac = be32(v);
+            if (in_rsv && depth == 2 && len == 4 && str_eq(nm, nm_avail, "#size-cells")) sc = be32(v);
+            if (in_rsv && depth == 3 && str_eq(nm, nm_avail, "reg")) {
+                uint32_t entry = (ac + sc) * 4;
+                if (ac < 1 || ac > 2 || sc < 1 || sc > 2 || len == 0 || len % entry)
+                    return "/reserved-memory reg is malformed";
+                for (uint32_t off = 0; off < len; off += entry) {
+                    if (*count == cap) return "too many /reserved-memory regions";
+                    struct mq8b_region *r = &out[(*count)++];
+                    fdt_cells(v + off, ac, &r->start);
+                    fdt_cells(v + off + ac * 4, sc, &r->size);
+                }
+            }
+            pos = (pos + len + 3) & ~3ULL;
+        } else if (tok == FDT_END_NODE) {
+            if (depth == 0) return "unbalanced FDT end node";
+            if (depth == 2) in_rsv = 0;
+            --depth;
+        } else if (tok == FDT_END) {
+            break;
+        } else if (tok != FDT_NOP) {
+            return "unknown FDT token";
+        }
+    }
+    return NULL;
 }
 
 int mq8b_fdt_root_compatible(const uint8_t *fdt, uint64_t size, const char *compatible) {

@@ -52,6 +52,27 @@ static const char *kind_name(uint32_t kind) {
     return kind == MQ8B_SMMU_TRANSLATE ? "translate" : kind == MQ8B_SMMU_BYPASS ? "bypass" : "fault";
 }
 
+static void print_regions(const struct mq8b_region *r, size_t n) {
+    for (size_t i = 0; i < n; ++i)
+        printf("%s%#llx+%#llx", i ? " " : "", (unsigned long long)r[i].start, (unsigned long long)r[i].size);
+    printf("\n");
+}
+
+/* "START+SIZE START+SIZE ..." */
+static size_t parse_regions(const char *s, struct mq8b_region *r, size_t cap) {
+    size_t n = 0;
+    char *end;
+    while (*s && n < cap) {
+        r[n].start = strtoull(s, &end, 0);
+        r[n].size = strtoull(end + 1, &end, 0);
+        ++n;
+        s = end;
+        while (*s == ' ')
+            ++s;
+    }
+    return n;
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && !strcmp(argv[1], "abi")) {
         printf("version %u\nfix.nvme_bar0 %d\nfix.nvme_bar0_size %d\n", MQ8B_ABI_VERSION, MQ8B_FIX_NVME_BAR0,
@@ -115,6 +136,26 @@ int main(int argc, char **argv) {
         uint32_t v;
         int changed = mq8b_s2cr_bypass((uint32_t)num(argv[2]), &v);
         printf("%#x %s\n", v, changed ? "changed" : "already");
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "reserved")) {
+        uint64_t size;
+        uint8_t *b = slurp(argv[2], &size);
+        if (!b) return 2;
+        struct mq8b_region r[64];
+        size_t n = 0;
+        const char *err = mq8b_fdt_reserved_memory(b, size, r, 64, &n);
+        if (err) printf("ERR %s\n", err);
+        else print_regions(r, n);
+        free(b);
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "subtract")) {
+        static struct mq8b_region r[512], h[1024];
+        size_t n = parse_regions(argv[2], r, 512), nh = parse_regions(argv[3], h, 1024);
+        size_t got = mq8b_subtract_regions(r, n, 512, h, nh);
+        if (got == (size_t)-1) printf("ERR too many regions\n");
+        else print_regions(r, got);
         return 0;
     }
     if (argc == 4 && !strcmp(argv[1], "rootcompat")) {

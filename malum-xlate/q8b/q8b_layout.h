@@ -80,6 +80,16 @@ const char *mq8b_fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *com
                               uint64_t *base);
 
 /* mq8b_fdt_find_reg for "arm,gic-v3": the distributor (gate G8). */
+/* Every reg entry of the /reserved-memory children (dynamic ones without reg are skipped), in the cell sizes
+ * of /reserved-memory. NULL on success with *count entries in out, else the reason. */
+const char *mq8b_fdt_reserved_memory(const uint8_t *fdt, uint64_t size, struct mq8b_region *out, size_t cap,
+                                     size_t *count);
+
+/* Removes every hole, widened to whole 4 KiB pages, from regions (count of cap entries used); returns the new
+ * count, sorted and merged, or (size_t)-1 if splitting needs more than cap entries. */
+size_t mq8b_subtract_regions(struct mq8b_region *regions, size_t count, size_t cap, const struct mq8b_region *holes,
+                             size_t nholes);
+
 /* 1 if the FDT's root node lists `compatible` (a whole string) in its compatible property, else 0. */
 int mq8b_fdt_root_compatible(const uint8_t *fdt, uint64_t size, const char *compatible);
 const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gicd);
