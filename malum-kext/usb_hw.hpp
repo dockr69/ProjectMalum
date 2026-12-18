@@ -27,6 +27,8 @@ void on_cable(bool attached) noexcept;
 void on_reset() noexcept;
 void on_connect_done(uint32_t speed) noexcept; /* usbdev::abi::kSpeed* */
 void on_setup(const uint8_t setup[8]) noexcept;
-void on_complete(uint8_t addr, uint32_t actual, bool ok) noexcept;
+/* ticket: how many queue calls this endpoint had accepted when it accepted the one this ends (1 for the first),
+ * so a completion that raced an abort cannot end the request queued after it. */
+void on_complete(uint8_t addr, uint32_t actual, bool ok, uint32_t ticket) noexcept;
 
 } // namespace ravyn::usbdev_q8b

@@ -19,12 +19,13 @@ constexpr uint32_t kSetupWaitMs = 3000u;
 
 struct Done {
     uint8_t addr;
-    uint32_t len;
+    uint32_t len, ticket;
 };
 
 IOLock *g_lock = nullptr;
 Done g_ring[kRing]{};
 uint32_t g_head = 0u, g_count = 0u;
+uint32_t g_starts[32]{}; /* accepted queue calls per physical endpoint: the completion tickets */
 volatile bool g_ready = false;
 volatile bool g_connected = false;
 volatile bool g_idle = true;
@@ -43,11 +44,15 @@ bool hw_activate(uint8_t, uint8_t, uint16_t) noexcept {
 }
 void hw_nothing(uint8_t) noexcept {}
 bool hw_queue(uint8_t addr, uint64_t, uint32_t len, bool) noexcept {
-    if ((addr & 0x7fu) != 0u && !(addr & 0x80u)) return true; /* bulk/interrupt OUT: no host data */
+    uint32_t &starts = g_starts[((addr & 0x0fu) << 1) | (addr >> 7)];
+    if ((addr & 0x7fu) != 0u && !(addr & 0x80u)) { /* bulk/interrupt OUT: no host data */
+        ++starts;
+        return true;
+    }
     kpi_IOLockLock(g_lock);
     const bool room = g_count < kRing;
     if (room) {
-        g_ring[(g_head + g_count) % kRing] = Done{addr, len};
+        g_ring[(g_head + g_count) % kRing] = Done{addr, len, ++starts};
         ++g_count;
     }
     kpi_IOLockUnlock(g_lock);
@@ -93,7 +98,7 @@ bool pop(Done &d) noexcept {
 void pump() noexcept {
     Done d{};
     while (pop(d))
-        usbdev_q8b::on_complete(d.addr, d.len, true);
+        usbdev_q8b::on_complete(d.addr, d.len, true, d.ticket);
 }
 
 /* Pumps completions until the control transfer is over, at most kSetupWaitMs. */

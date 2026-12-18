@@ -26,7 +26,7 @@ from typing import Callable
 # DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size) -> (blob, [(kind, width, offset, addend)])
 DtFactory = Callable[[int, int, int, int], tuple[bytes, list[tuple[int, int, int, int]]]]
 
-ABI_VERSION = 6
+ABI_VERSION = 7
 BUNDLE_MAGIC = 0x4238514D
 HEADER_FMT = "<6I6Q2IQ2Q2IQ2I"
 SEGMENT_FMT = "<IIQQQQ"

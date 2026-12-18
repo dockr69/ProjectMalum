@@ -61,6 +61,8 @@ int mq8b_place(const struct mq8b_region *regions, size_t count, uint64_t mem_siz
 
 /* Applies every fixup. seg_dest[i] is where segment i was copied (mem_size bytes). Returns NULL on
  * success or a static description of the failure (a value too wide for a 4-byte fixup). */
+/* The segment and offset of the first fixup of `kind`; 0 if the bundle has none. */
+int mq8b_fixup_find(const uint8_t *bundle, uint32_t kind, uint32_t *segment, uint64_t *offset);
 const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest, const struct mq8b_runtime *rt);
 
 /* Returns NULL if rt's GOP framebuffer can carry the EL2 stub's text console: 32 bpp, geometry that fits

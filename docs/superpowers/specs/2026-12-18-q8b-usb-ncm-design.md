@@ -98,6 +98,9 @@ Three layers in the q8b kext, each its own file under 1000 lines:
    unroutable one, turns the gadget off. The loader writes the outcome into `dma` (fixup 12), which the kext
    checks before it starts the controller. Probe gate G12 prints usb0/usb1 `GSNPSID`, `GCTL`, `DSTS` and the
    qscratch PHY words, last in the probe with the log saved before each controller.
+   Bundle ABI 7 adds the address of that `dma` cell to the handoff: if the stub's S2CR write does not take,
+   the stub clears the cell (and cleans its cache line), so the kext never starts DMA through a translating
+   or faulting route.
 
 Addressing: the MAC address of both ends is derived from a stable board value (the NVMe serial or the
 SoC serial) so the Mac sees the same interface across boots.
@@ -133,6 +136,10 @@ and `AppleUSBDeviceNCM` attaches and creates its interface. It cannot prove the 
   be the iOS CoreDevice variant); settled in U2 by trying the plain `AppleUSBNCMControl`/`Data` pair first.
 - Without userland (before the NVMe root) nothing assigns an IP address, so U2 shows link and traffic
   counters but no `ping`; a kext-set static address is a possible later aid, not part of this design.
+- **[open]** Cable pull. With VBUS forced valid in qscratch, a high-speed device sees no detach: the
+  controller reports suspend or a link-state change, not Disconnect. Until the board shows which events
+  arrive, a pull leaves queued transfers and the family's link up until the next host's bus reset recovers
+  them. Settled in U1 by logging DSTS link state and the events across a pull.
 - SuperSpeed needs the QMP combo PHY in the right cable orientation, normally told by pmic-glink; without
   it, trying both orientations is the plan for U4.
 

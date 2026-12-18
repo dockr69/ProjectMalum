@@ -208,6 +208,18 @@ void mq8b_rt_set_nvme(struct mq8b_runtime *rt, const struct mq8b_nvme *first) {
     rt->nvme_bar0_size = first ? first->bar0_size : 0;
 }
 
+int mq8b_fixup_find(const uint8_t *bundle, uint32_t kind, uint32_t *segment, uint64_t *offset) {
+    struct mq8b_bundle_header h = mq8b_header(bundle);
+    for (uint32_t i = 0; i < h.fixup_count; ++i) {
+        struct mq8b_fixup f = fixup_at(bundle, &h, i);
+        if (f.kind != kind) continue;
+        *segment = f.segment;
+        *offset = f.offset;
+        return 1;
+    }
+    return 0;
+}
+
 const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest,
                               const struct mq8b_runtime *rt) {
     struct mq8b_bundle_header h = mq8b_header(bundle);

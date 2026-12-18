@@ -78,7 +78,8 @@ int main(int argc, char **argv) {
         printf("header.usb_sid %zu\nhandoff.apps_smmu_base %zu\nhandoff.usb_sid %zu\nhandoff.usb_s2cr_index %zu\n",
                offsetof(struct mq8b_bundle_header, usb_sid), offsetof(struct mq8b_handoff, apps_smmu_base),
                offsetof(struct mq8b_handoff, usb_sid), offsetof(struct mq8b_handoff, usb_s2cr_index));
-        printf("fix.usb_dma %d\n", MQ8B_FIX_USB_DMA);
+        printf("fix.usb_dma %d\nhandoff.usb_dma_cell %zu\n", MQ8B_FIX_USB_DMA,
+               offsetof(struct mq8b_handoff, usb_dma_cell));
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "gic")) {
@@ -198,6 +199,18 @@ int main(int argc, char **argv) {
         else
             printf("NONE\n");
         free(r);
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "fixfind")) {
+        uint64_t size, offset = 0;
+        uint8_t *b = slurp(argv[2], &size);
+        if (!b) return 2;
+        uint32_t segment = 0;
+        if (mq8b_validate(b, size) || !mq8b_fixup_find(b, (uint32_t)num(argv[3]), &segment, &offset))
+            printf("none\n");
+        else
+            printf("%u %llu\n", segment, (unsigned long long)offset);
+        free(b);
         return 0;
     }
     if ((argc == 11 || argc == 13) && !strcmp(argv[1], "fixup")) {

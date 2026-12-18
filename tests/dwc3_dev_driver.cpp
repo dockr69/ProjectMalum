@@ -39,6 +39,10 @@ bool g_csftrst_sticks = false;
 uint32_t g_evt_pos = 0, g_evt_pending = 0;
 alignas(4096) uint8_t g_dma[ravyn::dwc3::kDmaBytes];
 std::vector<std::string> g_calls;
+uint32_t g_last_ticket = 0;
+bool g_start_too_soon = false;
+int g_end_pending_phys = -1;
+uint32_t g_last_end_wait[32] = {};
 
 constexpr uint32_t dep_cmd_reg(uint32_t phys) {
     return 0xc80cu + 0x10u * phys;
@@ -50,10 +54,24 @@ uint32_t core_rd(uint32_t off) noexcept {
 }
 void core_wr(uint32_t off, uint32_t v) noexcept {
     g_writes.push_back({true, off, v});
+    if (off >= 0xc800u && off < 0xca00u && (off & 0xfu) == 0xcu && (v & 0xfu) == 6u) {
+        const uint32_t phys = (off - 0xc80cu) / 0x10u;
+        /* a StartTransfer right after an EndTransfer on the same endpoint, without the wait, is an error */
+        for (size_t i = g_writes.size() - 1; i-- > 0;)
+            if (g_writes[i].core && g_writes[i].off == off) {
+                if ((g_writes[i].val & 0xfu) == 8u && g_last_end_wait[phys] < 100u) g_start_too_soon = true;
+                break;
+            }
+    }
+    if (off >= 0xc800u && off < 0xca00u && (off & 0xfu) == 0xcu && (v & 0xfu) == 8u)
+        g_end_pending_phys = static_cast<int>((off - 0xc80cu) / 0x10u),
+        g_last_end_wait[g_end_pending_phys] = 0;
     if (off == DCTL && (v & kCsftrst) && !g_csftrst_sticks) v &= ~kCsftrst;
     if (off >= 0xc800u && off < 0xca00u && (off & 0xfu) == 0xcu) {
         const uint32_t phys = (off - 0xc80cu) / 0x10u;
-        v = (v & ~kCmdAct) | (phys << 16); /* resource index = physical endpoint */
+        /* DEPCMD reads back the parameter bits as written; StartTransfer returns its resource index. */
+        v &= ~kCmdAct;
+        if ((v & 0xfu) == 6u) v = (v & ~(0x7fu << 16)) | ((phys + 1u) << 16);
     }
     if (off == GEVNTCOUNT) {
         g_evt_pending -= v;
@@ -71,7 +89,10 @@ void qs_wr(uint32_t off, uint32_t v) noexcept {
 }
 void nop_sync(void *, uint32_t) noexcept {}
 void nop() noexcept {}
-void nop_delay(uint32_t) noexcept {}
+/* Time waited after the last EndTransfer, per endpoint. */
+void nop_delay(uint32_t us) noexcept {
+    if (g_end_pending_phys >= 0) g_last_end_wait[g_end_pending_phys] += us;
+}
 
 void inject(uint32_t raw) {
     std::memcpy(g_dma + (g_evt_pos + g_evt_pending) % 4096u, &raw, 4);
@@ -190,7 +211,7 @@ bool disconnect_ends_transfers() {
 bool control_in_transfer() {
     CHECK(dwc3::dev_init(env()));
     const uint8_t setup[8] = {0x80, 0x06, 0x00, 0x01, 0x00, 0x00, 0x12, 0x00};
-    std::memcpy(g_dma + 4096 + 1024, setup, 8);
+    std::memcpy(g_dma + 4096 + 2048, setup, 8);
     inject(ep_event(0, 1));
     dwc3::dev_poll();
     CHECK(g_calls.back() == "setup 80 06");
@@ -198,13 +219,13 @@ bool control_in_transfer() {
     CHECK(hw.queue(0x80, 0x90000000ull, 18, false));
     CHECK(cmds(1).back().first == 6u);
     uint32_t trb[4];
-    std::memcpy(trb, g_dma + 4096 + 32, 16);
+    std::memcpy(trb, g_dma + 4096 + 64, 16);
     CHECK(((trb[3] >> 4) & 0x3fu) == 5u && trb[2] == 18u); /* ControlData, 18 bytes */
     trb[2] = 0;                                            /* all moved */
-    std::memcpy(g_dma + 4096 + 32, trb, 16);
+    std::memcpy(g_dma + 4096 + 64, trb, 16);
     inject(ep_event(1, 1));
     dwc3::dev_poll();
-    CHECK(g_calls.back() == "complete 128 18 ok");
+    CHECK(g_calls.back() == "complete 128 18 ok" && g_last_ticket == 1u); /* first start on phys 1 */
     const size_t before = cmds(0).size();
     CHECK(hw.queue(0x00, 0x90000000ull, 0, false));
     CHECK(cmds(0).size() == before); /* not before XferNotReady(Status) */
@@ -215,10 +236,63 @@ bool control_in_transfer() {
     CHECK(((trb[3] >> 4) & 0x3fu) == 4u); /* ControlStatus3 */
     inject(ep_event(0, 1));
     dwc3::dev_poll();
-    CHECK(g_calls.back() == "complete 0 0 ok");
+    CHECK(g_calls.back() == "complete 0 0 ok" && g_last_ticket == 1u); /* first start on phys 0 */
     hw.ep0_idle();
     std::memcpy(trb, g_dma + 4096, 16);
     CHECK(((trb[3] >> 4) & 0x3fu) == 2u && cmds(0).back().first == 6u); /* the next setup */
+    return true;
+}
+
+/* The StartTransfer parameter 1 (TRB address low word) last written for an endpoint. */
+uint32_t last_start_trb(uint32_t phys) {
+    uint32_t par1 = 0;
+    for (size_t i = 0; i < g_writes.size(); ++i) {
+        if (g_writes[i].core && g_writes[i].off == dep_cmd_reg(phys) - 8u) par1 = g_writes[i].val;
+    }
+    return par1;
+}
+
+/* Review finding 1: an endpoint pair's TRBs must not share a 64-byte cache line (no dma-coherent). */
+bool trbs_do_not_share_cache_lines() {
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    CHECK(hw.activate(0x02, 2, 512) && hw.activate(0x82, 2, 512));
+    CHECK(hw.queue(0x02, 0x90000000ull, 512, false) && hw.queue(0x82, 0x90010000ull, 512, false));
+    const uint32_t out = last_start_trb(4), in = last_start_trb(5);
+    CHECK(out % 64u == 0u && in % 64u == 0u && out / 64u != in / 64u);
+    return true;
+}
+
+/* Review finding 2: only StartTransfer yields the resource index EndTransfer must name. */
+bool resource_survives_other_commands() {
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    CHECK(hw.activate(0x81, 2, 512));
+    CHECK(hw.queue(0x81, 0x90000000ull, 1500, false));
+    hw.stall(0x81, true);
+    hw.stall(0x81, false);
+    hw.abort(0x81);
+    uint32_t end = 0;
+    for (const auto &w : g_writes)
+        if (w.core && w.off == dep_cmd_reg(3) && (w.val & 0xfu) == 8u) end = w.val;
+    CHECK(((end >> 16) & 0x7fu) == 4u); /* the model's resource for physical endpoint 3 */
+    return true;
+}
+
+/* Review finding 3: no StartTransfer right after an EndTransfer; an armed setup TRB survives a reset. */
+bool end_transfer_is_waited_for() {
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    CHECK(hw.activate(0x81, 2, 512));
+    CHECK(hw.queue(0x81, 0x90000000ull, 1500, false));
+    hw.abort(0x81);
+    CHECK(hw.queue(0x81, 0x90000000ull, 1500, false));
+    CHECK(!g_start_too_soon);
+    const size_t ep0_cmds = cmds(0).size();
+    inject(dev_event(1)); /* reset while the first setup TRB is armed */
+    dwc3::dev_poll();
+    CHECK(cmds(0).size() == ep0_cmds);
+    CHECK(!g_start_too_soon);
     return true;
 }
 
@@ -234,6 +308,9 @@ const Case kCases[] = {
     {"reset_returns_ep0_to_setup", reset_returns_ep0_to_setup},
     {"disconnect_ends_transfers", disconnect_ends_transfers},
     {"control_in_transfer", control_in_transfer},
+    {"trbs_do_not_share_cache_lines", trbs_do_not_share_cache_lines},
+    {"resource_survives_other_commands", resource_survives_other_commands},
+    {"end_transfer_is_waited_for", end_transfer_is_waited_for},
 };
 
 } // namespace
@@ -254,7 +331,8 @@ void on_setup(const uint8_t setup[8]) noexcept {
     std::snprintf(b, sizeof(b), "setup %02x %02x", setup[0], setup[1]);
     g_calls.push_back(b);
 }
-void on_complete(uint8_t addr, uint32_t actual, bool ok) noexcept {
+void on_complete(uint8_t addr, uint32_t actual, bool ok, uint32_t ticket) noexcept {
+    g_last_ticket = ticket;
     g_calls.push_back("complete " + std::to_string(addr) + " " + std::to_string(actual) +
                       (ok ? " ok" : " err"));
 }

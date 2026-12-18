@@ -29,7 +29,10 @@ constexpr uint32_t QS_HS_PHY_CTRL = 0x10u, QS_SS_PHY_CTRL = 0x30u;
 constexpr uint32_t kQsUtmiVbusValid = 1u << 20, kQsSwSessvldSel = 1u << 28, kQsLane0PwrPresent = 1u << 24;
 
 constexpr uint32_t kEventBytes = 4096u;
-constexpr uint32_t kTrbOffset = 4096u, kSetupOffset = kTrbOffset + 32u * 2u * 16u;
+/* 64 bytes (one cache line) per physical endpoint: the controller is not coherent, so two endpoints' TRBs must
+ * never share a line that one side's clean could write back over the other's completion. */
+constexpr uint32_t kTrbStride = 64u, kTrbOffset = 4096u, kSetupOffset = kTrbOffset + 32u * kTrbStride;
+constexpr uint32_t kEndTransferWaitUs = 100u; /* databook, as Linux documents it: EndTransfer without IOC */
 constexpr uint32_t kPollStepUs = 100u, kPollSteps = 1000u; /* 100 ms */
 constexpr uint32_t kCmdSteps = 1000u;                      /* 1 ms at 1 us */
 constexpr uint32_t kChunk = 32u;                           /* events handled per locked pass */
@@ -41,13 +44,14 @@ struct EpState {
     uint8_t type, resource;
     uint16_t mps;
     uint32_t req_len, trb_len;
+    uint32_t starts; /* accepted queue calls: the completion ticket (usb_hw.hpp on_complete) */
 };
 
 struct Action {
     enum Kind : uint8_t { Cable, Reset, ConnectDone, Setup, Complete } kind;
     uint8_t addr;
     bool ok;
-    uint32_t value;
+    uint32_t value, ticket;
     uint8_t setup[8];
 };
 
@@ -73,10 +77,10 @@ uint8_t addr_of(uint8_t phys) noexcept {
     return static_cast<uint8_t>((phys >> 1) | ((phys & 1u) << 7));
 }
 Trb *trbs(uint8_t phys) noexcept {
-    return reinterpret_cast<Trb *>(g_env.dma.va + kTrbOffset + 32u * phys);
+    return reinterpret_cast<Trb *>(g_env.dma.va + kTrbOffset + kTrbStride * phys);
 }
 uint64_t trb_pa(uint8_t phys) noexcept {
-    return g_env.dma.pa + kTrbOffset + 32u * phys;
+    return g_env.dma.pa + kTrbOffset + kTrbStride * phys;
 }
 uint16_t ep0_mps() noexcept {
     return g_dsts_speed >= 4u ? 512u : 64u;
@@ -104,7 +108,8 @@ bool dep_cmd(uint8_t phys, const DepCmd &c) noexcept {
     for (uint32_t i = 0; i < kCmdSteps; ++i) {
         const uint32_t v = rd(base + 0xcu);
         if (!(v & kCmdAct)) {
-            g_ep[phys].resource = static_cast<uint8_t>((v >> 16) & 0x7fu);
+            if ((c.cmd & 0xfu) == 6u)
+                g_ep[phys].resource = static_cast<uint8_t>((v >> 16) & 0x7fu); /* StartTransfer */
             return ((v >> 12) & 0xfu) == 0u;
         }
         g_env.delay_us(1u);
@@ -120,12 +125,19 @@ bool start_trbs(uint8_t phys, uint32_t count) noexcept {
 
 void end_transfer_on(uint8_t phys) noexcept {
     if (!g_ep[phys].busy) return;
-    (void)dep_cmd(phys, end_transfer(g_ep[phys].resource, true));
+    DepCmd c = end_transfer(g_ep[phys].resource, true);
+    c.cmd &= ~(1u << 8); /* no CMDIOC: wait the fixed time instead of the CmdComplete event */
+    (void)dep_cmd(phys, c);
+    g_env.delay_us(kEndTransferWaitUs); /* before the next StartTransfer on this endpoint */
     g_ep[phys].busy = false;
 }
 
 /* The next setup packet: an 8-byte ControlSetup TRB on physical endpoint 0. */
 void arm_setup() noexcept {
+    if (g_ep0 == Ep0::Setup && g_ep[0].busy) { /* already waiting for a setup packet: keep that TRB */
+        g_status_ready = g_status_req = false;
+        return;
+    }
     end_transfer_on(0);
     end_transfer_on(1);
     trbs(0)[0] = make_trb(g_env.dma.pa + kSetupOffset, 8u, TrbType::ControlSetup, true, true, false);
@@ -175,7 +187,7 @@ bool hw_activate(uint8_t addr, uint8_t type, uint16_t mps) noexcept {
     if (!dep_cmd(phys, depcfg(phys, type, mps, in ? num : 0u, 0u, false)) || !dep_cmd(phys, depxfercfg()))
         return false;
     wr(DALEPENA, rd(DALEPENA) | (1u << phys));
-    g_ep[phys] = EpState{true, false, type, g_ep[phys].resource, mps, 0u, 0u};
+    g_ep[phys] = EpState{true, false, type, g_ep[phys].resource, mps, 0u, 0u, g_ep[phys].starts};
     return true;
 }
 
@@ -204,11 +216,14 @@ bool queue_ep0(uint8_t addr, uint64_t dma, uint32_t len) noexcept {
         trbs(phys)[0] = make_trb(dma, trb_len, TrbType::ControlData, true, true, false);
         g_ep[phys].req_len = len;
         g_ep[phys].trb_len = trb_len;
-        return start_trbs(phys, 1);
+        if (!start_trbs(phys, 1)) return false;
+        ++g_ep[phys].starts;
+        return true;
     }
     if (g_ep0 == Ep0::StatusWait && len == 0u && in == g_plan.status_in) {
         g_status_req = true;
         g_status_addr = addr;
+        ++g_ep[phys_of(addr)].starts;
         if (g_status_ready) start_status();
         return true;
     }
@@ -226,7 +241,9 @@ bool hw_queue(uint8_t addr, uint64_t dma, uint32_t len, bool zlp) noexcept {
     e.trb_len = in ? len : round_up(len, e.mps); /* an OUT TRB takes whole packets */
     trbs(phys)[0] = make_trb(dma, e.trb_len, TrbType::Normal, !extra, !extra, extra);
     if (extra) trbs(phys)[1] = make_trb(dma, 0u, TrbType::Normal, true, true, false);
-    return start_trbs(phys, extra ? 2u : 1u);
+    if (!start_trbs(phys, extra ? 2u : 1u)) return false;
+    ++e.starts;
+    return true;
 }
 
 void hw_stall(uint8_t addr, bool on) noexcept {
@@ -276,20 +293,20 @@ void device_event(const Event &e, Action *out, uint32_t &n) noexcept {
         end_all(false);
         wr(DCFG, rd(DCFG) & ~kDcfgDevaddrMask);
         arm_setup();
-        push(out, n, Action{Action::Cable, 0, false, 0, {}});
-        push(out, n, Action{Action::Cable, 0, true, 1, {}}); /* ready for the next host */
+        push(out, n, Action{Action::Cable, 0, false, 0, 0, {}});
+        push(out, n, Action{Action::Cable, 0, true, 1, 0, {}}); /* ready for the next host */
         break;
     case kDevEvtReset:
         end_all(false);
         wr(DCFG, rd(DCFG) & ~kDcfgDevaddrMask);
         arm_setup();
-        push(out, n, Action{Action::Reset, 0, true, 0, {}});
+        push(out, n, Action{Action::Reset, 0, true, 0, 0, {}});
         break;
     case kDevEvtConnectDone:
         g_dsts_speed = rd(DSTS) & 7u;
         (void)dep_cmd(0, depcfg(0, 0, ep0_mps(), 0, 0, true));
         (void)dep_cmd(1, depcfg(1, 0, ep0_mps(), 0, 0, true));
-        push(out, n, Action{Action::ConnectDone, 0, true, usb_speed(), {}});
+        push(out, n, Action{Action::ConnectDone, 0, true, usb_speed(), 0, {}});
         break;
     default: /* link state changes need no action at high speed */
         break;
@@ -310,7 +327,7 @@ void ep0_event(const Event &e, Action *out, uint32_t &n) noexcept {
     const bool ok = (e.status & 1u) == 0u;
     if (g_ep0 == Ep0::Setup && e.ep == 0u) {
         g_env.sync(g_env.dma.va + kSetupOffset, 8u);
-        Action a{Action::Setup, 0, ok, 0, {}};
+        Action a{Action::Setup, 0, ok, 0, 0, {}};
         for (int i = 0; i < 8; ++i)
             a.setup[i] = g_env.dma.va[kSetupOffset + i];
         g_plan = ep0_plan(a.setup);
@@ -320,11 +337,13 @@ void ep0_event(const Event &e, Action *out, uint32_t &n) noexcept {
         g_env.sync(trbs(e.ep), 16u);
         const uint32_t moved = ep.trb_len - trb_remaining(trbs(e.ep)[0]);
         g_ep0 = Ep0::StatusWait;
-        push(out, n,
-             Action{Action::Complete, addr_of(e.ep), ok, moved < ep.req_len ? moved : ep.req_len, {}});
+        push(
+            out, n,
+            Action{
+                Action::Complete, addr_of(e.ep), ok, moved < ep.req_len ? moved : ep.req_len, ep.starts, {}});
     } else if (g_ep0 == Ep0::Status) {
         g_ep0 = Ep0::Idle;
-        push(out, n, Action{Action::Complete, g_status_addr, ok, 0, {}});
+        push(out, n, Action{Action::Complete, g_status_addr, ok, 0, g_ep[phys_of(g_status_addr)].starts, {}});
     }
 }
 
@@ -343,6 +362,7 @@ void ep_event(const Event &e, Action *out, uint32_t &n) noexcept {
                 addr_of(e.ep),
                 (e.status & 1u) == 0u,
                 moved < ep.req_len ? moved : ep.req_len,
+                ep.starts,
                 {}});
 }
 
@@ -361,7 +381,7 @@ void run(const Action &a) noexcept {
         usbdev_q8b::on_setup(a.setup);
         break;
     case Action::Complete:
-        usbdev_q8b::on_complete(a.addr, a.value, a.ok);
+        usbdev_q8b::on_complete(a.addr, a.value, a.ok, a.ticket);
         break;
     }
 }
@@ -416,7 +436,7 @@ void dev_poll() noexcept {
             Locked l;
             if (g_cable_pending) {
                 g_cable_pending = false;
-                push(actions, n, Action{Action::Cable, 0, true, 1, {}});
+                push(actions, n, Action{Action::Cable, 0, true, 1, 0, {}});
             }
             const uint32_t pending = rd(GEVNTCOUNT) & 0xfffcu;
             const uint32_t take = pending < 4u * kChunk ? pending : 4u * kChunk;

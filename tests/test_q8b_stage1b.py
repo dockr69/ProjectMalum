@@ -543,6 +543,25 @@ class TestQemuXnuKext(unittest.TestCase):
 
 
 class TestBundleLayout(HarnessTestCase):
+    def test_usb_dma_cell_is_found_for_the_stub(self) -> None:
+        """Final review finding 8: the stub clears the DT dma cell when its S2CR write does not take, so the
+        loader must find where fixup 12 lands: in the DT segment, at the fixup's offset."""
+        usb0 = qb.USB_GADGETS["usb0"]
+        blob = self.bundle(usb_gadget=usb0, devicetree=lambda *_: build(mem_size=0x10000000, usb_gadget=usb0))
+        p = self.tmp / "usb.bin"
+        p.write_bytes(blob)
+        hdr = struct.unpack_from(qb.HEADER_FMT, blob)
+        fix_at = struct.calcsize(qb.HEADER_FMT) + hdr[3] * struct.calcsize(qb.SEGMENT_FMT)
+        fixups = [struct.unpack_from(qb.FIXUP_FMT, blob, fix_at + i * struct.calcsize(qb.FIXUP_FMT))
+                  for i in range(hdr[4])]
+        want = [(f[1], f[4]) for f in fixups if f[0] == qb.FIX_USB_DMA]
+        self.assertEqual(len(want), 1)
+        self.assertEqual(want[0][0], hdr[3] - 1)  # the DT is the last segment
+        self.assertEqual(self.run_harness("fixfind", str(p), str(qb.FIX_USB_DMA)).split(),
+                         [str(want[0][0]), str(want[0][1])])
+        p.write_bytes(self.bundle())
+        self.assertEqual(self.run_harness("fixfind", str(p), str(qb.FIX_USB_DMA)).strip(), "none")
+
     def bundle(self, **kw) -> bytes:
         elf = minimal_elf([(0x40080000, 0x40, 0x40), (0x40080040, 0, 0x2000)])
         args = dict(el2_elf=elf, el2_bin=b"\xaa" * 0x40, kernel=b"\x1f\x20\x03\xd5" * 64, entry_offset=0,

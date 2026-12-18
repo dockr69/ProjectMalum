@@ -45,6 +45,37 @@ def build_dev_driver(test_class):
     return exe
 
 
+class TestUsbEpq(unittest.TestCase):
+    """The per-endpoint request FIFO under usbdev_q8b (final review findings 4 and 5)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            raise unittest.SkipTest("no host C++ compiler")
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.exe = Path(tmp.name) / "usb_epq_driver"
+        subprocess.run([cxx, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-I", KEXT,
+                        TESTS / "usb_epq_driver.cpp", "-o", cls.exe], check=True)
+
+    def run_case(self, name):
+        result = subprocess.run([self.exe, name], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_stale_completion_is_dropped(self):
+        self.run_case("stale_completion_is_dropped")
+
+    def test_flush_does_not_start_requeued_requests(self):
+        self.run_case("flush_does_not_start_requeued_requests")
+
+    def test_refused_start_with_requeue_is_bounded(self):
+        self.run_case("refused_start_with_requeue_is_bounded")
+
+    def test_flush_without_restart_keeps_queue(self):
+        self.run_case("flush_without_restart_keeps_queue")
+
+
 class TestDwc3Dev(unittest.TestCase):
     """The device-mode driver's register sequences and event handling (plan Task 6)."""
 
@@ -73,6 +104,15 @@ class TestDwc3Dev(unittest.TestCase):
 
     def test_control_in_transfer(self):
         self.run_case("control_in_transfer")
+
+    def test_trbs_do_not_share_cache_lines(self):
+        self.run_case("trbs_do_not_share_cache_lines")
+
+    def test_resource_survives_other_commands(self):
+        self.run_case("resource_survives_other_commands")
+
+    def test_end_transfer_is_waited_for(self):
+        self.run_case("end_transfer_is_waited_for")
 
 
 class TestDwc3Proto(unittest.TestCase):

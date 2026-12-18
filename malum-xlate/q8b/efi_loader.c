@@ -869,6 +869,10 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     uint64_t apps_smmu = 0;
     int32_t usb_s2cr = usb_gadget_route(root, h.usb_sid, &apps_smmu, &rt.usb_dma);
     err = mq8b_apply_fixups(bundle, seg_dest, &rt);
+    uint32_t cell_seg = 0;
+    uint64_t cell_off = 0, usb_cell = 0;
+    if (!err && rt.usb_dma && usb_s2cr >= 0 && mq8b_fixup_find(bundle, MQ8B_FIX_USB_DMA, &cell_seg, &cell_off))
+        usb_cell = (uint64_t)(uintptr_t)seg_dest[cell_seg] + cell_off;
     if (err) {
         out("[Q8B] ERROR: fixup: ");
         out(err);
@@ -905,6 +909,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         .apps_smmu_base = apps_smmu,
         .usb_sid = apps_smmu ? h.usb_sid : 0,
         .usb_s2cr_index = usb_s2cr,
+        .usb_dma_cell = usb_cell,
     };
     out("[Q8B] G6 screen fallback: ");
     out(fb_err ? fb_err : "EL2 stub console mirrored to the GOP framebuffer");

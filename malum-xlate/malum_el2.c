@@ -850,7 +850,11 @@ static void q8b_usb_smmu(void) {
     uart_puts(now == want ? " -> bypass\n" : " -> FAIL: write did not take, S2CR=");
     if (now != want) {
         uart_hex(now);
-        uart_puts("\n");
+        uart_puts(", USB DMA stays off\n");
+        if (g_handoff.usb_dma_cell) { /* the kext reads dma 0 and leaves the controller alone */
+            *(volatile uint32_t *)g_handoff.usb_dma_cell = 0u;
+            el2_clean_poc_range(g_handoff.usb_dma_cell, 4u);
+        }
     }
 }
 
@@ -885,6 +889,7 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     g_handoff.apps_smmu_base = h->apps_smmu_base;
     g_handoff.usb_sid = h->usb_sid;
     g_handoff.usb_s2cr_index = h->usb_s2cr_index;
+    g_handoff.usb_dma_cell = h->usb_dma_cell;
     mq8b_fbcon_init(&g_fbcon, g_handoff.fb_base, g_handoff.fb_stride, g_handoff.fb_width,
                     g_handoff.fb_height);
     uint64_t el = 0, isar1 = 0;

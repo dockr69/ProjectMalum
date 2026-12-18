@@ -9,6 +9,7 @@
  */
 
 #include "usbdev_q8b.hpp"
+#include "usb_epq.hpp"
 #include "usb_mac.hpp"
 #include "usbdev_abi.hpp"
 #include "vma2_kpi.hpp"
@@ -22,7 +23,6 @@ namespace abi = usbdev::abi;
 constexpr uint32_t kInstanceSize = 0x600u; /* IOUSBDeviceController is 0x448 (its MetaClass constructor) */
 constexpr uint32_t kSmallBytes = 4096u;    /* endpoint 0 and interrupt endpoints */
 constexpr uint32_t kBulkBytes = 65536u;    /* largest NCM transfer block taken */
-constexpr uint32_t kQueueDepth = 16u;
 constexpr uint32_t kIOMemoryPhysicallyContiguous = 0x10u;
 constexpr uint32_t kIODirectionBoth = 3u;
 constexpr IOReturn kIOReturnAborted = static_cast<IOReturn>(0xe00002ebU);
@@ -33,15 +33,14 @@ void *const kTagCtrlOutData = reinterpret_cast<void *>(1);
 void *const kTagCtrlOutStatus = reinterpret_cast<void *>(2);
 
 struct Ep {
-    bool active, stalled, busy;
+    bool active, stalled;
     uint8_t type;
     uint16_t mps;
     IOBufferMemoryDescriptor *bounce;
     uint8_t *va;
     uint64_t pa;
     uint32_t cap;
-    void *q[kQueueDepth];
-    uint32_t head, count;
+    EpQueue fifo;
 };
 
 CustomMetaClass g_meta{};
@@ -102,40 +101,26 @@ uint32_t length_of(void *tag) noexcept {
     return static_cast<uint32_t>(at<uint64_t>(tag, abi::kReqLength));
 }
 
-void finish_head(uint8_t addr, uint32_t actual, IOReturn status, bool next = true) noexcept;
-
-/* Starts the request at the head of the endpoint's FIFO, unless one is in flight. */
-void kick(uint8_t addr) noexcept {
+/* EpOps.start: the bounce buffer takes the request (IN data copied in), then the hardware takes the buffer. */
+int32_t start_request(uint8_t addr, void *tag) noexcept {
     Ep &e = ep(addr);
-    if (e.busy || e.count == 0u) return;
-    void *tag = e.q[e.head];
     const uint32_t len = length_of(tag);
     const bool in = (addr & 0x80u) != 0u;
     if (len > e.cap) {
         klog("[Q8B-USB] ep 0x%02x: %u bytes exceed the %u-byte bounce buffer\n", addr, len, e.cap);
-        finish_head(addr, 0u, kIOReturnBadArgument);
-        return;
+        return kIOReturnBadArgument;
     }
     if (in && len != 0u)
         kpi_IOMemoryDescriptor_readBytes(at<IOMemoryDescriptor *>(tag, abi::kReqBuffer), 0u, e.va, len);
     /* The controller is not DMA-coherent: IN data reaches memory, OUT data finds no dirty line over it. */
     if (len != 0u) cpu_cache_clean_inv(e.va, len);
     const bool zlp = in && e.type == 2u && e.mps != 0u && len != 0u && len % e.mps == 0u;
-    e.busy = true;
-    if (!g_hw.queue(addr, e.pa, len, zlp)) {
-        e.busy = false;
-        finish_head(addr, 0u, kIOReturnError);
-    }
+    return g_hw.queue(addr, e.pa, len, zlp) ? kIOReturnSuccess : kIOReturnError;
 }
 
-/* Hands the head request back with its result and, unless flushing, starts the next one. */
-void finish_head(uint8_t addr, uint32_t actual, IOReturn status, bool next) noexcept {
+/* EpOps.complete: the result goes to the control request or back to the family's request. */
+void complete_request(uint8_t addr, void *tag, uint32_t actual, int32_t status) noexcept {
     Ep &e = ep(addr);
-    if (e.count == 0u) return;
-    void *tag = e.q[e.head];
-    e.head = (e.head + 1u) % kQueueDepth;
-    --e.count;
-    e.busy = false;
     void *cr = control_request();
     if (!(addr & 0x80u) && actual != 0u)
         cpu_cache_clean_inv(e.va, actual); /* drop lines read before the DMA */
@@ -151,24 +136,22 @@ void finish_head(uint8_t addr, uint32_t actual, IOReturn status, bool next) noex
         at<IOReturn>(tag, abi::kReqStatus) = status;
         kpi_IOUSBDeviceController_completeEndpointIO(g_self, tag);
     }
-    if (next) kick(addr);
 }
+
+constexpr EpOps kOps{start_request, complete_request};
 
 bool enqueue(uint8_t addr, void *tag) noexcept {
-    Ep &e = ep(addr);
-    if (e.count == kQueueDepth) return false;
-    e.q[(e.head + e.count) % kQueueDepth] = tag;
-    ++e.count;
-    kick(addr);
-    return true;
+    return epq_enqueue(ep(addr).fifo, addr, tag, kOps);
 }
 
-/* Ends what the hardware holds, then hands every queued request back as aborted. */
-void flush(uint8_t addr) noexcept {
-    Ep &e = ep(addr);
-    while (e.count != 0u)
-        finish_head(addr, 0u, kIOReturnAborted, false);
-    e.busy = false;
+/* Hands every queued request back as aborted; the hardware has ended the transfer in flight. */
+void flush(uint8_t addr, bool restart) noexcept {
+    epq_flush(ep(addr).fifo, addr, kIOReturnAborted, restart, kOps);
+}
+
+void flush_all() noexcept {
+    for (uint8_t i = 0u; i < 32u; ++i)
+        flush(static_cast<uint8_t>(((i & 1u) << 7) | (i >> 1)), false);
 }
 
 /* ---- IOUSBDeviceController hooks (the base's pure virtuals and VirtIO's state-change override) ---- */
@@ -194,7 +177,7 @@ IOReturn h_stall(void *, int addr, bool stall) noexcept {
 }
 IOReturn h_abort(void *, int addr) noexcept {
     g_hw.abort(static_cast<uint8_t>(addr));
-    flush(static_cast<uint8_t>(addr));
+    flush(static_cast<uint8_t>(addr), true);
     return kIOReturnSuccess;
 }
 IOReturn h_set_address_pre(void *, int addr) noexcept {
@@ -225,12 +208,13 @@ IOReturn h_activate(void *, int addr, int type, int mps, int, uint32_t) noexcept
     e.stalled = false;
     if (!g_hw.activate(a, e.type, e.mps)) return kIOReturnError;
     e.active = true;
+    epq_kick(e.fifo, a, kOps); /* requests queued while the endpoint was down */
     return kIOReturnSuccess;
 }
 IOReturn h_deactivate(void *, int addr) noexcept {
     const auto a = static_cast<uint8_t>(addr);
     g_hw.deactivate(a);
-    flush(a);
+    flush(a, false);
     ep(a).active = false;
     return kIOReturnSuccess;
 }
@@ -302,14 +286,10 @@ IOReturn gated_event(OSObject *, void *kind, void *a, void *b, void *c) noexcept
     case 0: /* cable */
         vcall<void>(g_self,
                     a ? kpi::kSlotUsbDevHandleUSBCableConnect : kpi::kSlotUsbDevHandleUSBCableDisconnect);
-        if (!a) {
-            for (uint8_t i = 0u; i < 32u; ++i)
-                flush(static_cast<uint8_t>(((i & 1u) << 7) | (i >> 1)));
-        }
+        if (!a) flush_all();
         break;
-    case 1: /* bus reset */
-        flush(0x00u);
-        flush(0x80u);
+    case 1: /* bus reset: the backend has ended every transfer */
+        flush_all();
         vcall<void>(g_self, kpi::kSlotUsbDevHandleUSBReset);
         break;
     case 2: /* connection done */
@@ -332,11 +312,14 @@ IOReturn gated_event(OSObject *, void *kind, void *a, void *b, void *c) noexcept
             klog("[Q8B-USB] configured (configuration %u)\n", static_cast<uint32_t>(g_setup[2]));
         break;
     }
-    case 4: /* transfer done */
-        finish_head(static_cast<uint8_t>(reinterpret_cast<uintptr_t>(a)),
-                    static_cast<uint32_t>(reinterpret_cast<uintptr_t>(b)),
-                    c ? kIOReturnSuccess : kIOReturnIOError);
+    case 4: { /* transfer done: c = ok | ticket << 1 */
+        const auto addr = static_cast<uint8_t>(reinterpret_cast<uintptr_t>(a));
+        const auto word = reinterpret_cast<uintptr_t>(c);
+        (void)epq_done(ep(addr).fifo, addr, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(b)),
+                       (word & 1u) ? kIOReturnSuccess : kIOReturnIOError, static_cast<uint32_t>(word >> 1),
+                       kOps);
         break;
+    }
     default:
         break;
     }
@@ -502,8 +485,8 @@ void on_setup(const uint8_t setup[8]) noexcept {
         g_setup[i] = setup[i];
     run_gated(3u);
 }
-void on_complete(uint8_t addr, uint32_t actual, bool ok) noexcept {
-    run_gated(4u, addr, actual, ok ? 1u : 0u);
+void on_complete(uint8_t addr, uint32_t actual, bool ok, uint32_t ticket) noexcept {
+    run_gated(4u, addr, actual, (static_cast<uintptr_t>(ticket) << 1) | (ok ? 1u : 0u));
 }
 
 bool register_classes() noexcept {

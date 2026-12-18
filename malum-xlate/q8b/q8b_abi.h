@@ -13,7 +13,7 @@
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
 /* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout; 4: GIC timer relay (G8);
  * 5: NVMe BAR0 fixups (G10), PCIe SMMUv3 mode; 6: USB gadget stream (apps_smmu S2CR bypass, DT dma flag) */
-#define MQ8B_ABI_VERSION 6U
+#define MQ8B_ABI_VERSION 7U
 
 enum {
     MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
@@ -144,11 +144,14 @@ struct mq8b_handoff {
     uint64_t apps_smmu_base;
     uint32_t usb_sid;
     int32_t usb_s2cr_index;
+    /* Address of the DT's /chosen/malum-usb dma cell (fixup 12) when the stub has an S2CR to switch, else 0:
+     * if the write does not take, the stub clears the cell so the kext leaves the controller's DMA off. */
+    uint64_t usb_dma_cell;
 };
 
 _Static_assert(sizeof(struct mq8b_bundle_header) == 128, "bundle header layout");
 _Static_assert(sizeof(struct mq8b_segment) == 40, "segment layout");
 _Static_assert(sizeof(struct mq8b_fixup) == 24, "fixup layout");
-_Static_assert(sizeof(struct mq8b_handoff) == 160, "handoff layout");
+_Static_assert(sizeof(struct mq8b_handoff) == 168, "handoff layout");
 
 #endif
