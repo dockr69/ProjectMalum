@@ -8,7 +8,7 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 KEXT = TESTS.parent / "malum-kext"
-SOURCES = ["tc956x_common.cpp"]
+SOURCES = ["tc956x_common.cpp", "tc956x_mac.cpp"]
 
 
 class TestTc956x(unittest.TestCase):
@@ -48,6 +48,45 @@ class TestTc956x(unittest.TestCase):
 
     def test_dead_function_is_refused(self) -> None:
         self.scenario("dead_function_is_refused")
+
+    def test_port_bring_up(self) -> None:
+        self.scenario("port_bring_up")
+
+    def test_port_needs_common(self) -> None:
+        self.scenario("port_needs_common")
+
+    def test_descriptor_addresses_offset(self) -> None:
+        self.scenario("descriptor_addresses_offset")
+
+    def test_ring_len_and_erratum(self) -> None:
+        self.scenario("ring_len_and_erratum")
+
+    def test_tx_full_returns_minus_one_then_recovers(self) -> None:
+        self.scenario("tx_full_returns_minus_one_then_recovers")
+
+    def test_rx_poll_budget(self) -> None:
+        self.scenario("rx_poll_budget")
+
+    def test_frame_across_descriptors_is_dropped(self) -> None:
+        self.scenario("frame_across_descriptors_is_dropped")
+
+    def test_speed_change_reinits_pma(self) -> None:
+        self.scenario("speed_change_reinits_pma")
+
+    def test_pma_timeout_fails_init(self) -> None:
+        self.scenario("pma_timeout_fails_init")
+
+    def test_dma_reset_timeout_fails_init(self) -> None:
+        self.scenario("dma_reset_timeout_fails_init")
+
+    def test_dma_area_checked(self) -> None:
+        self.scenario("dma_area_checked")
+
+    def test_mdio_c22_c45(self) -> None:
+        self.scenario("mdio_c22_c45")
+
+    def test_filter_modes(self) -> None:
+        self.scenario("filter_modes")
 
 
 if __name__ == "__main__":

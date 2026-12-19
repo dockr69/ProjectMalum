@@ -138,7 +138,7 @@ QEMU virt + edk2.
   bool set_speed(uint32_t mbps) noexcept; /* 2500/1000/100/10: EMAC_CTL bits 3:0 = 4/5/6/7, then PMA re-init */
   int tx(const uint8_t *frame, uint32_t len) noexcept; /* 0, or -1 when the ring is full */
   uint32_t reclaim_tx() noexcept; template-free rx: uint32_t rx_poll(void (*deliver)(void *arg, const uint8_t *f, uint32_t len), void *arg, uint32_t budget) noexcept;
-  void set_filter(bool promisc, bool allmulti, const uint8_t (*mc)[6], uint32_t n) noexcept;
+  void set_filter(bool promisc, bool allmulti, uint32_t mc_count) noexcept; /* as built: no hash filter, any multicast passes all multicast */
   int mdio_read(uint32_t phy, uint32_t dev, uint32_t reg) noexcept; bool mdio_write(uint32_t phy, uint32_t dev, uint32_t reg, uint16_t v) noexcept; };`
   MAC base BAR4+0x40000 (port 0) / +0x48000 (port 1); XPCS viewport at +0x3a00; PMA at +0x4000.
 

@@ -68,6 +68,20 @@ dwmac-tc956x.c, Armbian sc8280xp-edge patches 0020-0035/0080, Radxa Dragon Q8B s
   = RDRL (15:0) | OWRQ (25:24) = 3 (erratum: at most 3 outstanding writes). DMA width 36, PBL 32 with pblx8,
   4 RX / 4 TX queues, 32 KiB FIFOs each, MDIO CSR clock range 0, force store-and-forward.
 - MSIGEN: MSI_OUT_EN cleared at init.
+- MDIO (stmmac_mdio.c, XGMAC >= 2.20): ADDR 0x200, DATA 0x204, C22P 0x220. C22 on any address: C22P =
+  BIT(phy), ADDR = phy << 16 | reg; C45: clear BIT(phy) in C22P, ADDR = phy << 16 | reg | dev << 21. DATA: BUSY
+  22, SADDR 18 (C22 writes), CMD 17:16 (read 3, write 1), CR 21:19, data 15:0; poll BUSY 100 us / 10 ms.
+- XPCS (pcs-xpcs-plat, 32-bit indirect): csr = mmd << 16 | reg; page csr[20:8] to the viewport at 0xff << 2,
+  data at csr[7:0] << 2. Soft reset: VEND2 (31) BMCR = RESET, poll 50 ms / 600 ms. SGMII out of band:
+  BMCR AN off; AN_CTRL 0x8001 PCS_MODE (2:1) = 2, TX_CONFIG (3) = 0 (MAC side); DIG_CTRL1 0x8000 2G5_EN (2) and
+  MAC_AUTO_SW (9) cleared; AN_INTR_STS 0x8002 = 0; on link up BMCR = fixed speed/duplex. 2500BASE-X: DIG_CTRL1
+  2G5_EN set, MAC_AUTO_SW cleared; BMCR AN and SPEED100 cleared, SPEED1000 set.
+- XGMAC core/DMA (dwxgmac2.h): TX_CONFIG 0x0 (TE 0, SS 31:29: 2500 GMII 2, 1000 3, 100 4, 10 7), RX_CONFIG 0x4
+  (RE 0, ACS 1, CST 2), PACKET_FILTER 0x8 (PR 0, PM 4, HPF 10), RXQ_CTRL0 0xa0, ADDR0 0x300/0x304 (AE 31),
+  MTL TXQ0/RXQ0 OPMODE 0x1100/0x1140, DMA_MODE 0x3000 (SWR, 100 ms), SYSBUS 0x3004 (EAME 11, OSR limits 29:24 and
+  21:16, UNDEF 0), channel 0 at 0x3100 (stride 0x80): CONTROL (PBLx8 16), TX/RX_CONTROL (PBL 21:16, RBSZ 14:1,
+  start 0), ring base 0x3110-0x311c, tails 0x3124/0x312c, ring lengths 0x3130/0x3134 (count - 1). Descriptors
+  16 bytes: TX des2 length 13:0, des3 OWN 31 FD 29 LD 28 FL 14:0; RX des3 OWN 31 CTXT 30 FD 29 LD 28 ES 15 PL 13:0.
 
 ## Open
 

@@ -44,6 +44,8 @@ inline constexpr uint32_t kBitMcu = 0, kBitMcu1 = 1, kBitIntc = 4, kBitSram = 13
 inline constexpr uint32_t kGpioIn0 = 0x1200, kGpioEn0 = 0x1208, kGpioOut0 = 0x1210; /* EN: 1 = input */
 inline constexpr uint32_t kPhyResetGpios = 0x3u; /* GPIO 0 and 1, active low (Q8B schematic) */
 inline constexpr uint32_t kPhyResetAssertUs = 11000, kPhyResetDeassertUs = 70000;
+inline constexpr uint32_t kEmacCtl[2] = {0x1070, 0x1074}; /* PHY interface glue: speed select, INIT_DONE */
+inline constexpr uint32_t kMacBase[2] = {0x40000, 0x48000};  /* XGMAC, XPCS at +0x3a00, PMA at +0x4000 */
 inline constexpr uint32_t kMsigen[2] = {0xf000, 0xf100};
 inline constexpr uint32_t kMsiOutEn = 0x00, kMsiMaskClr = 0x0c, kMsiIntSts = 0x10;
 

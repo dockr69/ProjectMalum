@@ -1,7 +1,7 @@
 // The TC956x Ethernet driver (malum-kext/tc956x_*) against a register model, one scenario per host unittest
 // (tests/test_q8b_eth.py). BAR0 and BAR4 are sparse maps; every write and every delay goes into one ordered
 // log, so scenarios can check the order Linux uses and the delay totals between two writes.
-#include "tc956x_hw.hpp"
+#include "tc956x_mac.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -28,7 +28,59 @@ struct Event {
 
 std::map<uint32_t, uint32_t> g_bar0, g_bar4;
 std::vector<Event> g_log;
-alignas(4096) uint8_t g_dma[65536];
+alignas(4096) uint8_t g_dma[kMacDmaBytes];
+constexpr uint64_t kDmaPa = 0x8'0000'0000ull;
+
+// MAC-relative offsets the model reacts to
+constexpr uint32_t DMA_MODE = 0x3000, MDIO_ADDR = 0x200, MDIO_DATA = 0x204, MDIO_C22P = 0x220;
+constexpr uint32_t XPCS = 0x3a00, XPCS_VIEWPORT = 0x3fc;
+constexpr uint32_t kInitDone = 1u << 21, kMdioBusy = 1u << 22, kBmcrReset = 1u << 15;
+bool g_swr_sticks, g_pma_stuck, g_mdio_stuck;
+std::map<uint64_t, uint16_t> g_phy;   // (c45 ? 1 << 40 : 0) | dev << 32 | phy << 16 | reg
+std::vector<std::string> g_mdio_ops;  // "c22 r 28 2", "c45 w 28 7 16 0x1234"
+std::map<uint32_t, uint32_t> g_xpcs;  // (mmd << 16 | reg) -> value
+uint32_t g_xpcs_page[2], g_xpcs_resets;
+
+int mac_port(uint32_t off) {
+    for (int p = 0; p < 2; ++p)
+        if (off >= kMacBase[p] && off < kMacBase[p] + 0x8000) return p;
+    return -1;
+}
+
+void model_bar4(uint32_t off, uint32_t v) {
+    for (int p = 0; p < 2; ++p)
+        if (off == kRstCtrl[p]) { // PMA (bit 30) out of reset: the PHY interface reports INIT_DONE
+            if (v & (1u << 30)) g_bar4[kEmacCtl[p]] &= ~kInitDone;
+            else if (!g_pma_stuck) g_bar4[kEmacCtl[p]] |= kInitDone;
+        }
+    const int p = mac_port(off);
+    if (p < 0) return;
+    const uint32_t r = off - kMacBase[p];
+    if (r == DMA_MODE && (v & 1u) && !g_swr_sticks) g_bar4[off] = v & ~1u;
+    if (r == XPCS + XPCS_VIEWPORT) g_xpcs_page[p] = v;
+    if (r >= XPCS && r < XPCS + XPCS_VIEWPORT) {
+        const uint32_t csr = g_xpcs_page[p] << 8 | (r - XPCS) >> 2;
+        if (csr == 0x1f0000 && (v & kBmcrReset)) ++g_xpcs_resets;
+        g_xpcs[csr] = v & 0xffffu & ~((csr & 0xffffu) == 0 ? kBmcrReset : 0u); // BMCR reset self-clears
+    }
+    if (r == MDIO_DATA && (v & kMdioBusy) && !g_mdio_stuck) {
+        const uint32_t a = g_bar4[kMacBase[p] + MDIO_ADDR], phy = a >> 16 & 0x1f, dev = a >> 21 & 0x1f;
+        const bool c22 = g_bar4[kMacBase[p] + MDIO_C22P] & (1u << phy);
+        const uint64_t key = (c22 ? 0 : 1ull << 40) | uint64_t(c22 ? 0 : dev) << 32 | phy << 16 | (a & 0xffff);
+        const bool read = (v >> 16 & 3u) == 3u;
+        char buf[64];
+        if (read) {
+            std::snprintf(buf, sizeof buf, "%s r %u %u%s%u", c22 ? "c22" : "c45", phy, c22 ? 0 : dev, " ", a & 0xffff);
+            g_bar4[off] = g_phy[key];
+        } else {
+            std::snprintf(buf, sizeof buf, "%s w %u %u %u 0x%x", c22 ? "c22" : "c45", phy, c22 ? 0 : dev, a & 0xffff,
+                          v & 0xffff);
+            g_phy[key] = static_cast<uint16_t>(v);
+            g_bar4[off] = v & ~kMdioBusy;
+        }
+        g_mdio_ops.push_back(buf);
+    }
+}
 
 uint32_t bar0_rd(uint32_t off) noexcept {
     return g_bar0[off];
@@ -38,11 +90,15 @@ void bar0_wr(uint32_t off, uint32_t v) noexcept {
     g_bar0[off] = v;
 }
 uint32_t bar4_rd(uint32_t off) noexcept {
+    const int p = mac_port(off);
+    if (p >= 0 && off - kMacBase[p] >= XPCS && off - kMacBase[p] < XPCS + XPCS_VIEWPORT)
+        return g_xpcs[g_xpcs_page[p] << 8 | (off - kMacBase[p] - XPCS) >> 2];
     return g_bar4[off];
 }
 void bar4_wr(uint32_t off, uint32_t v) noexcept {
     g_log.push_back({4, off, v});
     g_bar4[off] = v;
+    model_bar4(off, v);
 }
 void sync(void *, uint32_t) noexcept {}
 void delay_us(uint32_t us) noexcept {
@@ -50,13 +106,19 @@ void delay_us(uint32_t us) noexcept {
 }
 
 Env env() {
-    return Env{{bar0_rd, bar0_wr}, {bar4_rd, bar4_wr}, {g_dma, 0x8'0000'0000ull, sizeof g_dma}, sync, delay_us};
+    return Env{{bar0_rd, bar0_wr}, {bar4_rd, bar4_wr}, {g_dma, kDmaPa, sizeof g_dma}, sync, delay_us};
 }
 
 void reset_model() {
     g_bar0.clear();
     g_bar4.clear();
     g_log.clear();
+    g_swr_sticks = g_pma_stuck = g_mdio_stuck = false;
+    g_phy.clear();
+    g_mdio_ops.clear();
+    g_xpcs.clear();
+    g_xpcs_page[0] = g_xpcs_page[1] = g_xpcs_resets = 0;
+    std::memset(g_dma, 0, sizeof g_dma);
     g_bar4[kNcid] = 0x00000051u; // a plausible revision byte; the model has no other identity
 }
 
@@ -189,6 +251,297 @@ bool dead_function_is_refused() {
     return true;
 }
 
+
+// ---- one eMAC ----
+const uint8_t kMacAddr[6] = {0x02, 0x11, 0x22, 0x33, 0x44, 0x55};
+constexpr uint32_t TX_CONFIG = 0x0, RX_CONFIG = 0x4, PACKET_FILTER = 0x8, ADDR0_HI = 0x300, ADDR0_LO = 0x304;
+constexpr uint32_t TXDESC_HADDR = 0x3110, TXDESC_LADDR = 0x3114, RXDESC_HADDR = 0x3118, RXDESC_LADDR = 0x311c,
+                   TXDESC_TAIL = 0x3124, RXDESC_TAIL = 0x312c, TX_RING_LEN = 0x3130, RX_RING_LEN = 0x3134;
+constexpr uint32_t PMA = 0x4000;
+constexpr uint32_t kOwn = 1u << 31, kFd = 1u << 29, kLd = 1u << 28, kEs = 1u << 15;
+
+uint32_t mreg(uint32_t port, uint32_t r) {
+    return g_bar4[kMacBase[port] + r];
+}
+uint8_t *va_of(uint64_t bus) {
+    const uint64_t off = bus - kAxiPcieOffset - kDmaPa;
+    return off < sizeof g_dma ? g_dma + off : nullptr;
+}
+uint32_t le32(const uint8_t *p) {
+    uint32_t v;
+    std::memcpy(&v, p, 4);
+    return v;
+}
+void put32(uint8_t *p, uint32_t v) {
+    std::memcpy(p, &v, 4);
+}
+uint64_t ring_bus(uint32_t port, bool rx) {
+    return uint64_t(mreg(port, rx ? RXDESC_HADDR : TXDESC_HADDR)) << 32 | mreg(port, rx ? RXDESC_LADDR : TXDESC_LADDR);
+}
+uint8_t *ring_desc(uint32_t port, bool rx, uint32_t i) {
+    return va_of(ring_bus(port, rx) + 16ull * i);
+}
+uint64_t desc_buf(const uint8_t *d) {
+    return uint64_t(le32(d + 4)) << 32 | le32(d);
+}
+
+// the DMA engine: finish every owned TX descriptor; receive into the next RX descriptor
+uint32_t g_rx_idx;
+uint32_t dma_complete_tx(uint32_t port) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < kRingDescs; ++i) {
+        uint8_t *d = ring_desc(port, false, i);
+        if (le32(d + 12) & kOwn) put32(d + 12, le32(d + 12) & ~kOwn), ++n;
+    }
+    return n;
+}
+bool dma_receive(uint32_t port, const uint8_t *f, uint32_t len, uint32_t flags = kFd | kLd) {
+    uint8_t *d = ring_desc(port, true, g_rx_idx);
+    if (!(le32(d + 12) & kOwn)) return false;
+    uint8_t *buf = va_of(desc_buf(d));
+    if (!buf) return false;
+    std::memcpy(buf, f, len);
+    put32(d + 12, flags | len);
+    g_rx_idx = (g_rx_idx + 1) % kRingDescs;
+    return true;
+}
+
+bool up(Mac &m, uint32_t port) {
+    reset_model();
+    g_rx_idx = 0;
+    return common_init(env()) && m.init(env(), port, kMacAddr);
+}
+
+bool port_bring_up() {
+    Mac m;
+    reset_model();
+    CHECK(common_init(env()));
+    const uint32_t clk0 = g_bar4[kClkCtrl[0]], rst0 = g_bar4[kRstCtrl[0]];
+    CHECK(m.init(env(), 1, kMacAddr));
+    CHECK(g_bar4[kClkCtrl[0]] == clk0 && g_bar4[kRstCtrl[0]] == rst0); // port 1 leaves port 0's bank alone
+    const uint32_t clk = g_bar4[kClkCtrl[1]], rst = g_bar4[kRstCtrl[1]];
+    for (uint32_t b : {7u, 14u, 15u, 31u}) CHECK(clk & (1u << b)); // TX, RX, RMII (eMAC1 only), ALL
+    for (uint32_t b : {7u, 30u, 31u}) CHECK(!(rst & (1u << b)));   // MAC, PMA, XPCS out of reset
+    const uint32_t ctl = g_bar4[kEmacCtl[1]];
+    CHECK((ctl & 0xfu) == 4u && (ctl >> 4 & 3u) == 1u && !(ctl & (1u << 6)) && (ctl & (1u << 8)));
+    CHECK(mreg(1, ADDR0_HI) == (0x80000000u | 0x5544u) && mreg(1, ADDR0_LO) == 0x33221102u);
+    CHECK((mreg(1, TX_CONFIG) & 1u) && (mreg(1, RX_CONFIG) & 1u));
+    CHECK((mreg(1, TX_CONFIG) >> 29) == 2u); // 2500 over GMII
+    CHECK(m.speed() == 2500);
+    // XPCS released only after the PMA reports INIT_DONE
+    const int xpcs_out = last_write(4, kRstCtrl[1]);
+    CHECK(xpcs_out > find_write(4, kMacBase[1] + PMA + 0x1888));
+    Mac m0;
+    reset_model();
+    CHECK(common_init(env()) && m0.init(env(), 0, kMacAddr));
+    CHECK(!(g_bar4[kClkCtrl[0]] & (1u << 15))); // no RMII clock on eMAC0
+    return true;
+}
+
+bool port_needs_common() {
+    Mac m;
+    reset_model();
+    CHECK(!m.init(env(), 1, kMacAddr)); // function 0 has not run
+    for (const Event &ev : g_log) CHECK(!(ev.bar == 4 && mac_port(ev.off) >= 0));
+    CHECK(common_init(env()));
+    CHECK(!m.init(env(), 2, kMacAddr));
+    return true;
+}
+
+bool descriptor_addresses_offset() {
+    Mac m;
+    CHECK(up(m, 0));
+    CHECK(ring_bus(0, false) >= kAxiPcieOffset + kDmaPa && va_of(ring_bus(0, false)));
+    CHECK(ring_bus(0, true) >= kAxiPcieOffset + kDmaPa && va_of(ring_bus(0, true)));
+    for (uint32_t i = 0; i < kRingDescs; ++i) {
+        const uint8_t *d = ring_desc(0, true, i);
+        CHECK(le32(d + 12) & kOwn);
+        CHECK(va_of(desc_buf(d)) != nullptr);
+    }
+    uint8_t f[60] = {1, 2, 3};
+    CHECK(m.tx(f, sizeof f) == 0);
+    const uint8_t *d = ring_desc(0, false, 0);
+    CHECK(va_of(desc_buf(d)) && std::memcmp(va_of(desc_buf(d)), f, sizeof f) == 0);
+    CHECK((le32(d + 8) & 0x3fffu) == sizeof f);
+    CHECK(le32(d + 12) == (kOwn | kFd | kLd | sizeof f));
+    CHECK(mreg(0, TXDESC_TAIL) == static_cast<uint32_t>(ring_bus(0, false) + 16));
+    return true;
+}
+
+bool ring_len_and_erratum() {
+    Mac m;
+    CHECK(up(m, 0));
+    CHECK(mreg(0, TX_RING_LEN) == kRingDescs - 1);
+    CHECK(mreg(0, RX_RING_LEN) == ((kRingDescs - 1) | 3u << 24)); // XGMAC 3.01a: at most 3 outstanding writes
+    CHECK(mreg(0, RXDESC_TAIL) == static_cast<uint32_t>(ring_bus(0, true) + 16 * kRingDescs));
+    return true;
+}
+
+bool tx_full_returns_minus_one_then_recovers() {
+    Mac m;
+    CHECK(up(m, 0));
+    uint8_t f[64] = {};
+    for (uint32_t i = 0; i < kRingDescs - 1; ++i) {
+        f[0] = static_cast<uint8_t>(i);
+        CHECK(m.tx(f, sizeof f) == 0);
+    }
+    CHECK(m.tx(f, sizeof f) == -1);
+    CHECK(m.reclaim_tx() == 0); // nothing finished yet
+    CHECK(dma_complete_tx(0) == kRingDescs - 1);
+    CHECK(m.reclaim_tx() == kRingDescs - 1);
+    for (uint32_t i = 0; i < 3; ++i) CHECK(m.tx(f, sizeof f) == 0); // wraps past the end of the ring
+    CHECK(mreg(0, TXDESC_TAIL) == static_cast<uint32_t>(ring_bus(0, false) + 16 * 2));
+    CHECK(m.tx(f, 0) == -1 && m.tx(f, kMaxFrame + 1) == -1);
+    return true;
+}
+
+struct Got {
+    uint32_t n, len[8];
+    uint8_t first[8];
+};
+void deliver(void *arg, const uint8_t *f, uint32_t len) {
+    Got *g = static_cast<Got *>(arg);
+    if (g->n < 8) g->len[g->n] = len, g->first[g->n] = f[0];
+    ++g->n;
+}
+
+bool rx_poll_budget() {
+    Mac m;
+    CHECK(up(m, 0));
+    uint8_t f[100] = {};
+    for (uint8_t i = 0; i < 5; ++i) {
+        f[0] = i;
+        CHECK(dma_receive(0, f, 60u + i));
+    }
+    f[0] = 9;
+    CHECK(dma_receive(0, f, 64, kFd | kLd | kEs)); // error summary: dropped
+    f[0] = 5;
+    CHECK(dma_receive(0, f, 70));
+    Got g{};
+    CHECK(m.rx_poll(deliver, &g, 3) == 3);
+    CHECK(g.n == 3 && g.len[0] == 60 && g.first[2] == 2);
+    Got h{};
+    CHECK(m.rx_poll(deliver, &h, 10) == 3);
+    CHECK(h.n == 3 && h.first[0] == 3 && h.first[1] == 4 && h.first[2] == 5 && h.len[2] == 70);
+    CHECK(m.rx_dropped() == 1);
+    for (uint32_t i = 0; i < 7; ++i) CHECK(le32(ring_desc(0, true, i) + 12) & kOwn); // re-armed
+    CHECK(mreg(0, RXDESC_TAIL) == static_cast<uint32_t>(ring_bus(0, true) + 16 * 7));
+    Got none{};
+    CHECK(m.rx_poll(deliver, &none, 10) == 0);
+    return true;
+}
+
+bool frame_across_descriptors_is_dropped() {
+    Mac m;
+    CHECK(up(m, 0));
+    uint8_t f[64] = {7};
+    CHECK(dma_receive(0, f, 64, kFd));      // first part, no LD
+    CHECK(dma_receive(0, f, 64, kLd));      // last part
+    CHECK(dma_receive(0, f, 64));           // a whole frame after it
+    Got g{};
+    CHECK(m.rx_poll(deliver, &g, 10) == 1 && m.rx_dropped() == 1);
+    return true;
+}
+
+int count_writes(int bar, uint32_t off) {
+    int n = 0;
+    for (const Event &ev : g_log) n += ev.bar == bar && ev.off == off;
+    return n;
+}
+
+bool speed_change_reinits_pma() {
+    Mac m;
+    CHECK(up(m, 0));
+    const uint32_t mb = kMacBase[0];
+    CHECK(count_writes(4, mb + PMA + 0x1888) == 1);
+    CHECK(g_xpcs_resets == 1); // XPCS soft reset before its first configuration, and on each mode change
+    CHECK(m.set_speed(1000));
+    CHECK(g_xpcs_resets == 2);
+    CHECK(count_writes(4, mb + PMA + 0x1888) == 2);
+    for (uint32_t i = 0; i < 5; ++i) {
+        CHECK(g_bar4[mb + PMA + 0x1888 + 8 * i] == 0x0001EF04u);
+        CHECK(find_write(4, mb + PMA + 0x1080 + 0x14 * i) >= 0 && find_write(4, mb + PMA + 0x1090 + 0x14 * i) >= 0);
+    }
+    CHECK((g_bar4[kEmacCtl[0]] & 0xfu) == 5u && (mreg(0, TX_CONFIG) >> 29) == 3u && m.speed() == 1000);
+    CHECK((g_xpcs[0x1f8001] >> 1 & 3u) == 2u && !(g_xpcs[0x1f8001] & 8u)); // C37 SGMII, MAC side
+    CHECK(!(g_xpcs[0x1f8000] & 4u) && !(g_xpcs[0x1f8000] & (1u << 9)));   // no 2G5_EN, no MAC_AUTO_SW
+    CHECK(g_xpcs[0x1f0000] == ((1u << 6) | (1u << 8)));                   // BMCR: 1000 full, AN off
+    CHECK(m.set_speed(100));
+    CHECK(g_xpcs[0x1f0000] == ((1u << 13) | (1u << 8)) && (g_bar4[kEmacCtl[0]] & 0xfu) == 6u);
+    CHECK(g_xpcs_resets == 2); // SGMII to SGMII: no reset
+    CHECK(m.set_speed(2500));
+    CHECK(g_xpcs_resets == 3);
+    CHECK(count_writes(4, mb + PMA + 0x1888) == 4);
+    CHECK((g_bar4[kEmacCtl[0]] & 0xfu) == 4u && (mreg(0, TX_CONFIG) >> 29) == 2u);
+    CHECK((g_xpcs[0x1f8000] & 4u) && !(g_xpcs[0x1f8000] & (1u << 9)));
+    CHECK((g_xpcs[0x1f0000] & ((1u << 12) | (1u << 13) | (1u << 6))) == (1u << 6)); // 1000 bit, AN off
+    CHECK(!m.set_speed(5000) && m.speed() == 2500);
+    return true;
+}
+
+bool pma_timeout_fails_init() {
+    Mac m;
+    reset_model();
+    g_pma_stuck = true;
+    CHECK(common_init(env()));
+    CHECK(!m.init(env(), 0, kMacAddr));
+    CHECK(!(mreg(0, TX_CONFIG) & 1u));
+    return true;
+}
+
+bool dma_reset_timeout_fails_init() {
+    Mac m;
+    reset_model();
+    g_swr_sticks = true;
+    CHECK(common_init(env()));
+    CHECK(!m.init(env(), 0, kMacAddr));
+    return true;
+}
+
+bool dma_area_checked() {
+    Mac m;
+    reset_model();
+    CHECK(common_init(env()));
+    Env e = env();
+    e.dma.bytes = kMacDmaBytes - 1;
+    CHECK(!m.init(e, 0, kMacAddr));
+    e = env();
+    e.dma.pa = (1ull << 36) - 4096; // the TAMAP window ends at 2^36 above the offset
+    CHECK(!m.init(e, 0, kMacAddr));
+    return true;
+}
+
+bool mdio_c22_c45() {
+    Mac m;
+    CHECK(up(m, 0));
+    g_phy[uint64_t(0x1c) << 16 | 2] = 0x004d;
+    g_phy[uint64_t(0x1c) << 16 | 3] = 0xd101;
+    CHECK(m.mdio_read(0x1c, -1, 2) == 0x004d && m.mdio_read(0x1c, -1, 3) == 0xd101);
+    CHECK(g_mdio_ops.back() == "c22 r 28 0 3");
+    CHECK(m.mdio_write(0x1c, 7, 0x10, 0x1234));
+    CHECK(g_mdio_ops.back() == "c45 w 28 7 16 0x1234");
+    CHECK(!(mreg(0, MDIO_C22P) & (1u << 28)));
+    CHECK(m.mdio_read(0x1c, 7, 0x10) == 0x1234);
+    g_mdio_stuck = true;
+    g_bar4[kMacBase[0] + MDIO_DATA] |= kMdioBusy;
+    CHECK(m.mdio_read(0x1c, -1, 2) == -1 && !m.mdio_write(0x1c, -1, 0, 0));
+    return true;
+}
+
+bool filter_modes() {
+    Mac m;
+    CHECK(up(m, 0));
+    m.set_filter(true, false, 0);
+    CHECK(mreg(0, PACKET_FILTER) & 1u);
+    m.set_filter(false, false, 3);
+    CHECK(!(mreg(0, PACKET_FILTER) & 1u) && (mreg(0, PACKET_FILTER) & (1u << 4)));
+    m.set_filter(false, true, 0);
+    CHECK(mreg(0, PACKET_FILTER) & (1u << 4));
+    m.set_filter(false, false, 0);
+    CHECK(!(mreg(0, PACKET_FILTER) & ((1u << 4) | 1u)));
+    return true;
+}
+
 struct Scenario {
     const char *name;
     bool (*fn)();
@@ -197,6 +550,17 @@ const Scenario kScenarios[] = {
     {"common_bits", common_bits},       {"common_order", common_order},
     {"tamap_contents", tamap_contents}, {"firmware_tamap_reported", firmware_tamap_reported},
     {"msigen_masked", msigen_masked},   {"dead_function_is_refused", dead_function_is_refused},
+    {"port_bring_up", port_bring_up},   {"port_needs_common", port_needs_common},
+    {"descriptor_addresses_offset", descriptor_addresses_offset},
+    {"ring_len_and_erratum", ring_len_and_erratum},
+    {"tx_full_returns_minus_one_then_recovers", tx_full_returns_minus_one_then_recovers},
+    {"rx_poll_budget", rx_poll_budget},
+    {"frame_across_descriptors_is_dropped", frame_across_descriptors_is_dropped},
+    {"speed_change_reinits_pma", speed_change_reinits_pma},
+    {"pma_timeout_fails_init", pma_timeout_fails_init},
+    {"dma_reset_timeout_fails_init", dma_reset_timeout_fails_init},
+    {"dma_area_checked", dma_area_checked},
+    {"mdio_c22_c45", mdio_c22_c45},     {"filter_modes", filter_modes},
 };
 
 } // namespace
