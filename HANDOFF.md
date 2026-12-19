@@ -11,7 +11,10 @@
 
 Malum ist eine Bare-Metal-macOS-Porting-/Hardware-Enablement-Plattform für Nicht-Apple-ARM64-Systeme;
 aktueller Schwerpunkt ist die **Radxa Dragon Q8B** (Qualcomm SC8280XP, **Adreno 690**) mit dem Ziel
-**Stock-macOS + Metal** auf dieser Hardware.
+**Stock-macOS + Metal** auf dieser Hardware; am Ende soll die gesamte Board-Hardware laufen.
+
+**Prioritäten (vom Nutzer bestätigt):** 1. USB-NCM · 2. NVMe-Root bis Userland · 3. Ethernet 2× 2,5 GbE ·
+4. Takt/Strom/Thermik · 5. GPU · 6. Rest (USB-Host, Audio, WLAN/BT MT7925, Displays).
 
 ## 2. Aktueller Stand — fertig (Recherche, kein Board-Test)
 
@@ -71,12 +74,13 @@ Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifi
   Lizenzprüfung + Provenienz-Eintrag in `THIRD_PARTY_NOTICES.md`. Günstigster host-only-Schritt: `appledt.py`-Ausgabe
   eines Malum-Bundles gegen `AsahiLinux/adt` parsen und diffen.
 - **GPU-Port-Plan (P0–P4):** `docs/superpowers/plans/2026-12-19-pddrmmsm-q8b-gpu-port.md`
-  (inkl. §8-Addendum aus dem Audit).
+  (§8 Audit-Nachtrag; §9 Review gegen den Boot-Pfad, in die P0/P2-Tasks übernommen: G11 aus dem Stub nach
+  EBS, Thermik-Gate, EL2 entschieden, Firmware-Namen `a660_sqe.fw`/`a660_gmu.bin`/`a690_zap.mdt` bestätigt).
 - **Bring-up-Spec / Port-Design / Display-Plan:** `docs/superpowers/specs/2026-12-17-q8b-a690-bringup.md`,
   `docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md`,
   `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`.
 
-## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Stand `q8b-port` @ `e62fc00`, 2026-12-19)
+## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Code-Stand `q8b-port` @ `e62fc00`, 2026-12-19)
 
 Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G1–G11) und USB-NCM-Spec.
 
@@ -110,13 +114,18 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 - **P1:** SMMU/PM4/GMU-Logik aus PDDRMmsm in pure, host-testbare Helpers extrahieren.
 - **GPU-Plan-Review (§9 im Plan, 2026-12-19):** G11 kommt auf dem Q8B nicht aus der Probe (UEFI auf EL1);
   der Stub muss die GDSC-Wörter nach EBS lesen. Der Spike läuft nur mit Lüfter-Beleg (G1a). EL2 ist entschieden.
-- **Board-Spike** erst nach G11/Spec-Reife; alle Hardware-Claims bis dahin als *unverifiziert* markieren.
+- **Board-Spike (GPU)** erst nach Spec-Reife, mit G11 aus dem Stub nach EBS und mit Lüfter-Beleg (G1a) oder
+  Taktbegrenzung; alle Hardware-Claims bis dahin als *unverifiziert* markieren.
 
 ## 4. Wichtige Entscheidungen (nicht revidieren ohne neue Evidenz)
 
 - **Route A** (nicht Route B): minimaler A690-Kernel-Service → GMU/CP-Gate → headless
   Shader-/Runtime-Test → Stock-IOGPU/Metal-Plug-in.
-- **EL1, nicht EL2:** Der Kext läuft in **EL1 inside XNU**; nur Loader/EL2-Stub laufen auf EL2.
+- **EL2 ist entschieden:** Das Malum-Design braucht EL2 (Port-Spec G1: Sysreg-Traps, PSCI-Relay). UEFI läuft
+  auf dem Q8B auf EL1 unter Gunyah; EL2 kommt bei `ExitBootServices` (BIOS Hypervisor Override) oder der Loader
+  verlässt Gunyah selbst per SMC. Folgen: ADSP/Lüfter braucht qebspil (G1a); Zap-Shader ohne Gunyah offen.
+- **Kext auf EL1:** Der Kext läuft in **EL1 inside XNU**; nur Loader/EL2-Stub laufen auf EL2. Jeder Kext-MMIO-
+  Zugriff ist ein EL1-Zugriff (ungetaktete Bereiche → Abort/Panic).
 - **Chip-Identität** kommt aus dem Firmware-DTB-`compatible` (`qcom,adreno-690.0`), **nicht** aus einem
   Chip-ID-Register-Read.
 - **SECVID-Fallback:** `RBBM_SECVID_TRUST_CNTL = 0` (Zap-less) ist **Upstream-Standard**
@@ -167,7 +176,16 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 | AIR→NIR→V3D-Frontend | `malum-air2v3d/` (`src/air_to_nir.cpp`, `src/v3d_backend.cpp`) |
 | Zweites AIR-Frontend (HakiOS/DarwinTV, MIT) | `malum-metal/air/` (`airspec.c`) |
 | Metal-Runtime / IOGPU (Pi-5-Vorlage) | `malum-metal/` (`MalumV3DMetal.m`), `malum-kext/malum_v3d_service.cpp` |
-| Q8B-USB-Gadget | `malum-kext/usbdev_abi.hpp`, `dwc3_dev.*`, `usbdev_q8b.*` |
+| Q8B-USB-Gadget | `malum-kext/usbdev_abi.hpp`, `dwc3_dev.*`, `usbdev_q8b.*`, `usb_epq.hpp`, `usb_q8b.*` |
+| Q8B-Loader (UEFI) | `malum-xlate/q8b/efi_loader.c`, `efi_out.c`, `efi_rproc.c` (qebspil), `q8b_gunyah.h` |
+| Q8B-EL2-Stub | `malum-xlate/malum_el2.c` (+ `q8b/q8b_vgic.c`, `q8b_smmu500.h`, `q8b_smmuv3.h`) |
+| Bundle-ABI / Layout (pure C, host-getestet) | `malum-xlate/q8b/q8b_abi.h`, `q8b_layout.c/.h` |
+| Bundle bauen | `malum-xlate/q8b/make_bundle.py`, `q8b_bundle.py`, `q8b_dt.py`, `malum-xlate/trustcache.py` |
+| Q8B-Kext (NVMe, Display, USB) | `malum-kext/malum_q8b_entry.cpp`, `nvme_core.cpp`, `display_q8b.cpp` |
+| QEMU-Belege | `malum-xlate/q8b/qemu_smoke.py`, `qemu_xnu.py` |
+| Host-Tests | `tests/test_q8b_loader.py`, `test_q8b_stage1b.py`, `test_q8b_userland.py`, `q8b_layout_harness.c` |
+| Board-Dateien (außerhalb des Repos) | `~/Downloads/radxa-dragon-q8b/` (Stick, Bundles, `LIESMICH.txt`) |
+| Stub-Baseline + Check (außerhalb) | `~/Downloads/radxa-dragon-q8b/dev-baseline/stubcheck.sh` |
 
 ## 6. Regeln & Constraints (verbindlich)
 
@@ -184,23 +202,29 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
   tests` → 262 OK, 7 skipped; `malum-xlate/q8b/qemu_smoke.py` ALL PASSED; Pi-5-/QEMU-EL2-Stubs byte-identisch
   zur Baseline. Commits ohne Claude/Anthropic-Erwähnung, keine Trailer.
 
-## 7. Nächste Schritte (priorisiert)
+## 7. Nächste Schritte (priorisiert nach den Nutzer-Prioritäten, §1)
 
-1. ~~Ergebnisse der laufenden Agenten integrieren~~ — **erledigt** (alle drei integriert, §2/§4).
-2. P0-Rest im GPU-Port-Plan abarbeiten (Task 2/4/5).
-3. P1: SMMU/PM4/GMU-Logik host-testbar extrahieren.
-4. Offline-Compiler-Meilenstein: 33 WindowServer-Shader AIR→NIR→ir3→A6xx offline kompilieren
-   (erstes verifizierbares Compiler-Ende; siehe `nir-a6xx-backend`-Notiz). ~~Zuerst Verifikationslauf~~
-   — **erledigt** (33/33 `[host]` 2026-12-19, siehe `air2v3d-skylight-verification-run`-Notiz);
-   nächster Schritt ist das ir3/A6xx-Backend + ein FC-Varianten-Lauf.
-5. Board-Spike (hinter `malum_gpu_spike`) erst wenn G11/Specs bereit — dann echte Evidenz.
+**Mit Board** (UART-Adapter bestellt):
+1. Probe ohne Bundle → `probe.txt` + `fw.dtb` auswerten (G1/G1a/G5/G10; G8/G9/G11 meldet die Probe auf EL1
+   nicht). Danach Bundles laut `LIESMICH.txt`; zuletzt USB-NCM mit dem Mac über ein USB-C-Messgerät.
+
+**Ohne Board:**
+1. **NVMe-Userland in QEMU** (Priorität 2, vom Nutzer freigegeben): OS-Image (~20 GB) laden, `build_nvme_image.py`,
+   Root-Pfad in `qemu_xnu.py` (q8b-Bundle `--kext --root-dev system`, Image als `--nvme`), erster Lauf mit `-s`.
+2. **Ethernet TC956x/QPS615** (Priorität 3): Design → Spec → Plan, dann eigener IOEthernetController-Kext mit
+   Registermodell-Tests (Fakten: `docs/research/2026-12-18-q8b-tc956x-ethernet.md`).
+3. **Stub G11 nach EBS** (Voraussetzung für jeden GPU-Spike, GPU-Plan P2 erste Task).
+4. **GPU** (Priorität 5): P0-Rest (Task 2/4/5/7), P1 host-testbare Extraktion, Offline-Compiler AIR→NIR→ir3
+   (33 WindowServer-Shader); `enable_pcc`-Absturz in `malum-air2v3d` beheben.
+5. Kleinkram: EBS-Retry ggf. als Schleife; aufgeschobene USB-Minors M1–M8
+   (`.superpowers/sdd/2026-12-18-q8b-usb-ncm/progress.md`).
 
 ## 8. Offene Fragen / Blocker
 
 - **EBS-Retry:** Der Loader wiederholt `ExitBootServices` einmal (GetMemoryMap in denselben Puffer, wie die
   UEFI-Spec erlaubt). Ob das dem EwokOS-„retry" genügt oder eine Schleife nötig ist, zeigt erst das Board.
-- **Push:** `4106e20`, `63c21e6`, `e62fc00` sind lokal, nicht nach `fork/q8b-port` gepusht.
-
+- **Push:** Stand 2026-12-19 ist alles bis einschließlich dieser HANDOFF-Überarbeitung nach `fork/q8b-port`
+  gepusht. Künftig nur nach Rückfrage pushen.
 - **Board-abhängig (unverifiziert):** G11/Power-State nach UEFI; PHY-Zustand nach EBS; SMB2351-Register-
   Sequenz; FPC/I-PEX/Lane-Mapping; DP-Port-Zuordnung; Silkscreen J15/J8 ↔ USB-C0/C1.
 - **Host:** `xcrun metal` nicht lauffähig (Metal-Toolchain-Komponente fehlt) → kein frisches
