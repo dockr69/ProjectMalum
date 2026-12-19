@@ -32,6 +32,7 @@ struct mq8b_runtime {
     uint64_t fb_depth;
     uint64_t nvme_bar0, nvme_bar0_size; /* set through mq8b_rt_set_nvme */
     uint64_t usb_dma; /* MQ8B_FIX_USB_DMA: 1 when the gadget's stream will bypass apps_smmu */
+    uint64_t eth[2][4]; /* per TC956x function: BAR0, BAR0 size, BAR4, BAR4 size (mq8b_rt_set_eth) */
 };
 
 /* An NVMe controller (class 01/08/02) as UEFI enumerated it (gate G10). bar0 is a CPU physical address. */
@@ -43,6 +44,18 @@ struct mq8b_nvme {
 
 /* Records the controller handed to XNU; with first == NULL both NVMe fixup values are 0. */
 void mq8b_rt_set_nvme(struct mq8b_runtime *rt, const struct mq8b_nvme *first);
+
+/* A TC956x Ethernet function (1179:0220) as UEFI enumerated it (gate G10); BARs are CPU physical addresses. */
+struct mq8b_eth {
+    uint64_t bar0, bar0_size, bar4, bar4_size;
+    uint32_t seg, bus, dev, fn;
+};
+
+/* Records functions 0 and 1 for fixups 13..20; a NULL function gives zeros. */
+void mq8b_rt_set_eth(struct mq8b_runtime *rt, const struct mq8b_eth *fn0, const struct mq8b_eth *fn1);
+
+/* The value a fixup of `kind` (before its addend) gets from rt. */
+uint64_t mq8b_fixup_value(uint32_t kind, const struct mq8b_runtime *rt);
 
 /* Returns NULL if `bundle` is a well-formed bundle of `size` bytes, else a static description of the
  * first violation. Every later accessor assumes a bundle that passed this check. */

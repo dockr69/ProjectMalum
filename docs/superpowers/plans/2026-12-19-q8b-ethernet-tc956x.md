@@ -72,8 +72,9 @@ QEMU virt + edk2.
 ### Task 2: Loader G10 Ethernet inventory and handoff to the kext (ABI 10)
 
 **Files:**
-- Modify: `malum-xlate/q8b/q8b_abi.h` (ABI 10; fixups `MQ8B_FIX_ETH_BAR0 = 13`, `MQ8B_FIX_ETH_BAR0_SIZE = 14`,
-  `MQ8B_FIX_ETH_BAR4 = 15`, `MQ8B_FIX_ETH_BAR4_SIZE = 16`; the fixup's `addend` selects function 0/1)
+- Modify: `malum-xlate/q8b/q8b_abi.h` (ABI 10; fixups `MQ8B_FIX_ETH0_BAR0 = 13`, `_BAR0_SIZE = 14`, `_BAR4 = 15`,
+  `_BAR4_SIZE = 16`, `MQ8B_FIX_ETH1_* = 17..20`. As built: one kind per function and value instead of an
+  addend that selects the function, so `addend` keeps its single meaning and `mq8b_apply_fixups` no special case)
 - Modify: `malum-xlate/q8b/q8b_layout.{h,c}` (`struct mq8b_eth { uint64_t bar0, bar0_size, bar4, bar4_size; uint32_t seg, bus, dev, fn; }`,
   `void mq8b_rt_set_eth(struct mq8b_runtime *rt, const struct mq8b_eth *fn0, const struct mq8b_eth *fn1)`)
 - Create: `malum-xlate/q8b/efi_pci.c` (move `nvme_inventory`/`out_pci_function` here from `efi_loader.c` and add
@@ -88,10 +89,11 @@ QEMU virt + edk2.
   `[Q8B] G10 no TC956x Ethernet enumerated by UEFI`.
 
 - [ ] **Step 1: Failing tests:** ABI 10 and fixup numbers in the harness/Python mirror; `mq8b_rt_set_eth` fills
-  the four fixup kinds per addend and zeros a missing function (`fn1 = NULL` → zeros for addend 1: Review Focus 2);
+  the four fixup kinds of each function and zeros a missing function (`fn1 = NULL` → zeros: Review Focus 2);
   `q8b_dt` puts eight u64 fixup cells in `/chosen/malum-eth/reg`; smoke expects the "no TC956x" line in the plain
-  run and one `G10 Ethernet … 1b36:0005` line in a run built with `MQ8B_TEST_ETH_ID=0x00051b36` and
-  `-device pci-testdev`.
+  run and one `G10 Ethernet … 1af4:1044` line per function in a run built with `MQ8B_TEST_ETH_ID=0x10441af4`
+  and two `virtio-rng-pci,disable-legacy=on` functions in slot 5 (as built: `pci-testdev` has no BAR4; the
+  virtio function has a 32-bit BAR1, taken as the stand-in's BAR0, and a 64-bit BAR4).
 - [ ] **Step 2:** Run the loader/stage1b tests → FAIL.
 - [ ] **Step 3:** Implement: match `1179:0220` (or the test ID), function number from `GetLocation`, BAR0/BAR4 from
   `GetBarAttributes` cross-checked with config space as `mq8b_bar0_cpu` does for NVMe; enable memory + bus master;

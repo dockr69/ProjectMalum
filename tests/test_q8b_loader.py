@@ -107,12 +107,24 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["handoff.gpucc_base"]), 168)  # gate G11 after ExitBootServices (stub)
         self.assertEqual(int(got["handoff"]), 176)
 
-    def test_abi_version_9(self) -> None:
+    def test_abi_version_10(self) -> None:
         got = dict(line.split() for line in self.run_harness("abi").splitlines())
-        self.assertEqual(int(got["version"]), 9)
-        self.assertEqual(qb.ABI_VERSION, 9)
+        self.assertEqual(int(got["version"]), 10)
+        self.assertEqual(qb.ABI_VERSION, 10)
+        eth = [int(got[f"fix.eth{fn}_{name}"]) for fn in (0, 1) for name in ("bar0", "bar0_size", "bar4", "bar4_size")]
+        self.assertEqual(eth, list(range(13, 21)))
+        self.assertEqual(eth, [qb.FIX_ETH0_BAR0, qb.FIX_ETH0_BAR0_SIZE, qb.FIX_ETH0_BAR4, qb.FIX_ETH0_BAR4_SIZE,
+                               qb.FIX_ETH1_BAR0, qb.FIX_ETH1_BAR0_SIZE, qb.FIX_ETH1_BAR4, qb.FIX_ETH1_BAR4_SIZE])
         self.assertEqual((int(got["fix.nvme_bar0"]), int(got["fix.nvme_bar0_size"]), int(got["fix.usb_dma"])),
                          (qb.FIX_NVME_BAR0, qb.FIX_NVME_BAR0_SIZE, qb.FIX_USB_DMA))
+
+    def test_eth_functions_reach_their_fixups(self) -> None:
+        """G10 Ethernet: each TC956x function's BARs go to its own four fixup kinds; a function UEFI did not
+        enumerate gives zeros (the kext then creates no instance for it)."""
+        got = self.run_harness("eth", "0x1000", "0x100", "0x40000000", "0x80000", "none")
+        self.assertEqual([int(v, 16) for v in got.split()], [0x1000, 0x100, 0x40000000, 0x80000, 0, 0, 0, 0])
+        got = self.run_harness("eth", "none", "0x2000", "0x200", "0x50000000", "0x80000")
+        self.assertEqual([int(v, 16) for v in got.split()], [0, 0, 0, 0, 0x2000, 0x200, 0x50000000, 0x80000])
 
 
 def fdt_blob(root: tuple) -> bytes:
@@ -597,7 +609,7 @@ class TestValidate(HarnessTestCase):
         off = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT)
         orig = struct.unpack_from(qb.FIXUP_FMT, good, off)
         cases = [
-            ((0, qb.FIX_USB_DMA + 1), "ERR unknown fixup kind"),
+            ((0, qb.FIX_ETH1_BAR4_SIZE + 1), "ERR unknown fixup kind"),
             ((1, 3), "ERR fixup names a missing segment"),
             ((2, 3), "ERR fixup width is not 4 or 8"),
             ((3, 1), "ERR fixup reserved field is not zero"),

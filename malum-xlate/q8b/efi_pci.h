@@ -1,0 +1,16 @@
+/* Gate G10 (efi_pci.c): PCIe functions UEFI enumerated that the loader hands to XNU. */
+#ifndef EFI_PCI_H
+#define EFI_PCI_H
+
+#include "efi.h"
+#include "q8b_layout.h"
+
+/* NVMe controllers (class 01/08/02): prints each, stores up to `cap` usable ones. With enable_first the first
+ * usable one gets memory decode and bus mastering; one that refuses is reported and not stored. */
+size_t g10_nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_first);
+
+/* TC956x Ethernet functions 0 and 1 (1179:0220): fills eth[fn] and returns a bit per usable function
+ * (bit 0 = eMAC0). With enable, each gets memory decode and bus mastering. */
+unsigned g10_eth_inventory(struct mq8b_eth eth[2], int enable);
+
+#endif

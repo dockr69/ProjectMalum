@@ -135,6 +135,7 @@ def probe_run(esp: Path, work: Path, c: Checks) -> None:
     c.check(re.search(r"\[Q8B\] G10 NVMe [0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] 1b36:[0-9a-f]{4} BAR0=0x[0-9a-f]+ "
                       r"size=0x0*[1-9a-f][0-9a-f]* xlat=0x0+\r?\n", out) is not None,
             "probe: G10 lists the QEMU NVMe controller with its BAR0")
+    c.check("[Q8B] G10 no TC956x Ethernet enumerated by UEFI" in out, "probe: G10 finds no TC956x on QEMU virt")
     # virt without iommu= has no SMMU; on the board G9 reads MMIO, so probe.txt must hold G8 before it
     c.check("[Q8B] G9 not checked: no SMMU in the firmware DTB" in out, "probe: G9 finds no SMMU on QEMU virt")
     saved = (esp / "malum" / "probe.txt").read_text("utf-8", "replace") if (esp / "malum" / "probe.txt").is_file() else ""
@@ -167,6 +168,7 @@ def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: C
                       r"-> disabled, EN=0x0+\n", out.replace("\r", "")) is not None,
             "boot: watchdog reported and disabled (PL031 as stand-in MMIO)")
     c.check("[Q8B] G10 no NVMe controller enumerated by UEFI" in out, "boot: G10 without NVMe hands none to XNU")
+    c.check("[Q8B] G10 no TC956x Ethernet enumerated by UEFI" in out, "boot: G10 without TC956x hands none to XNU")
     c.check("[Q8B-EL2] G11 not checked: no gpucc in the firmware DTB" in out,
             "boot: stub G11 skips the GDSC reads without a gpucc node (QEMU)")
     c.check("G6 screen console on" in out or "GOP: none" in out, "boot: screen console follows the GOP")
@@ -188,6 +190,28 @@ def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: C
     c.check("[QEBSPIL-STANDIN] read \\firmware\\standin.txt: fw-ok" in out,
             "boot: G1a the driver reads \\firmware from the boot volume via its LoadedImage->DeviceHandle")
     c.check("[Q8B] G5 0 /reserved-memory regions excluded" in out, "boot: G5 QEMU's DTB reserves no memory")
+
+
+# QEMU cannot present the TC956x (1179:0220); build_loader(test_eth_id=) takes a modern virtio-rng-pci
+# function instead, which has a 32-bit memory BAR1 and a 64-bit memory BAR4. Two functions of one slot stand in
+# for eMAC0 and eMAC1.
+ETH_STANDIN_ID = 0x10441AF4
+ETH_STANDIN = ("-device", "virtio-rng-pci,disable-legacy=on,addr=0x5.0x0,multifunction=on",
+               "-device", "virtio-rng-pci,disable-legacy=on,addr=0x5.0x1")
+
+
+def eth_run(esp: Path, work: Path, c: Checks) -> None:
+    """Gate G10 Ethernet with a loader built for the stand-in (esp holds a bundle): both functions listed with
+    BAR1 and BAR4 cross-checked against config space, and each enabled for XNU."""
+    out, rc = run_qemu(esp, work, expect_exit=True, writable_esp=True, extra=ETH_STANDIN)
+    (work / "eth-serial.log").write_text(out)
+    for fn in (0, 1):
+        c.check(re.search(rf"\[Q8B\] G10 Ethernet [0-9a-f]{{4}}:[0-9a-f]{{2}}:05\.{fn} 1af4:1044 "
+                          r"BAR1=0x[0-9a-f]+ size=0x0*1000 xlat=0x0+ BAR4=0x[0-9a-f]+ size=0x0*[1-9a-f][0-9a-f]* "
+                          r"xlat=0x0+ -> handed to XNU \(memory \+ bus master on\)\r?\n", out) is not None,
+                f"eth: G10 lists stand-in function {fn} with BAR1 and BAR4 and enables it")
+    c.check("[Q8B] G10 no TC956x Ethernet" not in out, "eth: G10 does not report the stand-in as missing")
+    c.check("[EL2] PSCI SYSTEM_OFF" in out and rc == 0, "eth: the payload still boots and powers off")
 
 
 def el1_run(esp: Path, work: Path, c: Checks) -> None:
@@ -236,6 +260,11 @@ def main() -> int:
         boot_run(esp, work, (out / "qemu_payload.bin").read_bytes(), el2, c)
         (esp / "malum" / "qebspilaa64.efi").unlink()
         el1_run(esp, work, c)
+        (out / "eth").mkdir()
+        eth_efi = build_q8b.build_loader(out / "eth", clang, build_q8b.find_tool("lld-link", args.llvm_bin),
+                                         test_eth_id=ETH_STANDIN_ID)
+        shutil.copyfile(eth_efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
+        eth_run(esp, work, c)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True)
     print(f"[smoke] {'ALL PASSED' if not c.failed else f'{c.failed} CHECK(S) FAILED'}")

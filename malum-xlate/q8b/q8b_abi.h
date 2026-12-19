@@ -13,8 +13,9 @@
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
 /* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout; 4: GIC timer relay (G8);
  * 5: NVMe BAR0 fixups (G10), PCIe SMMUv3 mode; 6: USB gadget stream (apps_smmu S2CR bypass, DT dma flag);
- * 9: handoff carries the gpucc base for the stub's G11 report after ExitBootServices */
-#define MQ8B_ABI_VERSION 9U
+ * 9: handoff carries the gpucc base for the stub's G11 report after ExitBootServices;
+ * 10: TC956x Ethernet BAR fixups (G10) */
+#define MQ8B_ABI_VERSION 10U
 
 enum {
     MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
@@ -35,6 +36,15 @@ enum {
     MQ8B_FIX_NVME_BAR0 = 10,      /* CPU physical base of the first UEFI-enumerated NVMe BAR0, 0 if none */
     MQ8B_FIX_NVME_BAR0_SIZE = 11, /* its size in bytes, 0 if none */
     MQ8B_FIX_USB_DMA = 12,        /* 1 when the gadget's stream reaches memory untranslated after the stub, else 0 */
+    /* TC956x Ethernet function 0 and 1 (1179:0220) as UEFI enumerated them; all 0 for a missing function */
+    MQ8B_FIX_ETH0_BAR0 = 13,
+    MQ8B_FIX_ETH0_BAR0_SIZE = 14,
+    MQ8B_FIX_ETH0_BAR4 = 15,
+    MQ8B_FIX_ETH0_BAR4_SIZE = 16,
+    MQ8B_FIX_ETH1_BAR0 = 17,
+    MQ8B_FIX_ETH1_BAR0_SIZE = 18,
+    MQ8B_FIX_ETH1_BAR4 = 19,
+    MQ8B_FIX_ETH1_BAR4_SIZE = 20,
 };
 
 enum {

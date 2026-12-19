@@ -64,11 +64,16 @@ FB = {qb.FIX_FB_BASE: 0x8C600000, qb.FIX_FB_SIZE: 7680 * 1200, qb.FIX_FB_STRIDE:
       qb.FIX_FB_HEIGHT: 1200, qb.FIX_FB_DEPTH: 32, qb.FIX_FB_PRESENT: 1}
 
 
+# G10 Ethernet: BAR0, BAR0 size, BAR4, BAR4 size of TC956x function 0, then function 1 (fixup kinds 13..20)
+ETH = (0x40100000, 0x10000, 0x40200000, 0x80000, 0x40300000, 0x10000, 0x40400000, 0x80000)
+
+
 def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.DeviceTree:
     out = bytearray(blob)
     for kind, width, off, addend in fixups:
         value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE, qb.FIX_NVME_BAR0: NVME_BAR0,
-                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, **FB}[kind]
+                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, **FB,
+                 **{13 + i: v for i, v in enumerate(ETH)}}[kind]
         out[off:off + width] = value.to_bytes(width, "little")
     return appledt.DeviceTree(bytes(out))
 
@@ -118,6 +123,15 @@ class TestDeviceTree(unittest.TestCase):
         self.assertEqual(dt.get("/device-tree/chosen/malum-nvme", "name"), b"malum-nvme\0")
         self.assertEqual(struct.unpack("<QQ", dt.get("/device-tree/chosen/malum-nvme", "reg")),
                          (NVME_BAR0, NVME_SIZE))
+
+    def test_dt_has_malum_eth_node(self) -> None:
+        blob, fixups = build()
+        kinds = [k for k, *_ in fixups if 13 <= k <= 20]
+        self.assertEqual(sorted(kinds), list(range(13, 21)))
+        self.assertTrue(all(w == 8 for k, w, *_ in fixups if 13 <= k <= 20))
+        dt = apply(blob, fixups)
+        self.assertEqual(dt.get("/device-tree/chosen/malum-eth", "name"), b"malum-eth\0")
+        self.assertEqual(struct.unpack("<8Q", dt.get("/device-tree/chosen/malum-eth", "reg")), ETH)
 
     def test_dt_has_malum_usb_node(self) -> None:
         blob, fixups = build(usb_gadget=qb.parse_usb_gadget("usb0"))

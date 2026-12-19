@@ -26,7 +26,7 @@ from typing import Callable
 # DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size) -> (blob, [(kind, width, offset, addend)])
 DtFactory = Callable[[int, int, int, int], tuple[bytes, list[tuple[int, int, int, int]]]]
 
-ABI_VERSION = 9
+ABI_VERSION = 10
 BUNDLE_MAGIC = 0x4238514D
 HEADER_FMT = "<6I6Q2IQ2Q2IQ2I"
 SEGMENT_FMT = "<IIQQQQ"
@@ -47,6 +47,8 @@ FIX_FB_PRESENT = 9
 FIX_NVME_BAR0 = 10
 FIX_NVME_BAR0_SIZE = 11
 FIX_USB_DMA = 12
+FIX_ETH0_BAR0, FIX_ETH0_BAR0_SIZE, FIX_ETH0_BAR4, FIX_ETH0_BAR4_SIZE = 13, 14, 15, 16  # TC956x function 0 (G10)
+FIX_ETH1_BAR0, FIX_ETH1_BAR0_SIZE, FIX_ETH1_BAR4, FIX_ETH1_BAR4_SIZE = 17, 18, 19, 20  # TC956x function 1
 
 
 @dataclass(frozen=True)

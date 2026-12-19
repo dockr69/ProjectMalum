@@ -102,6 +102,10 @@ int main(int argc, char **argv) {
         printf("fix.usb_dma %d\nhandoff.usb_dma_cell %zu\n", MQ8B_FIX_USB_DMA,
                offsetof(struct mq8b_handoff, usb_dma_cell));
         printf("handoff.gpucc_base %zu\n", offsetof(struct mq8b_handoff, gpucc_base));
+        printf("fix.eth0_bar0 %d\nfix.eth0_bar0_size %d\nfix.eth0_bar4 %d\nfix.eth0_bar4_size %d\n", MQ8B_FIX_ETH0_BAR0,
+               MQ8B_FIX_ETH0_BAR0_SIZE, MQ8B_FIX_ETH0_BAR4, MQ8B_FIX_ETH0_BAR4_SIZE);
+        printf("fix.eth1_bar0 %d\nfix.eth1_bar0_size %d\nfix.eth1_bar4 %d\nfix.eth1_bar4_size %d\n", MQ8B_FIX_ETH1_BAR0,
+               MQ8B_FIX_ETH1_BAR0_SIZE, MQ8B_FIX_ETH1_BAR4, MQ8B_FIX_ETH1_BAR4_SIZE);
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "gic")) {
@@ -296,7 +300,7 @@ int main(int argc, char **argv) {
             memcpy(dest[i], b + s.file_offset, s.file_size);
         }
         struct mq8b_runtime rt = {num(argv[3]), num(argv[4]), num(argv[5]), num(argv[6]),
-                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10]), 0, 0, 0};
+                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10]), 0, 0, 0, {{0}}};
         if (argc == 13) {
             struct mq8b_nvme n = {.bar0 = num(argv[11]), .bar0_size = num(argv[12])};
             rt.nvme_bar0 = rt.nvme_bar0_size = 0x5a5a5a5a5a5a5a5aULL; /* must be overwritten either way */
@@ -315,6 +319,30 @@ int main(int argc, char **argv) {
             free(dest[i]);
         }
         free(b);
+        return 0;
+    }
+    /* eth BAR0 BAR0_SIZE BAR4 BAR4_SIZE for function 0 then 1; a lone "none" stands for a missing function */
+    if (argc >= 4 && !strcmp(argv[1], "eth")) {
+        struct mq8b_eth fn[2] = {{0}, {0}};
+        const struct mq8b_eth *p[2] = {NULL, NULL};
+        int a = 2;
+        for (int i = 0; i < 2; ++i) {
+            if (a < argc && !strcmp(argv[a], "none")) {
+                ++a;
+                continue;
+            }
+            if (a + 4 > argc) return 2;
+            fn[i] = (struct mq8b_eth){.bar0 = num(argv[a]), .bar0_size = num(argv[a + 1]), .bar4 = num(argv[a + 2]),
+                                      .bar4_size = num(argv[a + 3]), .fn = (uint32_t)i};
+            p[i] = &fn[i];
+            a += 4;
+        }
+        struct mq8b_runtime rt;
+        memset(&rt, 0x5a, sizeof rt); /* every eth value must be overwritten */
+        mq8b_rt_set_eth(&rt, p[0], p[1]);
+        for (uint32_t k = MQ8B_FIX_ETH0_BAR0; k <= MQ8B_FIX_ETH1_BAR4_SIZE; ++k)
+            printf("%llx ", (unsigned long long)mq8b_fixup_value(k, &rt));
+        printf("\n");
         return 0;
     }
     if (argc == 12 && !strcmp(argv[1], "fb")) {

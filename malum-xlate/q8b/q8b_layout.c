@@ -124,7 +124,7 @@ const char *mq8b_validate(const uint8_t *bundle, uint64_t size) {
 
     for (uint32_t i = 0; i < h.fixup_count; ++i) {
         struct mq8b_fixup f = fixup_at(bundle, &h, i);
-        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_USB_DMA) return "unknown fixup kind";
+        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_ETH1_BAR4_SIZE) return "unknown fixup kind";
         if (f.segment >= h.segment_count) return "fixup names a missing segment";
         if (f.width != 4 && f.width != 8) return "fixup width is not 4 or 8";
         if (f.reserved != 0) return "fixup reserved field is not zero";
@@ -202,7 +202,9 @@ int mq8b_place(const struct mq8b_region *regions, size_t count, uint64_t mem_siz
     return -1;
 }
 
-static uint64_t fixup_value(uint32_t kind, const struct mq8b_runtime *rt) {
+uint64_t mq8b_fixup_value(uint32_t kind, const struct mq8b_runtime *rt) {
+    if (kind >= MQ8B_FIX_ETH0_BAR0 && kind <= MQ8B_FIX_ETH1_BAR4_SIZE)
+        return rt->eth[(kind - MQ8B_FIX_ETH0_BAR0) / 4][(kind - MQ8B_FIX_ETH0_BAR0) % 4];
     switch (kind) {
     case MQ8B_FIX_PHYS:
         return rt->phys_base;
@@ -236,6 +238,16 @@ void mq8b_rt_set_nvme(struct mq8b_runtime *rt, const struct mq8b_nvme *first) {
     rt->nvme_bar0_size = first ? first->bar0_size : 0;
 }
 
+void mq8b_rt_set_eth(struct mq8b_runtime *rt, const struct mq8b_eth *fn0, const struct mq8b_eth *fn1) {
+    const struct mq8b_eth *fn[2] = {fn0, fn1};
+    for (int i = 0; i < 2; ++i) {
+        rt->eth[i][0] = fn[i] ? fn[i]->bar0 : 0;
+        rt->eth[i][1] = fn[i] ? fn[i]->bar0_size : 0;
+        rt->eth[i][2] = fn[i] ? fn[i]->bar4 : 0;
+        rt->eth[i][3] = fn[i] ? fn[i]->bar4_size : 0;
+    }
+}
+
 int mq8b_fixup_find(const uint8_t *bundle, uint32_t kind, uint32_t *segment, uint64_t *offset) {
     struct mq8b_bundle_header h = mq8b_header(bundle);
     for (uint32_t i = 0; i < h.fixup_count; ++i) {
@@ -254,7 +266,7 @@ const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest,
     for (uint32_t i = 0; i < h.fixup_count; ++i) {
         struct mq8b_fixup f = fixup_at(bundle, &h, i);
         uint64_t v;
-        if (!add_ok(fixup_value(f.kind, rt), f.addend, &v)) return "fixup value overflows 64 bits";
+        if (!add_ok(mq8b_fixup_value(f.kind, rt), f.addend, &v)) return "fixup value overflows 64 bits";
         if (f.width == 4 && v > 0xffffffffULL) return "fixup value does not fit in 4 bytes";
         uint8_t *dst = seg_dest[f.segment] + f.offset;
         for (uint8_t b = 0; b < f.width; ++b)

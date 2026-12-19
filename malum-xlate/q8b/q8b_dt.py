@@ -170,6 +170,10 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
     # Malum kext; little-endian like every other reg in this tree.
     nvme = _add_node(dt, "/device-tree/chosen", "malum-nvme")
     dt.set(nvme, "reg", struct.pack("<QQ", fx.u64(qb.FIX_NVME_BAR0), fx.u64(qb.FIX_NVME_BAR0_SIZE)))
+    # Gate G10 Ethernet: BAR0, BAR0 size, BAR4, BAR4 size of TC956x function 0 then 1 (all 0 for a function UEFI
+    # did not enumerate), for the kext's MalumQ8BEthernet instances.
+    eth = _add_node(dt, "/device-tree/chosen", "malum-eth")
+    dt.set(eth, "reg", b"".join(struct.pack("<Q", fx.u64(kind)) for kind in range(qb.FIX_ETH0_BAR0, qb.FIX_ETH1_BAR4_SIZE + 1)))
     # The GOP framebuffer as the loader read it (all 0 without GOP), for the kext's display (Stage 3a). The
     # kext checks it (32 bpp, stride >= width * 4) itself: it sees the mode, the loader's checks are for G6.
     fb = _add_node(dt, "/device-tree/chosen", "malum-fb")
