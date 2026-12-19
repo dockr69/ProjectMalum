@@ -1,0 +1,197 @@
+# Übergabe / Handoff — Malum Q8B / Adreno 690 (Stand 2026-12-19)
+
+> **Zweck:** Kontext-Übergabe für Claude / einen AI-Agenten, um die Malum-Q8B-Arbeit fortzusetzen.
+> **Momentaufnahme, keine aktive Anleitung.** Aktive Specs/Pläne/ADRs liegen unter `docs/superpowers/`,
+> datierte Recherche-Momentaufnahmen unter `docs/research/`. Engineering-Regeln: `AGENTS.md`.
+> **Sprache:** Deutsch. **Evidenz-Trennung strikt einhalten** (siehe §6).
+
+---
+
+## 1. Projekt in einem Satz
+
+Malum ist eine Bare-Metal-macOS-Porting-/Hardware-Enablement-Plattform für Nicht-Apple-ARM64-Systeme;
+aktueller Schwerpunkt ist die **Radxa Dragon Q8B** (Qualcomm SC8280XP, **Adreno 690**) mit dem Ziel
+**Stock-macOS + Metal** auf dieser Hardware.
+
+## 2. Aktueller Stand — fertig (Recherche, kein Board-Test)
+
+Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifizierung.
+**Maßgeblicher, vollständiger Index aller Recherche-Notizen (chronologisch): [`docs/research/README.md`](docs/research/README.md).**
+
+- **Q8B/Adreno-690-Web-Recherche (früherer Stand, 2026-12-16):** `docs/research/2026-12-16-q8b-adreno-research.md`
+  (freedreno/Turnip auf A6xx, DPU auf SC8280XP — Ausgangspunkt der Q8B-GPU-Recherche).
+- **Ökosystem-Recherche** konsolidiert: `docs/research/2026-12-19-macos-arm64-ecosystem.md`
+  (Pectin, PureDarwin, UniXNU, Snapintosh, HakiOS; §6 Adreno/Metal-Stacks, inkl. Nachtrag Scion/Chlorophyll).
+- **PDDRMmsm/A690-Audit** gegen Upstream Linux/freedreno: `docs/research/2026-12-19-pddrmmsm-a690-audit.md`
+  → GMU/CP-Sequenz value-for-value bestätigt; 4 Korrekturen (siehe §4).
+- **AIR-Toolchain/Versionierung:** `docs/research/2026-12-19-metal-air-toolchain.md`
+  → Stock-macOS-27-System-Shaders sind AIR 2.9; `malum-air2v3d` targett AIR 2.9 → **kompatibel**;
+  AIR-Frontend geräteneutral wiederverwendbar, Lücke ist Backend (ir3) + Binding-ABI.
+- **NIR→A6xx-Backend:** `docs/research/2026-12-19-nir-a6xx-backend.md`
+  → Mesa **`ir3`** (Turnip-Geräte-DB FD690, MIT) ist der einzige ernste NIR→A6xx-Compiler, gut
+  extrahierbar (kein Gallium/Vulkan/LLVM im Backend-Pfad); **`nak` existierte nie in Mesa** (Korrektur);
+  Userspace-Daemon empfohlen, Offline-Compiler als erster Meilenstein.
+- **Stock-Metal-Plug-in-Vertrag:** `docs/research/2026-12-19-metal-plugin-contract.md`
+  → Host-verifiziert (macOS 27.2/M4 Max): Platform-/Non-PCIe-GPUs binden über dieselbe
+  IOGPU/IOAccelerator-Route (`AppleParavirtGPU`-Präzedenzfall, kein PCIe-Sonderpfad); Route A startet
+  mit **Modus B** (`_MTLDevice`-Subclass, Pi-5-Beweis), Modus A (`IOGPUMetalDevice`-Subclass) langfristig;
+  headless nur über `MTLCopyAllDevices`; AIR→ISA-Lowering plug-in-seitig via `AIRNT*`.
+- **Q8B-Hardware-Inventar** aus Schaltbild v1.30: `docs/research/2026-12-19-q8b-hardware-inventory.md`.
+- **Stock-macOS-Treiberverträge** (PCIe-RC, NVMe, Ethernet, Display):
+  `docs/research/2026-12-19-q8b-stock-macos-driver-contracts.md`.
+- **Q8B Ethernet TC956x/QPS615 (2026-12-18):** `docs/research/2026-12-18-q8b-tc956x-ethernet.md`
+  (kein Stock-macOS-Treiber für Synopsys XGMAC/QPS615 → eigener IOEthernetController-Kext nötig).
+- **Firmware/UEFI** (Boot-Kette, EBS, EDL): `docs/research/2026-12-19-q8b-firmware-uefi.md`.
+- **Pi-5-QEMU-Emulation (älterer Stand, 2026-10-30):** `docs/research/2026-10-30-pi5-emulation-research.md`
+  (Firmware-/Emulations-Grundlagen; für Q8B nur bedingt einschlägig).
+- **GPU-Hang-Recovery/Reset** (Upstream-msm/Turnip): `docs/research/2026-12-19-gpu-hang-recovery-research.md`
+  → hangcheck-Timer als einziger polling-portabler Trigger; A690-Reset-Sequenz; Turnip-Vertrag
+  „we don't try to recover"; Q8B-Präzedenz „GPU stays dead after hang"; Empfehlung: polling-only
+  Minimal-Recovery + explizite Unsupported-Liste für P2/P3.
+- **Minimal-WindowServer-Shader-Set:** `docs/research/2026-12-19-windowserver-minimal-shader-set.md`
+  → Tier 0 (Boot-Desktop) = alle 33 SkyLight + ~10–15 QuartzCore-Basisfunktionen; Glass = Tier 1 (Volumen,
+  keine neuen Sprach-Features); ~7 kleine AIR-Intrinsic-Lowers fehlen in `air_to_nir`; 33/33-Claim war als
+  verifikationsbedürftig markiert — **mittlerweile verifiziert, siehe nächste Notiz**.
+- **33/33-SkyLight-Verifikationslauf `[host]` (2026-12-19):** `docs/research/2026-12-19-air2v3d-skylight-verification-run.md`
+  → **33/33 kompilieren fehlerfrei** (Mesa `8deb2050a62` + LLVM 23.1.7, `q8b-port` @ `2877567`);
+  `sample_texture_1d_array`-Blockade manifestiert **nicht** (FC-Dead-Code-Elimination vor `air_to_nir`);
+  Caveats: Ausgabe minimal (Ø 25,2 Insns bei Ø 15,6 KB AIR), „0 Spills" ungeprüft, Semantik/GPU unverifiziert;
+  macOS-Build-Workarounds dokumentiert (`--start-group`, `nproc`, libdrm, zstd-Pfad).
+- **PCIe-RC für Stock-IOPCIFamily (Vertiefung + Korrektur):**
+  `docs/research/2026-12-19-q8b-pcie-rc-stock-iosource-findings.md`
+  → `IOPCIFamily` ist OSS (APSL 1.1, ~2021), aber das 2.9-Binary kann driften (+168-Pin bleibt richtig);
+  MSI muss **iMSI-RX** sein (XNU `AppleARMGICv3` fährt keinen GIC-ITS); minimaler NVMe-Pfad über pcie2a.
+- **MDSS/DP + SMB2351/USB-C-PD (Vertiefung):** `docs/research/2026-12-19-q8b-mdss-dp-smb2351-deep-dive.md`
+  → SC8280XP hat 4×DP, aber dp0/dp1 teilen Combo-PHY mit USB-SS (dp2 = einfachstes Treiber-Ziel); PD-Policy
+  in closed ADSP-Firmware (Kernel nur `pmic_glink`-Client); für HS-NCM-Gadget nicht zwingend nötig.
+- **Asahi Linux als Referenz (Spiegelrichtung):** `docs/research/2026-12-19-asahi-transfer.md`
+  → keine Treiberquelle, sondern (1) beste öffentliche Apple-Device-Vertrags-Spec (ADT/IOMFB/DART/SMC/PCIe/USB),
+  (2) Messwerkzeug (m1n1 EL2-Proxy-Hypervisor, MMIO-Tracing), (3) Risikolandkarte; **kein** Code-Reuse für
+  xlate/Boot/GPU-Backend (AGX ≠ V3D); Asahi-Code mehrheitlich GPL-2.0 → Wissen ja, Codeübernahme nur mit
+  Lizenzprüfung + Provenienz-Eintrag in `THIRD_PARTY_NOTICES.md`. Günstigster host-only-Schritt: `appledt.py`-Ausgabe
+  eines Malum-Bundles gegen `AsahiLinux/adt` parsen und diffen.
+- **GPU-Port-Plan (P0–P4):** `docs/superpowers/plans/2026-12-19-pddrmmsm-q8b-gpu-port.md`
+  (inkl. §8-Addendum aus dem Audit).
+- **Bring-up-Spec / Port-Design / Display-Plan:** `docs/superpowers/specs/2026-12-17-q8b-a690-bringup.md`,
+  `docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md`,
+  `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`.
+
+## 3. Laufend / offen (zum Aktualisieren dieser Datei)
+
+- **Alle Recherche-Agenten integriert** — Runde 1 (AIR-Toolchain, NIR→A6xx-Backend,
+  Metal-Plug-in-Vertrag) und Runde 2 (GPU-Hang-Recovery, PCIe-RC, Minimal-WindowServer-Shader-Set,
+  MDSS/DP+SMB2351). Keine offenen Recherche-Agenten mehr; siehe §2/§4.
+- **P0-Rest im GPU-Port-Plan:** GMU/HFI/SQE-Tails (Task 2), Firmware-Transport über
+  `/chosen/malum-gpu-fw` (Task 4), Timeout-Budgets (Task 5). Task 6 braucht Board.
+- **P1:** SMMU/PM4/GMU-Logik aus PDDRMmsm in pure, host-testbare Helpers extrahieren.
+- **Board-Spike** erst nach G11/Spec-Reife; alle Hardware-Claims bis dahin als *unverifiziert* markieren.
+
+## 4. Wichtige Entscheidungen (nicht revidieren ohne neue Evidenz)
+
+- **Route A** (nicht Route B): minimaler A690-Kernel-Service → GMU/CP-Gate → headless
+  Shader-/Runtime-Test → Stock-IOGPU/Metal-Plug-in.
+- **EL1, nicht EL2:** Der Kext läuft in **EL1 inside XNU**; nur Loader/EL2-Stub laufen auf EL2.
+- **Chip-Identität** kommt aus dem Firmware-DTB-`compatible` (`qcom,adreno-690.0`), **nicht** aus einem
+  Chip-ID-Register-Read.
+- **SECVID-Fallback:** `RBBM_SECVID_TRUST_CNTL = 0` (Zap-less) ist **Upstream-Standard**
+  (`a6xx_gpu.c:1499-1520`, `dev_warn_once`), kein experimenteller Trick; PDDRMmsms hartes Scheitern ist
+  die Abweichung. Sicherheits-Offenlegungspflicht (CP ohne Zap-Shader) bleibt bestehen.
+- **SMMU-Walks:** PDDRMmsms Non-Cacheable-Walks (TCR `0x80100010`) sind eine **Deviation vom Upstream**
+  (Upstream = kohärente WBWA/IS-Walks via `dma-coherent`); hardware-beobachtet (FSR `0x80000402`).
+  → Policy-Flag, Entscheidung an Q8B-Evidenz (G9/G11).
+- **SMMU-500** wird von `arm-smmu.c` + `arm-smmu-qcom.c` behandelt, **nicht** `arm-smmu-v3.c`.
+- **`a6xx_rm.c` → `a6xx_gpu.c`** (Linux-Baum reorganisiert).
+- **PCIe ist der Flaschenhals,** nicht die Peripherie: kein übertragbarer Stock-PCIe-Root-Treiber
+  (Malum braucht eigenen RC-Treiber); Stock-`IONVMeFamily` ist vendor-frei; **Ethernet hat keinen
+  Stock-Pfad** (reiner Custom-Kext).
+- **PCIe-MSI muss iMSI-RX sein** (nicht GIC-ITS wie Mainline-Linux): XNUs `AppleARMGICv3` fährt keinen
+  ITS; Vektor-Encoding bleibt `[open]` (TRM nicht öffentlich). Minimaler NVMe-Pfad über pcie2a (M.2 Slot 1,
+  direkter Endpoint, ohne Switch). Details: `q8b-pcie-rc-stock-iosource-findings`-Notiz.
+- **Type-C-Policy liegt auf dem ADSP** (SMB2351 nur SPMI-Charger; CC/PD via `pmic_glink`).
+- **HDMI ist entkoppelt:** CH7218A = treiberloser Protokoll-Konverter; eigentliche Display-Arbeit ist der
+  **DP-Controller-Treiber (MDSS)**; GOP/`display_q8b` ist nur Stage 3a.
+- **AIR 2.9** ist kompatibel (Stock-27 vs. `malum-air2v3d`); Frontend wiederverwendbar, Backend (ir3) +
+  Binding-ABI neu.
+- **Backend-Wahl:** Mesa **`ir3`** (Turnip-Geräte-DB FD690, MIT) ist der einzige ernste NIR→A6xx-Compiler;
+  **`nak` existierte nie in Mesa** (Korrektur — nicht mit Nouveau/NVK-nak verwechseln). Userspace-Daemon
+  empfohlen (Kernel-Kext unrealistisch), Offline-Compiler über die 33 WindowServer-Shader als erster
+  Meilenstein. **Mesa-Commit für AIR-Frontend und ir3-Libs gemeinsam pinnen** (NIR-ABI instabil).
+- **Metal-Plug-in-Route (host-verifiziert, 27.x):** Platform-/Non-PCIe-GPUs binden über dieselbe
+  IOGPU/IOAccelerator-Matching-Route wie PCIe (`AppleParavirtGPU`-Präzedenzfall). Route A startet mit
+  **Modus B** (`_MTLDevice`-Subclass, Pi-5-Beweis); **Modus A** (`IOGPUMetalDevice`-Subclass + private
+  IOGPU-User-Client-SPI) ist das langfristige Ziel. Headless-Tests müssen `MTLCopyAllDevices` nutzen
+  (nicht `MTLCreateSystemDefaultDevice`). AIR→ISA-Lowering passiert plug-in-seitig (`AIRNT*`-Schnittstelle)
+  oder via vorab kompilierter Binaries; `MTLCompilerService` ist nur das quelle-nahe Frontend.
+  Tier-1-sicher: `argumentBuffersSupport=1`, `readWriteTextureSupport=1`, `supportsFamily:` Apple1..4/
+  Mac1..2/Common1..3, `maxIndirectBuffers` nur wenn tatsächlich implementiert (sonst Assert).
+
+## 5. Datei-Landkarte
+
+| Bereich | Pfad |
+|---|---|
+| Engineering-Regeln | `AGENTS.md` |
+| Roadmap / Überblick | `ROADMAP.md`, `README.md` |
+| Recherche-Notizen (datiert) | `docs/research/` (+ `README.md`-Index) |
+| Implementierungspläne | `docs/superpowers/plans/` |
+| Specs / ADRs | `docs/superpowers/specs/` |
+| AIR→NIR→V3D-Frontend | `malum-air2v3d/` (`src/air_to_nir.cpp`, `src/v3d_backend.cpp`) |
+| Zweites AIR-Frontend (HakiOS/DarwinTV, MIT) | `malum-metal/air/` (`airspec.c`) |
+| Metal-Runtime / IOGPU (Pi-5-Vorlage) | `malum-metal/` (`MalumV3DMetal.m`), `malum-kext/malum_v3d_service.cpp` |
+| Q8B-USB-Gadget | `malum-kext/usbdev_abi.hpp`, `dwc3_dev.*`, `usbdev_q8b.*` |
+
+## 6. Regeln & Constraints (verbindlich)
+
+- **Auf Deutsch** antworten/teilen.
+- **Evidenz strikt trennen:** `[host]` (Live-Inspektion auf diesem macOS-Host), `[oss]`
+  (Open-Source-Code/Doku), `[forum]` (Forum/Blog/Log), `[open]` (offen). Host-, Emulator- und
+  reale-Board-Ergebnisse nie vermischen.
+- **Keine Q8B-Hardware-Claims** — es gab keinen Board-Lauf. „Verifiziert" nur mit präziserem Scope + Evidenz.
+- **Recherche-Notizen:** `docs/research/YYYY-MM-DD-thema.md`; Korrekturen als **datierten Nachtrag**
+  (keine stillen Overwrites); README-Indexzeile ergänzen.
+- **Implementierungspläne** gehören nach `docs/superpowers/plans/`.
+- **Kein fake Erfolg / keine Platzhalter** als fertige Implementierung (`AGENTS.md` §3).
+- **WIP-Teststand:** `python3 -m unittest tests.test_q8b_userland -v` → 5 pass, 2 errors wegen fehlender
+  Packer/DT-APIs (`root_dev`/`extra_args` in `make_bundle()`, `root_matching` in `q8b_dt.py`,
+  `ROOT_MATCH_SYSTEM`). Host-USB/Loader-Tests: `tests.test_q8b_loader test_q8b_stage1b test_q8b_usb` →
+  134 OK, 6 skipped (fehlende LLVM-Tools / `MALUM_KC_REF`).
+
+## 7. Nächste Schritte (priorisiert)
+
+1. ~~Ergebnisse der laufenden Agenten integrieren~~ — **erledigt** (alle drei integriert, §2/§4).
+2. P0-Rest im GPU-Port-Plan abarbeiten (Task 2/4/5).
+3. P1: SMMU/PM4/GMU-Logik host-testbar extrahieren.
+4. Offline-Compiler-Meilenstein: 33 WindowServer-Shader AIR→NIR→ir3→A6xx offline kompilieren
+   (erstes verifizierbares Compiler-Ende; siehe `nir-a6xx-backend`-Notiz). ~~Zuerst Verifikationslauf~~
+   — **erledigt** (33/33 `[host]` 2026-12-19, siehe `air2v3d-skylight-verification-run`-Notiz);
+   nächster Schritt ist das ir3/A6xx-Backend + ein FC-Varianten-Lauf.
+5. Board-Spike (hinter `malum_gpu_spike`) erst wenn G11/Specs bereit — dann echte Evidenz.
+
+## 8. Offene Fragen / Blocker
+
+- **Board-abhängig (unverifiziert):** G11/Power-State nach UEFI; PHY-Zustand nach EBS; SMB2351-Register-
+  Sequenz; FPC/I-PEX/Lane-Mapping; DP-Port-Zuordnung; Silkscreen J15/J8 ↔ USB-C0/C1.
+- **Host:** `xcrun metal` nicht lauffähig (Metal-Toolchain-Komponente fehlt) → kein frisches
+  `.metal`→`.air` auf diesem Host prüfbar.
+- **`malum-air2v3d`:** LLVM nicht gepinnt (`llvm-config` vom PATH); 64-Bit-Int-Mappping auf 32 Bit
+  korrektheitskritisch zu prüfen.
+- **Prior Art:** Chlorophyll-Archivgründe (a6xx AIR→ir3) vor Neuentwicklung lesen.
+- **AIR→NIR→IR3 für A6xx** bleibt der größte offene Blocker für „echtes" Metal; gecaptete
+  WindowServer-Shaders sind **kein** allgemeiner Metal-Support.
+- **33/33-SkyLight-Claim** (`ROADMAP.md`/`README.md`/Porting-Guide): **verifiziert `[host]` 2026-12-19** —
+  33/33 kompilieren fehlerfrei aus dem aktuellen Baum (`air2v3d-skylight-verification-run`-Notiz);
+  der `sample_texture_1d_array`-Hard-Reject (`air_to_nir.cpp:918`) wird nicht ausgelöst, weil der Call in
+  FC-gated Dead-Code liegt und `specialize_air_module` ihn vor `air_to_nir` eliminiert.
+  FC-Varianten-Lauf **erledigt `[host]`** (Notiz-Addendum): `enable_cc`-Reaktivierung hard-rejectet in
+  4 Funktionen sauber (`sample_texture_1d_array`); `enable_pcc` (FC7) **crasht** (SIGABRT,
+  NIR-Validate-Assert — Robustheits-Defekt, separat zu beheben); 12/14 UberCompositeFragment-FC-Zweige
+  clean. Rest offen: „0 Spills" ungeprüft (CLI reportet kein `spill_size`), Semantik/GPU unverifiziert.
+  macOS-Build-Portierbarkeits-Fixes für `malum-air2v3d` **angewendet** (2026-12-19):
+  `CMakeLists.txt` — `-Wl,--start-group/--end-group` entfernt (ld64 kann das nicht; die
+  `MESA_ARCHIVES` haben keine Zirkularabhängigkeiten) und `zstd` via `find_library` gebunden
+  (Homebrews `/opt/homebrew/lib` liegt nicht im ld64-Default-Suchpfad); `build_air2v3d.sh` —
+  `nproc` (GNU/Linux) durch `nproc || sysctl -n hw.ncpu`-Fallback ersetzt.
+- **IOGPU-User-Client-ABI (Modus A)** + **`AIRNT*`-Plug-in-Vertrag:** privat/versionsabhängig; nur via
+  KDK/vma2-Reversing oder Paravirt-Plug-in-Dylib (Cache-File 44) zugänglich.
+- **Trust/Signierung auf `vma2`:** besteht die `KernelExtensionManagement`-Prüfung für ad-hoc-signierte
+  Bundles ohne zusätzliche Patches?
+- **Display-Timing ohne DCP:** CVDisplayLink-/VRR-Quelle für WindowServer-Scanout auf Q8B offen.

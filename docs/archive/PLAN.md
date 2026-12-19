@@ -423,7 +423,7 @@ Next gates: repeat or stress the positive/negative file and service tests, runti
 
 ## Pi 5 full-system emulation roadmap — 2026-10-30
 
-Detailed research: arm64/PI5-EMULATION-RESEARCH.md. Current ravyn-pi5-core remains a partial QEMU virt-derived development model: A76 CPU objects, 8 GiB, GICv2, UART10 and timer interrupt path; direct kernel load; Darwin cpus=1. It is not an emulated Pi 5 boot chain and lacks BCM2712 storage, PCIe/RP1, USB/network and VideoCore/display. Upstream QEMU’s documented Pi machine list currently ends at Pi 4.
+Detailed research: docs/research/2026-10-30-pi5-emulation-research.md. Current ravyn-pi5-core remains a partial QEMU virt-derived development model: A76 CPU objects, 8 GiB, GICv2, UART10 and timer interrupt path; direct kernel load; Darwin cpus=1. It is not an emulated Pi 5 boot chain and lacks BCM2712 storage, PCIe/RP1, USB/network and VideoCore/display. Upstream QEMU’s documented Pi machine list currently ends at Pi 4.
 
 Firmware evidence: Raspberry Pi publishes 2712 EEPROM binaries, but the Boot ROM is silicon code and the firmware source is closed/precompiled. A static, non-executed inspection of the current-tree 2026-10-29 2 MiB EEPROM image is recorded under downloads/pi5-emulation-research-20261030/. Its bootcode/bootsys payload formats and execution domain have not been identified. No firmware has run in QEMU.
 

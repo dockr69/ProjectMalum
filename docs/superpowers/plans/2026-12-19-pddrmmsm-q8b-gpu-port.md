@@ -1,0 +1,204 @@
+# Adreno 690 on Q8B: PDDRMmsm port and validation plan
+
+Status: planning only. No GPU code was changed or built and no Q8B hardware was tested.
+Basis: PureDarwin `main` at `6c726b7b339d3bf6b71544f23198d8774e521647` (`src/Kernel/Extensions/PDDRMmsm/`) and Malum `q8b-port` at `2877567`.
+Related: `docs/research/2026-12-19-macos-arm64-ecosystem.md`, `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`, `docs/superpowers/specs/2026-12-17-q8b-a690-bringup.md`.
+This plan extends/replaces Stage 3b of the display/GPU plan; Stage 3a (GOP framebuffer display) stays the fallback.
+
+## 1. Decision and path
+
+Use PureDarwin `PDDRMmsm` as the primary hardware-reference and host-tested extraction source for A690 kernel logic. Do not port its DRM/MSM userspace API to stock macOS as the first objective.
+
+Recommended path: **minimal A690 kernel service + user-space runtime, converging later on an Apple-compatible IOGPU/IOAccelerator + Metal plug-in**.
+
+1. Keep the existing GOP `display_q8b` path as a working display fallback, independently of GPU experiments.
+2. Prove on physical Q8B that the A690 GMU boots, the CP runs and a bounded PM4 submission writes a sentinel/fence value into GPU-accessible memory, with bounded timeouts and clean failure reporting.
+3. Add a narrow kernel service (BO/map/submit/fence/timeout/reset) and user-space A690 PM4/runtime work. Use the existing Pi 5 `IOGPU`/Metal split as an architectural template only; nothing V3D-specific transfers.
+4. Add an IOGPU/IOAccelerator-compatible provider and a Metal plug-in bundle for stock WindowServer, with an AIR -> NIR -> IR3 path for A6xx. This is the final destination and the largest integration effort.
+
+Do not start with Route B (keep the Linux MSM/DRM uAPI and turn Metal into Vulkan): stock WindowServer/Metal still needs an Apple-compatible Metal plug-in, and a Metal-to-Vulkan layer would add a second full runtime and licensing risk without removing the private-ABI problem.
+
+**Important correction:** the Q8B kext runs at **EL1 inside XNU**, not at EL2. Only the loader and EL2 stub run at EL2 before XNU starts. The stale "kext at EL2" wording in the display/GPU plan and A690 spec was corrected on 2026-12-19 (P0 status below). Any kext MMIO access to GPU/GMU/gpucc/SMMU registers is an EL1 operation and can fault/panic the kernel on an invalid or unclocked range.
+
+## 2. What transfers from PDDRMmsm
+
+`PDDRMmsm` has ~7,205 LOC across its driver C sources, specs of ~2,759 lines and 69 host tests (68 registered). Source files are mostly `MPL-2.0 OR BSD-2-Clause OR MIT`; `include/uapi/drm/msm_drm.h` is Mesa MIT. `spec/` and `spec/observations/*` have no explicit license statement, so use them as references, not verbatim copied text.
+
+| PDDRMmsm source | Key functions / data | Portability and destination |
+|---|---|---|
+| `pd_msm_smmu500.c` (597 LOC) | `smmu_bank_gpu`, `smmu_bank_gmu`, `smmu_attach`, `smmu_map`/`unmap`, `smmu_dump_fault`, `pt_new`, `bank_flush` | High-value hardware logic. Port to Malum with page-table/logic tests. The non-cacheable walk TCR (`0x80100010`) is a PDDRMmsm deviation from upstream, not an upstream requirement: upstream uses coherent WBWA/IS walks on SC8280XP because the `gpu_smmu` node is `dma-coherent` (`sc8280xp.dtsi:3568`, `arm-smmu.c:2062`, `io-pgtable-arm.c:1011-1026`); PDDRMmsm chose NC walks after observed GPU faults (FSR `0x80000402`, stale cache lines). Port both variants behind an explicit policy flag, keep PDDRMmsm's comment and the explicit range checks, and decide on Q8B evidence (G9/G11). |
+| `pd_msm_gpucc8280.c` (259 LOC) | `cc_set_rate`, `gdsc_on`, `gdsc_xlate` | Port the register values/policies, not PureDarwin's provider registry. Only 200 MHz roots and CX GDSC polling are implemented; `cc_disable` and `gdsc_off` are no-ops. |
+| `pd_msm_a6xx_gmu.c` (478 LOC) | `a6xx_gmu_power`, `a6xx_gmu_load`, `a6xx_gmu_start`, `hfi_send`, `a6xx_gmu_oob_gpu`, `gmu_rscc_init` | High-value GMU/HFI sequence and firmware placement logic. Needs Q8B firmware transport, clock assumptions and timeouts verified. `GBIF_SCACHE_CNTL` placement differs from Linux and needs a hardware decision. |
+| `pd_msm_a6xx.c` (1,023 LOC) | `a6xx_hw_init`, `a6xx_cp_start`, `a6xx_submit`, `a6xx_completed`, `a6xx_fence_irq`, `a6xx_start`, `a6xx_irq_stop`, `a6xx_zap` | Core CP/ring/PM4/fence logic. Split into cohesive files (<1,000 lines each) before porting. Add a tested zap-less path. |
+| `pd_msm_a6xx_regs.h` (182 LOC) | Register windows and bring-up register list | Port as a diffable register database before trusting any sequence. |
+| `pd_msm_a6xx_gmu.c` / `pd_msm_smmu500.c` specs | Good X13s observations for GMU/HFI, SMMU-500, clocks and CP | Reference only; no Q8B evidence. X13s addresses/knowledge must be checked against Q8B firmware DTB and readbacks. |
+| `pd_msm_drv.c` (667 LOC, `a690_info` lines 42-63), `include/uapi/drm/msm_drm.h` | DRM/MSM uAPI identity, GEM, submitqueues, syncobj | Reference for identity/values and service boundary; do not expose Linux DRM ioctls on stock macOS in the initial route. |
+| `pd_msm_gpu.c`, `pd_msm_bo.c`, `pd_msm_vm.c`, `pd_msm_sync.c` | Shared GPU core, GEM/wrap, per-file VA and fences | Useful invariants and state-machine reference. They depend on DRM core/LinuxKPI and allocate page sizes from a host-specific `PAGE_SHIFT_CONST`; port only selective logic into a new service. |
+| `sc8280xp_dpu.c`, `sc8280xp_dpu_dt.c`, `pd_msm_fb.c`, `pd_msm_bootfb.cpp` | Display/DPU and PureDarwin framebuffer glue | Display reference only. Only an X13s descriptor exists; Q8B timings and panel/DPU setup are separate future work. PureDarwin's framebuffer/IOKit glue does not replace Malum's `IOMobileFramebufferLegacy` path. |
+| `pd_msm_a3xx.c`, `pd_msm_gcc8916.c`, `pd_msm_smmu.c`, `glue.c`, `CMakeLists.txt`, `Info.plist` | MSM8916 generation and PureDarwin build glue | Do not carry into Q8B. |
+| `tests/` (3,262 LOC) | 5 host suites: SMMU, page tables, CP ring/PM4, fences, display | Good reference/test ideas; host-only, not hardware evidence. One test (`fence_irq_acks_and_wakes_waiters`) is defined but not registered. The suite runs on Linux with a fake SoC and deliberately tolerates leaks because the driver has no teardown. |
+
+### Critical findings that change the plan
+
+1. **No zap-less boot path exists in PDDRMmsm.** `a6xx_zap` returns `-ENODEV` when no carve-out/zap image is present, and the driver contains no `RBBM_SECVID_TRUST_CNTL` write. Q8B's EL2 route removes the zap-shader node, so a port fails at `a6xx_start`. Upstream, by contrast, has this fallback as **standard behaviour**: `hw_init` writes `REG_A6XX_RBBM_SECVID_TRUST_CNTL = 0` with a `dev_warn_once` when the zap shader is missing (`a6xx_gpu.c:1499-1520`); PDDRMmsm's hard failure is the deviation. Q8B therefore transcribes the upstream path, gated and logged: the security consequence (CP trusted without a zap shader) must still be disclosed and is not a production integrity-preserving solution, but it is not an experimental invention.
+2. **SMMU approach differs from the Malum draft spec.** PDDRMmsm installs stage-1 tables using non-cacheable walks; Malum's current spec discusses bypass for SIDs 0/1/5. Choose after Q8B evidence. Bypass must be treated as a temporary, gated and documented security exception, not the default production design.
+3. **No stop/reset/recovery exists.** `a6xx_gmu_power` runs once per boot; `cc_disable`/`gdsc_off` are no-ops; `a6xx_irq_stop` retains resources; SMMU has no off path. Host tests tolerate leaks. Q8B community reports already mention GPU hangs/DeviceLost on Linux, so recovery and reclamation must be designed before claiming a usable driver.
+4. **External DRM core dependency.** `CMakeLists.txt` pulls ~85 DRM/dma-buf files from an external `${PD_DRMKMOD_DIR}` tree. Its licensing is asserted only in a CMake comment and it is not in the PureDarwin checkout. Do not import that core into Malum until provenance/licensing is audited. Initial work should only lift/port the clean-room `pd_msm_*` hardware logic.
+5. **Hardcoded assumptions.** Firmware names are hardcoded (`a660_sqe.fw`, `a660_gmu.bin`, X13s zap path); HFI bandwidth is 0 and there are no RPMh/interconnect votes; clocks/providers are DT/LinuxKPI names. All need a Q8B-specific contract.
+
+## 3. Phases and exact integration points
+
+### P0 — Correct contracts and complete the bring-up spec (no GPU code)
+
+Status 2026-12-19: Task 1 and Task 3 done — the EL1/EL2 wording is corrected in
+`2026-12-17-q8b-display-gpu.md` and `2026-12-17-q8b-a690-bringup.md`, and the chip-ID register read is
+replaced by the DT compatible (`qcom,adreno-690.0`). Tasks 2, 4, 5 and 6 remain open; Task 6 needs the
+board.
+
+Files:
+- `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`
+- `docs/superpowers/specs/2026-12-17-q8b-a690-bringup.md`
+
+Tasks:
+1. Correct "kext at EL2" to EL1; keep EL2 only for loader/stub operations.
+2. Complete the GMU firmware-start, HFI, SQE and `hw_init` tails; the current spec defers some lines back to Linux transcription.
+3. Remove or replace the Task 4 "read chip ID 0x06090000 from a register" step: per the spec, Linux obtains the identity from DT, not a chip-id register. Verify the actual Q8B source before coding.
+4. Define the firmware transport. Prefer managed bundle segment(s)/fixups plus size/physical fields in `/chosen/malum-gpu-fw`; a large DT property is unproven. Update `q8b_abi.h`/builder/layout validation together if ABI changes.
+5. Define accepted per-step timeout budgets (GMU/HFI waits need more than a fixed 100 ms total in general; derive from observed/documented values).
+6. Record user-run G11 board results and firmware DTB facts: `gpu@3d00000`, `gmu@3d6a000`, `gpucc`, `qcom,adreno-smmu`, actual firmware files/sizes/source rights.
+
+Acceptance: documents agree on EL1/EL2, firmware delivery, chip-ID source, SMMU policy, failure behavior and security exceptions. No Q8B register access starts before this.
+
+### P1 — Host-testable extraction slices
+
+Order and source mapping:
+1. **A690 register database and policy helpers** from `pd_msm_a6xx_regs.h` and `pd_msm_gpucc8280.c` (`gdsc_on`/rate checks).
+2. **GPU SMMU-500** from `pd_msm_smmu500.c` (`smmu_bank_gpu`, `smmu_bank_gmu`, `smmu_attach`, map/unmap) with page-table/stream tests. Keep the explicit range checks; make the walk-cacheability policy explicit (upstream coherent WBWA/IS walks via `dma-coherent` vs PDDRMmsm NC walks, see §8) and decide it from Q8B evidence.
+3. **GMU/HFI/firmware parsing** from `pd_msm_a6xx_gmu.c` (`a6xx_gmu_load` 202-256, `hfi_send` 320-383, `a6xx_gmu_start` 385-449, OOB 458-478), including bounded-wait and malformed-segment tests.
+4. **CP/ring/PM4/fence policy** from `pd_msm_a6xx.c` (`hw_init` 216-302, `cp_start` 304-350, `submit` 574-607, `fence_irq` 762-796, `start` 822-958), including a zap-less branch and negative tests.
+5. Put genuinely shared deterministic helpers in the existing pure C boundary (`malum-xlate/q8b/q8b_layout.c/.h` / `tests/q8b_layout_harness.c`) where loader and tests need them; keep KPI-free kext helpers host-testable through the same pattern. Do not copy DRM core/LinuxKPI glue.
+6. Add/update host tests under `tests/` following the existing harness/sanitizer conventions. Port the 12 SMMU + 11 page-table + sync/fence ideas where relevant; include malformed inputs, overflow, timeout, invalid stream/range and cleanup tests.
+
+Acceptance: host tests pass under sanitizers; `--compile-only --synthetic-kpi` passes for any kext files; no hardware claim is made.
+
+### P2 — Gated Q8B board proof (first physical GPU execution gate)
+
+Loader/ABI files:
+- `malum-xlate/q8b/q8b_abi.h`, `q8b_bundle.py`, `q8b_layout.c/.h`, `efi_loader.c`, `q8b_dt.py`, `make_bundle.py`, `qemu_xnu.py`
+- tests: `tests/test_q8b_stage1b.py`, `tests/test_q8b_loader.py`, `tests/q8b_layout_harness.c`, plus new focused tests.
+
+Tasks:
+- Bump ABI/fixups for GPU register bases and firmware segment physical/size info; update C validator, Python builder and DT exporter together.
+- Add `/chosen/malum-gpu` and `/chosen/malum-gpu-fw` nodes in `q8b_dt.py`; firmware remains external from a user-provided directory (`make_bundle.py --gpu-fw DIR`), never committed.
+- Add `malum-kext/gpu_a690_spike.hpp/.cpp`; register nothing globally yet; call from `malum_q8b_before_find_bsd_root` after display/NVMe/USB only when boot-arg `malum_gpu_spike=N` is set.
+- Use existing primitives: `MmioRegion`/`kpi_ml_io_map` in `vma2_kpi.hpp`, `UncachedDmaRegion`/`wait_us_until` in `malum_platform.hpp`, `read_property` in `q8b_devtree.hpp`. There is no current interrupt KPI; the spike must be polled with bounded waits and no speculative register reads.
+- Add sources to `SOURCES_Q8B` in `build_malum_kext.py`; stay within RX `0x6f000` / RW `0x6000` limits.
+
+Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
+1. G11/readiness gate: only read documented gpucc/GDSC ranges, verify power-state bits.
+2. CX GDSC enable and poll; clock roots/branch minimum per completed spec.
+3. GPU SMMU: choose either validated bypass or ported stage-1 tables; document SID/mask and fault behavior.
+4. Load `a660_gmu.bin`, place blocks per GMU memory layout, initialize HFI and start; bounded boot/init polls.
+5. Load `a660_sqe.fw` (SQE payload from file offset 4).
+6. Secure branch: when no zap carve-out exists on Q8B, apply the reviewed gated `RBBM_SECVID_TRUST_CNTL = 0` fallback (upstream standard zap-less path, `a6xx_gpu.c:1499-1520`) and log that this bypasses the secure-firmware gate.
+7. CP initialization, ring setup and SQE/CP start.
+8. Submit a minimal PM4 stream that writes a unique sentinel/fence value into a mapped BO.
+9. Read back/verify the GPU-written value, confirm B2B ordering/fence ack, then leave the board in a documented state (no teardown guarantee yet).
+
+Acceptance gate **G-A690**: physical Q8B UART log shows all steps up to 9, GPU-written sentinel/fence value is distinct from CPU-written initialization, timeouts/fault paths are bounded, and repeated runs behave consistently. Without this log/readback, no claim of A690 GPU execution is allowed. QEMU checks only that no `[Q8B-GPU]` string/log occurs without the boot-arg; QEMU has no A690 model. Board failures stop the pipeline and retain GOP fallback.
+
+### P3 — Minimal kernel service and headless user-space runtime
+
+Kernel files (post G-A690):
+- New cohesive `malum-kext/gpu_a690_*.{hpp,cpp}` modules (hardware init, firmware/HFI, ring/submit, BO/SMMU, fences, recovery/service), each under 1,000 lines.
+- Register classes in `malum_q8b_entry.cpp` before other stages; use `mod_load_begin`/`mod_load_end` and `CustomMetaClass` patterns from `nvme_core.cpp`/`vma2_kpi.hpp`; use existing `IOGPU`/`IOAccelerator` KPI hooks only when the service ABI is defined.
+- Keep `display_q8b.cpp` and `iomfb_pi5.cpp` untouched by GPU code (the latter is already over 1,000 lines).
+
+Tasks:
+- Define a narrow kernel-user ABI: BO alloc/free/map/IOVA, submit ring/IB, fence wait/query, status/timeout/reset. Validate all handles, offsets, lengths, permissions, ownership and integer overflow; reject stale/invalid requests explicitly.
+- Implement bounded waits, cleanup on every failure, no partial leaks, and a documented reset/recovery policy. If interrupts are needed, add a narrowly scoped KPI rather than polling forever; until then keep polling bounded.
+- Build a user-space runtime/daemon architecture modeled on Malum's Pi 5 split (`malum-metal/malum_gpu_proto.h`, `malum-metal/rwa`, `malum-metal/drm-xnu` patterns) but with A690-side PM4/source knowledge. Do not copy V3D command or shader tables.
+- Shader path: reuse MIT AIR front-end tooling (`malum-metal/air/` and related tools) -> Mesa NIR -> IR3 for A6xx. Handle unsupported AIR/Metal constructs with explicit diagnostics; do not use captured WindowServer shaders as a general compiler. Mesa freedreno/ir3/Turnip's A690 support is a compiler reference; its DRM/MSM userspace dependency is not assumed inside stock macOS. AIR front-end/version facts and the A6xx gap list: [2026-12-19-metal-air-toolchain.md](../../research/2026-12-19-metal-air-toolchain.md). Backend choice (Mesa ir3 / Turnip FD690, userspace daemon, offline-first; `nak` does not exist in Mesa) and integration sketch: [2026-12-19-nir-a6xx-backend.md](../../research/2026-12-19-nir-a6xx-backend.md).
+- First offscreen test: compile a small shader/command stream, submit to A690, write results into a BO, copy/read back, and compare pixels/checksums against a software reference. Add negative tests for invalid BO/offset, timeout, forced hang and recovery.
+
+Acceptance gate **G-User**: GPU-produced output differs from CPU-written/stale/zero buffers and matches a software reference over multiple inputs; cleanup/timeout tests pass; no WindowServer claim yet. Cumulative first headless A690 execution/offscreen milestone is an indicative 1-3 person-months of engineering on top of the existing scaffolding (~2-5k new/changed LOC), excluding hardware availability and board-failure loops.
+
+### P4 — Stock macOS Metal/WindowServer endpoint
+
+Host-verified plug-in contract (IOGPU/IOAccelerator discovery incl. the `AppleParavirtGPU` platform-device precedent, `_MTLDevice` vs `IOGPUMetalDevice` integration modes, Tier-1 feature gating, `AIRNT*` compiler-plug-in path, headless `MTLCopyAllDevices` milestone chain): [2026-12-19-metal-plugin-contract.md](../../research/2026-12-19-metal-plugin-contract.md).
+
+Tasks:
+- Provide an IOGPU/IOAccelerator-compatible service publishing `MetalPluginName`/`MetalPluginClassName`/`IOAcceleratorTypes`, using Malum's Pi 5 stack as the template (`malum-kext/malum_v3d_service.cpp`, `malum-metal/MalumV3DMetal.m`, `build_metal_bundle.py`, `malum-xlate/trustcache.py`). These are architectural templates; V3D code does not transfer.
+- Build an A690 Metal plug-in bundle and trust-cache entry; never replace Apple's stock Metal/WindowServer binaries.
+- Implement enough A690 resource/render/compute/blit/scanout behaviour for stock WindowServer and a minimal set of real apps. Keep unsupported features as explicit errors, not silent zero output or a fake compiler.
+- Integrate Q8B display scanout only after a working GPU path. PureDarwin's `sc8280xp_dpu.c`/display spec is reference for inherited scanout and register experiments; X13s timings are not Q8B timings and DPU/mode-setting remains a separate bring-up.
+- Measure performance only against a defined baseline and retain raw results; do not call a displayed image or a single app "full Metal support".
+
+Acceptance gate **G-Metal**: physical Q8B logs show stock WindowServer discovering/loading the plug-in, A690 executing its commands, pixels matching expected content across multiple WindowServer/app cases, unsupported features reported, and repeatable boot/stress tests. Until then the honest status is headless/GOP only.
+
+## 4. Effort estimate (indicative, not commitments)
+
+| Milestone | Rough effort | Main uncertainty |
+|---|---|---|
+| P0 contracts/spec fixes | 1-3 days | Correctness of existing G11/spec facts |
+| P1 host-tested SMMU/GMU/PM4 extraction | 2-4 weeks | Ability to isolate PureDarwin logic from DRM/LinuxKPI |
+| P2 board ABI/firmware + gated spike to sentinel/fence | 2-4 person-months incl. board debug loops | Q8B power/clock/SMMU/GMU unknowns and hang behavior |
+| P3 minimal service + headless offscreen shader/readback | cumulative roughly 4-10 person-months | Recovery, timeouts, AIR->NIR->IR3 coverage |
+| P4 usable stock WindowServer/Metal desktop | roughly 10-25+ person-months, ~15-40k+ LOC; full route A comparable to 12-30+ person-months | Private IOGPU/Metal SPI, compiler coverage, display/DPU, stability |
+
+All ranges assume physical Q8B access and working firmware. They are not schedule promises; failure at G11 or G-A690 stops the plan at the fallback with the blocking step recorded.
+
+## 5. Risks, decisions and licensing boundaries
+
+- **Q8B hardware gate:** no GPU evidence exists. G11 and G-A690 must be user-run board evidence; X13s specs, host tests and QEMU never establish GPU execution.
+- **EL2 vs Gunyah:** retaining EL2 takeover vs Gunyah-at-EL2 is a project-level decision; kext code itself runs at EL1. It affects GPU power/secure services, ADSP/fan and USB-C tradeoffs.
+- **Security-sensitive bypasses:** `RBBM_SECVID_TRUST_CNTL=0` strips firmware integrity enforcement; SMMU bypass removes translation/protection. Both require explicit disclosure, boot-arg gates, failure returns and later removal/replacement criteria.
+- **Power/bandwidth:** who votes CX/GX rails and bus bandwidth on Q8B is unresolved; HFI bandwidth 0 may work only because the bootloader left bandwidth on, or may hang/throttle. Test under sustained load.
+- **Recovery:** no reset/reclaim path exists yet; design timeout, fault decoding, cleanup and recovery before exposing the driver to apps. Upstream Linux/Mesa findings and a recommended polling-only minimal design: [2026-12-19-gpu-hang-recovery-research.md](../research/2026-12-19-gpu-hang-recovery-research.md).
+- **Private Metal stack:** IOGPU/IOAccelerator/Metal SPIs are private and macOS-version-specific; third-party plug-ins are possible but require signing/trust cache. A general A690 shader compiler/bridge is still required, not just captured WindowServer shaders.
+- **Provenance:** preserve `MPL-2.0 OR BSD-2-Clause OR MIT` notices for copied PDDRMmsm files and record source commit/paths. Do not copy unlicensed specs verbatim, external drm-kmod code with unverified provenance, Linux GPL kernel code, GPL Adreno tables or undistributed KDK headers. Qualcomm/linux-firmware blobs are external user inputs and must never enter the repository.
+
+## 6. Verification boundaries
+
+| Environment | What it can prove | What it cannot prove |
+|---|---|---|
+| Host tests/sanitizers | parsing, PM4/register encoding, SMMU table math, BO/fence state machines, error paths | Any GPU register access, GMU boot, pixels, timing |
+| `--compile-only --synthetic-kpi` | Kext compiles under `-Werror` and fits size budgets | Runtime behavior |
+| QEMU `qemu_xnu.py` | Gate absent/present logging policy, DT fixups, no GPU strings without boot-arg | Any A690 execution (no GPU model) |
+| Physical Q8B board | G11 state, GMU/HFI boot, CP sentinel/fence readback, timeouts, offscreen pixels, WindowServer output | Only the tested board/firmware/OS build |
+| X13s/PureDarwin evidence | Hardware hints and reference sequences | Q8B execution, stock macOS Metal |
+
+No claim of GPU support may be based on host tests, QEMU, X13s logs, or a screenshot alone.
+
+## 7. First actions
+
+1. Apply P0 corrections to the Q8B plan/spec and record the security/SMMU/firmware-transport decisions.
+2. Start P1 with SMMU-500 page-table logic and register/PM4 helpers under host tests; do not touch Q8B hardware until the spec is complete.
+3. Have the user run/record G11 + `probe.txt`/firmware DTB facts on Q8B, then implement P2 behind `malum_gpu_spike`.
+
+## 8. Addendum 2026-12-19: PDDRMmsm audit against upstream (dated snapshot)
+
+Audit note: [2026-12-19-pddrmmsm-a690-audit.md](../../research/2026-12-19-pddrmmsm-a690-audit.md)
+(read-only verification against PureDarwin commit `6c726b7` and torvalds/linux master). Result:
+
+- **Confirmed:** GMU start sequence value-for-value (`CM3_BOOT_CONFIG=2`, `HFI_SFR_ADDR=0x06090000`,
+  GBIF_QSB = `a640_gbif`), RSCC/PDC init, `sProtect[32]`+extra decode exactly to `a690_protect_regs`,
+  CP halt ≙ `bus_halt`, SQE 4-byte skip, chip identity from DT/platform data (not a register read),
+  GMU memory layout, absence of any recovery path.
+- **Correction 1:** `a6xx_rm.c` no longer exists upstream; its content lives in `a6xx_gpu.c`,
+  `a6xx_gmu.c` and `a6xx.h`.
+- **Correction 2:** the GPU SMMU-500 (`qcom,sc8280xp-smmu-500`) is handled by `arm-smmu.c` +
+  `arm-smmu-qcom.c` (`qcom_adreno_smmu_500_impl`), not by `arm-smmu-v3.c`.
+- **Correction 3:** the `RBBM_SECVID_TRUST_CNTL = 0` zap-less fallback is upstream **standard** behaviour
+  (`a6xx_gpu.c:1499-1520`), not an experimental PDDRMmsm trick; PDDRMmsm's hard failure is the deviation.
+  The security-disclosure obligation remains.
+- **Correction 4:** PDDRMmsm's non-cacheable SMMU walks (TCR `0x80100010`) deviate **from** upstream:
+  upstream uses coherent WBWA/IS walks on SC8280XP because `gpu_smmu` is `dma-coherent`; PDDRMmsm's NC
+  choice was justified by observed FSR `0x80000402` faults and must stay documented as a
+  hardware-observed deviation.
+- Remaining deltas (documented, not correctness issues): OOB XML bits 18/26 stale (code uses 30/31),
+  PDC sequencer ucode/sleep-wake TCS omitted, hardcoded GBIF_SCACHE/firmware/`PWR_COL_CP_MSG` values
+  (X13s path), no RPMh/ICC votes, polling instead of interrupts.
+
+The inline edits in §2/§3/P1 implement corrections 3 and 4; corrections 1 and 2 are reference fixes for
+future work.

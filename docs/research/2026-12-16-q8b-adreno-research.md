@@ -1,7 +1,7 @@
 # Q8B / Adreno 690 research notes (web, 2026-12-16)
 
 Research evidence collected online for the Radxa Dragon Q8B port design
-(`2026-12-16-radxa-dragon-q8b-port-design.md`). This is a record of what was
+(`../superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md`). This is a record of what was
 found, not active guidance. Sources fetched 2026-12-16.
 
 ## 1. PureDarwin X13s (same SoC, same GPU)

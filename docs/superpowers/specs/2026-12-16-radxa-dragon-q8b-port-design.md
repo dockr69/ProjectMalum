@@ -19,7 +19,7 @@ the order of a bring-up that can be verified one stage at a time.
 - ctr54188/radxa-dragon-q8b-fixes (EL2 on the Q8B, ADSP preload with qebspil).
 - PureDarwin's SC8280XP (ThinkPad X13s) target: open-source XNU with its own UEFI loader, `IOGOPFramebuffer`
   and an Adreno 690 DRM driver. It builds XNU from source, so it does not answer the 16 KiB question below.
-- Web research notes for the GPU and board status: `2026-12-16-q8b-adreno-research.md` (same directory).
+- Web research notes for the GPU and board status: [`docs/research/2026-12-16-q8b-adreno-research.md`](../../research/2026-12-16-q8b-adreno-research.md).
 - PAuth (fetched 2026-12-17): FreeBSD review D39748 (PAC disabled on the Windows Dev Kit 2023 because the
   firmware traps the key registers via `SCR_EL3.APK`/`HCR_EL2.APK`); the Arm A-profile pseudocode
   `IsAPIBKeyEnabled()`; the Cortex-A78 TRM r1p1 (101430, 4/16/64 KiB granules, `TGran16` = 1).
@@ -350,3 +350,22 @@ Thermal: until a fan path exists, run with the ADSP preloaded (qebspil chained b
 - UFS (decided 2026-12-17: the board will not use UFS storage; NVMe is the boot and root disk).
 - Windows-style ACPI boot. The plan uses the DTB.
 - Any change to the Pi 5 path. Q8B code lives behind its own target and must not alter `TARGET_PI5` builds.
+
+## Addendum 2026-12-19: firmware/UEFI research findings (dated snapshot)
+
+Research note: [2026-12-19-q8b-firmware-uefi.md](../../research/2026-12-19-q8b-firmware-uefi.md). Points
+that touch this spec:
+
+- The firmware EBS handler is real and expensive (USB-PHY re-init + TZ SMC call, ~1.3 s); an EBS retry loop
+  is required (observed on real hardware, EwokOS port).
+- The firmware reserves 582.5 MB including the GPU zap page `0x8bf00000` and DSP carve-outs; the loader
+  memory map must exclude them (G5 sanity check).
+- The GOP survives EBS (supports G6); an empty PCIe slot makes the firmware power the RC off, so an ECAM
+  read returns an SError (G10).
+- EDL: button + USB-C J15, Sahara to Firehose, `edl-ng`; the SPI NOR is TrustZone-owned
+  (`qcom_scm_storage` MTD), so flashing is also possible from the running system.
+- ADSP/CDSP preload at EBS is boot-mode dependent (EL1 path yes, EL2 path no, hence qebspil) (G1a).
+- SMMU/GIC/watchdog state after EBS: not found in public sources; remains board gates (G7-G9).
+
+No goal or non-goal changes. The UFS non-goal (2026-12-17) is unaffected: the Radxa UFS module exists as
+an accessory, but NVMe remains the boot and root disk.

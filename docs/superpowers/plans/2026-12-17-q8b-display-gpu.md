@@ -2,15 +2,16 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Give WindowServer a working display on the Q8B by reusing Malum's `IOMobileFramebufferLegacy` driver on the firmware's GOP framebuffer (Stage 3a). Then run a bounded board spike that answers whether Malum can bring the Adreno 690 up from a kext at EL2 (Stage 3b).
+**Goal:** Give WindowServer a working display on the Q8B by reusing Malum's `IOMobileFramebufferLegacy` driver on the firmware's GOP framebuffer (Stage 3a). Then run a bounded board spike that answers whether Malum can bring the Adreno 690 up from a kext at EL1 (Stage 3b).
 
 **Architecture:**
 - **3a:** Swap the two VideoCore calls in `iomfb_pi5.cpp`, the vsync wait and screen blanking, for hooks in its `Scanout` descriptor. A new `display_q8b.cpp` then feeds it the GOP framebuffer that the loader already reports, through a new `/chosen/malum-fb` DT node, with clock-paced frames and no mode setting.
-- **3b:** First document the Linux power-up sequence and test it against what the probe reads on the board. Only then does a gated kext spike try to boot the GMU and the CP. It uses no zap shader: at EL2 the kernel writes `RBBM_SECVID_TRUST_CNTL = 0` itself.
+- **3b:** First document the Linux power-up sequence and test it against what the probe reads on the board. Only then does a gated kext spike try to boot the GMU and the CP. It uses no zap shader: the EL2 overlay only deletes the zap-shader node from the DT; the kext at EL1
+writes `RBBM_SECVID_TRUST_CNTL = 0` itself (upstream `hw_init`'s `-ENODEV` fallback).
 
 **Tech Stack:** C++20 freestanding `malum-kext`, C11 loader, Python `unittest`, QEMU `virt` + edk2 `ramfb` (3a only). 3b is board-only: QEMU has no Adreno.
 
-**Spec:** `docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md` (Stage 3) and `docs/superpowers/specs/2026-12-16-q8b-adreno-research.md`.
+**Spec:** `docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md` (Stage 3) and `docs/research/2026-12-16-q8b-adreno-research.md`.
 
 **Depends on:** `docs/superpowers/plans/2026-12-17-q8b-smmu-nvme.md`. Task 4 there provides the q8b kext target (`build_malum_kext.py --target q8b`, `make_bundle.py --kext`, entry `malum_q8b_before_find_bsd_root`). A full WindowServer test additionally needs a root filesystem, which is a follow-up to that plan.
 
@@ -106,7 +107,9 @@
 
   List every RPMh, interconnect or cmd-db dependency: who votes for the CX/GX rails and the bus bandwidth when Linux does it through `rpmh`/`interconnect`, and whether the GMU's own RSCC/PDC covers that. Each one becomes a named open question. Check whether PureDarwin's `PDDRMmsm/spec/a690-sc8280xp-bringup.md` is publicly readable; if so, compare and note its licence before quoting anything.
 - [ ] **Step 2: Write a failing test**, `test_gdsc_on_bit` (`0x80000000` gives 1, `0x00000001` gives 0). Implement until it passes.
-- [ ] **Step 3: Implement `report_gpu`.** At EL2 with a firmware DTB, read only the gpucc GDSC registers named in Step 1 and print `[Q8B] G11 gpucc CX GDSC=… on|off GX GDSC=… on|off`. If CX is on, also print the RBBM chip-ID register named in Step 1. Save `probe.txt` before and after.
+- [ ] **Step 3: Implement `report_gpu`.** At EL2 with a firmware DTB, read only the gpucc GDSC registers named in Step 1 and print `[Q8B] G11 gpucc CX GDSC=… on|off GX GDSC=… on|off`. Identity comes from the firmware DTB compatible (`qcom,adreno-690.0`), which is printed as well; no
+chip-ID register is read (the spec's "GPU power state" section: upstream Linux reads none). Save
+`probe.txt` before and after.
 - [ ] **Step 4: Verify:** `qemu_smoke.py` gives `ALL PASSED`, with QEMU expecting `G11 not checked: no Adreno in the firmware DTB`. Unit tests pass.
 - [ ] **Step 5: Commit** `q8b: A690 bring-up notes and gate G11 for the GPU power state`. Add the spec gate row and a README probe line.
 
@@ -128,7 +131,8 @@ Run this only after Task 3's G11 results from the board are in the spec.
   3. GMU firmware load and start.
   4. HFI init acknowledged.
   5. GX power through a GMU out-of-band request.
-  6. Read the chip ID and expect `0x06090000`.
+  6. Confirm identity from the DT compatible `qcom,adreno-690.0`; no chip-ID register read (spec:
+     upstream Linux reads none; the `0x06090000` value is a catalog constant written to `GMU_HFI_SFR_ADDR`).
   7. `RBBM_SECVID_TRUST_CNTL = 0`.
   8. SQE load and CP start.
   9. A one-packet ring that writes a fence value to memory, with the readback compared.
