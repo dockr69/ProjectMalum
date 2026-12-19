@@ -217,6 +217,16 @@ QEMU virt + edk2.
   with the NVMe userland image, record the BSD names configd assigns.
 - [ ] **Step 5:** Commit `q8b: QEMU crossover proof for MalumQ8BEthernet`.
 
+**As built (Tasks 4-7, 2026-12-19):** commits 2761907, 5c6a115, a2e2037, a1f0043. Port logic is split out
+(`eth_port.cpp`, host-tested against fakes; `EthHw` gained `read_mac` and `tx_room`, `init` takes the MAC; `Family`
+table for the IOKit side). Port 1 is brought up only after port 0 (no bounded wait: bring-up is sequential); a
+lone function 1 stays down, logged. Polling runs on one IOCreateThread loop (1 ms), not an IOTimerEventSource;
+link reports go through the controller's work loop. Instance size 0x118 [host: MetaClass ctor]. Log lines:
+`eMAC%u controller MalumQ8BEthernet attached`, `controllers up: mask`, `crossover self-test: frame A->B received`.
+[qemu] `qemu_xnu.py --kext` without TC956x: all checks PASS, `[Q8B-ETH] no TC956x in the DeviceTree`.
+[qemu] `qemu_xnu.py --eth-crossover`: both controllers attached, one frame each way reached the family, 0 panics.
+Open: outputStart path from the network stack (needs a userland run), BSD names from configd.
+
 ### Task 8: Board files and docs
 
 **Files:**
