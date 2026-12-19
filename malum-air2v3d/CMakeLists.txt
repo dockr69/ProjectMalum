@@ -110,12 +110,16 @@ target_compile_options(air2v3d PRIVATE
     -fno-rtti
 )
 
+# macOS/ld64 does not support -Wl,--start-group/--end-group (GNU ld only).
+# The MESA_ARCHIVES have no circular dependencies, so a plain left-to-right
+# link order resolves correctly.
+# Homebrew's zstd lives in /opt/homebrew/lib, outside ld64's default search
+# path; find_library resolves it portably (Linux picks up the system copy).
+find_library(ZSTD_LIBRARY NAMES zstd REQUIRED)
 target_link_libraries(air2v3d PUBLIC
-    -Wl,--start-group
     ${MESA_ARCHIVES}
-    -Wl,--end-group
     ${LLVM_LDFLAGS_LIST}
-    zstd z m pthread dl
+    ${ZSTD_LIBRARY} z m pthread dl
 )
 
 add_executable(air2v3d-cli src/main.cpp)
