@@ -76,6 +76,30 @@ Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifi
   `docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md`,
   `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`.
 
+## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Stand `q8b-port` @ `e62fc00`, 2026-12-19)
+
+Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G1–G11) und USB-NCM-Spec.
+
+- **EL2-Übergabe (G1, ABI 8):** Loader akzeptiert EL1 vor `ExitBootServices` (Gunyah), verlangt EL2 danach.
+  Hält die Firmware EL1 und ist die FW-DTB-Wurzel `qcom,sc8280xp`, verlässt der Loader Gunyah selbst per SMC
+  (`0x02000121`, x1 `0x23`, x4 `1`, wie Qualcomms U-Boot-Patch); sonst `ResetSystem`-Shutdown. QEMU-EL1-Lauf
+  belegt nur den Shutdown-Pfad; der SMC ist in QEMU nicht testbar.
+- **DSPs (G1a):** Loader startet `\malum\qebspilaa64.efi` (falls vorhanden) als BS-Treiber und gibt ihm das
+  Boot-Volume als Device (sonst findet qebspil `\firmware` nicht — per QEMU-Stand-in + Mutation belegt).
+- **Speicher (G5):** Platzierung schneidet alle FW-DTB-`/reserved-memory`-Bereiche heraus (DSP-Carve-outs,
+  Zap-Page) — deckt den 582,5-MB-Befund der Firmware-Notiz ab.
+- **USB-NCM-Gadget:** DWC3-Device-Treiber + Apples NCM-Funktion, QEMU-Loopback enumeriert;
+  Stub löst die apps_smmu-Route selbst (`mq8b_usb_route`). Board offen: VBUS/Type-C-Rolle (ADSP), Kabelzug.
+- **NVMe (G10):** Firmware lässt RC/Link/BAR konfiguriert; Loader reicht BAR0 weiter, Kext fährt `nvme_core`
+  ohne RC-Register (QEMU: Identify, GPT gelesen, Block-Device registriert, Root-Wait). Polling statt MSI.
+- **NVMe-Root → Userland (Bundle-Seite):** `make_bundle.py --trustcache <alle Rootfs-TCs> --extra-bins
+  apfs_grow,... --root-dev system [--extra-args -s]` (gemeinsamer TrustCache `malum-xlate/trustcache.py`,
+  19 589 Einträge; `/chosen/root-matching` = APFS-System-Rolle). Image wie Pi 5 aus `build_nvme_image.py`.
+  Offen: Userland-Lauf in QEMU braucht das OS-Image (~20 GB, nicht lokal).
+- **Ethernet:** Fakten in `docs/research/2026-12-18-q8b-tc956x-ethernet.md`; Treiber noch nicht begonnen.
+- **Board-Dateien:** `~/Downloads/radxa-dragon-q8b` (ABI 8; Bundles relay / relay-8cpu / kext-ncm +
+  `LIESMICH.txt`). Erster Board-Schritt: Probe ohne Bundle → `probe.txt` + `fw.dtb` zurück.
+
 ## 3. Laufend / offen (zum Aktualisieren dieser Datei)
 
 - **Alle Recherche-Agenten integriert** — Runde 1 (AIR-Toolchain, NIR→A6xx-Backend,
@@ -104,6 +128,10 @@ Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifi
 - **PCIe ist der Flaschenhals,** nicht die Peripherie: kein übertragbarer Stock-PCIe-Root-Treiber
   (Malum braucht eigenen RC-Treiber); Stock-`IONVMeFamily` ist vendor-frei; **Ethernet hat keinen
   Stock-Pfad** (reiner Custom-Kext).
+  *Nachtrag 2026-12-19:* Für **NVMe** ist kein RC-Treiber nötig — der gebaute G10-Pfad nutzt den von der
+  Firmware konfigurierten RC/BAR (laut Firmware-Notiz `[hoch]`) und den eigenen `nvme_core`-Kext, nicht
+  `IONVMeFamily`; QEMU-belegt (§2a). Ein RC-Treiber wird erst für Hotplug, MSI (iMSI-RX) oder Slots nötig,
+  die die Firmware nicht hochfährt (leerer Slot → RC aus).
 - **PCIe-MSI muss iMSI-RX sein** (nicht GIC-ITS wie Mainline-Linux): XNUs `AppleARMGICv3` fährt keinen
   ITS; Vektor-Encoding bleibt `[open]` (TRM nicht öffentlich). Minimaler NVMe-Pfad über pcie2a (M.2 Slot 1,
   direkter Endpoint, ohne Switch). Details: `q8b-pcie-rc-stock-iosource-findings`-Notiz.
@@ -150,10 +178,9 @@ Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifi
   (keine stillen Overwrites); README-Indexzeile ergänzen.
 - **Implementierungspläne** gehören nach `docs/superpowers/plans/`.
 - **Kein fake Erfolg / keine Platzhalter** als fertige Implementierung (`AGENTS.md` §3).
-- **WIP-Teststand:** `python3 -m unittest tests.test_q8b_userland -v` → 5 pass, 2 errors wegen fehlender
-  Packer/DT-APIs (`root_dev`/`extra_args` in `make_bundle()`, `root_matching` in `q8b_dt.py`,
-  `ROOT_MATCH_SYSTEM`). Host-USB/Loader-Tests: `tests.test_q8b_loader test_q8b_stage1b test_q8b_usb` →
-  134 OK, 6 skipped (fehlende LLVM-Tools / `MALUM_KC_REF`).
+- **Teststand (2026-12-19, `e62fc00`):** `LLVM_BIN=/opt/homebrew/opt/llvm/bin python3 -m unittest discover -s
+  tests` → 262 OK, 7 skipped; `malum-xlate/q8b/qemu_smoke.py` ALL PASSED; Pi-5-/QEMU-EL2-Stubs byte-identisch
+  zur Baseline. Commits ohne Claude/Anthropic-Erwähnung, keine Trailer.
 
 ## 7. Nächste Schritte (priorisiert)
 
@@ -167,6 +194,10 @@ Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifi
 5. Board-Spike (hinter `malum_gpu_spike`) erst wenn G11/Specs bereit — dann echte Evidenz.
 
 ## 8. Offene Fragen / Blocker
+
+- **EBS-Retry:** Der Loader wiederholt `ExitBootServices` einmal (GetMemoryMap in denselben Puffer, wie die
+  UEFI-Spec erlaubt). Ob das dem EwokOS-„retry" genügt oder eine Schleife nötig ist, zeigt erst das Board.
+- **Push:** `4106e20`, `63c21e6`, `e62fc00` sind lokal, nicht nach `fork/q8b-port` gepusht.
 
 - **Board-abhängig (unverifiziert):** G11/Power-State nach UEFI; PHY-Zustand nach EBS; SMB2351-Register-
   Sequenz; FPC/I-PEX/Lane-Mapping; DP-Port-Zuordnung; Silkscreen J15/J8 ↔ USB-C0/C1.
