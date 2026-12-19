@@ -108,6 +108,8 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 - **P0-Rest im GPU-Port-Plan:** GMU/HFI/SQE-Tails (Task 2), Firmware-Transport über
   `/chosen/malum-gpu-fw` (Task 4), Timeout-Budgets (Task 5). Task 6 braucht Board.
 - **P1:** SMMU/PM4/GMU-Logik aus PDDRMmsm in pure, host-testbare Helpers extrahieren.
+- **GPU-Plan-Review (§9 im Plan, 2026-12-19):** G11 kommt auf dem Q8B nicht aus der Probe (UEFI auf EL1);
+  der Stub muss die GDSC-Wörter nach EBS lesen. Der Spike läuft nur mit Lüfter-Beleg (G1a). EL2 ist entschieden.
 - **Board-Spike** erst nach G11/Spec-Reife; alle Hardware-Claims bis dahin als *unverifiziert* markieren.
 
 ## 4. Wichtige Entscheidungen (nicht revidieren ohne neue Evidenz)

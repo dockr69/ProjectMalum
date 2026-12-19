@@ -202,3 +202,24 @@ Audit note: [2026-12-19-pddrmmsm-a690-audit.md](../../research/2026-12-19-pddrmm
 
 The inline edits in §2/§3/P1 implement corrections 3 and 4; corrections 1 and 2 are reference fixes for
 future work.
+
+## 9. Addendum 2026-12-19 (later): review against the built boot path
+
+Checked against `q8b-port` @ `8b104be` and upstream `a6xx_catalog.c` `[oss]`. No GPU code changed.
+
+- **Firmware names confirmed `[oss]`:** upstream's A690 entry uses `a660_sqe.fw` (SQE), `a660_gmu.bin` (GMU)
+  and `a690_zap.mdt` (zap), with `ADRENO_QUIRK_HAS_CACHED_COHERENT | ADRENO_QUIRK_HAS_HW_APRIV`. The cached-coherent
+  quirk supports correction 4 (coherent walks are upstream's default).
+- **G11 is not measured by the probe on the Q8B.** The loader reads the gpucc GDSC words only at `CurrentEL == 2`.
+  Since `ad5061a` the Q8B's UEFI is known to run at EL1 under Gunyah (EL2 only after `ExitBootServices`), so the
+  probe prints `G11 not checked` (the same holds for the probe's G8/G9 reads). P0 Task 6 therefore cannot take G11
+  from `probe.txt`. The state that matters is the one after `ExitBootServices` anyway, because the firmware may
+  drop GPU rails or bandwidth votes there. Proposed: read the gpucc GDSC words (CX `+0x1540`, GX `+0x100c`, nothing
+  else) in the EL2 stub after `ExitBootServices`, like its SMMU reports, before any GPU spike.
+- **Thermal gate for the spike.** On the EL2 path the fan service runs only if qebspil starts the ADSP (port spec
+  G1a). `malum_gpu_spike` must run only with G1a confirmed on the board, or with a CPU/GPU clock limit, never
+  unattended without cooling evidence.
+- **"EL2 vs Gunyah" (§5) is decided:** the Malum design needs EL2 (port spec G1); the loader leaves Gunyah itself
+  if the firmware keeps EL1. Still open: whether the zap shader can be loaded through SCM PAS without Gunyah. Until
+  that is known, the gated upstream zap-less path (`RBBM_SECVID_TRUST_CNTL = 0`) remains the plan.
+- **Kext size:** the q8b kext is ~61 KB today, well inside the RX `0x6f000` budget named in P2/P3.
