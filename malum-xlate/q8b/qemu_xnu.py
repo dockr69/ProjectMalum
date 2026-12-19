@@ -160,6 +160,20 @@ def usb_checks(log: str) -> list[tuple[bool, str]]:
     ]
 
 
+def eth_checks(log: str) -> list[tuple[bool, str]]:
+    """(passed, description) for MalumQ8BEthernet on the crossover test backend (--eth-crossover): both
+    controllers attached and one frame each way through the port logic into the family's input path."""
+    return [
+        ("[Q8B-ETH] crossover test backend (QEMU)" in log, "crossover test backend selected"),
+        ("[Q8B-ETH] eMAC0 controller MalumQ8BEthernet attached" in log, "eMAC0 IOEthernetController attached"),
+        ("[Q8B-ETH] eMAC1 controller MalumQ8BEthernet attached" in log, "eMAC1 IOEthernetController attached"),
+        ("[Q8B-ETH] controllers up: mask 0x3 of 0x3" in log, "both ports brought up and attached"),
+        ("[Q8B-ETH] crossover self-test: frame 0->1 received" in log, "frame eMAC0 -> eMAC1 reached the family"),
+        ("[Q8B-ETH] crossover self-test: frame 1->0 received" in log, "frame eMAC1 -> eMAC0 reached the family"),
+        ("panic(cpu" not in log, "no kernel panic"),
+    ]
+
+
 def smmu_checks(log: str, abort_test: bool) -> list[tuple[bool, str]]:
     """(passed, description) for the stub's PCIe SMMUv3 line and, in the abort control, the NVMe timeout."""
     want = "-> abort (test build)" if abort_test else "-> bypass"
@@ -209,6 +223,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--nvme", type=Path, help="raw disk image to attach as a QEMU NVMe controller")
     ap.add_argument("--usb-loopback", action="store_true",
                     help="kext test build whose USB gadget runs on a scripted host (implies --kext)")
+    ap.add_argument("--eth-crossover", action="store_true",
+                    help="kext test build whose Ethernet runs on two crossed test ports (implies --kext)")
     ap.add_argument("--no-gop", action="store_true", help="no ramfb, so UEFI has no GOP framebuffer")
     ap.add_argument("--smmuv3", action="store_true", help="PCIe behind QEMU's SMMUv3; the stub bypasses it")
     ap.add_argument("--smmu-abort-test", action="store_true",
@@ -223,7 +239,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
     args = ap.parse_args(argv)
     args.gic_relay = args.gic_relay or args.ds0
-    args.kext = args.kext or args.usb_loopback
+    args.kext = args.kext or args.usb_loopback or args.eth_crossover
     if args.smmu_abort_test and not (args.smmuv3 and args.kext and args.nvme):
         ap.error("--smmu-abort-test needs --smmuv3 --kext --nvme")
     return args
@@ -236,7 +252,8 @@ def bundle_kwargs(args: argparse.Namespace) -> dict:
                 pauth_off=not args.keep_pauth,
                 cpus=args.cpus, gic_relay="force" if args.gic_relay else None,
                 pcie_smmu=f"bypass:{QEMU_SMMUV3:#x}" if args.smmuv3 else None,
-                kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel, args.usb_loopback))
+                kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel, args.usb_loopback,
+                                                            args.eth_crossover))
                 if args.kext else None,
                 root_dev=args.root_dev, extra_args=args.extra_args)
 
@@ -295,6 +312,7 @@ def main() -> int:
         checks += smmu_checks(log, args.smmu_abort_test) if args.smmuv3 else []
         checks += display_checks(log, not args.no_gop) if args.kext else []
         checks += usb_checks(log) if args.usb_loopback else []
+        checks += eth_checks(log) if args.eth_crossover else []
         for passed, what in checks:
             print(f"[xnu] {'PASS' if passed else 'FAIL'}: {what}")
             ok = ok and passed

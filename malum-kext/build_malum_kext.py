@@ -86,6 +86,8 @@ def main() -> None:
                     help="board driver set: pi5 (default) or q8b")
     ap.add_argument("--usb-loopback", action="store_true",
                     help="q8b test build: the USB gadget runs on a scripted host (usb_loopback.cpp) under QEMU")
+    ap.add_argument("--eth-crossover", action="store_true",
+                    help="q8b test build: MalumQ8BEthernet runs on two crossed test ports (eth_crossover.cpp) under QEMU")
     ap.add_argument("--apple-usb", action="store_true",
                     help="Hand the RP1 xHCI controllers to Apple's USB stack (docs/APPLE-USB-STACK.md); "
                          "the boot image also needs apple_usb_dt.py")
@@ -93,6 +95,8 @@ def main() -> None:
 
     if args.usb_loopback and args.target != "q8b":
         raise SystemExit("ERROR: --usb-loopback is a q8b test build")
+    if args.eth_crossover and args.target != "q8b":
+        raise SystemExit("ERROR: --eth-crossover is a q8b test build")
     if args.apple_usb and args.target != "pi5":
         raise SystemExit("ERROR: --apple-usb hands the Pi 5's RP1 xHCIs to Apple's stack; it needs --target pi5")
     entry_symbol, tag = ENTRY_SYMBOL[args.target], f"[{args.target.upper()}-KEXT]"
@@ -148,6 +152,9 @@ def main() -> None:
     if args.usb_loopback:
         cflags.append("-DMALUM_USB_LOOPBACK=1")
         sources.insert(-1, "usb_loopback.cpp")
+    if args.eth_crossover:
+        cflags.append("-DMALUM_ETH_CROSSOVER=1")
+        sources.insert(-1, "eth_crossover.cpp")
     for src_name in sources:
         obj = build / (Path(src_name).stem + ".o")
         subprocess.run([*cflags, "-c", str(here / src_name), "-o", str(obj)], check=True)

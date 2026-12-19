@@ -8,6 +8,9 @@
 
 #include "eth_q8b.hpp"
 #include "eth_port.hpp"
+#ifdef MALUM_ETH_CROSSOVER
+#include "eth_crossover.hpp"
+#endif
 #include "vma2_kpi.hpp"
 
 namespace ravyn::eth_q8b {
@@ -313,6 +316,9 @@ void run(void *) noexcept {
         }
     klog("[Q8B-ETH] controllers up: mask 0x%x of 0x%x brought up\n", live, up);
     if (!live) return;
+#ifdef MALUM_ETH_CROSSOVER
+    if (live == 3u) (void)eth_crossover::self_test(g_hw, g_port);
+#endif
     for (;;) {
         for (uint32_t p = 0; p < 2; ++p)
             if ((live >> p) & 1u) g_port[p].poll();

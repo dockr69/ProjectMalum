@@ -6,6 +6,9 @@
 #include "display_q8b.hpp"
 #include "eth_q8b.hpp"
 #include "eth_tc956x.hpp"
+#ifdef MALUM_ETH_CROSSOVER
+#include "eth_crossover.hpp"
+#endif
 #include "nvme_q8b.hpp"
 #include "usb_q8b.hpp"
 #include "usbdev_q8b.hpp"
@@ -34,7 +37,11 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             const bool nvme = ravyn::nvme_q8b::register_nvme();
             /* Ethernet after NVMe: the port addresses derive from the NVMe serial; bring-up runs on its own thread */
             ravyn::eth::EthHw eth_hw{};
+#ifdef MALUM_ETH_CROSSOVER
+            const bool eth = ravyn::eth_crossover::backend(eth_hw) && ravyn::eth_q8b::start(eth_hw);
+#else
             const bool eth = ravyn::eth_tc956x::backend(eth_hw) && ravyn::eth_q8b::start(eth_hw);
+#endif
 #ifdef MALUM_USB_LOOPBACK
             ravyn::klog("[MALUM-Q8B] Stage U: USB gadget on the QEMU loopback host (test build)...\n");
             const bool usb = ravyn::usbdev_q8b::start(ravyn::usb_loopback::backend());

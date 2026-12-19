@@ -635,6 +635,22 @@ class TestQemuXnuKext(unittest.TestCase):
         pending = log.replace("network interface en1 attached", "network interface (BSD name pending) attached")
         self.assertTrue(all(ok for ok, _ in qemu_xnu.usb_checks(pending)))
 
+    def test_eth_checks(self) -> None:
+        import qemu_xnu
+        log = ("[Q8B-ETH] crossover test backend (QEMU): eMAC0 <-> eMAC1\n"
+               "[Q8B-ETH] eMAC0 controller MalumQ8BEthernet attached\n"
+               "[Q8B-ETH] eMAC1 controller MalumQ8BEthernet attached\n"
+               "[Q8B-ETH] controllers up: mask 0x3 of 0x3 brought up\n"
+               "[Q8B-ETH] crossover self-test: frame 0->1 received\n"
+               "[Q8B-ETH] crossover self-test: frame 1->0 received\n")
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.eth_checks(log)))
+        for line in log.splitlines():
+            with self.subTest(line=line[:40]):
+                self.assertFalse(all(ok for ok, _ in qemu_xnu.eth_checks(log.replace(line, ""))))
+        self.assertFalse(all(ok for ok, _ in qemu_xnu.eth_checks(log + "panic(cpu 0 caller 0x0): x\n")))
+        lost = log.replace("frame 1->0 received", "frame 1->0 lost (sent=1 dropped=1)")
+        self.assertFalse(all(ok for ok, _ in qemu_xnu.eth_checks(lost)))
+
     def test_kext_checks_without_nvme(self) -> None:
         import qemu_xnu
         log = "[MALUM-Q8B] SC8280XP driver suite starting\n[Q8B-NVME] no NVMe in the DeviceTree\n"
