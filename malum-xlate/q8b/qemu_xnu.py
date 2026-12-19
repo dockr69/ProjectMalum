@@ -20,10 +20,14 @@ up and attach a network interface (no USB hardware is involved).
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import select
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 Q8B_DIR = Path(__file__).resolve().parent
@@ -49,6 +53,65 @@ def nvme_args(image: Path | None) -> tuple[str, ...]:
     if image is None:
         return ()
     return ("-drive", f"if=none,id=nvm,format=raw,file={image.resolve()}", "-device", "nvme,serial=malum,drive=nvm")
+
+
+class SerialScript:
+    """Answers the serial console: steps are "PATTERN=>LINE"; each sends LINE + CR once, in order, when
+    PATTERN appears in the output after the previous step's match. Once every step has fired, `until`
+    (if given) appearing in the output that follows sets done."""
+
+    def __init__(self, steps: list[str], until: str | None) -> None:
+        self.steps = []
+        for step in steps:
+            pattern, sep, line = step.partition("=>")
+            if not sep or not pattern:
+                raise ValueError(f"serial step {step!r} is not PATTERN=>LINE")
+            self.steps.append((pattern, line))
+        self.until = until
+        self.buf = ""
+        self.done = False
+
+    def feed(self, text: str) -> list[str]:
+        self.buf += text
+        out = []
+        while self.steps:
+            pattern, line = self.steps[0]
+            at = self.buf.find(pattern)
+            if at < 0:
+                break
+            self.buf = self.buf[at + len(pattern):]
+            self.steps.pop(0)
+            out.append(line + "\r")
+        if not self.steps and self.until is not None and self.until in self.buf:
+            self.done = True
+        return out
+
+
+def run_interactive(cmd: list[str], script: SerialScript, timeout: int, live_log: Path) -> str:
+    """Runs QEMU with the serial console on a pipe: the output goes to live_log as it arrives (long userland
+    boots), script answers prompts, and the run ends at script.done or after timeout seconds."""
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    os.set_blocking(proc.stdout.fileno(), False)
+    log = []
+    deadline = time.monotonic() + timeout
+    with live_log.open("w") as live:
+        while not script.done and time.monotonic() < deadline and proc.poll() is None:
+            ready, _, _ = select.select([proc.stdout], [], [], 1.0)
+            data = proc.stdout.read() if ready else b""
+            if not data:
+                continue
+            text = data.decode("utf-8", "replace")
+            log.append(text)
+            live.write(text)
+            live.flush()
+            for line in script.feed(text):
+                time.sleep(0.5)  # let the shell finish drawing its prompt
+                proc.stdin.write(line.encode())
+                proc.stdin.flush()
+    if proc.poll() is None:
+        proc.kill()
+    rest = proc.communicate()[0] or b""
+    return "".join(log) + rest.decode("utf-8", "replace")
 
 
 def kext_checks(log: str, nvme: bool) -> list[tuple[bool, str]]:
@@ -111,11 +174,16 @@ def smmu_checks(log: str, abort_test: bool) -> list[tuple[bool, str]]:
     return checks
 
 
-def main() -> int:
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--kernel", type=Path, required=True, help="vma2_arm64_e.img (translated, shim injected)")
     ap.add_argument("--dt", type=Path, required=True, help="stock DeviceTree.vma2macosap.bin")
-    ap.add_argument("--trustcache", type=Path, required=True, help="a vma2 .trustcache file (IM4P or raw)")
+    ap.add_argument("--trustcache", type=Path, required=True, nargs="+",
+                    help="vma2 .trustcache files (IM4P or raw), merged into one; for --nvme root, all Rootfs ones")
+    ap.add_argument("--extra-bins", type=Path, nargs="*", default=[],
+                    help="ad-hoc-signed tools on the image (apfs_grow, apfs_grow_xart) whose CDHashes are trusted")
+    ap.add_argument("--root-dev", default="", help="system (APFS System-role volume) or a BSD name (make_bundle.py)")
+    ap.add_argument("--extra-args", default="", help="more boot-args, e.g. --extra-args=-s for the single-user pass")
     ap.add_argument("--console", choices=("relay", "pl011"), default="relay",
                     help="relay (default): XNU serial_putc -> HVC -> EL2 stub, the path the Q8B uses; "
                          "pl011: XNU drives QEMU's PL011 directly")
@@ -145,14 +213,35 @@ def main() -> int:
     ap.add_argument("--smmuv3", action="store_true", help="PCIe behind QEMU's SMMUv3; the stub bypasses it")
     ap.add_argument("--smmu-abort-test", action="store_true",
                     help="with --smmuv3: test-only stub that aborts PCIe DMA (expects the NVMe timeout)")
+    ap.add_argument("--send", action="append", default=[], metavar="PATTERN=>LINE",
+                    help="answer the serial console: send LINE once PATTERN appears (in order; repeatable)")
+    ap.add_argument("--until", help="end the run once this appears after the last --send step")
+    ap.add_argument("--live-log", type=Path, help="write the serial log here as it arrives (long userland boots)")
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--llvm-bin", type=Path)
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
     args.gic_relay = args.gic_relay or args.ds0
     args.kext = args.kext or args.usb_loopback
     if args.smmu_abort_test and not (args.smmuv3 and args.kext and args.nvme):
         ap.error("--smmu-abort-test needs --smmuv3 --kext --nvme")
+    return args
+
+
+def bundle_kwargs(args: argparse.Namespace) -> dict:
+    """make_bundle.make_bundle()'s options from the command line, except the stub, kernel and DeviceTree."""
+    return dict(trustcache=make_bundle.trustcache_blob(args.trustcache, args.extra_bins),
+                profile="qemu-aff1" if args.aff1 else "qemu", console=args.console,
+                pauth_off=not args.keep_pauth,
+                cpus=args.cpus, gic_relay="force" if args.gic_relay else None,
+                pcie_smmu=f"bypass:{QEMU_SMMUV3:#x}" if args.smmuv3 else None,
+                kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel, args.usb_loopback))
+                if args.kext else None,
+                root_dev=args.root_dev, extra_args=args.extra_args)
+
+
+def main() -> int:
+    args = parse_args()
     kernel = bytearray(args.kernel.read_bytes())
     if args.ds0:
         q8b_kernel.patch_emulate_ds0(kernel)
@@ -167,14 +256,7 @@ def main() -> int:
         efi = build_q8b.build_loader(out, clang, build_q8b.find_tool("lld-link", args.llvm_bin), args.min_phys)
         bundle = make_bundle.make_bundle(el2_elf=el2_elf.read_bytes(), el2_bin=el2_bin.read_bytes(),
                                          kernel=bytes(kernel), stock_dt=args.dt.read_bytes(),
-                                         trustcache=make_bundle.trustcache_blob(args.trustcache),
-                                         profile="qemu-aff1" if args.aff1 else "qemu", console=args.console,
-                                         pauth_off=not args.keep_pauth,
-                                         cpus=args.cpus, gic_relay="force" if args.gic_relay else None,
-                                         pcie_smmu=f"bypass:{QEMU_SMMUV3:#x}" if args.smmuv3 else None,
-                                         kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel,
-                                                                                     args.usb_loopback))
-                                         if args.kext else None)
+                                         **bundle_kwargs(args))
         esp = work / "esp"
         (esp / "EFI" / "BOOT").mkdir(parents=True)
         (esp / "malum").mkdir()
@@ -182,11 +264,14 @@ def main() -> int:
         (esp / "malum" / "bundle.bin").write_bytes(bundle)
         qemu_smoke.TIMEOUT_S = args.timeout
         # edk2 passes its DTB, which gate G8 reads, only without ACPI: --gic-relay sees DS = 1, --ds0 nothing
-        log, _ = qemu_smoke.run_qemu(esp, work, expect_exit=False, cpu=args.cpu,
-                                     acpi=not args.gic_relay or args.ds0,
-                                     mem=f"{qemu_ram_gib(args.min_phys)}G", smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus,
-                                     extra=nvme_args(args.nvme), machine=",iommu=smmuv3" if args.smmuv3 else "",
-                                     ramfb=not args.no_gop)
+        qemu = dict(cpu=args.cpu, acpi=not args.gic_relay or args.ds0, mem=f"{qemu_ram_gib(args.min_phys)}G",
+                    smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus, extra=nvme_args(args.nvme),
+                    machine=",iommu=smmuv3" if args.smmuv3 else "", ramfb=not args.no_gop)
+        if args.send or args.until or args.live_log:
+            log = run_interactive(qemu_smoke.qemu_command(esp, work, **qemu), SerialScript(args.send, args.until),
+                                  args.timeout, args.live_log or work / "live.log")
+        else:
+            log, _ = qemu_smoke.run_qemu(esp, work, expect_exit=False, **qemu)
         (work / "xnu-serial.log").write_text(log)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True,

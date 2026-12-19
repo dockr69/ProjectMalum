@@ -443,6 +443,61 @@ class TestMakeBundleKext(unittest.TestCase):
         self.assertFalse(any(c.startswith("kext") for c in calls))
 
 
+class TestQemuXnuRoot(unittest.TestCase):
+    """qemu_xnu.py's NVMe root path: every Rootfs TrustCache and the extra tools go into one TrustCache, and
+    --root-dev/--extra-args reach make_bundle (the board bundle's options, make_bundle.py)."""
+
+    def bundle_kwargs(self, argv: list[str]) -> tuple[dict, list]:
+        import qemu_xnu
+        args = qemu_xnu.parse_args(["--kernel", "k.img", "--dt", "dt.bin", *argv])
+        blobs: list = []
+        with mock.patch.object(qemu_xnu.make_bundle, "trustcache_blob",
+                               lambda paths, extra=(): blobs.append((list(paths), list(extra))) or b"TC"):
+            kwargs = qemu_xnu.bundle_kwargs(args)
+        return kwargs, blobs
+
+    def test_single_trustcache_still_works(self) -> None:
+        kwargs, blobs = self.bundle_kwargs(["--trustcache", "a.trustcache"])
+        self.assertEqual(blobs, [([Path("a.trustcache")], [])])
+        self.assertEqual(kwargs["trustcache"], b"TC")
+        self.assertEqual((kwargs["root_dev"], kwargs["extra_args"]), ("", ""))
+
+    def test_root_options_reach_make_bundle(self) -> None:
+        kwargs, blobs = self.bundle_kwargs(["--trustcache", "a.tc", "b.tc", "--extra-bins", "apfs_grow",
+                                            "apfs_grow_xart", "--root-dev", "system", "--extra-args=-s"])
+        self.assertEqual(blobs, [([Path("a.tc"), Path("b.tc")], [Path("apfs_grow"), Path("apfs_grow_xart")])])
+        self.assertEqual((kwargs["root_dev"], kwargs["extra_args"]), ("system", "-s"))
+
+
+class TestQemuXnuSerialScript(unittest.TestCase):
+    """qemu_xnu.py --send: each PATTERN=>LINE step answers once, in order, after its pattern shows up in the
+    serial output that follows the previous step; --until ends the run."""
+
+    def test_steps_fire_in_order_once(self) -> None:
+        import qemu_xnu
+        script = qemu_xnu.SerialScript(["root# =>mount", "root# =>reboot"], until="rebooting")
+        self.assertEqual(script.feed("boot...\n"), [])
+        self.assertEqual(script.feed("localhost:/ root# "), ["mount\r"])
+        self.assertEqual(script.feed("/dev/disk3s1 on / ...\n"), [])  # the old prompt does not count again
+        self.assertEqual(script.feed("localhost:/ ro"), [])
+        self.assertEqual(script.feed("ot# "), ["reboot\r"])  # a pattern split across reads still matches
+        self.assertFalse(script.done)
+        self.assertEqual(script.feed("rebooting\n"), [])
+        self.assertTrue(script.done)
+
+    def test_until_alone(self) -> None:
+        import qemu_xnu
+        script = qemu_xnu.SerialScript([], until="root# ")
+        self.assertEqual(script.feed("x root# "), [])
+        self.assertTrue(script.done)
+        self.assertFalse(qemu_xnu.SerialScript([], until=None).done)
+
+    def test_malformed_step(self) -> None:
+        import qemu_xnu
+        with self.assertRaises(ValueError):
+            qemu_xnu.SerialScript(["no arrow"], until=None)
+
+
 class TestQemuXnuKext(unittest.TestCase):
     """qemu_xnu.py --kext/--nvme: the QEMU arguments and the log checks (lines from a real --nvme run)."""
 
