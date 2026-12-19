@@ -80,11 +80,11 @@ Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifi
   `docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md`,
   `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`.
 
-## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Code-Stand `q8b-port` @ `e62fc00`, 2026-12-19)
+## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Code-Stand `q8b-port` @ `9a761e0`, 2026-12-19)
 
 Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G1–G11) und USB-NCM-Spec.
 
-- **EL2-Übergabe (G1, ABI 8):** Loader akzeptiert EL1 vor `ExitBootServices` (Gunyah), verlangt EL2 danach.
+- **EL2-Übergabe (G1, ABI 10):** Loader akzeptiert EL1 vor `ExitBootServices` (Gunyah), verlangt EL2 danach.
   Hält die Firmware EL1 und ist die FW-DTB-Wurzel `qcom,sc8280xp`, verlässt der Loader Gunyah selbst per SMC
   (`0x02000121`, x1 `0x23`, x4 `1`, wie Qualcomms U-Boot-Patch); sonst `ResetSystem`-Shutdown. QEMU-EL1-Lauf
   belegt nur den Shutdown-Pfad; der SMC ist in QEMU nicht testbar.
@@ -99,9 +99,19 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 - **NVMe-Root → Userland (Bundle-Seite):** `make_bundle.py --trustcache <alle Rootfs-TCs> --extra-bins
   apfs_grow,... --root-dev system [--extra-args -s]` (gemeinsamer TrustCache `malum-xlate/trustcache.py`,
   19 589 Einträge; `/chosen/root-matching` = APFS-System-Rolle). Image wie Pi 5 aus `build_nvme_image.py`.
-  Offen: Userland-Lauf in QEMU braucht das OS-Image (~20 GB, nicht lokal).
-- **Ethernet:** Fakten in `docs/research/2026-12-18-q8b-tc956x-ethernet.md`; Treiber noch nicht begonnen.
-- **Board-Dateien:** `~/Downloads/radxa-dragon-q8b` (ABI 8; Bundles relay / relay-8cpu / kext-ncm +
+  **QEMU-Userland [qemu]:** macOS 27 (26B131) bootet vom NVMe-Image (`malum-nvme.img`, ~/Downloads/macos27-vma2)
+  über `MalumQ8BNVMe` → APFS-Volume-Group-Root (`disk1s1`, ROSV) → `launchd` → Single-User-Shell
+  (`-sh-3.2#`). Dafür nötig war Konsolen-*Eingabe* über den Stub (`RAVYN_HVC_CONSOLE_GETC`, 9a761e0): die
+  Relay-Konsole liegt auf einer RAM-Seite, XNUs pl011-getc las dort „Zeichen da“ und flutete das TTY mit NULs.
+  GENI-RX im Stub folgt Linux' Poll-Pfad, ist aber erst am Board belegbar (Annahme 4 Byte/FIFO-Wort).
+  `qemu_xnu.py --send/--until/--live-log/--monitor` treiben den Lauf; offen: xART-Rolle setzen, Lauf ohne `-s`.
+- **Ethernet (Plan `docs/superpowers/plans/2026-12-19-q8b-ethernet-tc956x.md`, Spec freigegeben):**
+  Task 1 KPIs/Slots (eccad2c), Task 2 Loader-G10 + ABI 10 (`/chosen/malum-eth`, Fixups 13–20, eecc422; QEMU mit
+  virtio-rng-Stand-in für 2 Funktionen), Task 3 Funktion-0-Bring-up nach Linux tc956x_pci (17ea197, Registermodell).
+  Offen: Task 4 XGMAC/XPCS/PMA/DMA, 5 PHY, 6 IOEthernetController, 7 QEMU-Crossover, 8 Board-Dateien.
+- **Stub G11 (ABI 9, 0aa6f54):** Loader übergibt die gpucc-Basis; der Stub liest CX/GX-GDSC nach EBS und loggt
+  sie (QEMU: Skip-Pfad ohne gpucc-Knoten belegt).
+- **Board-Dateien:** `~/Downloads/radxa-dragon-q8b` (noch ABI 8, Neubau nach Ethernet Task 8; Bundles relay / relay-8cpu / kext-ncm +
   `LIESMICH.txt`). Erster Board-Schritt: Probe ohne Bundle → `probe.txt` + `fw.dtb` zurück.
 
 ## 3. Laufend / offen (zum Aktualisieren dieser Datei)
@@ -209,22 +219,21 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    nicht). Danach Bundles laut `LIESMICH.txt`; zuletzt USB-NCM mit dem Mac über ein USB-C-Messgerät.
 
 **Ohne Board:**
-1. **NVMe-Userland in QEMU** (Priorität 2, vom Nutzer freigegeben): OS-Image (~20 GB) laden, `build_nvme_image.py`,
-   Root-Pfad in `qemu_xnu.py` (q8b-Bundle `--kext --root-dev system`, Image als `--nvme`), erster Lauf mit `-s`.
-2. **Ethernet TC956x/QPS615** (Priorität 3): Design → Spec → Plan, dann eigener IOEthernetController-Kext mit
-   Registermodell-Tests (Fakten: `docs/research/2026-12-18-q8b-tc956x-ethernet.md`).
-3. **Stub G11 nach EBS** (Voraussetzung für jeden GPU-Spike, GPU-Plan P2 erste Task).
-4. **GPU** (Priorität 5): P0-Rest (Task 2/4/5/7), P1 host-testbare Extraktion, Offline-Compiler AIR→NIR→ir3
+1. **NVMe-Userland in QEMU:** Single-User-Shell erreicht; xART-Rolle setzen (`apfs_grow_xart setrole`), dann
+   Lauf ohne `-s` bis launchd-Dienste/Login, Belege als `qemu_xnu`-Checks aus echten Logzeilen.
+2. **Ethernet** Tasks 4–8 laut Plan.
+3. **GPU** (Priorität 5): P0-Rest (Task 2/4/5/7), P1 host-testbare Extraktion, Offline-Compiler AIR→NIR→ir3
    (33 WindowServer-Shader); `enable_pcc`-Absturz in `malum-air2v3d` beheben.
-5. Kleinkram: EBS-Retry ggf. als Schleife; aufgeschobene USB-Minors M1–M8
+4. Kleinkram: aufgeschobene USB-Minors M1–M8
    (`.superpowers/sdd/2026-12-18-q8b-usb-ncm/progress.md`).
 
 ## 8. Offene Fragen / Blocker
 
-- **EBS-Retry:** Der Loader wiederholt `ExitBootServices` einmal (GetMemoryMap in denselben Puffer, wie die
-  UEFI-Spec erlaubt). Ob das dem EwokOS-„retry" genügt oder eine Schleife nötig ist, zeigt erst das Board.
-- **Push:** Stand 2026-12-19 ist alles bis einschließlich dieser HANDOFF-Überarbeitung nach `fork/q8b-port`
-  gepusht. Künftig nur nach Rückfrage pushen.
+- **EBS-Retry (entschieden 2026-12-19):** ein Retry bleibt. Linux' EFI-Stub (`efi_exit_boot_services`) wiederholt
+  ebenfalls genau einmal („the spec implies one retry should be sufficient, which is confirmed against the EDK2
+  implementation"); eine Schleife wäre spekulativ.
+- **Push:** gepusht bis vor 0aa6f54; alles danach (G11, qemu_xnu-Root, Ethernet Spec/Plan/Tasks 1–3, Konsolen-
+  Eingabe) ist lokal. Nur nach Rückfrage pushen.
 - **Board-abhängig (unverifiziert):** G11/Power-State nach UEFI; PHY-Zustand nach EBS; SMB2351-Register-
   Sequenz; FPC/I-PEX/Lane-Mapping; DP-Port-Zuordnung; Silkscreen J15/J8 ↔ USB-C0/C1.
 - **Host:** `xcrun metal` nicht lauffähig (Metal-Toolchain-Komponente fehlt) → kein frisches
