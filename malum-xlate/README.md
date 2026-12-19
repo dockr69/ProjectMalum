@@ -136,7 +136,7 @@ sudo cp build/work/kernel_2712_macos27.img /boot/firmware/malum/kernel_2712.img
 sudo reboot '0 tryboot'
 ```
 
-At the single-user `root#` prompt, check `mount` for which of `disk2`/`disk3` is the iSC container, set the xART role (and group System+Data if the build said it couldn't),
+At the single-user shell prompt (`-sh-3.2#`), check `mount` for which of `disk2`/`disk3` is the iSC container, set the xART role (and group System+Data if the build said it couldn't),
 then reboot. `mount-phase-1`'s abort is non-fatal in single-user, so this pass reaches the prompt:
 
 ```bash

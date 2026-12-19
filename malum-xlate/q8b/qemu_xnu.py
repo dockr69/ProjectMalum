@@ -217,6 +217,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="answer the serial console: send LINE once PATTERN appears (in order; repeatable)")
     ap.add_argument("--until", help="end the run once this appears after the last --send step")
     ap.add_argument("--live-log", type=Path, help="write the serial log here as it arrives (long userland boots)")
+    ap.add_argument("--monitor", type=Path, help="QEMU monitor on this UNIX socket (debugging: info registers)")
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--llvm-bin", type=Path)
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
@@ -265,7 +266,8 @@ def main() -> int:
         qemu_smoke.TIMEOUT_S = args.timeout
         # edk2 passes its DTB, which gate G8 reads, only without ACPI: --gic-relay sees DS = 1, --ds0 nothing
         qemu = dict(cpu=args.cpu, acpi=not args.gic_relay or args.ds0, mem=f"{qemu_ram_gib(args.min_phys)}G",
-                    smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus, extra=nvme_args(args.nvme),
+                    smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus,
+                    extra=nvme_args(args.nvme) + (("-monitor", f"unix:{args.monitor},server,nowait") if args.monitor else ()),
                     machine=",iommu=smmuv3" if args.smmuv3 else "", ramfb=not args.no_gop)
         if args.send or args.until or args.live_log:
             log = run_interactive(qemu_smoke.qemu_command(esp, work, **qemu), SerialScript(args.send, args.until),

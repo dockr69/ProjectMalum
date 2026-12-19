@@ -7,6 +7,12 @@ located through com.apple.kernel's LC_SYMTAB and its original prologue is checke
 The console (cons_ops[0].putc) does not call serial_putc: it points at a one-instruction thunk right
 before it that branches to the internal serial_putc_options(c, poll). That thunk becomes a NOP, so the
 console falls through into the relay too (poll is ignored; the stub's console wait is bounded).
+Input takes the same route: serial_getc() and cons_ops[0].getc (a static function that walks the pl011
+ops itself; w0 = wait) become HVCs (RAVYN_HVC_CONSOLE_GETC) that return the stub console's next character
+or -1; with wait set the console one asks again until a character comes. The 26B131 console getc also
+counted a repeated debug key there; that count is dropped with it. Left alone, XNU's pl011 getc would read the RAM page below: UARTFR = 0
+means RXFE clear ("a character is waiting") and UARTDR = 0, so the console thread fed NULs into the tty
+without end and single-user mode never reached its shell (QEMU, 2026-12-19).
 XNU's serial_init still needs a PL011 to register, so q8b_dt.py points uart0 at an unused RAM page
 below the kernel (q8b_bundle.CONSOLE_PAGE_OFFSET); the pl011 driver's register writes land there.
 
@@ -29,6 +35,7 @@ KERNEL_ENTRY_ID = "com.apple.kernel"
 LINK_BASE = 0xFFFFFE0007004000  # vma2 kernelcache link address; the image is flat (fileoff == vmaddr - base)
 
 HVC_CONSOLE_PUTC = 0x77770008  # malum_el2.c RAVYN_HVC_CONSOLE_PUTC
+HVC_CONSOLE_GETC = 0x77770009  # malum_el2.c RAVYN_HVC_CONSOLE_GETC
 NOP = 0xD503201F
 
 # 26B131 serial_putc prologue: pacibsp; stp x22, x21, [sp, #-0x30]!; stp x20, x19, [sp, #0x10];
@@ -39,6 +46,29 @@ CONSOLE_RELAY = (
     0xD2800100,  # movz x0, #0x0008
     0xF2AEEEE0,  # movk x0, #0x7777, lsl #16
     0xD4000002,  # hvc  #0
+    0xD65F03C0,  # ret
+)
+
+# 26B131 serial_getc prologue: pacibsp; stp x20, x19, [sp, #-0x20]!; stp x29, x30, [sp, #0x10];
+# add x29, sp, #0x10
+SERIAL_GETC_PROLOGUE = (0xD503237F, 0xA9BE4FF4, 0xA9017BFD, 0x910043FD)
+CONSOLE_GETC_RELAY = (
+    0xD2800120,  # movz x0, #0x0009
+    0xF2AEEEE0,  # movk x0, #0x7777, lsl #16
+    0xD4000002,  # hvc  #0  (w0 = character or -1)
+    0xD65F03C0,  # ret
+)
+
+# 26B131 cons_ops[0].getc prologue: SERIAL_PUTC_PROLOGUE's five words, then mov x20, x30; mov x19, x0
+CONS_GETC_PROLOGUE = SERIAL_PUTC_PROLOGUE + (0xAA1E03F4, 0xAA0003F3)
+CONS_GETC_RELAY = (
+    0xAA0003E1,  # mov  x1, x0              (wait)
+    0xD2800120,  # movz x0, #0x0009
+    0xF2AEEEE0,  # movk x0, #0x7777, lsl #16
+    0xD4000002,  # hvc  #0                  (the stub preserves x1)
+    0x36F80060,  # tbz  w0, #31, ret        (a character)
+    0x36000041,  # tbz  w1, #0, ret         (no wait: -1)
+    0x17FFFFFB,  # b    movz
     0xD65F03C0,  # ret
 )
 
@@ -117,8 +147,8 @@ def _chained_target(raw: int) -> int:
 
 
 def patch_console_relay(img: bytearray) -> int:
-    """Rewrites serial_putc and the console thunk to the HVC relay in place; returns serial_putc's address.
-    Refuses an image whose code or cons_ops do not match 26B131."""
+    """Rewrites serial_putc, the console thunk and serial_getc to the HVC relay in place; returns serial_putc's
+    address. Refuses (image unchanged) an image whose code or cons_ops do not match 26B131."""
     snapshot = bytes(img)
     va = kernel_symbol(snapshot, "_serial_putc")
     off = va - LINK_BASE
@@ -128,14 +158,27 @@ def patch_console_relay(img: bytearray) -> int:
     if got != SERIAL_PUTC_PROLOGUE:
         raise ValueError(f"_serial_putc at {va:#x} does not have the expected 26B131 prologue: "
                          + " ".join(f"{w:08x}" for w in got))
+    getc_off = kernel_symbol(snapshot, "_serial_getc") - LINK_BASE
+    if not 0 <= getc_off <= len(img) - 4 * len(SERIAL_GETC_PROLOGUE):
+        raise ValueError("_serial_getc lies outside the image")
+    got = struct.unpack_from(f"<{len(SERIAL_GETC_PROLOGUE)}I", img, getc_off)
+    if got != SERIAL_GETC_PROLOGUE:
+        raise ValueError("_serial_getc does not have the expected 26B131 prologue: "
+                         + " ".join(f"{w:08x}" for w in got))
     thunk, = struct.unpack_from("<I", img, off - 4)
     cons_ops_off = kernel_symbol(snapshot, "_cons_ops") - LINK_BASE
-    if not 0 <= cons_ops_off <= len(img) - 8:
+    if not 0 <= cons_ops_off <= len(img) - 16:
         raise ValueError("_cons_ops lies outside the image")
     if (thunk & 0xFC000000) != 0x14000000 or _chained_target(struct.unpack_from("<Q", img, cons_ops_off)[0]) != va - 4:
         raise ValueError(f"cons_ops[0].putc is not the B thunk at {va - 4:#x}")
+    cons_getc_off = _chained_target(struct.unpack_from("<Q", img, cons_ops_off + 8)[0]) - LINK_BASE
+    if not 0 <= cons_getc_off <= len(img) - 4 * len(CONS_GETC_RELAY) or \
+            struct.unpack_from(f"<{len(CONS_GETC_PROLOGUE)}I", img, cons_getc_off) != CONS_GETC_PROLOGUE:
+        raise ValueError("cons_ops[0].getc is not the expected 26B131 console getc")
     struct.pack_into("<I", img, off - 4, NOP)
     struct.pack_into(f"<{len(CONSOLE_RELAY)}I", img, off, *CONSOLE_RELAY)
+    struct.pack_into(f"<{len(CONSOLE_GETC_RELAY)}I", img, getc_off, *CONSOLE_GETC_RELAY)
+    struct.pack_into(f"<{len(CONS_GETC_RELAY)}I", img, cons_getc_off, *CONS_GETC_RELAY)
     return va
 
 

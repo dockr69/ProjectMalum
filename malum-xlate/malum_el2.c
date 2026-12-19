@@ -71,6 +71,7 @@ uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
 #define RAVYN_HVC_BREADCRUMB      0x77770003ULL
 #define RAVYN_HVC_TIMER_RELAY_ACK 0x77770007ULL
 #define RAVYN_HVC_CONSOLE_PUTC    0x77770008ULL /* Q8B: XNU serial_putc relay, x1 = character */
+#define RAVYN_HVC_CONSOLE_GETC    0x77770009ULL /* Q8B: XNU serial_getc relay, returns character or -1 */
 
 static volatile uint64_t g_cpu_entry[MAX_CPUS];
 static volatile uint64_t g_cpu_ctx[MAX_CPUS];
@@ -114,6 +115,35 @@ static void pl011_putc(uint64_t base, char c) {
         }
     }
     g_handoff.console_kind = MQ8B_CONSOLE_NONE;
+}
+
+/* Polled RX as in Linux qcom_geni_serial_get_char() (CONFIG_CONSOLE_POLL): start the secondary sequencer
+ * with UART_START_READ unless it already runs, then take one 32-bit FIFO word at a time. Like Linux this
+ * assumes 4 bytes per RX FIFO word; whether UEFI leaves that packing is open until the board (HANDOFF §7). */
+static uint32_t g_geni_rx_word, g_geni_rx_left;
+
+static int geni_getc(uint64_t base) {
+    if (g_geni_rx_left == 0u) {
+        if ((mmio_read32(base + 0x40) & (1u << 12)) == 0u) /* SE_GENI_STATUS & S_GENI_CMD_ACTIVE */
+            mmio_write32(base + 0x630, 1u << 27);           /* SE_GENI_S_CMD0 = UART_START_READ */
+        /* S side only: the M-side status is geni_putc's command-done handshake */
+        mmio_write32(base + 0x648, mmio_read32(base + 0x640)); /* SE_GENI_S_IRQ_CLEAR = S_IRQ_STATUS */
+        uint32_t st = mmio_read32(base + 0x804);                /* SE_GENI_RX_FIFO_STATUS */
+        uint32_t words = st & 0x1ffffffu;                       /* RX_FIFO_WC */
+        if (words == 0u) return -1;
+        g_geni_rx_left = (words == 1u && (st & (1u << 31))) ? (st >> 28) & 7u : 0u; /* RX_LAST_BYTE_VALID */
+        if (g_geni_rx_left == 0u) g_geni_rx_left = 4u;
+        g_geni_rx_word = mmio_read32(base + 0x780); /* SE_GENI_RX_FIFOn */
+    }
+    --g_geni_rx_left;
+    int c = (int)(g_geni_rx_word & 0xffu);
+    g_geni_rx_word >>= 8;
+    return c;
+}
+
+static int pl011_getc(uint64_t base) {
+    if (mmio_read32(base + 0x18) & (1u << 4)) return -1; /* UARTFR.RXFE */
+    return (int)(mmio_read32(base) & 0xffu);
 }
 
 /* Console lock for several CPUs. The stub runs with its MMU off, so its data is Device-nGnRnE and
@@ -177,6 +207,15 @@ static void uart_putc(char c) {
     else if (g_handoff.console_kind == MQ8B_CONSOLE_PL011)
         pl011_putc(g_handoff.console_base, c);
     con_unlock();
+}
+
+static int uart_getc(void) {
+    con_lock();
+    int c = g_handoff.console_kind == MQ8B_CONSOLE_GENI    ? geni_getc(g_handoff.console_base)
+            : g_handoff.console_kind == MQ8B_CONSOLE_PL011 ? pl011_getc(g_handoff.console_base)
+                                                           : -1;
+    con_unlock();
+    return c;
 }
 #else
 /* One CPU prints at a time on the other targets; expand to nothing so their stubs stay unchanged. */
@@ -600,6 +639,8 @@ void el2_handle_sync(TrapFrame *tf) {
         } else if (fid == RAVYN_HVC_CONSOLE_PUTC) {
             uart_putc((char)(tf->x[1] & 0xffU));
             tf->x[0] = 0ULL;
+        } else if (fid == RAVYN_HVC_CONSOLE_GETC) {
+            tf->x[0] = (uint64_t)(int64_t)uart_getc();
 #endif
         } else if (fid == RAVYN_HVC_BREADCRUMB) {
             uart_puts("[BREADCRUMB] id="); uart_hex(tf->x[1]);

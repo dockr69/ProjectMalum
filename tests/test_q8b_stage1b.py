@@ -224,15 +224,20 @@ def fileset(symbols: dict[str, int], size: int = 0x40000) -> bytearray:
 
 
 PUTC = qk.LINK_BASE + 0x10004
+GETC = qk.LINK_BASE + 0x10100
+CONS_GETC = qk.LINK_BASE + 0x10200
 CONS_OPS = qk.LINK_BASE + 0x20000
 
 
 def kernel_image(**overrides) -> bytearray:
-    img = fileset({"_serial_putc": PUTC, "_cons_ops": CONS_OPS, **overrides})
+    img = fileset({"_serial_putc": PUTC, "_serial_getc": GETC, "_cons_ops": CONS_OPS, **overrides})
     struct.pack_into("<5I", img, PUTC - qk.LINK_BASE, *qk.SERIAL_PUTC_PROLOGUE)
+    struct.pack_into("<4I", img, GETC - qk.LINK_BASE, *qk.SERIAL_GETC_PROLOGUE)
     struct.pack_into("<I", img, PUTC - 4 - qk.LINK_BASE, 0x14000123)  # b <serial_putc_options>
     # auth chained pointer to the thunk: target offset in bits 0..29, auth bit 63
     struct.pack_into("<Q", img, CONS_OPS - qk.LINK_BASE, (1 << 63) | (0xD7E1 << 32) | (PUTC - 4 - qk.LINK_BASE))
+    struct.pack_into("<7I", img, CONS_GETC - qk.LINK_BASE, *qk.CONS_GETC_PROLOGUE)
+    struct.pack_into("<Q", img, CONS_OPS + 8 - qk.LINK_BASE, (1 << 63) | (0xA51F << 32) | (CONS_GETC - qk.LINK_BASE))
     return img
 
 
@@ -243,6 +248,11 @@ class TestConsoleRelayPatch(unittest.TestCase):
         off = PUTC - qk.LINK_BASE
         self.assertEqual(struct.unpack_from("<I", img, off - 4)[0], qk.NOP)
         self.assertEqual(struct.unpack_from("<5I", img, off), qk.CONSOLE_RELAY)
+        # input half: with uart0 on a RAM page XNU's pl011 getc reads FR = 0 (RXFE clear) and floods the tty
+        # with NULs, so serial_getc asks the stub instead
+        self.assertEqual(struct.unpack_from("<4I", img, GETC - qk.LINK_BASE), qk.CONSOLE_GETC_RELAY)
+        # cons_ops[0].getc walks the pl011 ops itself instead of calling serial_getc
+        self.assertEqual(struct.unpack_from("<8I", img, CONS_GETC - qk.LINK_BASE), qk.CONS_GETC_RELAY)
 
     def test_refusals_leave_the_image_unchanged(self) -> None:
         cases = {}
@@ -250,12 +260,19 @@ class TestConsoleRelayPatch(unittest.TestCase):
         struct.pack_into("<I", img, PUTC - qk.LINK_BASE + 4, 0)
         cases["prologue"] = img
         img = kernel_image()
+        struct.pack_into("<I", img, GETC - qk.LINK_BASE + 4, 0)
+        cases["getc prologue"] = img
+        img = kernel_image()
+        struct.pack_into("<I", img, CONS_GETC - qk.LINK_BASE + 20, 0)
+        cases["cons getc prologue"] = img
+        img = kernel_image()
         struct.pack_into("<I", img, PUTC - 4 - qk.LINK_BASE, qk.NOP)
         cases["thunk is not a branch"] = img
         img = kernel_image()
         struct.pack_into("<Q", img, CONS_OPS - qk.LINK_BASE, 0x8000)
         cases["cons_ops points elsewhere"] = img
         cases["missing symbol"] = fileset({"_serial_putc": PUTC})
+        cases["missing getc"] = fileset({"_serial_putc": PUTC, "_cons_ops": CONS_OPS})
         for what, img in cases.items():
             with self.subTest(what):
                 before = bytes(img)
@@ -276,6 +293,20 @@ class TestConsoleRelayPatch(unittest.TestCase):
         self.assertEqual(words[5], qk.NOP)
         self.assertEqual((qk.CONSOLE_RELAY[1] >> 5) & 0xFFFF | ((qk.CONSOLE_RELAY[2] >> 5) & 0xFFFF) << 16,
                          qk.HVC_CONSOLE_PUTC)
+        src = "movz x0, #0x0009\nmovk x0, #0x7777, lsl #16\nhvc #0\nret\n"
+        r = subprocess.run([llvm_mc, "-triple=aarch64", "-show-encoding"], input=src, capture_output=True,
+                           text=True, check=True)
+        words = [int.from_bytes(bytes(int(b, 16) for b in enc.split(",")), "little")
+                 for enc in re.findall(r"encoding: \[([^\]]+)\]", r.stdout)]
+        self.assertEqual(tuple(words), qk.CONSOLE_GETC_RELAY)
+        src = ("mov x1, x0\nmovz x0, #0x0009\nmovk x0, #0x7777, lsl #16\nhvc #0\ntbz w0, #31, #12\n"
+               "tbz w1, #0, #8\nb #-20\nret\n")
+        r = subprocess.run([llvm_mc, "-triple=aarch64", "-show-encoding"], input=src, capture_output=True,
+                           text=True, check=True)
+        words = [int.from_bytes(bytes(int(b, 16) for b in enc.split(",")), "little")
+                 for enc in re.findall(r"encoding: \[([^\]]+)\]", r.stdout)]
+        self.assertEqual(tuple(words), qk.CONS_GETC_RELAY)
+        self.assertEqual(qk.HVC_CONSOLE_GETC, qk.HVC_CONSOLE_PUTC + 1)
 
 
 PAUTH_TEXT = (0x1000, 0x2000)
