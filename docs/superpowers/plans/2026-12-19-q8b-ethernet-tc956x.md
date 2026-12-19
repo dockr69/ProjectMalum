@@ -111,9 +111,11 @@ QEMU virt + edk2.
 - Produces (`namespace ravyn::tc956x`):
   `struct Env { Mmio bar0, bar4; DmaArea dma; void (*sync)(void *va, uint32_t len) noexcept; void (*delay_us)(uint32_t) noexcept; };`
   `constexpr uint64_t kAxiPcieOffset = 0x10'0000'0000ULL;`
-  `bool common_init(const Env &fn0) noexcept;` (NCID read, clocks/resets: SRAM 13, MSIGEN 18, PLL 24, SGMII 25,
-  REFCLKO 26 on; MCU 0/1, INTC 4, UART0 16 held in reset; TAMAP slave 0 at BAR0+0x800: SRC 0x10_0000_0000 →
-  TRSL 0, ATR size 35; PHY resets via GPIO 0/1: assert 11 ms, deassert 70 ms; MSIGEN masked)
+  `bool common_init(const Env &fn0) noexcept;` (NCID read; as built, following Linux tc956x_pci v2 (research
+  note addendum): MCU 0/1, INTC 4, UART0 16 held in reset, their clocks and SRAM 13, PLL 24, SGMII 25, REFCLKO 26
+  off, MSIGEN 18 off around the TAMAP and on after it; TAMAP slave 0 at BAR0+0x800: SRC 0x10_0000_0000 → TRSL 0,
+  ATR size 35; PHY resets via GPIO 0/1: assert 11 ms, deassert 70 ms; MSIGEN masked)
+  `Tamap common_prior_tamap() noexcept;` (entry 0 as found, for the log)
   `uint32_t common_revision() noexcept;` `bool common_ready() noexcept;`
 
 - [ ] **Step 1: Failing scenarios** in the driver: `common_order` (writes appear in Linux order: clocks before

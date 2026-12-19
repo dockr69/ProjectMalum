@@ -44,6 +44,31 @@ dwmac-tc956x.c, Armbian sc8280xp-edge patches 0020-0035/0080, Radxa Dragon Q8B s
   MSI_OUT_EN +0x00, MSI_MASK_CLR +0x0c, MSI_INT_STS +0x10. Sources: LPI 0, PMT 1, EVENT 2, TX0 3 (TX n = 3+n),
   RX0 11 (RX n = 11+n), XPCS 19, PHY 20, PF mailbox 21, MSIREQ pulse 24.
 
+## Addendum 2026-12-19 (Linux RFC v2, lkml.rescloud.iu.edu 2606.0: 09767 tc956x_pci, 09763 gpio-tc956x,
+## 09754 dwxgmac2 3.01a, 09761 dwmac-tc956x, 09755 rb3gen2 DT; riscstar tc956x/stmmac-v1 dwmac-tc956x.c)
+
+- Function 0 init order (tc956x_pci): assert resets MCU 0, MCU1 1, INTC 4, UART0 16 (RSTCTRL0, 1 = in reset);
+  disable clocks MCU 0, SRAM 13, PLL 24, SGMII 25, REFCLKO 26, INTC 4, UART0 16 (CLKCTRL0, 1 = running);
+  MSIGEN reset asserted and clock off; read NCID; program the TAMAP; MSIGEN clock on, then reset released.
+  Nothing in tc956x_pci enables SRAM/PLL/SGMII/REFCLKO: "the only IP block we currently use is MSIGEN".
+  Read-modify-write of single bits. No delays or polls.
+- TAMAP entry 0: SRC_LO = ATR_IMPL (bit 0) | ATR_SIZE 35 in bits 6:1 (= 0x47), SRC_HI = 0x10, TRSL_LO/HI = 0,
+  TRSL_PARAM = 0 (TRSL_ID 0 = PCIe TX/RX). Entries 1-3 all zero.
+- GPIO (offsets from BAR4 0x1200, stride 4, two banks): IN 0x1200/0x1204, EN 0x1208/0x120c (1 = input,
+  0 = output), OUT 0x1210/0x1214; GPIO n = bit n % 32 of bank n / 32; 37 GPIOs; 2-3 reserved (downstream
+  PCIe resets), 20-21 reserved.
+- PHY reset (rb3gen2 DT, one QCA8081 at 0x1c): GPIO 1, active low, assert 11 ms, deassert 70 ms. The Q8B
+  schematic routes its two PHY resets to GPIO 0 and 1.
+- Per MAC (dwmac-tc956x): bring-up = clocks TX 7, RX 14, ALL 31 (+ RMII 15 for MAC1) on; EMAC_CTL speed;
+  MAC reset 7 released; PMA init; XPCS reset 31 released. PMA init: PMA reset 30 asserted; PMA+0x01b8 = 0;
+  for i in 0..4: PMA+0x1080+0x14i = 0, PMA+0x1090+0x14i = 0, PMA+0x1888+8i = 0x0001EF04; PMA reset released;
+  poll EMAC_CTL INIT_DONE (bit 21), 50 us steps, 1 s limit. Speed changes repeat EMAC_CTL + PMA init. EMAC_CTL
+  PHY_INF_SEL (5:4) = 1 (PCS clock to PHY), INV_SGM_SIG_DET (6) cleared, LPIHWCLKEN (8) set.
+- XGMAC 3.01a: only difference from 2.10 is the RX ring length write: DMA_CH_RxDESC_RING_LEN (0x3134 + 0x80n)
+  = RDRL (15:0) | OWRQ (25:24) = 3 (erratum: at most 3 outstanding writes). DMA width 36, PBL 32 with pblx8,
+  4 RX / 4 TX queues, 32 KiB FIFOs each, MDIO CSR clock range 0, force store-and-forward.
+- MSIGEN: MSI_OUT_EN cleared at init.
+
 ## Open
 
 - BAR sizes; whether UEFI leaves the switch powered and enumerated (gate G10 lists class-02 functions).

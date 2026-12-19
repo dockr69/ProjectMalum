@@ -1,0 +1,54 @@
+"""Host tests for the Q8B Ethernet driver (malum-kext/tc956x_*) against the register model in
+tests/tc956x_driver.cpp."""
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+KEXT = TESTS.parent / "malum-kext"
+SOURCES = ["tc956x_common.cpp"]
+
+
+class TestTc956x(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            raise unittest.SkipTest("no host C++ compiler")
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.exe = Path(tmp.name) / "tc956x_driver"
+        subprocess.run([cxx, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-I", KEXT,
+                        TESTS / "tc956x_driver.cpp", *(KEXT / s for s in SOURCES), "-o", cls.exe], check=True)
+
+    def scenario(self, name: str) -> None:
+        r = subprocess.run([self.exe, name], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn(f"{name} PASS", r.stdout)
+
+    def test_common_bits(self) -> None:
+        """Function 0 clocks and resets as Linux tc956x_pci leaves them; other bits survive."""
+        self.scenario("common_bits")
+
+    def test_common_order(self) -> None:
+        """MSIGEN off around the TAMAP; PHY resets held >= 11 ms and released >= 70 ms before return."""
+        self.scenario("common_order")
+
+    def test_tamap_contents(self) -> None:
+        self.scenario("tamap_contents")
+
+    def test_firmware_tamap_reported(self) -> None:
+        self.scenario("firmware_tamap_reported")
+
+    def test_msigen_masked(self) -> None:
+        """The driver polls: every MSIGEN output stays off."""
+        self.scenario("msigen_masked")
+
+    def test_dead_function_is_refused(self) -> None:
+        self.scenario("dead_function_is_refused")
+
+
+if __name__ == "__main__":
+    unittest.main()
