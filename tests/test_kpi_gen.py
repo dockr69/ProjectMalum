@@ -252,3 +252,55 @@ class TestUsbDeviceSlots(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEthernetControllerSlots(unittest.TestCase):
+    """IOEthernetController overrides, found by name in AppleVirtIONetwork's vtable (eth_q8b.cpp)."""
+
+    BASE = 0xfffffe0007100000
+    PURE = 0xfffffe0007200000
+    VIRT_HW = 0xfffffe0007300000
+
+    def _vtables(self, base_slot5: int) -> tuple[list[int], list[int], dict[int, list[str]]]:
+        base = [self.BASE + i * 0x10 for i in range(8)]
+        base[5] = base_slot5
+        virt = list(base)
+        virt[5] = self.VIRT_HW
+        addr2sym = {a: [f"__ZN19IONetworkController{i}fooEv"] for i, a in enumerate(base)}
+        addr2sym[self.PURE] = ["___cxa_pure_virtual"]
+        addr2sym[self.VIRT_HW] = ["__ZN18AppleVirtIONetwork18getHardwareAddressEP17IOEthernetAddress"]
+        return base, virt, addr2sym
+
+    def test_slot_lookup_is_by_name(self) -> None:
+        base, virt, addr2sym = self._vtables(self.PURE)
+        self.assertEqual(gen_vma2_kpi.eth_controller_slot(base, virt, addr2sym, "18getHardwareAddressEP17IOEthernetAddress"), 5)
+        with self.assertRaises(RuntimeError):
+            gen_vma2_kpi.eth_controller_slot(base, virt, addr2sym, "11outputStartEP18IONetworkInterfacej")
+
+    def test_slot_must_be_a_network_controller_method_in_the_base(self) -> None:
+        base, virt, addr2sym = self._vtables(0xfffffe0007400000)
+        addr2sym[0xfffffe0007400000] = ["__ZN9IOService9terminateEj"]
+        with self.assertRaises(RuntimeError):
+            gen_vma2_kpi.eth_controller_slot(base, virt, addr2sym, "18getHardwareAddressEP17IOEthernetAddress")
+
+    def test_synthetic_mode_emits_ethernet_slots_and_kpis(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            subprocess.run([sys.executable, str(REPO_ROOT / "malum-kext" / "gen_vma2_kpi.py"), "--synthetic",
+                            "--out-dir", td], check=True, capture_output=True)
+            hpp = (Path(td) / "vma2_kpi_slots.hpp").read_text()
+            ld = (Path(td) / "vma2_kpi_addrs.ld").read_text()
+        for hook in ("Start", "Stop", "GetFeatures", "NewVendorString", "NewModelString", "SetMaxPacketSize",
+                     "GetMaxPacketSize", "GetChecksumSupport", "Enable", "Disable", "ConfigureInterface",
+                     "OutputStart", "GetHardwareAddress", "SetHardwareAddress", "SetMulticastMode",
+                     "SetMulticastList", "SetPromiscuousMode"):
+            self.assertIn(f"kSlotEthCtl{hook} = ", hpp)
+        self.assertIn("kVtableSlotsIOEthernetController = ", hpp)
+        for kpi in ("kpi_vtable_IOEthernetController", "kpi_vtable_AppleVirtIONetwork",
+                    "kpi_gMetaClass_IOEthernetController", "kpi_IOEthernetController_ctor",
+                    "kpi_IOEthernetController_init", "kpi_IONetworkController_attachInterface",
+                    "kpi_IONetworkController_setLinkStatus", "kpi_IONetworkController_createOutputQueue",
+                    "kpi_IONetworkInterface_inputPacket", "kpi_IONetworkInterface_flushInputQueue",
+                    "kpi_IONetworkInterface_configureOutputPullModel", "kpi_IONetworkInterface_dequeueOutputPackets",
+                    "kpi_IONetworkInterface_signalOutputThread", "kpi_IONetworkMedium_medium",
+                    "kpi_mbuf_copydata", "kpi_mbuf_allocpacket", "kpi_mbuf_freem"):
+            self.assertIn(f"PROVIDE({kpi} = ", ld)

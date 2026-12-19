@@ -48,7 +48,7 @@ QEMU virt + edk2.
 
 **Interfaces:**
 - Produces: `kpi_vtable_AppleVirtIONetwork`, `kpi_vtable_IOEthernetController` (`__ZTV18AppleVirtIONetwork`,
-  `__ZTV20IOEthernetController`); slot constants `kpi::kSlotEth<Name>` for the 26 overrides the spec lists
+  `__ZTV20IOEthernetController`); slot constants `kpi::kSlotEthCtl<Name>` for the 26 overrides the spec lists
   (`Start`, `Stop`, `GetFeatures`, `NewVendorString`, `NewModelString`, `SetMaxPacketSize`, `GetMaxPacketSize`,
   `GetChecksumSupport`, `Enable`, `Disable`, `ConfigureInterface`, `OutputStart`, `GetHardwareAddress`,
   `SetHardwareAddress`, `SetMulticastMode`, `SetMulticastList`, `SetPromiscuousMode`, plus the debugger six and
@@ -189,7 +189,7 @@ QEMU virt + edk2.
   `reclaim`), `mac_fallback_from_serial` (all-zero/multicast MAC from hardware → locally administered address
   derived from the NVMe serial, distinct per port).
 - [ ] **Step 2:** FAIL. **Step 3:** Implement the 26-slot vtable (copy of `AppleVirtIONetwork`'s with our functions in
-  the `kSlotEth*` slots, as `usbdev_q8b.cpp` builds its class), 1 ms `IOTimerEventSource` poll on the controller's
+  the `kSlotEthCtl*` slots, as `usbdev_q8b.cpp` builds its class), 1 ms `IOTimerEventSource` poll on the controller's
   work loop, PHY link every 500 ms, media dictionary 10/100/1000/2500 FD, checksum support reported only after
   Task 4 offload is wired (start with none).
 - [ ] **Step 4:** Host scenarios PASS; `qemu_xnu.py --kext` still passes without Ethernet (`[Q8B-ETH] no TC956x in the DeviceTree`).

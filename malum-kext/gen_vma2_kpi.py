@@ -241,6 +241,23 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOWorkLoop_runAction", "__ZN10IOWorkLoop9runActionEPFiP8OSObjectPvS2_S2_S2_ES1_S2_S2_S2_S2_"),
     # Apple's virtual controller: its endpoint-ID and buffer hooks do not use the object (usbdev_q8b.cpp)
     ("kpi_vtable_AppleVirtIOUSBDeviceController", "__ZTV30AppleVirtIOUSBDeviceController"),
+    # IONetworkingFamily Ethernet controller (eth_q8b.cpp); AppleVirtIONetwork is the vtable template
+    ("kpi_vtable_IOEthernetController", "__ZTV20IOEthernetController"),
+    ("kpi_vtable_AppleVirtIONetwork", "__ZTV18AppleVirtIONetwork"),
+    ("kpi_gMetaClass_IOEthernetController", "__ZN20IOEthernetController10gMetaClassE"),
+    ("kpi_IOEthernetController_ctor", "__ZN20IOEthernetControllerC2EPK11OSMetaClass"),
+    ("kpi_IOEthernetController_init", "__ZN20IOEthernetController4initEP12OSDictionary"),
+    ("kpi_IONetworkController_start", "__ZN19IONetworkController5startEP9IOService"),
+    ("kpi_IONetworkController_attachInterface", "__ZN19IONetworkController15attachInterfaceEPP18IONetworkInterfaceb"),
+    ("kpi_IONetworkController_setLinkStatus",
+     "__ZN19IONetworkController13setLinkStatusEjPK15IONetworkMediumyP6OSData"),
+    ("kpi_IONetworkController_createOutputQueue", "__ZN19IONetworkController17createOutputQueueEv"),
+    ("kpi_IONetworkInterface_inputPacket", "__ZN18IONetworkInterface11inputPacketEP6__mbufjjPv"),
+    ("kpi_IONetworkInterface_flushInputQueue", "__ZN18IONetworkInterface15flushInputQueueEv"),
+    ("kpi_IONetworkInterface_configureOutputPullModel", "__ZN18IONetworkInterface24configureOutputPullModelEjjjjj"),
+    ("kpi_IONetworkInterface_dequeueOutputPackets", "__ZN18IONetworkInterface20dequeueOutputPacketsEjPP6__mbufS2_PjPy"),
+    ("kpi_IONetworkInterface_signalOutputThread", "__ZN18IONetworkInterface18signalOutputThreadEj"),
+    ("kpi_IONetworkMedium_medium", "__ZN15IONetworkMedium6mediumEjyjjPKc"),
 ]
 
 
@@ -386,6 +403,55 @@ def usb_device_slots(raw: bytes, syms: dict[str, int], addr2sym: dict[int, list[
     upcalls = [(f"kSlotUsbDev{name}", find_slot(base, addr2sym, "21IOUSBDeviceController" + part))
                for name, part in USB_DEVICE_UPCALLS]
     return [("kVtableSlotsIOUSBDeviceController", len(base)), *hooks, *upcalls]
+
+
+# IOEthernetController overrides (eth_q8b.cpp): exactly the set AppleVirtIONetwork overrides, each found by
+# name in its vtable (mangled name part after the class).
+ETH_CONTROLLER_HOOKS: list[tuple[str, str]] = [
+    ("Start", "5startEP9IOService"),
+    ("Stop", "4stopEP9IOService"),
+    ("GetFeatures", "11getFeaturesEv"),
+    ("NewVendorString", "15newVendorStringEv"),
+    ("NewModelString", "14newModelStringEv"),
+    ("SetMaxPacketSize", "16setMaxPacketSizeEj"),
+    ("GetMaxPacketSize", "16getMaxPacketSizeEPj"),
+    ("GetChecksumSupport", "18getChecksumSupportEPjjb"),
+    ("Enable", "6enableEP18IONetworkInterface"),
+    ("Disable", "7disableEP18IONetworkInterface"),
+    ("ConfigureInterface", "18configureInterfaceEP18IONetworkInterface"),
+    ("EnableDebugger", "6enableEP16IOKernelDebugger"),
+    ("DisableDebugger", "7disableEP16IOKernelDebugger"),
+    ("ReceivePacket", "13receivePacketEPvPjj"),
+    ("SendPacket", "10sendPacketEPvj"),
+    ("GetDebuggerLinkStatus", "21getDebuggerLinkStatusEv"),
+    ("SetDebuggerMode", "15setDebuggerModeEb"),
+    ("OutputStart", "11outputStartEP18IONetworkInterfacej"),
+    ("GetHardwareAddress", "18getHardwareAddressEP17IOEthernetAddress"),
+    ("SetHardwareAddress", "18setHardwareAddressEPK17IOEthernetAddress"),
+    ("SetMulticastMode", "16setMulticastModeEb"),
+    ("SetMulticastList", "16setMulticastListEP17IOEthernetAddressj"),
+    ("SetPromiscuousMode", "18setPromiscuousModeEb"),
+]
+
+
+def eth_controller_slot(base: list[int], virt: list[int], addr2sym: dict[int, list[str]], part: str) -> int:
+    """Slot of one override: named in AppleVirtIONetwork's vtable, a network controller method (or pure) in the base."""
+    idx = find_slot(virt, addr2sym, "18AppleVirtIONetwork" + part)
+    names = addr2sym.get(base[idx], ()) if idx < len(base) else ()
+    if not any("19IONetworkController" in n or "20IOEthernetController" in n or n == "___cxa_pure_virtual"
+               for n in names):
+        raise RuntimeError(f"IOEthernetController slot {idx} for {part!r} is {list(names)}, not a controller method")
+    return idx
+
+
+def eth_controller_slots(raw: bytes, syms: dict[str, int], addr2sym: dict[int, list[str]]) -> list[tuple[str, int]]:
+    base = vtable_slots(raw, syms["__ZTV20IOEthernetController"])
+    virt = vtable_slots(raw, syms["__ZTV18AppleVirtIONetwork"])
+    hooks = [(f"kSlotEthCtl{name}", eth_controller_slot(base, virt, addr2sym, part)) for name, part in ETH_CONTROLLER_HOOKS]
+    missing = uncovered_pure_slots(base, addr2sym, {idx for _name, idx in hooks})
+    if missing:
+        raise RuntimeError(f"IOEthernetController pure-virtual slots without a hook: {missing}")
+    return [("kVtableSlotsIOEthernetController", len(base)), *hooks]
 
 
 def find_clock_initialize_calendar(raw: bytes) -> int:
@@ -620,6 +686,8 @@ def main() -> None:
         ]
         synth_slots += [(f"kSlotUsbDev{name}", 300 + i)
                         for i, (name, _part) in enumerate(USB_DEVICE_HOOKS + USB_DEVICE_UPCALLS)]
+        synth_slots += [("kVtableSlotsIOEthernetController", 400)]
+        synth_slots += [(f"kSlotEthCtl{name}", 340 + i) for i, (name, _part) in enumerate(ETH_CONTROLLER_HOOKS)]
         hpp_lines = [
             "#pragma once",
             "/* MALUM_SYNTHETIC_KPI_DO_NOT_DEPLOY — CI/host -Werror verification only */",
@@ -795,6 +863,8 @@ def main() -> None:
         ("kSlotMdGetLength", find_slot(vt_gmd, addr2sym, "18IOMemoryDescriptor9getLengthEv")),
         # IOUSBDeviceController hooks (usbdev_q8b.cpp)
         *usb_device_slots(raw, syms, addr2sym),
+        # IOEthernetController overrides (eth_q8b.cpp)
+        *eth_controller_slots(raw, syms, addr2sym),
     ]
 
     hpp_lines = [

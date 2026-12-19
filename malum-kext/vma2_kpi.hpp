@@ -278,6 +278,26 @@ using IOWorkLoopAction = ravyn::IOReturn (*)(ravyn::OSObject *target, void *a0, 
 ravyn::IOReturn kpi_IOWorkLoop_runAction(void *work_loop, IOWorkLoopAction action, ravyn::OSObject *target,
                                          void *a0, void *a1, void *a2, void *a3);
 
+/* IONetworkingFamily Ethernet controller (eth_q8b.cpp); `self` is the controller, `iface` its
+ * IONetworkInterface. Signatures follow the mangled names (gen_vma2_kpi.py). */
+void kpi_IOEthernetController_ctor(void *self, const ravyn::OSMetaClass *mc);
+bool kpi_IOEthernetController_init(void *self, ravyn::OSDictionary *props);
+bool kpi_IONetworkController_start(void *self, void *provider);
+bool kpi_IONetworkController_attachInterface(void *self, void **iface_out, bool do_register);
+bool kpi_IONetworkController_setLinkStatus(void *self, uint32_t status, const void *medium, uint64_t speed,
+                                           void *data);
+void *kpi_IONetworkController_createOutputQueue(void *self);
+uint32_t kpi_IONetworkInterface_inputPacket(void *iface, ravyn::mbuf_t m, uint32_t length, uint32_t options,
+                                            void *param);
+uint32_t kpi_IONetworkInterface_flushInputQueue(void *iface);
+/* driverQueueSize, options, outputQueueCapacity, outputSchedulingModel, outputQueueCount */
+ravyn::IOReturn kpi_IONetworkInterface_configureOutputPullModel(void *iface, uint32_t a, uint32_t b, uint32_t c,
+                                                                uint32_t d, uint32_t e);
+ravyn::IOReturn kpi_IONetworkInterface_dequeueOutputPackets(void *iface, uint32_t max_count, ravyn::mbuf_t *head,
+                                                            ravyn::mbuf_t *tail, uint32_t *count, uint64_t *bytes);
+void kpi_IONetworkInterface_signalOutputThread(void *iface, uint32_t options);
+void *kpi_IONetworkMedium_medium(uint32_t type, uint64_t speed, uint32_t flags, uint32_t index, const char *name);
+
 /* IOMobileFramebufferLegacy display driver (iomfb_pi5.cpp) */
 bool kpi_IOMobileFramebufferLegacy_init(void *self, ravyn::OSDictionary *props);
 void kpi_IOMFBLegacy_update_swap_info_state_gated(void *self, void *swap_request, uint32_t state);
@@ -387,6 +407,7 @@ ravyn::errno_t kpi_ether_ioctl(ravyn::ifnet_t interface, uint32_t command, void 
 ravyn::errno_t kpi_mbuf_allocpacket(ravyn::mbuf_how_t how, size_t packetlen,
                                     unsigned int *maxchunks, ravyn::mbuf_t *mbuf);
 void kpi_mbuf_freem(ravyn::mbuf_t mbuf);
+ravyn::errno_t kpi_mbuf_copydata(ravyn::mbuf_t mbuf, size_t offset, size_t length, void *out_data);
 void *kpi_mbuf_data(ravyn::mbuf_t mbuf);
 size_t kpi_mbuf_len(const ravyn::mbuf_t mbuf);
 void kpi_mbuf_setlen(ravyn::mbuf_t mbuf, size_t len);
@@ -429,6 +450,9 @@ extern const uint64_t kpi_vtable_IORTC[];
 extern const uint64_t kpi_vtable_IOUSBDeviceController[];
 extern const uint64_t kpi_vtable_AppleVirtIOUSBDeviceController[];
 extern const ravyn::OSMetaClass kpi_gMetaClass_IOUSBDeviceController;
+extern const uint64_t kpi_vtable_IOEthernetController[];
+extern const uint64_t kpi_vtable_AppleVirtIONetwork[];
+extern const ravyn::OSMetaClass kpi_gMetaClass_IOEthernetController;
 extern const ravyn::OSMetaClass kpi_gMetaClass_IOService;
 extern const ravyn::OSMetaClass kpi_gMetaClass_IOBlockStorageDevice;
 extern const ravyn::OSMetaClass kpi_gMetaClass_IOUserClient;
