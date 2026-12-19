@@ -390,15 +390,20 @@ static void report_apps_smmu(uint64_t base) {
 /* Gate G11: the GPU power state, read-only. Only the gpucc GDSC words: GPU and GMU registers may sit behind
  * clocks that are off (docs/superpowers/specs/2026-12-17-q8b-a690-bringup.md). The caller saves the log
  * first, as for G9: a protected gpucc faults here with G1-G10 already on the stick. */
+static const char *find_gpucc(const uint8_t *fdt, uint32_t size, uint64_t *gpucc) {
+    uint64_t gpu = 0;
+    const char *why = mq8b_fdt_find_reg(fdt, size, "qcom,adreno", 0, &gpu);
+    if (why && same_text(why, MQ8B_FDT_NOT_FOUND)) return "no Adreno in the firmware DTB";
+    return why ? why : mq8b_fdt_find_reg(fdt, size, "qcom,sc8280xp-gpucc", 0, gpucc);
+}
+
 static void report_gpu(const struct cpu_ids *ids) {
     uint32_t size;
     const char *why = "not at EL2 (gate G1), so a hypervisor may own the GPU";
     const uint8_t *fdt = NULL;
-    uint64_t gpu = 0, gpucc = 0;
+    uint64_t gpucc = 0;
     if (ids->current_el == 2) fdt = firmware_dtb(&size, &why);
-    if (fdt) why = mq8b_fdt_find_reg(fdt, size, "qcom,adreno", 0, &gpu);
-    if (why && same_text(why, MQ8B_FDT_NOT_FOUND)) why = "no Adreno in the firmware DTB";
-    if (!why) why = mq8b_fdt_find_reg(fdt, size, "qcom,sc8280xp-gpucc", 0, &gpucc);
+    if (fdt) why = find_gpucc(fdt, size, &gpucc);
     if (why) {
         out("[Q8B] G11 not checked: ");
         out(why);
@@ -846,6 +851,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     uint32_t dtb_size;
     const char *dtb_why;
     const uint8_t *fw_dtb = firmware_dtb(&dtb_size, &dtb_why);
+    if (!fw_dtb || find_gpucc(fw_dtb, dtb_size, &ho->gpucc_base)) ho->gpucc_base = 0; /* stub G11 */
     const int gunyah_exit =
         q8b_current_el() == 1 && fw_dtb && mq8b_fdt_root_compatible(fw_dtb, dtb_size, "qcom,sc8280xp");
     if (gunyah_exit) out("\n[Q8B] G1 EL1 on SC8280XP: without EL2 after ExitBootServices the loader leaves Gunyah (SMC)");

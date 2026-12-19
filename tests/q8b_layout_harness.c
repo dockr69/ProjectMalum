@@ -101,6 +101,7 @@ int main(int argc, char **argv) {
                offsetof(struct mq8b_handoff, usb_sid), offsetof(struct mq8b_handoff, usb_reserved));
         printf("fix.usb_dma %d\nhandoff.usb_dma_cell %zu\n", MQ8B_FIX_USB_DMA,
                offsetof(struct mq8b_handoff, usb_dma_cell));
+        printf("handoff.gpucc_base %zu\n", offsetof(struct mq8b_handoff, gpucc_base));
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "gic")) {

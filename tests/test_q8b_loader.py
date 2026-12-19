@@ -81,7 +81,7 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["header"]), struct.calcsize(qb.HEADER_FMT))
         self.assertEqual(int(got["segment"]), struct.calcsize(qb.SEGMENT_FMT))
         self.assertEqual(int(got["fixup"]), struct.calcsize(qb.FIXUP_FMT))
-        self.assertEqual(int(got["handoff"]), 168)
+        self.assertEqual(int(got["handoff"]), 176)
         self.assertEqual(int(got["header.console_base"]), 24)
         self.assertEqual(int(got["header.boot_args_offset"]), 64)
         self.assertEqual(int(got["fixup.offset"]), 8)
@@ -104,12 +104,13 @@ class TestAbi(HarnessTestCase):
         self.assertEqual(int(got["handoff.usb_sid"]), 152)
         self.assertEqual(int(got["handoff.usb_reserved"]), 156)
         self.assertEqual(int(got["handoff.usb_dma_cell"]), 160)
-        self.assertEqual(int(got["handoff"]), 168)
+        self.assertEqual(int(got["handoff.gpucc_base"]), 168)  # gate G11 after ExitBootServices (stub)
+        self.assertEqual(int(got["handoff"]), 176)
 
-    def test_abi_version_8(self) -> None:
+    def test_abi_version_9(self) -> None:
         got = dict(line.split() for line in self.run_harness("abi").splitlines())
-        self.assertEqual(int(got["version"]), 8)
-        self.assertEqual(qb.ABI_VERSION, 8)
+        self.assertEqual(int(got["version"]), 9)
+        self.assertEqual(qb.ABI_VERSION, 9)
         self.assertEqual((int(got["fix.nvme_bar0"]), int(got["fix.nvme_bar0_size"]), int(got["fix.usb_dma"])),
                          (qb.FIX_NVME_BAR0, qb.FIX_NVME_BAR0_SIZE, qb.FIX_USB_DMA))
 

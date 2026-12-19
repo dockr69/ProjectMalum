@@ -558,10 +558,6 @@ const char *mq8b_dwc3_speed(uint32_t dsts, char buf[8]) {
     return buf;
 }
 
-uint32_t mq8b_gdsc_on(uint32_t status) {
-    return status >> 31;
-}
-
 int mq8b_bar0_cpu(uint32_t cfg_lo, uint32_t cfg_hi, uint64_t range_min, uint64_t xlat, uint64_t *cpu) {
     if (cfg_lo & 1u) return MQ8B_BAR_MISMATCH; /* an I/O BAR */
     const uint64_t device = ((cfg_lo & 6u) == 4u ? (uint64_t)cfg_hi << 32 : 0) | (cfg_lo & ~0xfu);

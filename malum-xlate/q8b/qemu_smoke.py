@@ -57,23 +57,32 @@ def fat_image(esp: Path, work: Path) -> Path | None:
     return img
 
 
+def qemu_command(esp: Path, work: Path, img: Path | None = None, acpi: bool = True, cpu: str = "cortex-a76",
+                 mem: str = "4G", smp: int = 1, extra: tuple[str, ...] = (), machine: str = "", ramfb: bool = True,
+                 el2: bool = True) -> list[str]:
+    """The QEMU virt + edk2 command line; boots esp (or the FAT image img) and copies fresh edk2 vars to work."""
+    fw = edk2_dir()
+    drive = f"file={img},format=raw" if img else f"file=fat:rw:{esp},format=raw"
+    vars_fd = work / "vars.fd"
+    shutil.copyfile(fw / "edk2-arm-vars.fd", vars_fd)
+    virt = "virt,virtualization=on" if el2 else "virt,virtualization=off"
+    return ["qemu-system-aarch64", "-M", virt + ",gic-version=3" + ("" if acpi else ",acpi=off") + machine,
+            "-cpu", cpu, "-smp", str(smp), "-m", mem, "-nographic", "-no-reboot",
+            *(("-device", "ramfb") if ramfb else ()),
+            "-drive", f"if=pflash,format=raw,readonly=on,file={fw / 'edk2-aarch64-code.fd'}",
+            "-drive", f"if=pflash,format=raw,file={vars_fd}",
+            "-drive", f"{drive},if=none,id=esp", "-device", "virtio-blk-pci,drive=esp", *extra]
+
+
 def run_qemu(esp: Path, work: Path, expect_exit: bool, acpi: bool = True, cpu: str = "cortex-a76",
              mem: str = "4G", smp: int = 1, writable_esp: bool = False,
              extra: tuple[str, ...] = (), machine: str = "", ramfb: bool = True,
              el2: bool = True) -> tuple[str, int | None]:
     """writable_esp: boot from a FAT image and copy its \\malum directory back into esp afterwards.
     machine: extra -M virt options, e.g. ",iommu=smmuv3". ramfb: offer QEMU's ramfb, which edk2 drives as the GOP."""
-    fw = edk2_dir()
     img = fat_image(esp, work) if writable_esp else None
-    drive = f"file={img},format=raw" if img else f"file=fat:rw:{esp},format=raw"
-    vars_fd = work / "vars.fd"
-    shutil.copyfile(fw / "edk2-arm-vars.fd", vars_fd)
-    virt = "virt,virtualization=on" if el2 else "virt,virtualization=off"
-    cmd = ["qemu-system-aarch64", "-M", virt + ",gic-version=3" + ("" if acpi else ",acpi=off") + machine, "-cpu", cpu,
-           "-smp", str(smp), "-m", mem, "-nographic", "-no-reboot", *(("-device", "ramfb") if ramfb else ()),
-           "-drive", f"if=pflash,format=raw,readonly=on,file={fw / 'edk2-aarch64-code.fd'}",
-           "-drive", f"if=pflash,format=raw,file={vars_fd}",
-           "-drive", f"{drive},if=none,id=esp", "-device", "virtio-blk-pci,drive=esp", *extra]
+    cmd = qemu_command(esp, work, img, acpi=acpi, cpu=cpu, mem=mem, smp=smp, extra=extra, machine=machine,
+                       ramfb=ramfb, el2=el2)
     try:
         r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, timeout=TIMEOUT_S)
         out, rc = r.stdout.decode("utf-8", "replace"), r.returncode
@@ -158,6 +167,8 @@ def boot_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: C
                       r"-> disabled, EN=0x0+\n", out.replace("\r", "")) is not None,
             "boot: watchdog reported and disabled (PL031 as stand-in MMIO)")
     c.check("[Q8B] G10 no NVMe controller enumerated by UEFI" in out, "boot: G10 without NVMe hands none to XNU")
+    c.check("[Q8B-EL2] G11 not checked: no gpucc in the firmware DTB" in out,
+            "boot: stub G11 skips the GDSC reads without a gpucc node (QEMU)")
     c.check("G6 screen console on" in out or "GOP: none" in out, "boot: screen console follows the GOP")
     c.check("[Q8B-PAYLOAD] EL1 entry, CurrentEL=1" in out, "boot: payload entered at EL1")
     c.check(crumb(out, 0x51) == (phys, mem_size), "boot: boot_args physBase and memSize")

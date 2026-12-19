@@ -12,8 +12,9 @@
 #define MQ8B_BUNDLE_MAGIC 0x4238514dU  /* "MQ8B" */
 #define MQ8B_HANDOFF_MAGIC 0x4838514dU /* "MQ8H" */
 /* 2: handoff carries the GOP framebuffer; 3: APSS watchdog (G7), MPIDR layout; 4: GIC timer relay (G8);
- * 5: NVMe BAR0 fixups (G10), PCIe SMMUv3 mode; 6: USB gadget stream (apps_smmu S2CR bypass, DT dma flag) */
-#define MQ8B_ABI_VERSION 8U
+ * 5: NVMe BAR0 fixups (G10), PCIe SMMUv3 mode; 6: USB gadget stream (apps_smmu S2CR bypass, DT dma flag);
+ * 9: handoff carries the gpucc base for the stub's G11 report after ExitBootServices */
+#define MQ8B_ABI_VERSION 9U
 
 enum {
     MQ8B_SEG_EL2_STUB = 1, /* loaded outside the managed range; load_offset must be 0 */
@@ -147,11 +148,14 @@ struct mq8b_handoff {
     /* Address of the DT's /chosen/malum-usb dma cell (fixup 12, loaded as 0), else 0. The stub resolves the
      * stream's route in apps_smmu after ExitBootServices and sets the cell to 1 only once the stream bypasses. */
     uint64_t usb_dma_cell;
+    /* Gate G11: "qcom,sc8280xp-gpucc" from the firmware DTB (only when it also has an Adreno node), else 0.
+     * The stub reads the two GDSC words there after ExitBootServices, when it owns EL2. */
+    uint64_t gpucc_base;
 };
 
 _Static_assert(sizeof(struct mq8b_bundle_header) == 128, "bundle header layout");
 _Static_assert(sizeof(struct mq8b_segment) == 40, "segment layout");
 _Static_assert(sizeof(struct mq8b_fixup) == 24, "fixup layout");
-_Static_assert(sizeof(struct mq8b_handoff) == 168, "handoff layout");
+_Static_assert(sizeof(struct mq8b_handoff) == 176, "handoff layout");
 
 #endif
