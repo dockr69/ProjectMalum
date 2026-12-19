@@ -258,6 +258,9 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IONetworkInterface_dequeueOutputPackets", "__ZN18IONetworkInterface20dequeueOutputPacketsEjPP6__mbufS2_PjPy"),
     ("kpi_IONetworkInterface_signalOutputThread", "__ZN18IONetworkInterface18signalOutputThreadEj"),
     ("kpi_IONetworkMedium_medium", "__ZN15IONetworkMedium6mediumEjyjjPKc"),
+    ("kpi_IONetworkMedium_addMedium", "__ZN15IONetworkMedium9addMediumEP12OSDictionaryPKS_"),
+    ("kpi_IONetworkController_publishMediumDictionary",
+     "__ZN19IONetworkController23publishMediumDictionaryEPK12OSDictionary"),
 ]
 
 

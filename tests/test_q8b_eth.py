@@ -104,5 +104,55 @@ class TestTc956x(unittest.TestCase):
         self.scenario("serdes_fifo_follows_link")
 
 
+
+class TestEthPort(unittest.TestCase):
+    """malum-kext/eth_port.cpp, the port logic between the TC956x backend and IONetworkingFamily, against
+    fakes (tests/eth_q8b_driver.cpp)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            raise unittest.SkipTest("no host C++ compiler")
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.exe = Path(tmp.name) / "eth_q8b_driver"
+        subprocess.run([cxx, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-format-nonliteral",
+                        "-I", KEXT, TESTS / "eth_q8b_driver.cpp", KEXT / "eth_port.cpp", "-o", cls.exe], check=True)
+
+    def scenario(self, name: str) -> None:
+        r = subprocess.run([self.exe, name], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+        self.assertIn(f"{name} PASS", r.stdout)
+
+    def test_port1_needs_port0(self) -> None:
+        """Review Focus 1: function 1 is never brought up without function 0's common bring-up."""
+        self.scenario("port1_needs_port0")
+
+    def test_only_present_ports_get_instances(self) -> None:
+        """Review Focus 2."""
+        self.scenario("only_present_ports_get_instances")
+
+    def test_link_changes_reach_family(self) -> None:
+        """Review Focus 4: each change, and only a change, reaches setLinkStatus."""
+        self.scenario("link_changes_reach_family")
+
+    def test_output_stalls_when_tx_full(self) -> None:
+        """Review Focus 5: nothing dequeued that the ring cannot take; resumes after completions."""
+        self.scenario("output_stalls_when_tx_full")
+
+    def test_bad_output_lengths_counted(self) -> None:
+        self.scenario("bad_output_lengths_counted")
+
+    def test_rx_delivered_and_flushed(self) -> None:
+        self.scenario("rx_delivered_and_flushed")
+
+    def test_mac_fallback_from_serial(self) -> None:
+        self.scenario("mac_fallback_from_serial")
+
+    def test_filter_passthrough(self) -> None:
+        self.scenario("filter_passthrough")
+
+
 if __name__ == "__main__":
     unittest.main()

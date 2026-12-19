@@ -4,6 +4,8 @@
  */
 
 #include "display_q8b.hpp"
+#include "eth_q8b.hpp"
+#include "eth_tc956x.hpp"
 #include "nvme_q8b.hpp"
 #include "usb_q8b.hpp"
 #include "usbdev_q8b.hpp"
@@ -23,12 +25,16 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             /* Every OSMetaClass first, so a failure shows before any stage has registered a service */
             const bool classes = ravyn::nvme_q8b::register_classes() &&
                                  ravyn::display_q8b::register_classes() &&
-                                 ravyn::usbdev_q8b::register_classes();
+                                 ravyn::usbdev_q8b::register_classes() &&
+                                 ravyn::eth_q8b::register_classes();
             ravyn::klog("[MALUM-Q8B] OSMetaClasses registered (ok=%u)\n", classes ? 1u : 0u);
             ravyn::klog("[MALUM-Q8B] Stage 3a: GOP framebuffer display...\n");
             const bool display = ravyn::display_q8b::register_display();
             ravyn::klog("[MALUM-Q8B] Stage 2: NVMe on the BAR0 UEFI enumerated...\n");
             const bool nvme = ravyn::nvme_q8b::register_nvme();
+            /* Ethernet after NVMe: the port addresses derive from the NVMe serial; bring-up runs on its own thread */
+            ravyn::eth::EthHw eth_hw{};
+            const bool eth = ravyn::eth_tc956x::backend(eth_hw) && ravyn::eth_q8b::start(eth_hw);
 #ifdef MALUM_USB_LOOPBACK
             ravyn::klog("[MALUM-Q8B] Stage U: USB gadget on the QEMU loopback host (test build)...\n");
             const bool usb = ravyn::usbdev_q8b::start(ravyn::usb_loopback::backend());
@@ -36,8 +42,8 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             const bool usb = ravyn::usb_q8b::start_gadget(); /* silent without /chosen/malum-usb */
 #endif
             ravyn::klog(
-                "[MALUM-Q8B] bring-up complete (display=%u nvme=%u usb=%u) -> entering IOFindBSDRoot\n",
-                display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u);
+                "[MALUM-Q8B] bring-up complete (display=%u nvme=%u usb=%u eth=%u) -> entering IOFindBSDRoot\n",
+                display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u, eth ? 1u : 0u);
         }
     }
     return kpi_IOFindBSDRoot(rootName, rootNameSize, rootDev, flags);

@@ -297,6 +297,8 @@ ravyn::IOReturn kpi_IONetworkInterface_dequeueOutputPackets(void *iface, uint32_
                                                             ravyn::mbuf_t *tail, uint32_t *count, uint64_t *bytes);
 void kpi_IONetworkInterface_signalOutputThread(void *iface, uint32_t options);
 void *kpi_IONetworkMedium_medium(uint32_t type, uint64_t speed, uint32_t flags, uint32_t index, const char *name);
+bool kpi_IONetworkMedium_addMedium(ravyn::OSObject *dict, const void *medium);
+bool kpi_IONetworkController_publishMediumDictionary(void *self, const ravyn::OSObject *dict);
 
 /* IOMobileFramebufferLegacy display driver (iomfb_pi5.cpp) */
 bool kpi_IOMobileFramebufferLegacy_init(void *self, ravyn::OSDictionary *props);

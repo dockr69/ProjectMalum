@@ -34,6 +34,8 @@ public:
     /* dev < 0: clause 22; else clause 45 MMD dev. -1 on a timeout. */
     int mdio_read(uint32_t phy, int dev, uint32_t reg) noexcept;
     bool mdio_write(uint32_t phy, int dev, uint32_t reg, uint16_t v) noexcept;
+    /* TX descriptors free for tx(); one stays empty so a full ring differs from an empty one */
+    uint32_t tx_room() const noexcept { return (tx_tail_ + kRingDescs - tx_head_ - 1) % kRingDescs; }
     uint32_t speed() const noexcept { return speed_; }
     uint32_t rx_dropped() const noexcept { return rx_dropped_; }
 

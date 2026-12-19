@@ -383,15 +383,18 @@ bool tx_full_returns_minus_one_then_recovers() {
     Mac m;
     CHECK(up(m, 0));
     uint8_t f[64] = {};
+    CHECK(m.tx_room() == kRingDescs - 1);
     for (uint32_t i = 0; i < kRingDescs - 1; ++i) {
         f[0] = static_cast<uint8_t>(i);
         CHECK(m.tx(f, sizeof f) == 0);
     }
-    CHECK(m.tx(f, sizeof f) == -1);
+    CHECK(m.tx_room() == 0 && m.tx(f, sizeof f) == -1);
     CHECK(m.reclaim_tx() == 0); // nothing finished yet
     CHECK(dma_complete_tx(0) == kRingDescs - 1);
     CHECK(m.reclaim_tx() == kRingDescs - 1);
+    CHECK(m.tx_room() == kRingDescs - 1);
     for (uint32_t i = 0; i < 3; ++i) CHECK(m.tx(f, sizeof f) == 0); // wraps past the end of the ring
+    CHECK(m.tx_room() == kRingDescs - 4);
     CHECK(mreg(0, TXDESC_TAIL) == static_cast<uint32_t>(ring_bus(0, false) + 16 * 2));
     CHECK(m.tx(f, 0) == -1 && m.tx(f, kMaxFrame + 1) == -1);
     return true;
