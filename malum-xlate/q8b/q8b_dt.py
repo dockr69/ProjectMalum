@@ -118,10 +118,18 @@ def _add_node(dt: DeviceTree, parent: str, name: str) -> str:
     return path
 
 
+# /chosen/root-matching: IOFindBSDRoot prefers it over rd=. It picks the APFS volume with the System role,
+# because the OS and iSC containers come up as disk2/disk3 in either order (as malum_pack.py on the Pi 5).
+ROOT_MATCH_SYSTEM = (b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</string><key>IOPropertyMatch</key>"
+                     b"<dict><key>Role</key><array><string>System</string></array></dict></dict>\x00")
+
+
 def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offset: int, tc_size: int,
-             cpus: int = 1, rd_offset: int = 0, rd_size: int = 0,
-             random_seed: bytes | None = None, usb_gadget: qb.UsbGadget | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
-    """Returns the serialized DT and its fixups as (kind, width, offset_in_blob, addend)."""
+             cpus: int = 1, rd_offset: int = 0, rd_size: int = 0, random_seed: bytes | None = None,
+             usb_gadget: qb.UsbGadget | None = None,
+             root_matching: bool = False) -> tuple[bytes, list[tuple[int, int, int, int]]]:
+    """Returns the serialized DT and its fixups as (kind, width, offset_in_blob, addend). root_matching: boot
+    from the APFS System-role volume (ROOT_MATCH_SYSTEM)."""
     p = PROFILES[profile]
     if not 1 <= cpus <= 8:
         raise ValueError("cpus must be 1..8")
@@ -151,6 +159,8 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
     # unexpected place"), so it sits at phys_base below the kernel offset.
     dt.put("/device-tree/chosen/memory-map", "TrustCache",
            struct.pack("<QQ", fx.u64(qb.FIX_PHYS, tc_offset), tc_size))
+    if root_matching:
+        dt.put("/device-tree/chosen", "root-matching", ROOT_MATCH_SYSTEM)
     if rd_size:
         dt.put("/device-tree/chosen", "boot-ramdmg-size", struct.pack("<Q", rd_size))
         dt.put("/device-tree/chosen", "boot-ramdmg-extents",

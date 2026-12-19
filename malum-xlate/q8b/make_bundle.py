@@ -10,7 +10,6 @@ llvm-objcopy and llvm-nm on PATH) and adds the boot-arg malum_q8b=1 that enables
 from __future__ import annotations
 
 import argparse
-import struct
 import subprocess
 import sys
 import tempfile
@@ -24,6 +23,7 @@ sys.path.insert(0, str(Q8B_DIR.parent))
 import q8b_bundle as qb  # noqa: E402
 import q8b_dt  # noqa: E402
 import q8b_kernel  # noqa: E402
+import trustcache  # noqa: E402
 from extract_ipsw import unwrap_im4p  # noqa: E402
 
 # vma2 26B131 start: VA 0xfffffe0009ed0480, image linked at 0xfffffe0007004000 (malum_el2.c KERNEL_ENTRY_PA)
@@ -40,13 +40,14 @@ STUB_PCIE_SMMU = {"q8b": f"bypass:{PCIE_SMMU:#x}", "qemu": "none", "qemu-aff1": 
 KEXT_BUILD = Q8B_DIR.parent.parent / "malum-kext" / "build_malum_kext.py"
 
 
-def trustcache_blob(path: Path) -> bytes:
-    """Single-module external TrustCache (version 1 header, one module at offset 8)."""
-    raw = path.read_bytes()
-    module = unwrap_im4p(raw) if raw[:1] == b"\x30" else raw
-    if len(module) < 24 or struct.unpack_from("<I", module, 0)[0] not in (1, 2):
-        raise ValueError(f"{path} is not a TrustCache v1/v2 module")
-    return struct.pack("<II", 1, 8) + module
+def trustcache_blob(paths: list[Path], extra_bins: list[Path] = ()) -> bytes:
+    """One external TrustCache: every module in paths (IM4P or raw) merged, plus the CDHashes of extra_bins
+    (ad-hoc-signed tools on the image, such as apfs_grow), as trustcache.merged_blob."""
+    modules = []
+    for path in paths:
+        raw = path.read_bytes()
+        modules.append(unwrap_im4p(raw) if raw[:1] == b"\x30" else raw)
+    return trustcache.merged_blob(modules, [h for b in extra_bins for h in trustcache.macho_cdhashes(b.read_bytes())])
 
 
 def inject_q8b_kext(kernel: bytes, kc_ref: Path, usb_loopback: bool = False) -> bytes:
@@ -66,7 +67,8 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
                 profile: str, console: str, mem_size: int = qb.DEFAULT_MEM_SIZE, cmdline: str = CMDLINE,
                 random_seed: bytes | None = None, pauth_off: bool = True, watchdog: str | None = None,
                 cpus: int = 1, gic_relay: str | None = None, pcie_smmu: str | None = None,
-                kext: Callable[[bytes], bytes] | None = None, usb_gadget: str = "none") -> bytes:
+                kext: Callable[[bytes], bytes] | None = None, usb_gadget: str = "none", root_dev: str = "",
+                extra_args: str = "") -> bytes:
     """console: "relay" (XNU serial_putc -> HVC -> stub console) or "pl011" (XNU drives QEMU's PL011).
     pauth_off: clear SCTLR_EL1.EnI*/EnD* (needed on PAuth cores such as the Q8B's; RES0 on Cortex-A76).
     cpus: CPUs in the DT and in boot-args cpus=; above 1 the stub relays PSCI CPU_ON (Stage 2).
@@ -75,7 +77,9 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
     kext: builds the q8b kext into the untouched kernel (inject_q8b_kext) before the Q8B patches; the boot-arg
     malum_q8b=1 then enables it.
     usb_gadget: none (default), usb0 or usb1: the controller the kext runs as a USB gadget (/chosen/malum-usb,
-    and the loader's apps_smmu check of its stream)."""
+    and the loader's apps_smmu check of its stream).
+    root_dev: "" (XNU waits for a root device), "system" (the APFS System-role volume, /chosen/root-matching) or
+    a BSD name such as disk0s3 (rd=). extra_args: more boot-args, e.g. -s for the first single-user boot."""
     gadget = qb.parse_usb_gadget(usb_gadget)
     relay = GIC_RELAY[profile] if gic_relay is None else gic_relay
     if relay != "off":
@@ -84,6 +88,10 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
     img = bytearray(kext(kernel) if kext else kernel)
     if kext:
         cmdline = f"{cmdline} malum_q8b=1"
+    if root_dev and root_dev != "system":
+        cmdline = f"{cmdline} rd={root_dev}"
+    if extra_args:
+        cmdline = f"{cmdline} {extra_args.strip()}"
     if pauth_off:
         q8b_kernel.patch_pauth_off(img)
     q8b_kernel.patch_reset_mpidr(img)  # cpuN reg / MPIDR carry Aff1 on the Q8B
@@ -93,7 +101,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
     def dt(tc_offset: int, tc_size: int, rd_offset: int, rd_size: int):
         return q8b_dt.build_dt(stock_dt, profile, console=console, mem_size=mem_size, tc_offset=tc_offset,
                                tc_size=tc_size, cpus=cpus, rd_offset=rd_offset, rd_size=rd_size,
-                               random_seed=random_seed, usb_gadget=gadget)
+                               random_seed=random_seed, usb_gadget=gadget, root_matching=root_dev == "system")
 
     return qb.build(el2_elf=el2_elf, el2_bin=el2_bin, kernel=bytes(img), entry_offset=ENTRY_OFFSET,
                     console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=f"{cmdline} cpus={cpus}",
@@ -109,7 +117,16 @@ def main() -> None:
     ap.add_argument("--el2-bin", type=Path, required=True)
     ap.add_argument("--kernel", type=Path, required=True, help="vma2_arm64_e.img")
     ap.add_argument("--dt", type=Path, required=True, help="stock DeviceTree.vma2macosap.bin")
-    ap.add_argument("--trustcache", type=Path, required=True, help="a vma2 .trustcache file (IM4P or raw)")
+    ap.add_argument("--trustcache", type=Path, required=True, nargs="+",
+                    help="vma2 .trustcache files (IM4P or raw), merged into one; for a userland boot every "
+                         "TrustCache of the OS image")
+    ap.add_argument("--extra-bins", type=Path, nargs="*", default=[],
+                    help="ad-hoc-signed Mach-O tools on the image (apfs_grow, apfs_grow_xart) whose CDHashes join "
+                         "the TrustCache")
+    ap.add_argument("--root-dev", default="",
+                    help="root device: 'system' (APFS System-role volume, as build_nvme_image.py's image needs) or "
+                         "a BSD name such as disk0s3; default: none (XNU waits for a root device)")
+    ap.add_argument("--extra-args", default="", help="more boot-args, e.g. -s for the first single-user boot")
     ap.add_argument("--profile", choices=sorted(q8b_dt.PROFILES), default="q8b")
     ap.add_argument("--console", choices=("relay", "pl011"), default="relay")
     ap.add_argument("--cmdline", default=CMDLINE)
@@ -131,7 +148,8 @@ def main() -> None:
     args = ap.parse_args()
     blob = make_bundle(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
                        kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
-                       trustcache=trustcache_blob(args.trustcache), profile=args.profile, console=args.console,
+                       trustcache=trustcache_blob(args.trustcache, args.extra_bins), profile=args.profile,
+                       console=args.console, root_dev=args.root_dev, extra_args=args.extra_args,
                        cmdline=args.cmdline, cpus=args.cpus, gic_relay=args.gic_relay, usb_gadget=args.usb_gadget,
                        pcie_smmu=None if args.pcie_smmu is None else
                        "none" if args.pcie_smmu == "none" else f"{args.pcie_smmu}:{PCIE_SMMU:#x}",
