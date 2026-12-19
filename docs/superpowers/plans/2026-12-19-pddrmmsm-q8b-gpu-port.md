@@ -65,7 +65,8 @@ Tasks:
 3. Remove or replace the Task 4 "read chip ID 0x06090000 from a register" step: per the spec, Linux obtains the identity from DT, not a chip-id register. Verify the actual Q8B source before coding.
 4. Define the firmware transport. Prefer managed bundle segment(s)/fixups plus size/physical fields in `/chosen/malum-gpu-fw`; a large DT property is unproven. Update `q8b_abi.h`/builder/layout validation together if ABI changes.
 5. Define accepted per-step timeout budgets (GMU/HFI waits need more than a fixed 100 ms total in general; derive from observed/documented values).
-6. Record user-run G11 board results and firmware DTB facts: `gpu@3d00000`, `gmu@3d6a000`, `gpucc`, `qcom,adreno-smmu`, actual firmware files/sizes/source rights.
+6. Record user-run board results and firmware DTB facts: `gpu@3d00000`, `gmu@3d6a000`, `gpucc`, `qcom,adreno-smmu`, actual firmware files/sizes/source rights. G11 comes from the EL2 stub after `ExitBootServices` (P2 Task "stub G11"), not from `probe.txt`: the Q8B probe runs at EL1 under Gunyah and prints `G11 not checked` (§9).
+7. Thermal precondition: record whether the fan runs on the EL2 path (port spec G1a, qebspil starts the ADSP); without that evidence the P2 spike runs only with a clock limit.
 
 Acceptance: documents agree on EL1/EL2, firmware delivery, chip-ID source, SMMU policy, failure behavior and security exceptions. No Q8B register access starts before this.
 
@@ -88,6 +89,7 @@ Loader/ABI files:
 - tests: `tests/test_q8b_stage1b.py`, `tests/test_q8b_loader.py`, `tests/q8b_layout_harness.c`, plus new focused tests.
 
 Tasks:
+- **Stub G11 after EBS (first, before any spike):** the EL2 stub reads only the gpucc GDSC words (CX `gds_hw_ctrl` `+0x1540`, GX GDSCR `+0x100c`, `PWR_ON` bit 31; gpucc base from the handoff, default `0x3d90000`) after `ExitBootServices` and prints `[Q8B-EL2] G11 gpucc … CX GDSC=… on|off GX GDSC=… on|off`, like its SMMU reports. Host test for the decode (`mq8b_gdsc_on` exists); Pi 5 and QEMU stubs stay byte-identical (Q8B build only). This is the G11 evidence P0 Task 6 records.
 - Bump ABI/fixups for GPU register bases and firmware segment physical/size info; update C validator, Python builder and DT exporter together.
 - Add `/chosen/malum-gpu` and `/chosen/malum-gpu-fw` nodes in `q8b_dt.py`; firmware remains external from a user-provided directory (`make_bundle.py --gpu-fw DIR`), never committed.
 - Add `malum-kext/gpu_a690_spike.hpp/.cpp`; register nothing globally yet; call from `malum_q8b_before_find_bsd_root` after display/NVMe/USB only when boot-arg `malum_gpu_spike=N` is set.
@@ -95,7 +97,8 @@ Tasks:
 - Add sources to `SOURCES_Q8B` in `build_malum_kext.py`; stay within RX `0x6f000` / RW `0x6000` limits.
 
 Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
-1. G11/readiness gate: only read documented gpucc/GDSC ranges, verify power-state bits.
+0. Thermal gate: run only if the stub/boot log shows the fan path (G1a) or the bundle sets a clock limit; otherwise log `[Q8B-GPU] skipped: no cooling evidence` and return.
+1. G11/readiness gate: only read documented gpucc/GDSC ranges, verify power-state bits; compare with the stub's post-EBS G11 line.
 2. CX GDSC enable and poll; clock roots/branch minimum per completed spec.
 3. GPU SMMU: choose either validated bypass or ported stage-1 tables; document SID/mask and fault behavior.
 4. Load `a660_gmu.bin`, place blocks per GMU memory layout, initialize HFI and start; bounded boot/init polls.
@@ -151,7 +154,8 @@ All ranges assume physical Q8B access and working firmware. They are not schedul
 ## 5. Risks, decisions and licensing boundaries
 
 - **Q8B hardware gate:** no GPU evidence exists. G11 and G-A690 must be user-run board evidence; X13s specs, host tests and QEMU never establish GPU execution.
-- **EL2 vs Gunyah:** retaining EL2 takeover vs Gunyah-at-EL2 is a project-level decision; kext code itself runs at EL1. It affects GPU power/secure services, ADSP/fan and USB-C tradeoffs.
+- **EL2 vs Gunyah (decided):** Malum needs EL2 (port spec G1); the loader leaves Gunyah itself if the firmware keeps EL1. Kext code runs at EL1. Consequences to handle: the ADSP/fan needs qebspil (G1a), and whether the zap shader can be loaded through SCM PAS without Gunyah is open, so the gated upstream zap-less path is the plan until then.
+- **Thermal:** no GPU load without cooling evidence (fan via ADSP, G1a) or a clock limit; see spike step 0.
 - **Security-sensitive bypasses:** `RBBM_SECVID_TRUST_CNTL=0` strips firmware integrity enforcement; SMMU bypass removes translation/protection. Both require explicit disclosure, boot-arg gates, failure returns and later removal/replacement criteria.
 - **Power/bandwidth:** who votes CX/GX rails and bus bandwidth on Q8B is unresolved; HFI bandwidth 0 may work only because the bootloader left bandwidth on, or may hang/throttle. Test under sustained load.
 - **Recovery:** no reset/reclaim path exists yet; design timeout, fault decoding, cleanup and recovery before exposing the driver to apps. Upstream Linux/Mesa findings and a recommended polling-only minimal design: [2026-12-19-gpu-hang-recovery-research.md](../research/2026-12-19-gpu-hang-recovery-research.md).
