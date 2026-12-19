@@ -1,7 +1,7 @@
 // The TC956x Ethernet driver (malum-kext/tc956x_*) against a register model, one scenario per host unittest
 // (tests/test_q8b_eth.py). BAR0 and BAR4 are sparse maps; every write and every delay goes into one ordered
 // log, so scenarios can check the order Linux uses and the delay totals between two writes.
-#include "tc956x_mac.hpp"
+#include "qep8121_phy.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -35,7 +35,7 @@ constexpr uint64_t kDmaPa = 0x8'0000'0000ull;
 constexpr uint32_t DMA_MODE = 0x3000, MDIO_ADDR = 0x200, MDIO_DATA = 0x204, MDIO_C22P = 0x220;
 constexpr uint32_t XPCS = 0x3a00, XPCS_VIEWPORT = 0x3fc;
 constexpr uint32_t kInitDone = 1u << 21, kMdioBusy = 1u << 22, kBmcrReset = 1u << 15;
-bool g_swr_sticks, g_pma_stuck, g_mdio_stuck;
+bool g_swr_sticks, g_pma_stuck, g_mdio_stuck, g_bmsr_latched_low;
 std::map<uint64_t, uint16_t> g_phy;   // (c45 ? 1 << 40 : 0) | dev << 32 | phy << 16 | reg
 std::vector<std::string> g_mdio_ops;  // "c22 r 28 2", "c45 w 28 7 16 0x1234"
 std::map<uint32_t, uint32_t> g_xpcs;  // (mmd << 16 | reg) -> value
@@ -72,6 +72,8 @@ void model_bar4(uint32_t off, uint32_t v) {
         if (read) {
             std::snprintf(buf, sizeof buf, "%s r %u %u%s%u", c22 ? "c22" : "c45", phy, c22 ? 0 : dev, " ", a & 0xffff);
             g_bar4[off] = g_phy[key];
+            if (c22 && (a & 0xffff) == 1 && g_bmsr_latched_low) // BMSR link status latches low until read
+                g_bar4[off] &= ~4u, g_bmsr_latched_low = false;
         } else {
             std::snprintf(buf, sizeof buf, "%s w %u %u %u 0x%x", c22 ? "c22" : "c45", phy, c22 ? 0 : dev, a & 0xffff,
                           v & 0xffff);
@@ -113,7 +115,7 @@ void reset_model() {
     g_bar0.clear();
     g_bar4.clear();
     g_log.clear();
-    g_swr_sticks = g_pma_stuck = g_mdio_stuck = false;
+    g_swr_sticks = g_pma_stuck = g_mdio_stuck = g_bmsr_latched_low = false;
     g_phy.clear();
     g_mdio_ops.clear();
     g_xpcs.clear();
@@ -542,6 +544,100 @@ bool filter_modes() {
     return true;
 }
 
+// ---- QEP8121 behind eMAC0's MDIO ----
+uint16_t &c22(uint32_t reg) {
+    return g_phy[uint64_t(kPhyAddr) << 16 | reg];
+}
+uint16_t &c45(uint32_t phy, uint32_t dev, uint32_t reg) {
+    return g_phy[1ull << 40 | uint64_t(dev) << 32 | uint64_t(phy) << 16 | reg];
+}
+
+bool phy_id_accepted() {
+    Mac m;
+    CHECK(up(m, 0));
+    c22(2) = 0x004d;
+    c22(3) = 0xd101;
+    uint32_t id = 0;
+    CHECK(phy_probe(m, kPhyAddr, &id) && id == 0x004dd101u);
+    return true;
+}
+
+bool phy_id_other_refused() {
+    Mac m;
+    CHECK(up(m, 0));
+    c22(2) = 0x001c;
+    c22(3) = 0xc890; // a Realtek PHY: reported, not driven
+    uint32_t id = 0;
+    CHECK(!phy_probe(m, kPhyAddr, &id) && id == 0x001cc890u);
+    g_mdio_stuck = true;
+    g_bar4[kMacBase[0] + MDIO_DATA] |= kMdioBusy;
+    CHECK(!phy_probe(m, kPhyAddr, &id) && id == 0xffffffffu);
+    return true;
+}
+
+bool aneg_2500_advertised() {
+    Mac m;
+    CHECK(up(m, 0));
+    c22(4) = 0x0de1; // pause bits and all abilities set: abilities replaced, the rest kept
+    c22(9) = 0x0100;
+    c45(kPhyAddr, 7, 32) = 0x0001;
+    CHECK(phy_start_aneg(m, kPhyAddr));
+    CHECK(c22(4) == (0x0c00 | 0x0001 | 0x0040 | 0x0100)); // pause kept, selector, 10/100 full only
+    CHECK(c22(9) == 0x0200);                              // 1000 full, not half
+    CHECK(c45(kPhyAddr, 7, 32) == (0x0001 | 0x0080));     // 2.5G advertised
+    CHECK(c22(0) & 0x1000 && c22(0) & 0x0200);            // autonegotiation on and restarted
+    // the restart is the last write
+    CHECK(g_mdio_ops.back() == "c22 w 28 0 0 0x1200");
+    return true;
+}
+
+bool link_sequence() {
+    Mac m;
+    CHECK(up(m, 0));
+    c22(4) = 0x0141;
+    c22(9) = 0x0200;
+    c45(kPhyAddr, 7, 32) = 0x0080;
+    c22(1) = 0x0000;
+    Link l = phy_link(m, kPhyAddr);
+    CHECK(!l.up);
+    c22(1) = 0x0004; // link, autonegotiation not complete yet
+    CHECK(!phy_link(m, kPhyAddr).up);
+    c22(1) = 0x0024;
+    c45(kPhyAddr, 7, 33) = 0x0020;
+    c22(10) = 0x0800;
+    c22(5) = 0x0141;
+    l = phy_link(m, kPhyAddr);
+    CHECK(l.up && l.mbps == 2500 && l.full_duplex);
+    g_bmsr_latched_low = true; // a link drop since the last read: the current state is still up
+    CHECK(phy_link(m, kPhyAddr).up);
+    c45(kPhyAddr, 7, 32) = 0; // 2.5G not advertised by us: the partner's 2.5G does not count
+    CHECK(phy_link(m, kPhyAddr).mbps == 1000);
+    c45(kPhyAddr, 7, 32) = 0x0080;
+    c45(kPhyAddr, 7, 33) = 0; // partner without 2.5G
+    l = phy_link(m, kPhyAddr);
+    CHECK(l.up && l.mbps == 1000 && l.full_duplex);
+    c22(10) = 0;
+    c22(5) = 0x0081; // partner 100 half only; we advertise 100 full only: no common mode
+    CHECK(!phy_link(m, kPhyAddr).up);
+    c22(5) = 0x0101;
+    l = phy_link(m, kPhyAddr);
+    CHECK(l.up && l.mbps == 100 && l.full_duplex);
+    c22(1) = 0x0020;
+    CHECK(!phy_link(m, kPhyAddr).up);
+    return true;
+}
+
+bool serdes_fifo_follows_link() {
+    Mac m;
+    CHECK(up(m, 0));
+    c45(kPhyAddr + 1, 1, 0x9072) = 0x0003;
+    CHECK(phy_link_changed(m, kPhyAddr, true));
+    CHECK(c45(kPhyAddr + 1, 1, 0x9072) == (0x0003 | 0x0800));
+    CHECK(phy_link_changed(m, kPhyAddr, false));
+    CHECK(c45(kPhyAddr + 1, 1, 0x9072) == 0x0003);
+    return true;
+}
+
 struct Scenario {
     const char *name;
     bool (*fn)();
@@ -561,6 +657,9 @@ const Scenario kScenarios[] = {
     {"dma_reset_timeout_fails_init", dma_reset_timeout_fails_init},
     {"dma_area_checked", dma_area_checked},
     {"mdio_c22_c45", mdio_c22_c45},     {"filter_modes", filter_modes},
+    {"phy_id_accepted", phy_id_accepted}, {"phy_id_other_refused", phy_id_other_refused},
+    {"aneg_2500_advertised", aneg_2500_advertised}, {"link_sequence", link_sequence},
+    {"serdes_fifo_follows_link", serdes_fifo_follows_link},
 };
 
 } // namespace

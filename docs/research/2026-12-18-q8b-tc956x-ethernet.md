@@ -82,6 +82,12 @@ dwmac-tc956x.c, Armbian sc8280xp-edge patches 0020-0035/0080, Radxa Dragon Q8B s
   21:16, UNDEF 0), channel 0 at 0x3100 (stride 0x80): CONTROL (PBLx8 16), TX/RX_CONTROL (PBL 21:16, RBSZ 14:1,
   start 0), ring base 0x3110-0x311c, tails 0x3124/0x312c, ring lengths 0x3130/0x3134 (count - 1). Descriptors
   16 bytes: TX des2 length 13:0, des3 OWN 31 FD 29 LD 28 FL 14:0; RX des3 OWN 31 CTXT 30 FD 29 LD 28 ES 15 PL 13:0.
+- QCA8081 (Linux qca808x.c / qcom.h): ID 0x004dd101 exact. 2.5G advertised in MMD 7 reg 32 bit 0x0080, partner
+  2.5G in MMD 7 reg 33 bit 0x0020; 1000/100/10 through clause 22 regs 4/5/9/10. Host interface 2500BASE-X at
+  2500, SGMII below. On link change, SerDes FIFO (MMD 1 reg 0x9072 bit 11 at PHY address + 1) set on up,
+  cleared on down. config_init also writes 802.3az AFE (MMD 3 0x8007/0x8008), fast-retrain MSE thresholds and
+  a seed (2.5G only) and an ADC threshold (debug 0x2c80); Linux states their purpose, not that link needs them.
+  Vendor status reg 0x11: speed 9:7, only 2500 = 4 is defined in qcom.h.
 
 ## Open
 

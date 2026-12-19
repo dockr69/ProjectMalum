@@ -8,7 +8,7 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 KEXT = TESTS.parent / "malum-kext"
-SOURCES = ["tc956x_common.cpp", "tc956x_mac.cpp"]
+SOURCES = ["tc956x_common.cpp", "tc956x_mac.cpp", "qep8121_phy.cpp"]
 
 
 class TestTc956x(unittest.TestCase):
@@ -87,6 +87,21 @@ class TestTc956x(unittest.TestCase):
 
     def test_filter_modes(self) -> None:
         self.scenario("filter_modes")
+
+    def test_phy_id_accepted(self) -> None:
+        self.scenario("phy_id_accepted")
+
+    def test_phy_id_other_refused(self) -> None:
+        self.scenario("phy_id_other_refused")
+
+    def test_aneg_2500_advertised(self) -> None:
+        self.scenario("aneg_2500_advertised")
+
+    def test_link_sequence(self) -> None:
+        self.scenario("link_sequence")
+
+    def test_serdes_fifo_follows_link(self) -> None:
+        self.scenario("serdes_fifo_follows_link")
 
 
 if __name__ == "__main__":
