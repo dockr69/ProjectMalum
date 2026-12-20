@@ -1,0 +1,43 @@
+"""Host tests for the KPI-free A690 GPU slices in malum-kext (no hardware, no KPIs)."""
+import re
+import shutil
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+TESTS = Path(__file__).resolve().parent
+KEXT = TESTS.parent / "malum-kext"
+FNV_PIN = "0xe0dfdee4"  # recomputed from PDDRMmsm pd_msm_a6xx.c @ 6c726b7 (a6xx_hw_init)
+
+
+class TestA690Init(unittest.TestCase):
+    def test_hw_init_sequence(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_a690_init"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            f"-DFNV_PIN={FNV_PIN}u", "-I", KEXT, TESTS / "gpu_a690_init_driver.cpp",
+                            KEXT / "gpu_a690_init.cpp", "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("gpu_a690_init PASS", r.stdout)
+
+    def test_freestanding(self) -> None:
+        """The kext build is freestanding: the module must compile without the hosted library."""
+        cxx = shutil.which("clang++")
+        if not cxx:
+            self.skipTest("no clang++")
+        subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
+                        "-Werror", "-fsyntax-only", KEXT / "gpu_a690_init.cpp"], check=True)
+
+    def test_provenance_notice(self) -> None:
+        text = (KEXT / "gpu_a690_init.hpp").read_text()
+        self.assertIn("6c726b7b339d3bf6b71544f23198d8774e521647", text)
+        self.assertTrue(re.search(r"MPL-2\.0 OR BSD-2-Clause OR MIT", text))
+
+
+if __name__ == "__main__":
+    unittest.main()
