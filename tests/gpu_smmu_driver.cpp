@@ -23,6 +23,8 @@ alignas(4096) uint64_t g_tables[kPool][512];
 bool g_used[kPool];
 int g_alloc_left; /* < 0: unlimited */
 int g_flush_rc;
+int g_flush_fail_at; /* > 0: only that flush (1-based) times out */
+int g_flushes;
 int g_live;
 std::vector<std::string> g_log;
 
@@ -49,6 +51,7 @@ void free_table(void *, uint64_t phys) {
 uint64_t *table_va(void *, uint64_t phys) { return g_tables[(phys - kPoolBase) / 0x1000]; }
 int flush(void *, int bank) {
     g_log.push_back("flush " + std::to_string(bank));
+    if (g_flush_fail_at > 0) return ++g_flushes == g_flush_fail_at ? kTimeout : kOk;
     return g_flush_rc;
 }
 void barrier(void *) { g_log.push_back("barrier"); }
@@ -57,6 +60,7 @@ Env env() {
     std::memset(g_used, 0, sizeof g_used);
     g_alloc_left = -1;
     g_flush_rc = kOk;
+    g_flush_fail_at = g_flushes = 0;
     g_live = 0;
     g_log.clear();
     return Env{nullptr, alloc_table, free_table, table_va, flush, barrier};
@@ -135,6 +139,43 @@ bool flush_timeout_undoes_map() {
     g_flush_rc = kTimeout;
     CHECK(map(e, r, 0, true, kVaHalf, 0x2000, kPage) == kTimeout);
     CHECK(lookup(e, r, kVaHalf) == 0);
+    CHECK(g_live == 4); /* the level-3 table is kept: the walker may still hold it */
+    return true;
+}
+
+/* Security review: a TLB flush that times out must not be followed by freeing a table. */
+bool unmap_timeout_frees_nothing() {
+    const Env e = env();
+    Root r{};
+    CHECK(root_new(e, r) == kOk);
+    CHECK(map(e, r, 0, true, kVaHalf, 0x2000, kPage) == kOk);
+    g_flush_rc = kTimeout;
+    CHECK(unmap(e, r, 0, kVaHalf, kPage) == kTimeout);
+    CHECK(g_live == 4 && lookup(e, r, kVaHalf) == 0);
+    g_flush_rc = kOk;
+    CHECK(map(e, r, 0, true, kVaHalf, 0x2000, kPage) == kOk);
+    g_flush_fail_at = 2; /* the leaf flush passes, the one before freeing the table does not */
+    CHECK(unmap(e, r, 0, kVaHalf, kPage) == kTimeout);
+    CHECK(g_live == 4);
+    for (const std::string &l : g_log) CHECK(l.rfind("free ", 0) != 0);
+    CHECK(unmap(e, r, 0, kVaHalf, 0) == kInval);
+    return true;
+}
+
+/* Security review: kernel-owned buffers can be mapped privileged and/or read-only. */
+bool permissions() {
+    const Env e = env();
+    Root r{};
+    CHECK(root_new(e, r) == kOk);
+    CHECK(map(e, r, 0, true, kVaHalf, 0x1000, kPage, kPermPriv) == kOk);
+    CHECK(lookup(e, r, kVaHalf) == (0x1000 | kDescPagePriv));
+    CHECK(map(e, r, 0, true, kVaHalf | 0x1000, 0x2000, kPage, kPermReadOnly) == kOk);
+    CHECK(lookup(e, r, kVaHalf | 0x1000) == (0x2000 | kDescPage | kDescReadOnly));
+    CHECK(map(e, r, 0, true, kVaHalf | 0x2000, 0x3000, kPage, kPermPriv | kPermReadOnly) == kOk);
+    CHECK(lookup(e, r, kVaHalf | 0x2000) == (0x3000 | kDescPagePriv | kDescReadOnly));
+    CHECK(map(e, r, 1, false, 0x60000000ull, 0x4000, kPage, kPermRw) == kOk); /* GMU: always privileged */
+    CHECK(lookup(e, r, 0x60000000ull) == (0x4000 | kDescPagePriv));
+    CHECK(map(e, r, 0, true, kVaHalf | 0x5000, 0x5000, kPage, 1u << 5) == kInval);
     return true;
 }
 
@@ -213,6 +254,8 @@ const Case kCases[] = {
     {"exist_changes_nothing", exist_changes_nothing},
     {"nomem_undoes_partial_map", nomem_undoes_partial_map},
     {"flush_timeout_undoes_map", flush_timeout_undoes_map},
+    {"unmap_timeout_frees_nothing", unmap_timeout_frees_nothing},
+    {"permissions", permissions},
     {"unmap_frees_empty_leaf_after_flush", unmap_frees_empty_leaf_after_flush},
     {"crossing_2m_uses_two_leaves", crossing_2m_uses_two_leaves},
     {"free_tree_frees_everything", free_tree_frees_everything},

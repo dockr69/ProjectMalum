@@ -64,49 +64,50 @@ uint64_t lookup(const Env &e, const Root &r, uint64_t iova) noexcept {
     return l3 ? e.table_va(e.ctx, l3)[pt_index(iova, 3)] : 0;
 }
 
-int map(const Env &e, const Root &r, int bank, bool kernel_half, uint64_t iova, uint64_t phys,
-        uint64_t size) noexcept {
-    if (r.phys == 0 || (bank != 0 && bank != 1) || ((iova | phys | size) & (kPage - 1)) != 0 ||
+int map(const Env &e, const Root &r, int bank, bool kernel_half, uint64_t iova, uint64_t phys, uint64_t size,
+        uint32_t perm) noexcept {
+    if (r.phys == 0 || (bank != 0 && bank != 1) || (perm & ~(kPermPriv | kPermReadOnly)) != 0 || ((iova | phys | size) & (kPage - 1)) != 0 ||
         !range_ok(iova, size, kernel_half) || phys + size < phys || ((phys + size - 1) >> 48) != 0)
         return kInval;
     for (uint64_t off = 0; off < size; off += kPage)
         if (lookup(e, r, iova + off) != 0) return kExist;
-    const uint64_t attr = bank == 1 ? kDescPagePriv : kDescPage;
+    const uint64_t attr = (bank == 1 || (perm & kPermPriv) ? kDescPagePriv : kDescPage) |
+                          (perm & kPermReadOnly ? kDescReadOnly : 0);
     for (uint64_t off = 0; off < size; off += kPage) {
         const uint64_t l3 = leaf_table(e, r.phys, iova + off, true);
         if (l3 == 0) {
-            unmap(e, r, bank, iova, off);
-            return kNoMem;
+            return unmap(e, r, bank, iova, off) == kOk ? kNoMem : kTimeout;
         }
         e.table_va(e.ctx, l3)[pt_index(iova + off, 3)] = ((phys + off) & kDescAddr) | attr;
     }
     e.barrier(e.ctx);
     const int rc = e.flush(e.ctx, bank);
     if (rc != kOk) {
-        unmap(e, r, bank, iova, size);
+        (void)unmap(e, r, bank, iova, size); /* keeps every table: the flush already failed once */
         return kTimeout;
     }
     return kOk;
 }
 
-void unmap(const Env &e, const Root &r, int bank, uint64_t iova, uint64_t size) noexcept {
-    if (r.phys == 0 || size == 0 || iova + size < iova) return;
+int unmap(const Env &e, const Root &r, int bank, uint64_t iova, uint64_t size) noexcept {
+    if (r.phys == 0 || size == 0 || iova + size < iova) return kInval;
     for (uint64_t off = 0; off < size; off += kPage) {
         const uint64_t l3 = leaf_table(e, r.phys, iova + off, false);
         if (l3) e.table_va(e.ctx, l3)[pt_index(iova + off, 3)] = 0;
     }
     e.barrier(e.ctx);
-    (void)e.flush(e.ctx, bank);
+    if (e.flush(e.ctx, bank) != kOk) return kTimeout;
     constexpr uint64_t k2M = 0x200000;
     for (uint64_t va = iova & ~(k2M - 1); va < iova + size; va += k2M) {
         const uint64_t l3 = leaf_table(e, r.phys, va, false);
         if (l3 == 0 || !table_empty(e.table_va(e.ctx, l3))) continue;
         e.table_va(e.ctx, table_at(e, r.phys, va, 2, false))[pt_index(va, 2)] = 0;
         e.barrier(e.ctx);
-        (void)e.flush(e.ctx, bank); /* no walk may still hold the table it is about to lose */
+        if (e.flush(e.ctx, bank) != kOk) return kTimeout; /* the walker may still hold it: leak, never free */
         e.free_table(e.ctx, l3);
         if (va + k2M < va) break;
     }
+    return kOk;
 }
 
 size_t bank_config(int bank, Walk walk, uint64_t ttbr0_table, uint64_t ttbr1_table, BankWrite *out,

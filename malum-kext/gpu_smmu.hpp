@@ -19,7 +19,13 @@ namespace ravyn::gpu_smmu {
 inline constexpr uint64_t kPage = 0x1000, kVaHalf = 1ull << 48, kDescAddr = 0x0000fffffffff000ull;
 inline constexpr uint64_t kDescTable = 0x3;   /* valid table descriptor, levels 0-2 */
 inline constexpr uint64_t kDescPage = 0xe43;  /* page, AP read-write, outer shareable, AF, nG, AttrIndx 0 */
-inline constexpr uint64_t kDescPagePriv = 0xe03; /* the same without EL0 access (GMU bank) */
+inline constexpr uint64_t kDescPagePriv = 0xe03; /* the same without unprivileged access (AP[1] clear) */
+inline constexpr uint64_t kDescReadOnly = 1ull << 7; /* AP[2] */
+
+/* Access for map(): unprivileged read-write by default. kPermPriv: only privileged GPU accesses (APRIV CP
+ * state, the GMU) - for ring, fence and other kernel-owned buffers; kPermReadOnly: no GPU writes. The GMU bank
+ * is always privileged. */
+enum : uint32_t { kPermRw = 0, kPermPriv = 1u << 0, kPermReadOnly = 1u << 1 };
 inline constexpr uint32_t kEntries = 512;
 
 enum : int { kOk = 0, kNoMem = -12, kExist = -17, kInval = -22, kTimeout = -60 };
@@ -54,11 +60,15 @@ int root_new(const Env &e, Root &r) noexcept;
 /* Frees the root and every table under it; the caller made sure no walk can reach it any more. */
 void free_tree(const Env &e, Root &r) noexcept;
 
-/* Maps 4 KB pages; bank 1 (GMU) gets privileged pages. kInval for misalignment or a range outside its half,
- * kExist when any page is mapped already (nothing changed), kNoMem / kTimeout with the partial map undone. */
-int map(const Env &e, const Root &r, int bank, bool kernel_half, uint64_t iova, uint64_t phys, uint64_t size) noexcept;
-/* Clears the leaves, flushes, then frees level-3 tables left empty (flushed again before each free). */
-void unmap(const Env &e, const Root &r, int bank, uint64_t iova, uint64_t size) noexcept;
+/* Maps 4 KB pages with `perm` (kPerm* bits). kInval for misalignment, a range outside its half or unknown perm
+ * bits, kExist when any page is mapped already (nothing changed), kNoMem / kTimeout with the partial map undone
+ * as far as unmap() could. */
+int map(const Env &e, const Root &r, int bank, bool kernel_half, uint64_t iova, uint64_t phys, uint64_t size,
+        uint32_t perm = kPermRw) noexcept;
+/* Clears the leaves, flushes, then frees level-3 tables left empty (flushed again before each free). kTimeout
+ * when a flush did not complete: the walker may still hold the old translations, so no table is freed and the
+ * caller must not free or reuse the unmapped pages (quarantine them, or stop the GPU first). */
+int unmap(const Env &e, const Root &r, int bank, uint64_t iova, uint64_t size) noexcept;
 /* The level-3 descriptor for `iova`, 0 when unmapped (fault decoding, tests). */
 uint64_t lookup(const Env &e, const Root &r, uint64_t iova) noexcept;
 
