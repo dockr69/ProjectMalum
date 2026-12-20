@@ -82,7 +82,9 @@ public:
     /* The caller decided the GPU hung: counts a fault and stops the queue. */
     void hang() noexcept;
     /* Called with the time on every entry and while waiters sleep: hang() once the fence has not moved for
-     * kHangUs with work outstanding. */
+     * kHangUs with work outstanding; every client with a submission still outstanding then is refused from
+     * then on (kIo: it hung the GPU, or was queued behind the job that did). Should the fence still reach the
+     * last submission, the queue re-arms for the others. A GPU that never finishes needs the reset (open). */
     void watchdog(uint64_t now_us) noexcept;
     /* Frees closed buffers and zombie clients whose fences passed. */
     void reap() noexcept;
@@ -95,7 +97,8 @@ public:
 private:
     struct Client {
         a690vm::Vm *vm;
-        uint32_t retire_seqno;
+        uint32_t retire_seqno, last_seqno;
+        bool submitted, banned;
         uint16_t gen;
         bool live, zombie, retiring; /* retiring: the switch off its table is on the ring */
     };

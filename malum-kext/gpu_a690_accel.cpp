@@ -136,6 +136,7 @@ void tick() noexcept {
     if (!was_dead && g_queue->dead())
         klog("[Q8B-GPU] no fence progress for %u ms with work queued: GPU declared hung, submissions stopped\n",
              a690svc::kHangUs / 1000u);
+    if (was_dead && !g_queue->dead()) klog("[Q8B-GPU] the hung job finished after all: submissions resumed\n");
 }
 
 /* WAIT's sleep with the lock dropped: spins for the first 2 ms (short jobs), then sleeps 1 ms at a time. */

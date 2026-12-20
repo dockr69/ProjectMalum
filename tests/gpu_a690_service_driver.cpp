@@ -190,6 +190,18 @@ bool watchdog_declares_hang() {
     CHECK(f.svc->poll(c, fence) == kIo); /* a waiter learns at once */
     f.svc->watchdog(t0 + 10 * kHangUs);
     CHECK(f.svc->get_param(c, kParamFaults, v) == kOk && v == 1); /* counted once */
+    /* the job finishes after all (a long job, not a dead GPU): the queue re-arms, the guilty client stays out */
+    uint32_t d = 0, hd = 0;
+    CHECK(f.svc->open(d) == kOk && f.svc->gem_new(d, kPage, 0, hd, iova) == kOk);
+    g_hung = false;
+    run_cp();
+    f.svc->watchdog(t0 + 11 * kHangUs);
+    CHECK(!f.q->dead());
+    CHECK(f.svc->submit(c, aq::SubmitReq{&r, 1, nullptr, 0}, fence) == kIo);
+    const aq::IbRef rd{hd, 4, 0};
+    CHECK(f.svc->submit(d, aq::SubmitReq{&rd, 1, nullptr, 0}, fence) == kOk);
+    run_cp();
+    CHECK(f.svc->poll(d, fence) == kOk);
     f.svc->shutdown();
     std::printf("PASS watchdog_declares_hang\n");
     return true;

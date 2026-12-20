@@ -78,6 +78,10 @@ public:
     uint32_t completed() const noexcept { return *fence_; }
     uint32_t last() const noexcept { return last_; }
     void fail() noexcept { dead_ = true; }
+    /* After fail(): only once every submission completed (the GPU drained after all). */
+    void revive() noexcept {
+        if (gpu_ring::fence_passed(*fence_, last_)) dead_ = false;
+    }
     bool dead() const noexcept { return dead_; }
 
 private:

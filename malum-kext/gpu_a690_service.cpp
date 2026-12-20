@@ -74,7 +74,7 @@ int Service::open(uint32_t &client) noexcept {
     }
     Client &c = clients_[idx];
     const uint16_t gen = static_cast<uint16_t>(c.gen + 1 == 0x10000 ? 1 : c.gen + 1);
-    c = Client{vm, 0, gen, true, false, false};
+    c = Client{vm, 0, 0, false, false, gen, true, false, false};
     client = make_id(idx, gen);
     return kOk;
 }
@@ -140,8 +140,14 @@ int Service::gem_close(uint32_t client, uint32_t handle) noexcept {
 int Service::submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &fence) noexcept {
     Client *c = find(client);
     if (!c) return kNoEnt;
+    if (c->banned) return kIo;
     reap();
-    return queue_err(q_.submit(*c->vm, client, req, fence));
+    const int rc = queue_err(q_.submit(*c->vm, client, req, fence));
+    if (rc == kOk) {
+        c->last_seqno = fence;
+        c->submitted = true;
+    }
+    return rc;
 }
 
 int Service::poll(uint32_t client, uint32_t fence) noexcept {
@@ -162,10 +168,14 @@ int Service::wait(uint32_t client, uint32_t fence, uint32_t timeout_us) noexcept
 void Service::hang() noexcept {
     ++faults_;
     q_.fail();
+    const uint32_t done = q_.completed();
+    for (Client &c : clients_)
+        if (c.live && c.submitted && !gpu_ring::fence_passed(done, c.last_seqno)) c.banned = true;
 }
 
 void Service::watchdog(uint64_t now_us) noexcept {
     const uint32_t done = q_.completed();
+    if (q_.dead() && done == q_.last()) q_.revive(); /* the job finished after all */
     if (q_.dead() || done == q_.last()) { /* stopped, or nothing outstanding */
         watching_ = false;
         return;
