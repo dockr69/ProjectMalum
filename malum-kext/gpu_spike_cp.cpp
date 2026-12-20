@@ -46,6 +46,12 @@ bool cp_kick(State &s) noexcept {
     }
 }
 
+void handoff_kick(void *ctx, uint32_t wptr) noexcept {
+    const Env &e = static_cast<State *>(ctx)->e;
+    e.barrier(e.ctx);
+    e.wr(e.ctx, Win::Gpu, CP_RB_WPTR * 4, wptr);
+}
+
 bool map_new(State &s, uint32_t size, uint64_t iova, uint32_t perm, Alloc &a, const char *what) noexcept {
     if (!alloc(s, size, a)) {
         s.e.log(what, 0, uint32_t(kNoMem));

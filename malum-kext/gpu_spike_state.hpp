@@ -17,7 +17,7 @@ inline constexpr uint32_t kChunk = 1u << 20; /* GMU memory comes in chunks of at
 /* SMMU-500 (arm,mmu-500): global space 0, global space 1 one page above, context banks from NUMPAGE pages up */
 inline constexpr uint32_t kSmmuCr0 = 0x0, kSmmuIdr0 = 0x20, kSmmuIdr1 = 0x24, kSmmuSmr = 0x800, kSmmuS2cr = 0xc00;
 inline constexpr uint32_t kCr0ClientPd = 1u << 0, kSmrValid = 1u << 31;
-inline constexpr uint32_t kCbTlbiAll = 0x618, kCbTlbSync = 0x7f0, kCbTlbStatus = 0x7f4;
+inline constexpr uint32_t kCbTlbiAll = 0x618, kCbTlbSync = 0x7f0, kCbTlbStatus = 0x7f4, kCbTtbr0 = 0x020;
 inline constexpr uint32_t kCbFsr = 0x58, kCbFar = 0x60, kCbFsynr0 = 0x68; /* fault status, address, syndrome */
 inline constexpr int kBankGpu = 0, kBankGmu = 1;
 /* Stream IDs (board DT iommus): GPU 0x0 and 0x1, GMU 0x5, each with mask 0xc00 */
@@ -100,6 +100,10 @@ int step_draw(State &s) noexcept;     /* 12 */
  * with the failing stage and error), the write pointer to the CP with a bounded drain, the CP status dump. */
 /* After a failed step from 4 on: each context bank's fault status, and for a fault its address and syndrome. */
 void smmu_report(const State &s, uint32_t step) noexcept;
+/* For the service handoff (gpu_spike_mem.cpp): bank-0 TLB flush, CPU TTBR0 switch, plain write-pointer kick. */
+int handoff_flush(void *ctx, int bank) noexcept;
+int handoff_set_ttbr0(void *ctx, uint64_t table) noexcept;
+void handoff_kick(void *ctx, uint32_t wptr) noexcept;
 bool map_new(State &s, uint32_t size, uint64_t iova, uint32_t perm, Alloc &a, const char *what) noexcept;
 bool cp_kick(State &s) noexcept;
 void cp_report(const State &s, uint32_t step) noexcept;

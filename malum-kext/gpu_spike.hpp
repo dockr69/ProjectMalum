@@ -18,6 +18,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "gpu_ring.hpp"
+
 namespace ravyn::gpu_spike {
 
 enum class Win : uint8_t { Gcc, Gpucc, Gpu, Gmu, Rscc, Pdc, Smmu };
@@ -55,7 +57,22 @@ struct Outcome {
     int err;          /* kOk, kSkipped (stopped at the cooling gate) or the failing step's error */
 };
 
-Outcome run(const Env &e, const Firmware &fw, const Request &req) noexcept;
+/* What a bring-up that reached step 9 (the GPU executed and wrote back) leaves to the P3 service: the kernel ring
+ * and its fence, the GPU bank's TTBR0 table (the spike maps only in the kernel half, so it holds nothing: the
+ * service's "empty" table), and calls on the spike's state for the bank-0 TLB flush, a TTBR0 switch by the
+ * CPU (ASID 0, then the flush) and the write-pointer kick (barrier first, no drain). */
+struct Handoff {
+    gpu_ring::Ring *ring;
+    const volatile uint32_t *fence;
+    uint64_t fence_iova, info_iova, user_table;
+    void *ctx;
+    int (*flush)(void *ctx, int bank);
+    int (*set_ttbr0)(void *ctx, uint64_t table);
+    void (*kick)(void *ctx, uint32_t wptr);
+};
+
+/* `out`, when given, is filled once step 9 passed (the run stops at req.last_step as always). */
+Outcome run(const Env &e, const Firmware &fw, const Request &req, Handoff *out = nullptr) noexcept;
 
 /* /chosen/malum-gpu-fw `reg`: four little-endian u64 <sqe_pa sqe_size gmu_pa gmu_size> (q8b_dt.py). False for an
  * empty or oversized image or a range that wraps. */

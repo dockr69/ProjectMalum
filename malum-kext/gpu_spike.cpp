@@ -122,7 +122,7 @@ int check_firmware(const Firmware &fw, void (*log)(const char *, uint32_t, uint3
     return kOk;
 }
 
-Outcome run(const Env &e, const Firmware &fw, const Request &req) noexcept {
+Outcome run(const Env &e, const Firmware &fw, const Request &req, Handoff *out) noexcept {
     if (req.last_step == 0) return Outcome{0, kOk};
     if (req.last_step > kLastStep) {
         e.log("[Q8B-GPU] malum_gpu_spike=%u: steps are 1..%u, nothing run\n", req.last_step, kLastStep);
@@ -158,6 +158,9 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req) noexcept {
         }
         e.log("[Q8B-GPU] step %u ok\n", s, 0);
         reached = s;
+        if (s == 9 && out)
+            *out = Handoff{&state.ring, state.memptrs, kMemptrsIova, kMemptrsIova + gpu_ring::kMemptrsSmmuInfo,
+                           state.gpu_user.phys, &state, handoff_flush, handoff_set_ttbr0, handoff_kick};
     }
     return Outcome{reached, last < req.last_step ? kSkipped : kOk};
 }

@@ -3,6 +3,7 @@
 #include "gpu_gmu_boot.hpp"
 #include "gpu_smmu.hpp"
 #include "gpu_spike.hpp"
+#include "gpu_a690_service.hpp"
 #include "gpu_green_fs.inc"
 #include "gpu_iota_cs.inc"
 #include "gpu_rect_vs.inc"
@@ -51,7 +52,7 @@ struct Fake {
     uint64_t const_src[64] = {}; /* indirect CP_LOAD_STATE6 constant sources by destination vec4 */
     bool draw_runs = true;   /* CP_DRAW_INDX_OFFSET rasterizes vs_rect / fs_green (false: the draw is dropped) */
     bool ccu_flushes = true; /* PC_CCU_FLUSH_COLOR_TS cleans the color CCU (false: pixels stay in the cache) */
-    uint32_t draws = 0;
+    uint32_t draws = 0, ib_write_faults = 0;
     struct Pending {
         uint64_t base;
         uint32_t pitch, w, h, color;
@@ -102,7 +103,21 @@ uint8_t *translate(int bank, int ttbr, uint64_t iova) {
 
 uint64_t reg64(Win w, uint32_t word) { return uint64_t(reg(w, (word + 1) * 4)) << 32 | reg(w, word * 4); }
 
+/* The GPU bank as the SMMU walks it: bit 48 selects TTBR1 (the kernel's half), else TTBR0 (a client's). */
+uint8_t *gpu_ptr(uint64_t iova) { return translate(0, int((iova >> 48) & 1), iova); }
+
+uint64_t gpu_desc(uint64_t iova) {
+    const uint32_t off = kCbBase + ((iova >> 48) & 1 ? 0x28 : 0x20);
+    const uint64_t t = (uint64_t(reg(Win::Smmu, off + 4)) << 32 | reg(Win::Smmu, off)) & gpu_smmu::kDescAddr;
+    const gpu_smmu::Env le{nullptr, nullptr, nullptr, table_va, nullptr, nullptr};
+    return gpu_smmu::lookup(le, gpu_smmu::Root{t}, iova);
+}
+
+/* unprivileged writes need AP[1] (bit 6) and no AP[2] (bit 7) */
+bool unpriv_writable(uint64_t iova) { return (gpu_desc(iova) & 0xc0u) == 0x40u; }
+
 bool unpriv_readable(uint64_t iova) {
+    if (!((iova >> 48) & 1)) return (gpu_desc(iova) & 0x40u) != 0;
     const uint32_t off = kCbBase + 0x28;
     const uint64_t t = (uint64_t(reg(Win::Smmu, off + 4)) << 32 | reg(Win::Smmu, off)) & gpu_smmu::kDescAddr;
     const gpu_smmu::Env le{nullptr, nullptr, nullptr, table_va, nullptr, nullptr};
@@ -110,7 +125,7 @@ bool unpriv_readable(uint64_t iova) {
 }
 
 uint32_t gpu_word(uint64_t iova) {
-    const uint8_t *p = translate(0, 1, iova);
+    const uint8_t *p = gpu_ptr(iova);
     return p ? *reinterpret_cast<const uint32_t *>(p) : 0u;
 }
 
@@ -207,6 +222,11 @@ void run_ib(uint64_t iova, uint32_t dwords) {
             for (uint32_t k = 0; k < count; ++k) reg(Win::Gpu, (((h >> 8) & 0x3ffffu) + k) * 4) = gpu_word(iova + 4 * (i + 1 + k));
         else if (type == 7 && ((h >> 16) & 0x7fu) == 0x33)
             exec_cs();
+        else if (type == 7 && ((h >> 16) & 0x7fu) == 0x3d && count == 3) { /* CP_MEM_WRITE from an IB */
+            const uint64_t a = uint64_t(gpu_word(iova + 4 * (i + 2))) << 32 | gpu_word(iova + 4 * (i + 1));
+            if (unpriv_writable(a)) *reinterpret_cast<uint32_t *>(gpu_ptr(a)) = gpu_word(iova + 4 * (i + 3));
+            else ++g.ib_write_faults;
+        }
         else if (type == 7 && ((h >> 16) & 0x7fu) == 56 && count == 3)
             exec_draw(iova, i);
         else if (type == 7 && ((h >> 16) & 0x7fu) == 70 && count == 4 && gpu_word(iova + 4 * (i + 1)) == 29)
@@ -620,8 +640,74 @@ struct Scenario {
     const char *name;
     bool (*fn)();
 };
+/* ---- P3 on top of the bring-up: the service gets the spike's ring and runs a client's IB in its own table ---- */
+Handoff g_h;
+int svc_flush(void *, int bank) { return g_h.flush(g_h.ctx, bank); }
+uint64_t *svc_alloc_table(void *, uint64_t *phys) {
+    uint8_t *cpu = nullptr;
+    return dma_alloc(nullptr, 4096, phys, &cpu) ? reinterpret_cast<uint64_t *>(cpu) : nullptr;
+}
+void svc_free_table(void *, uint64_t) {}
+uint64_t svc_mem_alloc(void *, uint64_t bytes) {
+    uint64_t phys = 0;
+    uint8_t *cpu = nullptr;
+    return bytes <= 0xffffffffu && dma_alloc(nullptr, uint32_t(bytes), &phys, &cpu) ? phys : 0;
+}
+void svc_mem_free(void *, uint64_t) {}
+uint64_t svc_mem_phys(void *, uint64_t cookie, uint64_t off) { return cookie + off; }
+void *svc_obj_alloc(void *, size_t n) { return std::calloc(1, n); }
+void svc_obj_free(void *, void *p, size_t) { std::free(p); }
+uint64_t g_now_us;
+uint64_t svc_now(void *) { return g_now_us; }
+void svc_delay(void *, uint32_t us) { g_now_us += us; }
+void svc_kick(void *, uint32_t wptr) { g_h.kick(g_h.ctx, wptr); }
+int svc_set_ttbr0(void *, uint64_t table) { return g_h.set_ttbr0(g_h.ctx, table); }
+uint64_t bank0_ttbr0() { return uint64_t(reg(Win::Smmu, kCbBase + 0x24)) << 32 | reg(Win::Smmu, kCbBase + 0x20); }
+
+bool service_on_bringup() {
+    const Env e = env();
+    g_h = Handoff{};
+    CHECK(run(e, fw(), Request{8, true}, &g_h).reached == 8 && g_h.ring == nullptr); /* not before step 9 */
+    const Env e2 = env();
+    const Outcome o = run(e2, fw(), Request{9, true}, &g_h);
+    CHECK(o.reached == 9 && g_h.ring && g_h.fence && g_h.user_table == bank0_ttbr0());
+    namespace aq = ravyn::a690queue;
+    namespace svc = ravyn::a690svc;
+    const gpu_smmu::Env smmu{nullptr, svc_alloc_table, svc_free_table, table_va, svc_flush, barrier};
+    aq::Queue q(*g_h.ring, g_h.fence, g_h.fence_iova, g_h.info_iova, g_h.user_table,
+                aq::Env{nullptr, svc_kick, svc_now, svc_delay, svc_set_ttbr0});
+    svc::Service s(q, smmu, ravyn::a690vm::MemEnv{nullptr, svc_mem_alloc, svc_mem_free, svc_mem_phys},
+                   svc::ObjEnv{nullptr, svc_obj_alloc, svc_obj_free});
+    uint32_t c = 0, ib = 0, dst = 0;
+    uint64_t ib_iova = 0, dst_iova = 0;
+    CHECK(s.open(c) == svc::kOk);
+    CHECK(s.gem_new(c, 0x1000, svc::kMsmBoGpuReadOnly, ib, ib_iova) == svc::kOk);
+    CHECK(s.gem_new(c, 0x1000, 0, dst, dst_iova) == svc::kOk);
+    ravyn::a690vm::BoInfo bi{};
+    CHECK(s.gem_info(c, ib, bi) == svc::kOk);
+    auto *words = reinterpret_cast<uint32_t *>(table_va(nullptr, bi.cookie)); /* the CPU view of the buffer */
+    namespace ring = ravyn::gpu_ring;
+    const uint32_t prog[] = {ring::pkt7(ring::CP_MEM_WRITE, 3), uint32_t(dst_iova), uint32_t(dst_iova >> 32),
+                             0x600dcafe,
+                             ring::pkt7(ring::CP_MEM_WRITE, 3), uint32_t(ib_iova), uint32_t(ib_iova >> 32),
+                             0xbad0bad0}; /* the IB's own page is read-only: this one must fault */
+    std::memcpy(words, prog, sizeof prog);
+    const aq::IbRef r{ib, 8, 0};
+    uint32_t fence = 0;
+    CHECK(s.submit(c, aq::SubmitReq{&r, 1, &dst, 1}, fence) == svc::kOk);
+    CHECK(s.poll(c, fence) == svc::kOk);
+    CHECK(bank0_ttbr0() != g_h.user_table); /* the CPU switched to the client's table */
+    CHECK(gpu_word(dst_iova) == 0x600dcafe);           /* through the client's TTBR0 */
+    CHECK(words[0] == prog[0] && g.ib_write_faults == 1); /* the read-only IB stayed as it was */
+    CHECK(gpu_ptr(dst_iova | gpu_smmu::kVaHalf) == nullptr); /* not in the kernel half */
+    CHECK(s.close(c) == svc::kOk && s.zombies() == 0 && bank0_ttbr0() == g_h.user_table);
+    s.shutdown();
+    return true;
+}
+
 const Scenario kScenarios[] = {
     {"no_request_touches_nothing", no_request_touches_nothing},
+    {"service_on_bringup", service_on_bringup},
     {"step_out_of_range", step_out_of_range},
     {"bad_firmware_stops_before_hardware", bad_firmware_stops_before_hardware},
     {"g11_reports_three_words", g11_reports_three_words},

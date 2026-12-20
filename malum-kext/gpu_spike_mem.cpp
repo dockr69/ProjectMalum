@@ -44,6 +44,18 @@ void write_bank(const State &s, int bank, uint64_t ttbr0, uint64_t ttbr1) {
 
 } // namespace
 
+int handoff_flush(void *ctx, int bank) noexcept { return smmu_flush(ctx, bank); }
+
+int handoff_set_ttbr0(void *ctx, uint64_t table) noexcept {
+    const State &s = *static_cast<State *>(ctx);
+    if (table == 0 || (table & ~gpu_smmu::kDescAddr) != 0) return gpu_smmu::kInval;
+    const uint32_t cb = s.cb_base + uint32_t(kBankGpu) * s.page;
+    s.e.barrier(s.e.ctx);
+    s.e.wr(s.e.ctx, Win::Smmu, cb + kCbTtbr0, uint32_t(table)); /* ASID 0 in bits 63:48 */
+    s.e.wr(s.e.ctx, Win::Smmu, cb + kCbTtbr0 + 4, uint32_t(table >> 32));
+    return smmu_flush(ctx, kBankGpu);
+}
+
 void reset(State &s, const Env &e, const Firmware &fw) noexcept {
     s.e = e;
     s.fw = fw;
