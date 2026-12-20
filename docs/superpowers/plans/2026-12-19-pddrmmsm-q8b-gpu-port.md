@@ -72,6 +72,16 @@ Acceptance: documents agree on EL1/EL2, firmware delivery, chip-ID source, SMMU 
 
 ### P1 — Host-testable extraction slices
 
+Status 2026-12-20 `[host]`: slices 1-4 done as KPI-free kext modules (not linked into the kext yet), each ported
+from PDDRMmsm @ `6c726b7` under its MIT option with the notice kept, tested by `tests/test_q8b_gpu.py` under
+ASan/UBSan and a freestanding compile, mutation-checked:
+`gpu_a690_init` (hw_init's 148 writes + CP protect table; sequence hash recomputed from the PDDRMmsm source),
+`gpu_smmu` (stage-1 tables, map/unmap, bank setup; walk cacheability a parameter; fails closed on a flush
+timeout; privileged/read-only mappings), `gpu_gmu` (firmware block parsing, HFI table/send/ack),
+`gpu_ring` (PM4 headers, ring, ME_INIT, submit, TTBR0 switch, wrap-safe fences). Each documents where it is
+stricter than the source. Still open in P1: gpucc rate checks (`pd_msm_gpucc8280.c`), the GMU start/RSCC
+sequence as data, zap-shader MDT parsing.
+
 Order and source mapping:
 1. **A690 register database and policy helpers** from `pd_msm_a6xx_regs.h` and `pd_msm_gpucc8280.c` (`gdsc_on`/rate checks).
 2. **GPU SMMU-500** from `pd_msm_smmu500.c` (`smmu_bank_gpu`, `smmu_bank_gmu`, `smmu_attach`, map/unmap) with page-table/stream tests. Keep the explicit range checks; make the walk-cacheability policy explicit (upstream coherent WBWA/IS walks via `dma-coherent` vs PDDRMmsm NC walks, see §8) and decide it from Q8B evidence.
