@@ -283,11 +283,16 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    CLOSE, SUBMIT, WAIT; Puffer per clientMemoryForType(Handle)); Übergabe nur aus einem Spike-Lauf, der bei
    Schritt 9 endet; Watchdog (5 s ohne Fence-Fortschritt → Hang, Queue gestoppt). Board-Test:
    `malum_gpu_spike=9 malum_gpu_cooled=1 malum_gpu_accel=1`, dann `malum-xlate/q8b/a690_probe` (Build-Zeile im
-   Kopf der Datei). Danach: Turnip-Shim (msm-ioctls → diese Methoden), Reset/Recovery, IRQ-Fences,
-   SCM-Aperture (CP-seitiger Tabellenwechsel). Details im Plan, Abschnitt „P3 progress“.
+   Kopf der Datei). **Turnip auf macOS `[host]`:** `malum-vk/` (msm-Shim `malum_msm.c`, libdrm-Teilmenge
+   `libdrm_malum.c`, IOKit-Backend) + Mesa-Patch `malum-vk/turnip/0001-*.patch`, Build
+   `malum-vk/turnip/build_turnip_macos.sh [--fake]`; der echte Turnip läuft auf dem Host gegen den echten
+   Dienst-Code auf dem Fake-CP durch (Instanz, „Turnip Adreno (TM) 690“, Gerät, Speicher, leerer Submit, Fence).
+   Board-Test: LIESMICH Schritt 12 (`turnip_smoke`). Danach: echte Command-Buffer (Draw/Dispatch),
+   Reset/Recovery, IRQ-Fences, SCM-Aperture (CP-seitiger Tabellenwechsel). Details im Plan, „P3 progress“.
 4. **Board-Dateien für Dienstag (2026-12-22) gebaut, Stand 0bdabce:** Loader + 11 Bundles (relay, relay-8cpu,
    kext-ncm, userland, gpu-step1/9/10/11/12, gpu-accel) + `a690_probe` in `~/Downloads/radxa-dragon-q8b/bundles`
-   (LIESMICH Schritt 11 für den Accelerator); alte Dateien in `alt-1884f2e/`. QEMU-Smoke (Loader+Stub) grün.
+   (LIESMICH Schritt 11 für den Accelerator); alte Dateien in `alt-1884f2e/`. gpu-accel danach mit `turnip/`
+   (Turnip, libdrm, turnip_smoke) in der TrustCache neu gebaut (LIESMICH Schritt 12), vorherige in `alt-0bdabce/`. QEMU-Smoke (Loader+Stub) grün.
    (`gpu_a690_spike`, Boot-Arg-gated) auf den P1-Modulen, inkl. Lesen von `/chosen/malum-gpu-fw`.
 
 ## 8. Offene Fragen / Blocker

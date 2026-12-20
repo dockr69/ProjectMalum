@@ -46,6 +46,8 @@ struct malum_msm {
     uint64_t queues; /* bit i: queue id i exists (0 always) */
     uint32_t done;   /* highest fence known passed */
     int any_done;
+    uint32_t issued; /* newest fence the kernel gave out */
+    int any_issued;
 };
 
 static int seq_ge(uint32_t a, uint32_t b) { return (int32_t)(a - b) >= 0; }
@@ -117,6 +119,7 @@ static void note_done(struct malum_msm *d, uint32_t fence) {
 /* waits up to `us` (0: just looks); 0 once passed, -ETIMEDOUT, -EINVAL (not issued), -EIO (GPU stopped) */
 static int fence_wait_us(struct malum_msm *d, uint32_t fence, uint64_t us) {
     if (d->any_done && seq_ge(d->done, fence)) return 0;
+    if (!d->any_issued && fence == 0) return 0; /* an empty submission's before anything ran */
     for (;;) {
         const uint64_t chunk = us > kMalumMaxWaitUs ? kMalumMaxWaitUs : us;
         const uint64_t in[2] = {fence, chunk};
@@ -245,7 +248,7 @@ static int submit(struct malum_msm *d, struct drm_msm_gem_submit *s) {
     if (!queue_ok(d, s->queueid)) return -ENOENT;
     const struct drm_msm_gem_submit_bo *sb = (const void *)(uintptr_t)s->bos;
     const struct drm_msm_gem_submit_cmd *sc = (const void *)(uintptr_t)s->cmds;
-    if ((s->nr_bos && !sb) || !s->nr_cmds || !sc) return -EINVAL;
+    if ((s->nr_bos && !sb) || (s->nr_cmds && !sc)) return -EINVAL;
     for (uint32_t i = 0; i < s->nr_bos; ++i) {
         if (sb[i].flags & ~MSM_SUBMIT_BO_FLAGS) return -EINVAL;
         if (!bo_find(d, sb[i].handle)) return -ENOENT;
@@ -265,7 +268,7 @@ static int submit(struct malum_msm *d, struct drm_msm_gem_submit *s) {
         if (i < nin && !so->signaled && !so->has_fence) return -EINVAL;
     }
     /* the IBs: whole dwords inside their buffer, no relocs */
-    struct kib *ibs = malloc(s->nr_cmds * sizeof *ibs);
+    struct kib *ibs = malloc((s->nr_cmds ? s->nr_cmds : 1) * sizeof *ibs);
     if (!ibs) return -ENOMEM;
     uint32_t nib = 0;
     int rc = 0;
@@ -283,10 +286,16 @@ static int submit(struct malum_msm *d, struct drm_msm_gem_submit *s) {
         else if (c->type != MSM_SUBMIT_CMD_IB_TARGET_BUF)
             ibs[nib++] = (struct kib){b->handle, c->size / 4, c->submit_offset};
     }
-    if (!rc && !nib) rc = -EINVAL;
-    uint32_t fence = 0;
-    for (uint32_t k = 0; !rc && k < nib; k += kMalumMaxIbs)
+    if (!rc && !nib && s->nr_cmds) rc = -EINVAL; /* only IB_TARGET_BUF: nothing for the ring to run */
+    /* no commands: done when everything before it is (one in-order queue), the newest fence says when */
+    uint32_t fence = d->issued;
+    for (uint32_t k = 0; !rc && k < nib; k += kMalumMaxIbs) {
         rc = kernel_submit(d, ibs + k, nib - k < kMalumMaxIbs ? nib - k : kMalumMaxIbs, &fence);
+        if (!rc) {
+            d->issued = fence;
+            d->any_issued = 1;
+        }
+    }
     free(ibs);
     if (rc) return rc;
     for (uint32_t i = 0; i < s->nr_bos; ++i) {
@@ -297,7 +306,7 @@ static int submit(struct malum_msm *d, struct drm_msm_gem_submit *s) {
     for (uint32_t i = 0; i < nin + nout; ++i) {
         const struct drm_msm_syncobj *o = (const void *)((i < nin ? in : out) + (size_t)(i < nin ? i : i - nin) * stride);
         struct syncobj *so = sync_find(d, o->handle);
-        if (i >= nin) *so = (struct syncobj){1, 0, 1, fence};
+        if (i >= nin) *so = d->any_issued ? (struct syncobj){1, 0, 1, fence} : (struct syncobj){1, 1, 0, 0};
         else if (o->flags & MSM_SYNCOBJ_RESET) *so = (struct syncobj){1, 0, 0, 0};
     }
     s->fence = fence;

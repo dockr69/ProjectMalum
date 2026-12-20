@@ -436,7 +436,7 @@ class TestMalumMsm(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 7, r.stdout)
 
     def test_iokit_backend_builds(self) -> None:
         cc = shutil.which("clang")
@@ -446,3 +446,44 @@ class TestMalumMsm(unittest.TestCase):
             for src in ("malum_msm.c", "malum_msm_iokit.c"):
                 subprocess.run([cc, "-std=c11", "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-c",
                                 self.VK / src, "-o", Path(tmp) / "x.o"], check=True)
+
+
+TURNIP_WORK = Path(os.environ.get("MALUM_TURNIP_WORK", Path.home() / "Downloads" / "malum-turnip"))
+
+
+class TestLibdrmMalum(unittest.TestCase):
+    """The libdrm subset Turnip links against (malum-vk/libdrm_malum.c) on the fake backend; and the real Turnip
+    (built by malum-vk/turnip/build_turnip_macos.sh --fake) through it, if that build exists."""
+
+    VK = TESTS.parent / "malum-vk"
+    LIBDRM = TURNIP_WORK / "libdrm-2.4.124"
+
+    def test_descriptors_and_conventions(self) -> None:
+        cc, cxx = shutil.which("clang"), shutil.which("clang++")
+        if not cc or not cxx or sys.platform != "darwin":
+            self.skipTest("needs clang on macOS")
+        if not (self.LIBDRM / "xf86drm.h").exists():
+            self.skipTest("libdrm headers: run malum-vk/turnip/build_turnip_macos.sh once")
+        flags = ["-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"]
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            subprocess.run([cc, "-std=c11", *flags, "-I", self.LIBDRM, "-I", self.LIBDRM / "include" / "drm",
+                            "-I", self.VK, "-c", self.VK / "libdrm_malum.c", "-o", t / "a.o"], check=True)
+            subprocess.run([cc, "-std=c11", *flags, "-I", self.VK, "-c", self.VK / "malum_msm.c", "-o", t / "b.o"],
+                           check=True)
+            subprocess.run([cxx, "-std=c++20", *flags, "-I", KEXT, "-I", TESTS, "-I", self.VK,
+                            TESTS / "libdrm_malum_driver.cpp", TESTS / "turnip_fake_backend.cpp", t / "a.o", t / "b.o",
+                            *(KEXT / s for s in TestA690UserClient.SOURCES), "-o", t / "x"], check=True)
+            r = subprocess.run([t / "x"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 3, r.stdout)
+
+    def test_turnip_smoke(self) -> None:
+        out = TURNIP_WORK / "out-fake"
+        if not (out / "turnip_smoke").exists():
+            self.skipTest("no fake Turnip build: malum-vk/turnip/build_turnip_macos.sh --fake")
+        r = subprocess.run([out / "turnip_smoke", out / "libvulkan_freedreno.dylib"], capture_output=True,
+                           text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PASS turnip_smoke", r.stdout)
+        self.assertIn("Adreno (TM) 690", r.stdout)

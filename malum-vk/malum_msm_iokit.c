@@ -1,5 +1,6 @@
 /* malum_msm over IOKit: the MalumA690Accelerator user client on the board (macOS). */
 #include "malum_msm_iokit.h"
+#include "libdrm_malum.h"
 
 #include <IOKit/IOKitLib.h>
 #include <mach/mach.h>
@@ -61,6 +62,27 @@ struct malum_msm *malum_msm_open_iokit(void) {
         free(c);
     }
     return d;
+}
+
+static int be_present(void *ctx) {
+    (void)ctx;
+    io_service_t svc =
+        IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("MalumA690Accelerator"));
+    if (!svc) return 0;
+    IOObjectRelease(svc);
+    return 1;
+}
+static struct malum_msm *be_open(void *ctx) {
+    (void)ctx;
+    return malum_msm_open_iokit();
+}
+static void be_close(void *ctx, struct malum_msm *d) {
+    (void)ctx;
+    malum_msm_close_iokit(d);
+}
+
+struct malum_drm_backend malum_drm_default_backend(void) {
+    return (struct malum_drm_backend){NULL, be_present, be_open, be_close, io_now_ns};
 }
 
 void malum_msm_close_iokit(struct malum_msm *d) {

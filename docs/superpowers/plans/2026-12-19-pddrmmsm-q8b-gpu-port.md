@@ -215,8 +215,19 @@ Turnip shim (`malum-vk/malum_msm.{h,c}`, IOKit backend `malum_msm_iokit.c`): the
 backend issues (GET_PARAM with VA_START/VA_SIZE hidden so Turnip keeps kernel addresses, GEM_NEW/INFO/CPU_PREP/
 CPU_FINI/MADVISE/close, mmap tokens, GEM_SUBMIT split into ≤16-IB kernel submissions, WAIT_FENCE, submit queues,
 binary syncobjs emulated in user space) on this method table; host evidence `tests/malum_msm_driver.cpp` end to end
-through the real method table, service and fake CP. Not yet wired into Turnip (needs a drm device shim or a
-patched `tu_knl`). Open: that wiring, GPU reset/recovery, interrupt-driven fences, board evidence for the CP-side switch
+through the real method table, service and fake CP. Empty submissions (Turnip signals syncobjs with them)
+take the newest issued fence. Wired into the real Turnip for macOS: `malum-vk/libdrm_malum.c` is the libdrm
+subset Turnip, Mesa's sync provider and the Vulkan runtime call (one render node, `/dev/null`; each open file
+description gets its own connection, marked `O_NONBLOCK` so a reused descriptor number is recognised);
+`malum-vk/turnip/0001-turnip-on-malum-macos.patch` (Mesa pin 8deb2050) lets libdrm on Darwin, maps buffers
+through `drmMalumMap`, drops placed mappings, links weak entrypoints with `-undefined dynamic_lookup`, and reads
+the cache line size from `hw.cachelinesize` (XNU traps EL0 reads of CTR_EL0: SIGILL without it);
+`malum-vk/turnip/build_turnip_macos.sh` builds it reproducibly (libdrm 2.4.124 headers, sha256-pinned).
+Host evidence: `tests/turnip_smoke.c` drives the real Turnip ICD (instance, "Turnip Adreno (TM) 690", device,
+allocate/map/remap, empty submit, fence) through libdrm_malum on the real service/queue/ring code and the fake
+CP (`build_turnip_macos.sh --fake`); `tests/libdrm_malum_driver.cpp` covers descriptors and return conventions.
+Board check: `turnip_smoke` next to the two dylibs (all three in the gpu-accel bundle's TrustCache). Open: a
+command buffer that draws or dispatches (needs the shader path on the board), GPU reset/recovery, interrupt-driven fences, board evidence for the CP-side switch
 (`malum_gpu_cp_switch=1`; the perf-counter clear Linux adds is in the ring sequence since 2026-12-20).
 
 ### P4 — Stock macOS Metal/WindowServer endpoint

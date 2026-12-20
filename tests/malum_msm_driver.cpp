@@ -305,10 +305,34 @@ bool syncobjs() {
     return true;
 }
 
+/* Turnip signals syncobjs with submissions that carry no commands: done once everything before them is */
+bool empty_submissions() {
+    Env e;
+    const uint32_t cmd = gem_new(e.dev, 4096, MSM_BO_WC);
+    uint32_t s = 0, first = 0, fence = 77;
+    CHECK(malum_syncobj_create(e.dev, 0, &s) == 0);
+    const uint32_t submits0 = e.conn.calls[kMalumSubmit];
+    CHECK(submit(e.dev, {}, {}, fence, MSM_SUBMIT_SYNCOBJ_OUT | MSM_SUBMIT_NO_IMPLICIT, 0, {}, {{s, 0, 0}}) == 0);
+    CHECK(e.conn.calls[kMalumSubmit] == submits0);                          /* nothing reached the kernel */
+    CHECK(malum_syncobj_wait(e.dev, &s, 1, 0, 0, &first) == 0);           /* nothing ran before: signaled */
+    drm_msm_wait_fence w0{fence, 0, abs_in(0), 0};
+    CHECK(malum_msm_command(e.dev, DRM_MSM_WAIT_FENCE, &w0, sizeof w0) == 0);
+    g_lazy = true;
+    uint32_t f1 = 0;
+    CHECK(submit(e.dev, {{0, cmd, 0}}, {buf(0, 16)}, f1) == 0);
+    CHECK(submit(e.dev, {}, {}, fence, MSM_SUBMIT_SYNCOBJ_OUT, 0, {}, {{s, 0, 0}}) == 0 && fence == f1);
+    CHECK(malum_syncobj_wait(e.dev, &s, 1, 0, 0, &first) == -ETIME);      /* waits for f1 */
+    CHECK(malum_syncobj_wait(e.dev, &s, 1, int64_t(g_now * 1000u + 1000000), 0, &first) == 0);
+    g_lazy = false;
+    std::printf("PASS empty_submissions\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
-    if (!(params() && buffers() && submit_and_wait() && submit_shapes() && syncobjs())) return 1;
+    if (!(params() && buffers() && submit_and_wait() && submit_shapes() && syncobjs() && empty_submissions()))
+        return 1;
     std::printf("PASS malum_msm\n");
     return 0;
 }

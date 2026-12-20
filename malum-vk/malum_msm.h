@@ -11,7 +11,8 @@
  *  - GEM_SUBMIT: cmds of type BUF and CTX_RESTORE_BUF become IBs (IB_TARGET_BUF are skipped), no relocs, at
  *    most kMalumMaxIbs per kernel submission (more are split into several, in order); the kernel gets only
  *    the IB buffers, every listed buffer remembers the fence for CPU_PREP. Accepted flags: NO_IMPLICIT,
- *    SYNCOBJ_IN, SYNCOBJ_OUT (fence fds and SUDO are -EINVAL).
+ *    SYNCOBJ_IN, SYNCOBJ_OUT (fence fds and SUDO are -EINVAL). A submission without commands reaches no kernel:
+ *    its fence is the newest one issued (done when everything before it is), signaled if none was.
  *  - Syncobjs are emulated here, binary only (no timeline capability: Turnip emulates timelines then). One
  *    in-order GPU queue: an in-syncobj with a fence needs no wait, one without a fence is -EINVAL.
  *  - Errors are negative errno values of the host platform. */

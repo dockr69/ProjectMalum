@@ -1,0 +1,170 @@
+diff --git a/meson.build b/meson.build
+index b786bb17435..e56909cd44b 100644
+--- a/meson.build
++++ b/meson.build
+@@ -833,7 +833,9 @@ endif
+ allow_fallback_for_libdrm = get_option('allow-fallback-for').contains('libdrm')
+ 
+ with_gallium_drisw_kms = false
+-if system_has_kms_drm
++# Malum: Turnip's msm backend on macOS talks to the A690 accelerator through a libdrm subset (malum-vk).
++with_malum_msm = host_machine.system() == 'darwin' and with_freedreno_vk and freedreno_kmds.contains('msm')
++if system_has_kms_drm or with_malum_msm
+   dep_libdrm = dependency(
+     'libdrm', version : '>=' + _drm_ver,
+     required : with_dri2 or with_dri or with_gbm,
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index 2b5eafea56f..8923a99cf20 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -132,6 +132,10 @@ if freedreno_kmds.contains('kgsl')
+   libtu_files += files('tu_knl_kgsl.cc')
+ endif
+ 
++# Malum on macOS: the entrypoint tables reference optional entrypoints weakly; Mach-O needs them looked up at
++# load time (missing ones stay NULL, as weak undefined symbols do on ELF).
++tu_darwin_link_args = host_machine.system() == 'darwin' ? ['-Wl,-undefined,dynamic_lookup'] : []
++
+ if freedreno_kmds.contains('msm')
+   tu_flags += '-DTU_HAS_MSM'
+   libtu_files += files('tu_knl_drm_msm.cc', 'tu_knl_drm.cc')
+@@ -226,7 +230,7 @@ libvulkan_freedreno = shared_library(
+   c_args : [no_override_init_args, tu_flags, soong_compat_c_args],
+   cpp_args : [tu_cpp_args, tu_flags, soong_compat_cpp_args],
+   gnu_symbol_visibility : 'hidden',
+-  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
++  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id, tu_darwin_link_args],
+   link_depends : vulkan_icd_link_depends,
+   install : true,
+ )
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index d735338ca9b..7273a9ace3b 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -371,7 +371,11 @@ get_device_extensions(const struct tu_physical_device *device,
+       .EXT_legacy_vertex_attributes = true,
+       .EXT_line_rasterization = true,
+       .EXT_load_store_op_none = true,
++#ifdef __APPLE__
++      .EXT_map_memory_placed = false, /* Malum: buffers map only where libdrm_malum puts them */
++#else
+       .EXT_map_memory_placed = true,
++#endif
+       .EXT_memory_budget = true,
+       .EXT_multi_draw = true,
+       .EXT_multisampled_render_to_single_sampled = true,
+@@ -825,9 +829,15 @@ tu_get_features(struct tu_physical_device *pdevice,
+    features->legacyDithering = true;
+ 
+    /* VK_EXT_map_memory_placed */
++#ifdef __APPLE__
++   features->memoryMapPlaced = false;
++   features->memoryMapRangePlaced = false;
++   features->memoryUnmapReserve = false;
++#else
+    features->memoryMapPlaced = true;
+    features->memoryMapRangePlaced = false;
+    features->memoryUnmapReserve = true;
++#endif
+ 
+    /* VK_EXT_multi_draw */
+    features->multiDraw = true;
+diff --git a/src/freedreno/vulkan/tu_knl.cc b/src/freedreno/vulkan/tu_knl.cc
+index e2b0a14edbd..9dda2a20dc8 100644
+--- a/src/freedreno/vulkan/tu_knl.cc
++++ b/src/freedreno/vulkan/tu_knl.cc
+@@ -157,6 +157,14 @@ tu_bo_unmap(struct tu_device *dev, struct tu_bo *bo, bool reserve)
+ 
+    TU_RMV(bo_unmap, dev, bo);
+ 
++#ifdef __APPLE__
++   /* libdrm_malum keeps the mapping until the buffer is closed and hands the same address out again */
++   if (reserve)
++      return vk_errorf(dev, VK_ERROR_MEMORY_MAP_FAILED, "No reserved unmap on Malum");
++   bo->map = NULL;
++   return VK_SUCCESS;
++#endif
++
+    if (reserve) {
+       void *map = mmap(bo->map, bo->size, PROT_NONE,
+                  MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0);
+diff --git a/src/freedreno/vulkan/tu_knl_drm_msm.cc b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+index 2a5888772fe..53a359c53e8 100644
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -27,6 +27,11 @@
+ #include "tu_queue.h"
+ #include "tu_rmv.h"
+ 
++#ifdef __APPLE__
++/* Malum (macOS on the A690 accelerator): buffers map through libdrm_malum, whose descriptors have no pages. */
++extern "C" void *drmMalumMap(int fd, uint64_t offset, uint64_t size);
++#endif
++
+ static int
+ tu_drm_get_param(int fd, uint32_t param, uint64_t *value)
+ {
+@@ -817,12 +822,19 @@ msm_bo_map(struct tu_device *dev, struct tu_bo *bo, void *placed_addr)
+    if (!offset)
+       return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+ 
++#ifdef __APPLE__
++   /* the mapping lives until the buffer is closed; placed mappings are not offered (tu_device.cc) */
++   void *map = placed_addr ? NULL : drmMalumMap(dev->fd, offset, bo->size);
++   if (!map)
++      return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++#else
+    /* TODO: Should we use the wrapper os_mmap() like Freedreno does? */
+    void *map = mmap(placed_addr, bo->size, PROT_READ | PROT_WRITE,
+                     MAP_SHARED | (placed_addr != NULL ? MAP_FIXED : 0),
+                     dev->fd, offset);
+    if (map == MAP_FAILED)
+       return vk_error(dev, VK_ERROR_MEMORY_MAP_FAILED);
++#endif
+ 
+    bo->map = map;
+    TU_RMV(bo_map, dev, bo);
+@@ -888,7 +900,9 @@ msm_bo_finish(struct tu_device *dev, struct tu_bo *bo)
+ 
+    if (bo->map) {
+       TU_RMV(bo_unmap, dev, bo);
++#ifndef __APPLE__ /* libdrm_malum unmaps when the buffer is closed */
+       munmap(bo->map, bo->size);
++#endif
+    }
+ 
+    TU_RMV(bo_destroy, dev, bo);
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+index d56ab8a9ece..26f8bd65547 100644
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -26,6 +26,21 @@
+ #include "util/macros.h"
+ #include "util/u_atomic.h"
+ 
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++
++/* XNU traps EL0 reads of CTR_EL0: build DminLine and CWG from hw.cachelinesize instead (Malum). */
++static uint32_t
++get_ctr_el0(void)
++{
++   int64_t line = 0;
++   size_t len = sizeof(line);
++   if (sysctlbyname("hw.cachelinesize", &line, &len, NULL, 0) != 0 || line < 16 || (line & (line - 1)))
++      line = 64;
++   uint32_t log2_words = __builtin_ctzll((uint64_t)line / 4);
++   return (log2_words << 24) | (log2_words << 16);
++}
++#else
+ static uint32_t
+ get_ctr_el0(void)
+ {
+@@ -33,6 +48,7 @@ get_ctr_el0(void)
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
+ }
++#endif
+ 
+ static uint32_t
+ get_ctr_cwg(void)
