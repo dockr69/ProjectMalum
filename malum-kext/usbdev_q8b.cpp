@@ -78,10 +78,11 @@ void dtor_noop(void *) noexcept {}
 
 bool ensure_bounce(Ep &e, uint32_t cap) noexcept {
     if (e.bounce && e.cap >= cap) return true;
-    if (e.bounce) { /* M4: the address was an interrupt endpoint before and is bulk now; it is idle here */
+    if (e.bounce) { /* M4: the address was an interrupt endpoint before and is bulk now; the caller idled it */
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(e.bounce));
         e.bounce = nullptr;
         e.va = nullptr;
+        e.pa = 0u;
         e.cap = 0u;
     }
     IOBufferMemoryDescriptor *md = kpi_IOBufferMemoryDescriptor_withOptions(
@@ -211,7 +212,13 @@ IOReturn h_prepare_config(void *, OSObject *) noexcept {
 IOReturn h_activate(void *, int addr, int type, int mps, int, uint32_t) noexcept {
     const auto a = static_cast<uint8_t>(addr);
     Ep &e = ep(a);
-    if (!ensure_bounce(e, type == 2 ? kBulkBytes : kSmallBytes)) return kIOReturnNoMemory;
+    const uint32_t need = type == 2 ? kBulkBytes : kSmallBytes;
+    if (e.bounce && e.cap < need && e.active) { /* no DMA may target the buffer ensure_bounce replaces */
+        g_hw.deactivate(a);                     /* EndTransfer, waited for */
+        flush(a, false);
+        e.active = false;
+    }
+    if (!ensure_bounce(e, need)) return kIOReturnNoMemory;
     e.type = static_cast<uint8_t>(type);
     /* M1: the packet size on the wire, clamped as dwc3_dev's hw_activate does, decides the bulk ZLP */
     if (type == 2)
