@@ -1,4 +1,5 @@
 #include "air_to_nir.hpp"
+#include "air_convert.hpp"
 
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/PostDominators.h>
@@ -752,10 +753,18 @@ class AirToNirTranslator {
             nir_def *a = arg(0);
             if (!a) return false;
             unsigned dst_bits = llvm_scalar_bits(ci.getType());
-            bool dst_f = op.starts_with("air.convert.f.");
-            bool dst_s = op.starts_with("air.convert.s.");
-            bool src_f = op.contains(".f.f") || op.contains(".f.v");
-            bool src_s = op.contains(".s.i") || op.contains(".s.v");
+            air2v3d::ConvertKinds kinds{};
+            if (!air2v3d::parse_air_convert(std::string_view(op.data(), op.size()), kinds)) {
+                err = "UNSUPPORTED_IR: malformed " + std::string(op);
+                return false;
+            }
+            const bool dst_f = kinds.dst == 'f', dst_s = kinds.dst == 's';
+            const bool src_f = kinds.src == 'f', src_s = kinds.src == 's';
+            if ((dst_f && !air2v3d::nir_float_bits(dst_bits)) || (src_f && !air2v3d::nir_float_bits(a->bit_size))) {
+                err = "UNSUPPORTED_IR: " + std::string(op) + " with a " + std::to_string(src_f ? a->bit_size : dst_bits) +
+                      "-bit float";
+                return false;
+            }
             if (dst_f && src_f)
                 values_[&ci] = nir_f2fN(&b_, a, dst_bits);
             else if (dst_f && src_s)
@@ -1395,9 +1404,12 @@ class AirToNirTranslator {
                         values_[&inst] = nir_f2uN(&b_, src, dst_bits);
                         break;
                     case llvm::Instruction::FPExt:
-                        values_[&inst] = nir_f2fN(&b_, src, dst_bits);
-                        break;
                     case llvm::Instruction::FPTrunc:
+                        if (!air2v3d::nir_float_bits(src->bit_size) || !air2v3d::nir_float_bits(dst_bits)) {
+                            err = "UNSUPPORTED_IR: float conversion " + std::to_string(src->bit_size) + " -> " +
+                                  std::to_string(dst_bits) + " bits";
+                            return false;
+                        }
                         values_[&inst] = nir_f2fN(&b_, src, dst_bits);
                         break;
                     case llvm::Instruction::SExt:
