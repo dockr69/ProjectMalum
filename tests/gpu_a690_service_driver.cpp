@@ -202,6 +202,16 @@ bool watchdog_declares_hang() {
     CHECK(f.svc->submit(d, aq::SubmitReq{&rd, 1, nullptr, 0}, fence) == kOk);
     run_cp();
     CHECK(f.svc->poll(d, fence) == kOk);
+    CHECK(f.svc->banned(c) && !f.svc->banned(d) && !f.svc->banned(0xdead));
+    /* re-arming is bounded: after kMaxRevives hangs the queue stays stopped until a reset */
+    for (uint32_t i = 1; i < kMaxRevives; ++i) {
+        f.svc->hang();
+        f.svc->watchdog(t0 + 12 * kHangUs);
+        CHECK(!f.q->dead());
+    }
+    f.svc->hang();
+    f.svc->watchdog(t0 + 13 * kHangUs);
+    CHECK(f.q->dead());
     f.svc->shutdown();
     std::printf("PASS watchdog_declares_hang\n");
     return true;

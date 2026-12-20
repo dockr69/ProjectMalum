@@ -175,7 +175,7 @@ void Service::hang() noexcept {
 
 void Service::watchdog(uint64_t now_us) noexcept {
     const uint32_t done = q_.completed();
-    if (q_.dead() && done == q_.last()) q_.revive(); /* the job finished after all */
+    if (q_.dead() && done == q_.last() && faults_ <= kMaxRevives) q_.revive(); /* finished after all */
     if (q_.dead() || done == q_.last()) { /* stopped, or nothing outstanding */
         watching_ = false;
         return;
@@ -208,6 +208,13 @@ void Service::reap() noexcept {
             destroy(c);
         }
     }
+}
+
+bool Service::banned(uint32_t client) const noexcept {
+    const uint32_t idx = (client & 0xffffu) - 1u, gen = client >> 16;
+    if ((client & 0xffffu) == 0 || idx >= kMaxClients || gen == 0) return false;
+    const Client &c = clients_[idx];
+    return c.live && c.gen == gen && c.banned;
 }
 
 uint32_t Service::clients() const noexcept {

@@ -46,6 +46,9 @@ inline constexpr uint32_t kMaxClients = 32;
 /* No fence progress for this long with work outstanding: the watchdog declares a hang (msm's hangcheck looks
  * at CP progress every 500 ms; with only the fence to go by, a generous window keeps long jobs alive). */
 inline constexpr uint32_t kHangUs = 5u * 1000u * 1000u;
+/* Hangs after which the queue still re-arms when the fence catches up; past that it stays stopped (a client
+ * reopening to hang the GPU again costs everyone at most this many stalls; the glue also bans its task). */
+inline constexpr uint32_t kMaxRevives = 3;
 
 struct ObjEnv {
     void *ctx;
@@ -89,6 +92,8 @@ public:
     /* Frees closed buffers and zombie clients whose fences passed. */
     void reap() noexcept;
 
+    /* True for a live client a declared hang shut out (unknown handles: false). */
+    bool banned(uint32_t client) const noexcept;
     uint32_t clients() const noexcept;
     uint32_t zombies() const noexcept;
     /* Destroys every client and zombie: only with the GPU stopped. */
