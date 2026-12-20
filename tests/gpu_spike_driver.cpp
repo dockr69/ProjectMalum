@@ -325,6 +325,7 @@ bool step2_timeout_is_named() {
     CHECK(o.reached == 1 && o.err == kTimeout);
     CHECK(logged("CX GDSC") && g.delay > 0 && g.delay <= 10000);
     CHECK(reg(Win::Gpucc, 0x1098) == 0x80000000u); /* no clock touched after the failure */
+    CHECK(!logged("SMMU bank")); /* step 3 never ran: no fault dump */
     return true;
 }
 
@@ -363,8 +364,13 @@ bool dropped_dispatch_is_caught() {
 bool cp_hang_is_reported() {
     const Env e = env();
     g.cp_runs = false;
+    reg(Win::Smmu, kCbBase + 0x58) = 0x402;                  /* bank 0: translation fault */
+    reg(Win::Smmu, kCbBase + 0x60) = 0x10100040;
+    reg(Win::Smmu, kCbBase + 0x64) = 0x1;
     const Outcome o = run(e, fw(), Request{9, true});
     CHECK(o.reached == 5 && o.err == kTimeout && logged("ME_INIT") && logged("CP_HW_FAULT"));
+    CHECK(logged("SMMU bank 0") && logged("FSR=0x00000402") && logged("FAR=0x00000001") && logged("_10100040"));
+    CHECK(logged("SMMU bank 1") && logged("(no fault)"));
     CHECK(g.delay <= 1000000 + 200000);
     return true;
 }

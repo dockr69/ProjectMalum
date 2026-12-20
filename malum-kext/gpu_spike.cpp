@@ -152,7 +152,10 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req) noexcept {
             return Outcome{reached, kNotBuilt};
         }
         const int rc = kSteps[s](state);
-        if (rc != kOk) return Outcome{reached, rc};
+        if (rc != kOk) {
+            if (s >= 4) smmu_report(state, s);
+            return Outcome{reached, rc};
+        }
         e.log("[Q8B-GPU] step %u ok\n", s, 0);
         reached = s;
     }

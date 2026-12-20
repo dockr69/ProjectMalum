@@ -175,4 +175,22 @@ int step_sqe(State &s) noexcept {
     return kOk;
 }
 
+void smmu_report(const State &s, uint32_t step) noexcept {
+    if (s.cb_base == 0) return; /* step 3 never ran: the banks are not ours */
+    const Env &e = s.e;
+    for (uint32_t bank = 0; bank < 2; ++bank) {
+        const uint32_t cb = s.cb_base + bank * s.page;
+        const uint32_t fsr = e.rd(e.ctx, Win::Smmu, cb + kCbFsr);
+        e.log("[Q8B-GPU] step %u SMMU bank %u", step, bank);
+        e.log(" FSR=0x%08x", fsr, 0);
+        if (fsr == 0) {
+            e.log(" (no fault)\n", 0, 0);
+            continue;
+        }
+        e.log(" FAR=0x%08x", e.rd(e.ctx, Win::Smmu, cb + kCbFar + 4), 0);
+        e.log("_%08x", e.rd(e.ctx, Win::Smmu, cb + kCbFar), 0);
+        e.log(" FSYNR0=0x%08x\n", e.rd(e.ctx, Win::Smmu, cb + kCbFsynr0), 0);
+    }
+}
+
 } // namespace ravyn::gpu_spike
