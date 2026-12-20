@@ -24,6 +24,8 @@ int Vm::init(const gpu_smmu::Env &smmu, const MemEnv &mem, int bank) noexcept {
     mem_ = mem;
     bank_ = bank;
     root_ = {};
+    last_submit_ = 0;
+    submitted_ = false;
     for (Slot &s : slots_) s = Slot{};
     return gpu_smmu::root_new(smmu_, root_) == gpu_smmu::kOk ? kOk : kNoMem;
 }
@@ -118,6 +120,7 @@ int Vm::bo_free(uint32_t handle, uint32_t completed) noexcept {
     if (!found) return kNoEnt;
     Slot &s = slots_[(handle & 0xffffu) - 1];
     if (s.used && !gpu_ring::fence_passed(completed, s.last_use)) return kBusy;
+    if (submitted_ && !gpu_ring::fence_passed(completed, last_submit_)) return kBusy;
     if (gpu_smmu::unmap(smmu_, root_, bank_, s.iova, s.size) != gpu_smmu::kOk) {
         s.live = false;
         s.quarantined = true;

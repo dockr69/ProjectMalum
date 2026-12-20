@@ -8,7 +8,9 @@
  * - Handles carry a generation: a freed slot's old handle is rejected, handle 0 is never valid.
  * - Every buffer is followed by an unmapped guard page, so a GPU overrun faults instead of reaching the next
  *   buffer.
- * - A buffer the GPU may still use (its last submission's fence not passed) is not freed (kBusy).
+ * - A buffer is not freed (kBusy) while any submission from this address space may still run: the queue
+ *   reports every submission (submitted()), so a client that leaves a buffer out of its submission's buffer
+ *   list cannot get it freed under the GPU.
  * - When the TLB flush of an unmap times out, the walker may still translate the old pages: the buffer is
  *   quarantined, its backing and address range stay reserved until destroy(), which the caller runs only with
  *   the GPU stopped. */
@@ -63,6 +65,11 @@ public:
     int bo_info(uint32_t handle, BoInfo &out) const noexcept;
     /* Records that submission `seqno` uses the buffer (bo_free waits for it). */
     int bo_use(uint32_t handle, uint32_t seqno) noexcept;
+    /* Records submission `seqno` from this address space: no buffer is freed before it completed. */
+    void submitted(uint32_t seqno) noexcept {
+        last_submit_ = seqno;
+        submitted_ = true;
+    }
 
     /* An indirect buffer inside a live buffer: `offset` 4-byte aligned, `dwords` nonzero and below 2^20, the
      * range inside the buffer. kNoEnt for the handle, kInval for the rest. */
@@ -87,6 +94,8 @@ private:
     MemEnv mem_{};
     gpu_smmu::Root root_{};
     int bank_ = 0;
+    uint32_t last_submit_ = 0;
+    bool submitted_ = false;
     Slot slots_[kMaxBos]{};
 };
 

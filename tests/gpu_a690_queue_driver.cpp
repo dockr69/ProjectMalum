@@ -187,9 +187,13 @@ bool marks_buffers_busy() {
     CHECK(f.q->submit(*f.a, 1, SubmitReq{&r, 1, &rt, 1}, seqno) == kOk);
     CHECK(f.a->bo_free(ibh, f.q->completed()) == vm::kBusy);
     CHECK(f.a->bo_free(rt, f.q->completed()) == vm::kBusy);
-    CHECK(f.a->bo_free(unused, f.q->completed()) == vm::kOk);
+    /* not in the buffer list, but from the same address space: still busy */
+    CHECK(f.a->bo_free(unused, f.q->completed()) == vm::kBusy);
+    uint32_t other = 0;
+    CHECK(f.b->bo_new(kPage, 0, other, iova) == vm::kOk && f.b->bo_free(other, f.q->completed()) == vm::kOk);
     CHECK(f.q->wait(seqno, 1000, 10) == kOk);
     CHECK(f.a->bo_free(ibh, f.q->completed()) == vm::kOk && f.a->bo_free(rt, f.q->completed()) == vm::kOk);
+    CHECK(f.a->bo_free(unused, f.q->completed()) == vm::kOk);
     std::printf("PASS marks_buffers_busy\n");
     return true;
 }

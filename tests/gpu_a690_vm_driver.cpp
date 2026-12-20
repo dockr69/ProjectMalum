@@ -186,6 +186,9 @@ bool busy_until_fence() {
     CHECK(f.vm->bo_new(kPage, 0, h, iova) == kOk);
     CHECK(f.vm->bo_use(h, 2) == kOk); /* across the wrap */
     CHECK(f.vm->bo_free(h, 0xfffffff0u) == kBusy && f.vm->bo_free(h, 3) == kOk);
+    CHECK(f.vm->bo_new(kPage, 0, h, iova) == kOk);
+    f.vm->submitted(9); /* a submission that did not list the buffer */
+    CHECK(f.vm->bo_free(h, 8) == kBusy && f.vm->bo_free(h, 9) == kOk);
     f.vm->destroy();
     std::printf("PASS busy_until_fence\n");
     return true;

@@ -45,6 +45,7 @@ int Queue::submit(a690vm::Vm &vm, uint32_t vm_id, const SubmitReq &req, uint32_t
 
     const int rc = emit(ibs, req.nib, vm.table(), vm_id, seqno);
     if (rc != kOk) return rc;
+    vm.submitted(seqno);
     for (uint32_t i = 0; i < req.nib; ++i) (void)vm.bo_use(req.ibs[i].handle, seqno);
     for (uint32_t i = 0; i < req.nbo; ++i) (void)vm.bo_use(req.bos[i], seqno);
     return kOk;
