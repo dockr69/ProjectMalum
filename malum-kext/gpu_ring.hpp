@@ -23,7 +23,8 @@ inline constexpr uint32_t kMemptrsRptr = 0x100, kMemptrsSmmuInfo = 0x810;
 
 enum : uint32_t {
     CP_MEM_WRITE = 0x3d, CP_INDIRECT_BUFFER = 0x3f, CP_EVENT_WRITE = 0x46, CP_ME_INIT = 0x48,
-    CP_SMMU_TABLE_UPDATE = 0x53, CP_SET_PROTECTED_MODE = 0x5f, CP_SCRATCH_2 = 0x0885,
+    CP_SMMU_TABLE_UPDATE = 0x53, CP_SET_PROTECTED_MODE = 0x5f, CP_SCRATCH_2 = 0x0885, CP_WAIT_REG_MEM = 0x3c,
+    RBBM_PERFCTR_SRAM_INIT_CMD = 0x050e, RBBM_PERFCTR_SRAM_INIT_STATUS = 0x050f, WAIT_WRITE_EQ = 3,
     EV_CACHE_FLUSH_TS = 0x04, EV_PC_CCU_INVALIDATE_DEPTH = 0x18, EV_PC_CCU_INVALIDATE_COLOR = 0x19,
     EV_CACHE_INVALIDATE = 0x31, EV_IRQ = 1u << 31,
 };
@@ -85,7 +86,7 @@ struct VmSwitch {
     uint64_t info_iova; /* memptrs + kMemptrsSmmuInfo */
     uint32_t vm_id;     /* recorded for fault decoding; 0 for the empty table */
 };
-inline constexpr uint32_t kSwitchWords = 17;
+inline constexpr uint32_t kSwitchWords = 26;
 inline constexpr uint32_t submit_words(uint32_t nib, bool sw) noexcept { return nib * 4 + 11 + (sw ? kSwitchWords : 0); }
 
 /* CCU invalidates, the IBs, CP_SCRATCH_2 = seqno, then a CACHE_FLUSH_TS event that writes seqno to `fence_iova`

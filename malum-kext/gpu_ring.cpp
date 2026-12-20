@@ -39,6 +39,9 @@ int emit_submit(Ring &r, const Ib *ibs, uint32_t nib, uint32_t seqno, uint64_t f
     if (sw) {
         r.emit(pkt7(CP_SET_PROTECTED_MODE, 1));
         r.emit(0);
+        /* clear the perf counters so the next client cannot read the last one's (Linux a6xx_set_pagetable) */
+        r.emit(pkt4(RBBM_PERFCTR_SRAM_INIT_CMD, 1));
+        r.emit(1);
         r.emit(pkt7(CP_SMMU_TABLE_UPDATE, 4));
         r.emit(static_cast<uint32_t>(sw->ttbr));
         r.emit(static_cast<uint32_t>(sw->ttbr >> 32) & 0xffffu); /* ASID 0 in bits 31:16 */
@@ -52,6 +55,13 @@ int emit_submit(Ring &r, const Ib *ibs, uint32_t nib, uint32_t seqno, uint64_t f
         r.emit(sw->vm_id);
         r.emit(pkt7(CP_EVENT_WRITE, 1));
         r.emit(EV_CACHE_INVALIDATE);
+        r.emit(pkt7(CP_WAIT_REG_MEM, 6)); /* the clear ran alongside the switch: wait for it */
+        r.emit(WAIT_WRITE_EQ);             /* POLL = register */
+        r.emit(RBBM_PERFCTR_SRAM_INIT_STATUS);
+        r.emit(0);
+        r.emit(1); /* ref */
+        r.emit(1); /* mask */
+        r.emit(0); /* delay loop cycles */
         r.emit(pkt7(CP_SET_PROTECTED_MODE, 1));
         r.emit(1);
     }

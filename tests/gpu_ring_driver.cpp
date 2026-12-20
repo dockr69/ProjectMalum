@@ -94,18 +94,24 @@ bool submit_with_switch() {
     const Ib ib{0x2000, 4};
     const VmSwitch sw{0x0000000d81234000ull, 0x1000000810ull, 9};
     CHECK(emit_submit(r, &ib, 1, 3, 0x1000000000ull, &sw) == kOk);
-    CHECK(r.wptr() == submit_words(1, true) && r.wptr() == 32);
+    CHECK(r.wptr() == submit_words(1, true) && r.wptr() == 41);
     const uint32_t *w = g_ring;
     CHECK(w[0] == pkt7(CP_SET_PROTECTED_MODE, 1) && w[1] == 0);
-    CHECK(w[2] == pkt7(CP_SMMU_TABLE_UPDATE, 4) && w[3] == 0x81234000u && w[4] == 0xdu && w[5] == 0 && w[6] == 0);
-    CHECK(w[7] == pkt7(CP_MEM_WRITE, 5) && w[8] == 0x810 && w[9] == 0x10 && w[10] == 0x81234000u &&
-          w[11] == 0xdu && w[12] == 9);
-    CHECK(w[13] == pkt7(CP_EVENT_WRITE, 1) && w[14] == EV_CACHE_INVALIDATE && w[16] == 1);
-    CHECK(w[17] == pkt7(CP_EVENT_WRITE, 1) && w[18] == 0x18);
+    /* the next client must not read the last one's counters: RBBM_PERFCTR_SRAM_INIT_CMD = 1 (a6xx_set_pagetable) */
+    CHECK(w[2] == pkt4(0x050e, 1) && w[3] == 1);
+    CHECK(w[4] == pkt7(CP_SMMU_TABLE_UPDATE, 4) && w[5] == 0x81234000u && w[6] == 0xdu && w[7] == 0 && w[8] == 0);
+    CHECK(w[9] == pkt7(CP_MEM_WRITE, 5) && w[10] == 0x810 && w[11] == 0x10 && w[12] == 0x81234000u &&
+          w[13] == 0xdu && w[14] == 9);
+    CHECK(w[15] == pkt7(CP_EVENT_WRITE, 1) && w[16] == EV_CACHE_INVALIDATE);
+    /* CP_WAIT_REG_MEM: WRITE_EQ on register RBBM_PERFCTR_SRAM_INIT_STATUS, ref 1, mask 1, no delay */
+    CHECK(w[17] == pkt7(0x3c, 6) && w[18] == 3 && w[19] == 0x050f && w[20] == 0 && w[21] == 1 && w[22] == 1 &&
+          w[23] == 0);
+    CHECK(w[24] == pkt7(CP_SET_PROTECTED_MODE, 1) && w[25] == 1);
+    CHECK(w[26] == pkt7(CP_EVENT_WRITE, 1) && w[27] == 0x18);
     /* bits 48 and up of the table address word are the ASID field: CP_SMMU_TABLE_UPDATE carries ASID 0 */
     r = fresh();
     const VmSwitch asid{0x0005000d81234000ull, 0x1000000810ull, 9};
-    CHECK(emit_submit(r, &ib, 1, 3, 0x1000000000ull, &asid) == kOk && g_ring[4] == 0xdu);
+    CHECK(emit_submit(r, &ib, 1, 3, 0x1000000000ull, &asid) == kOk && g_ring[6] == 0xdu);
     /* the switch counts toward the room needed: 20 words fit a plain submission, not a switching one */
     r = fresh(100);
     g_rptr = 121;
