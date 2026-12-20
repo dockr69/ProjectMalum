@@ -80,7 +80,7 @@ Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifi
   `docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md`,
   `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`.
 
-## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Code-Stand `q8b-port` @ `a6c8ce7`, 2026-12-20)
+## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Code-Stand `q8b-port` @ siehe `git log`, 2026-12-20)
 
 Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G1–G11) und USB-NCM-Spec.
 
@@ -118,12 +118,14 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
   Alle Registerwerte nur `[oss]`/`[host]`; offen am Board: BAR-Größen, PHY-ID, Link, MAC-Adressquelle (jetzt aus
   der NVMe-Seriennummer abgeleitet), Linux' QCA808x-Tuning. Board-Dateien in ~/Downloads/radxa-dragon-q8b auf ABI 10
   neu gebaut (relay, relay-8cpu, kext-ncm, neu: userland).
-  **Userland + Crossover [qemu]:** DLIL hängt beide Controller als `en0`/`en1` an (MTU 1500), 0 Panics über ~6 h;
-  der Netzwerk-Stack sendet aber keinen Frame (ohne konfigurierten Netzwerkdienst bleiben die Schnittstellen
-  down) — `outputStart` aus dem Stack ist damit unter QEMU **nicht** belegt (Log `userland-eth.log`).
-  Single-User mit configd (direkt oder per `launchctl load`) vergibt **keine** `en`-Namen (`ifconfig -l`:
-  `lo0 gif0 stf0`; Log `userland-eth-up.log`). Nächster Weg: LaunchDaemon auf dem Data-Volume des NVMe-Images,
-  der im Mehrbenutzer-Lauf `ifconfig en0 … up` + `ping` ausführt (Image-Umbau mit sudo, Rückfrage).
+  **Userland + Crossover [qemu]:** DLIL hängt beide Controller als `en0`/`en1` an (MTU 1500), 0 Panics über ~6 h.
+  Single-User vergibt keine `en`-Namen (auch nicht mit configd). Mehrbenutzer-Lauf mit Test-LaunchDaemon auf einer
+  APFS-Kopie des Images (`malum-nvme-ethtest.img`, Original unverändert): `en0`/`en1` UP/RUNNING, IP, Medium
+  2500Base-T aktiv — aber **kein** Frame beim Treiber. Ursache: beim Pull-Modell startet der Output-Thread der
+  Familie gestoppt; **c91e341** ruft `startOutputThread` in `enable()` / `stopOutputThread` in `disable()`. Danach
+  [qemu]: erste Stack-Frames auf beiden Ports (IPv6), `en0` löst `en1`s Adresse per ARP über das Crossover auf
+  (Anfrage + Antwort durch den Stack), `netstat` Ipkts 105/119 (Logs `userland-ethtest{,2}.log`). Rest: Opkts
+  bleibt 0 (der Treiber führt keine Sendestatistik).
 - **USB-Minors (efc595c, 60e221a):** M1 ZLP nach Wire-MPS, M2 ep0-IN-ZLP bei Länge < wLength (verkettetes
   ControlData-TRB-Paar), M3 ep0-Stall nicht gelatcht, M4 Bounce-Puffer wächst (Endpoint vorher per EndTransfer
   stillgelegt), M5 EndTransfer vor Reaktivierung, M6 Control-OUT > Puffer → Stall, M8 Tests Bulk-ZLP-Paar und
@@ -137,7 +139,16 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
   Flush-Timeout, priv/RO-Rechte), `gpu_gmu` (Firmware-Blöcke, HFI), `gpu_gmu_boot` (RSCC/PDC, Boot-Writes,
   HFI-Nachrichten), `gpu_ring` (PM4, Ring, Submit, Fences), `gpu_gpucc` (Clocks, CX-GDSC). Datentabellen per Hash
   gegen den PDDRMmsm-Quelltext nachgerechnet. **P0 (a6c8ce7):** Task 2/5 erledigt (Spec verweist auf die Module;
-  Warte-Budgets = Upstream, HFI-Ack 1 s), Task 4 vorgeschlagen (Bundle-Segmente + `/chosen/malum-gpu-fw`, ABI erst P2).
+  Warte-Budgets = Upstream, HFI-Ack 1 s). **Task 4 (b8915da):** `make_bundle.py --gpu-fw DIR` legt SQE und GMU als
+  eigene Bundle-Segmente unter `topOfKernelData`; `/chosen/malum-gpu-fw` reg = `<sqe_pa sqe_size gmu_pa gmu_size>`
+  über `FIX_PHYS` — **kein ABI-Bump**; host-getestet durch Validator + Fixup-Harness des Loaders. Kext-Seite (Knoten
+  lesen) folgt in P2.
+- **AIR→NIR→ir3 Offline-Compiler (e1b3f98 Design, c9e19b5 Mesa-Pin, danach air2ir3):** `build_mesa_pin.sh` baut
+  Mesa `8deb2050a62` nativ auf macOS (V3D + ir3 aus einem Baum; V3D-33er-Lauf byte-identisch). `air2ir3`
+  (`-DAIR2V3D_WITH_IR3=ON`) kompiliert **33/33** SkyLight-Shader für FD690 `[host]`; Mesas `ir3-disasm` dekodiert
+  jede Instruktion, zwei Läufe sind byte-identisch (`tests/test_air2ir3.py`, Notiz
+  `docs/research/2026-12-20-air2ir3-skylight-run.md`). Nur Default-Function-Constants; was die A690 rechnet, ist
+  unbelegt.
 - **Stub G11 (ABI 9, 0aa6f54):** Loader übergibt die gpucc-Basis; der Stub liest CX/GX-GDSC nach EBS und loggt
   sie (QEMU: Skip-Pfad ohne gpucc-Knoten belegt).
 - **Board-Dateien:** `~/Downloads/radxa-dragon-q8b` (noch ABI 8, Neubau nach Ethernet Task 8; Bundles relay / relay-8cpu / kext-ncm +
@@ -148,9 +159,7 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 - **Alle Recherche-Agenten integriert** — Runde 1 (AIR-Toolchain, NIR→A6xx-Backend,
   Metal-Plug-in-Vertrag) und Runde 2 (GPU-Hang-Recovery, PCIe-RC, Minimal-WindowServer-Shader-Set,
   MDSS/DP+SMB2351). Keine offenen Recherche-Agenten mehr; siehe §2/§4.
-- **P0-Rest im GPU-Port-Plan:** GMU/HFI/SQE-Tails (Task 2), Firmware-Transport über
-  `/chosen/malum-gpu-fw` (Task 4), Timeout-Budgets (Task 5). Task 6 braucht Board.
-- **P1:** SMMU/PM4/GMU-Logik aus PDDRMmsm in pure, host-testbare Helpers extrahieren.
+- **P0 im GPU-Port-Plan:** Tasks 2, 4, 5 erledigt; Task 6/7 brauchen das Board. **P1** erledigt (Module oben).
 - **GPU-Plan-Review (§9 im Plan, 2026-12-19):** G11 kommt auf dem Q8B nicht aus der Probe (UEFI auf EL1);
   der Stub muss die GDSC-Wörter nach EBS lesen. Der Spike läuft nur mit Lüfter-Beleg (G1a). EL2 ist entschieden.
 - **Board-Spike (GPU)** erst nach Spec-Reife, mit G11 aus dem Stub nach EBS und mit Lüfter-Beleg (G1a) oder
@@ -248,12 +257,11 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    nicht). Danach Bundles laut `LIESMICH.txt`; zuletzt USB-NCM mit dem Mac über ein USB-C-Messgerät.
 
 **Ohne Board:**
-1. **Ethernet-Sendeseite über den Netzwerk-Stack** (`outputStart`): LaunchDaemon im NVMe-Image (Data-Volume),
-   der im Mehrbenutzer-Lauf `en0` hochbringt und pingt (Single-User vergibt keine `en`-Namen).
+1. **Ethernet-Sendestatistik** (Opkts) nachziehen; sonst ist Ethernet unter QEMU durch (Board offen).
 2. **NVMe-Userland:** `mobileactivation`-Abstürze ansehen (vermutlich fehlende Geräteidentität, nicht blockierend).
-3. **GPU** (Priorität 5): P0 Task 4 freigeben (Firmware-Transport, ABI-Bump in P2); P2-Spike-Gerüst
-   (`gpu_a690_spike`, Boot-Arg-gated) auf den P1-Modulen; Offline-Compiler AIR→NIR→ir3 (eigenes Design nötig,
-   Mesa-Build); `enable_pcc`-Fix gegen die echte Metallib nachprüfen.
+3. **GPU** (Priorität 5): ir3-Task 3 (Function-Constant-Option, Golden-Tests aus handgebautem AIR, Compute);
+   `enable_pcc`-Fix gegen die echte Metallib nachprüfen (Mesa-Build steht jetzt); P2-Spike-Gerüst
+   (`gpu_a690_spike`, Boot-Arg-gated) auf den P1-Modulen, inkl. Lesen von `/chosen/malum-gpu-fw`.
 
 ## 8. Offene Fragen / Blocker
 

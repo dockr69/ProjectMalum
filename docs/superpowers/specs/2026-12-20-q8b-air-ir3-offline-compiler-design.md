@@ -1,6 +1,7 @@
 # AIR → NIR → ir3 offline compiler for the A690 (design)
 
-Status: design, 2026-12-20. The user delegated the design decisions ("mach wie du willst"); the calls below
+Status: Tasks 1 and 2 done and the coverage run complete (host only, 2026-12-20,
+`docs/research/2026-12-20-air2ir3-skylight-run.md`); Task 3 open. The user delegated the design decisions ("mach wie du willst"); the calls below
 are mine and are marked as such. Host-only work: nothing here is proven on an A690 until the GPU path runs
 on the board (G-User in the GPU port plan).
 
@@ -84,9 +85,12 @@ The `fd_device` is stored but never used in the compiler (research §3.2).
    - IO locations: VS outputs with their slots, FS inputs.
    - The binding table.
 
-**Output.** Per entry point: `<name>.<stage>.ir3` (raw ISA) and `<name>.<stage>.json`. The JSON has
-`"format": 1`, the Mesa pin, the device `FD690`, the fields above, ir3's statistics (instruction count,
-`nops`, `sstall`/`ss`/`sy` counts, `max_reg`) and a SHA-256 of the binary. A disassembly
+**Output.** Per entry point: `<name>.<stage>.ir3` and `<name>.<stage>.json`. The `.ir3` file is ir3's
+upload unit: the code, padded to at least 4 `nop`s after `end` and to a multiple of 16 instructions, then the
+NIR constant data at `constant_data_offset` if there is any. The JSON has `"format": 1`, the Mesa pin, the
+device `FD690`, the fields above, `constant_data_offset` and ir3's statistics (instruction count, `nops`,
+`sstall`/`ss`/`sy` counts, `max_reg`). As built, the JSON carries no hash: the tests compare files
+directly. A disassembly
 `<name>.<stage>.dis` comes from ir3's own disassembler. JSON is easy to check in tests and easy for the
 later PM4 emitter to read. Decision: mine.
 
@@ -119,9 +123,12 @@ the P2/P3 command path on the board. The notes and the HANDOFF say this outright
 
 ## Tasks
 
-1. Pin and build Mesa (`build_mesa_pin.sh`); the V3D backend builds and links against it, and its 33-shader
-   run is unchanged.
-2. `ir3_backend` skeleton: compiler creation for FD690, one trivial compute shader end to end, JSON and
-   disassembly output, determinism test.
-3. Metal IO lowering (buffers, textures, samplers, stage-in/out) with golden tests.
-4. The 33-shader coverage run, statistics note, HANDOFF.
+1. **Done.** Pin and build Mesa (`build_mesa_pin.sh`); the V3D backend builds and links against it, and its
+   33-shader run is byte-identical.
+2. **Done.** `ir3_backend` plus the `air2ir3` CLI: compiler creation for FD690, JSON and disassembly output,
+   `tests/test_air2ir3.py` (coverage, decode, determinism). The frontend's explicit `load_ubo`/`load_ssbo`/
+   `tex` indices needed no extra IO lowering for the 33 SkyLight shaders: the variables go through ir3's own
+   `ir3_nir_lower_io_vars_to_temporaries` and `ir3_nir_lower_io`.
+3. **Open.** Function-constant input on the CLI, golden tests from hand-built AIR (constant colour, UBO read,
+   SSBO write in compute, `sample_texture_2d`), and a compute shader (SkyLight has none).
+4. **Done.** The 33-shader coverage run and the statistics note; HANDOFF.

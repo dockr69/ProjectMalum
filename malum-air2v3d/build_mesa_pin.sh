@@ -42,7 +42,7 @@ LIBS=(src/compiler/nir/libnir.a src/compiler/libcompiler.a src/util/libmesa_util
       src/broadcom/libbroadcom_v3d.a src/broadcom/libbroadcom-v71.a src/broadcom/libbroadcom-v42.a
       src/broadcom/libv3d_neon.a src/broadcom/cle/libbroadcom_cle.a
       src/freedreno/ir3/libfreedreno_ir3.a src/freedreno/common/libfreedreno_common.a
-      src/freedreno/isa/libir3encode.a src/freedreno/isa/libir3decode.a src/freedreno/isa/ir3-disasm)
+      src/freedreno/isa/libir3encode.a src/freedreno/isa/libir3decode.a src/compiler/isaspec/libisaspec.a src/freedreno/isa/ir3-disasm)
 ninja "${LIBS[@]}"
 [ "$(llvm-ar t src/compiler/nir/libnir.a | wc -l)" -gt 1 ] || { echo "libnir.a is only the stub" >&2; exit 1; }
 echo "[mesa-pin] $MESA_PIN built in $MESA_SRC_DIR/build"
