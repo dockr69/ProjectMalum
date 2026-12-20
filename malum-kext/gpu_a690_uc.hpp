@@ -39,8 +39,26 @@ struct Call {
     const void *sin;
     size_t sin_size;
     void *sleep_ctx;
-    void (*sleep_unlocked)(void *ctx, uint32_t us);
+    /* sleeps about `us` with the lock dropped; returns the microseconds it actually slept (the wait timeout
+     * counts those) */
+    uint32_t (*sleep_unlocked)(void *ctx, uint32_t us);
 };
+
+/* IOReturn for an a690svc code (kIOReturnError for anything unknown). */
+constexpr uint32_t to_ioreturn(int rc) noexcept {
+    switch (rc) {
+    case a690svc::kOk: return 0;
+    case a690svc::kNoEnt: return 0xe00002f0u;   /* kIOReturnNotFound */
+    case a690svc::kNoMem: return 0xe00002bdu;   /* kIOReturnNoMemory */
+    case a690svc::kBusy: return 0xe00002d5u;    /* kIOReturnBusy */
+    case a690svc::kInval: return 0xe00002c2u;   /* kIOReturnBadArgument */
+    case a690svc::kNoSpc: return 0xe00002beu;   /* kIOReturnNoResources */
+    case a690svc::kAgain: return 0xe00002d8u;   /* kIOReturnNotReady */
+    case a690svc::kTimeout: return 0xe00002d6u; /* kIOReturnTimeout */
+    case a690svc::kIo: return 0xe00002cau;      /* kIOReturnIOError */
+    default: return 0xe00002bcu;                /* kIOReturnError */
+    }
+}
 
 /* a690svc error codes; kInval for an unknown selector or a malformed call. */
 int dispatch(a690svc::Service &svc, uint32_t client, Call &call) noexcept;

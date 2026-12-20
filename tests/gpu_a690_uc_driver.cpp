@@ -20,12 +20,14 @@ namespace {
 /* the user client's lock, released while a wait sleeps */
 bool g_locked;
 uint32_t g_sleeps;
-void sleep_unlocked(void *, uint32_t us) {
+/* sleeps 4x what was asked, like a glue rounding up to its sleep granularity: the timeout counts what it reports */
+uint32_t sleep_unlocked(void *, uint32_t us) {
     if (!g_locked) std::abort(); /* sleeping without the lock held: the glue would unlock twice */
     g_locked = false;
     ++g_sleeps;
-    delay_us(nullptr, us);
+    delay_us(nullptr, 4 * us);
     g_locked = true;
+    return 4 * us;
 }
 
 int call(Service &svc, uint32_t client, uint32_t sel, std::vector<uint64_t> in, uint64_t *out, uint32_t nout,
@@ -88,10 +90,21 @@ bool waits_sleep_unlocked() {
     g_sleeps = 0;
     const uint64_t t0 = g_now;
     CHECK(call(*f.svc, c, kWait, {uint32_t(out[0]), 500}, out, 0) == kTimeout);
-    CHECK(g_now - t0 >= 500 && g_now - t0 < 600 && g_sleeps >= 5);
+    CHECK(g_now - t0 >= 500 && g_now - t0 < 800 && g_sleeps >= 2);
     CHECK(call(*f.svc, c, kWait, {fence, 0}, out, 0) == kOk); /* passed: no sleep needed */
     f.svc->shutdown();
     std::printf("PASS waits_sleep_unlocked\n");
+    return true;
+}
+
+bool ioreturn_codes() {
+    CHECK(to_ioreturn(a690svc::kOk) == 0);
+    CHECK(to_ioreturn(a690svc::kNoEnt) == 0xe00002f0u && to_ioreturn(a690svc::kNoMem) == 0xe00002bdu);
+    CHECK(to_ioreturn(a690svc::kBusy) == 0xe00002d5u && to_ioreturn(a690svc::kInval) == 0xe00002c2u);
+    CHECK(to_ioreturn(a690svc::kNoSpc) == 0xe00002beu && to_ioreturn(a690svc::kAgain) == 0xe00002d8u);
+    CHECK(to_ioreturn(a690svc::kTimeout) == 0xe00002d6u && to_ioreturn(a690svc::kIo) == 0xe00002cau);
+    CHECK(to_ioreturn(-1234) == 0xe00002bcu); /* anything else: kIOReturnError */
+    std::printf("PASS ioreturn_codes\n");
     return true;
 }
 
@@ -137,7 +150,7 @@ bool malformed_calls() {
 } // namespace
 
 int main() {
-    if (!(round_trip() && waits_sleep_unlocked() && malformed_calls())) return 1;
+    if (!(round_trip() && waits_sleep_unlocked() && ioreturn_codes() && malformed_calls())) return 1;
     std::printf("PASS gpu_a690_uc\n");
     return 0;
 }

@@ -1,0 +1,326 @@
+#include "gpu_a690_accel.hpp"
+
+#include "placement_new.hpp"
+
+#include "gpu_a690_queue.hpp"
+#include "gpu_a690_service.hpp"
+#include "gpu_a690_uc.hpp"
+#include "malum_platform.hpp"
+#include "vma2_kpi.hpp"
+
+namespace ravyn::gpu_a690_accel {
+
+namespace {
+
+inline constexpr uint32_t kSvcInstanceSize = 0x400u, kUcInstanceSize = 0x200u;
+/* our per-client state inside the user client instance, past IOUserClient's fields (as the Pi5 one) */
+inline constexpr uint32_t kUcStateOffset = 0x180u;
+inline constexpr IOOptionBits kIOMapWriteCombineCache = 0x400u;
+
+struct UcState {
+    uint32_t client;
+    uint32_t open;
+};
+UcState &uc_state(void *self) noexcept {
+    return *reinterpret_cast<UcState *>(static_cast<uint8_t *>(self) + kUcStateOffset);
+}
+
+IOLock *g_lock;
+gpu_spike::Handoff g_h;
+a690queue::Queue *g_queue;
+a690svc::Service *g_svc;
+
+/* ---- client page tables: 64 KiB uncached chunks of 16 tables, allocated on demand ---- */
+inline constexpr uint32_t kChunkBytes = 0x10000u, kTablesPerChunk = 16u, kMaxChunks = 256u;
+struct Chunk {
+    platform::UncachedDmaRegion r;
+    uint32_t used; /* bit i: table i in use */
+};
+Chunk *g_chunks; /* kMaxChunks, from IOMallocData (the kext's RW segment has no room) */
+uint32_t g_nchunks;
+
+void zero_table(uint64_t *t) noexcept {
+    volatile uint64_t *v = t; /* device-type mapping: plain aligned stores only */
+    for (uint32_t i = 0; i < 512u; ++i) v[i] = 0;
+}
+
+uint64_t *table_alloc(void *, uint64_t *phys) noexcept {
+    for (uint32_t c = 0;; ++c) {
+        if (c == g_nchunks) {
+            if (g_nchunks == kMaxChunks || !g_chunks[c].r.alloc(kChunkBytes)) return nullptr;
+            g_chunks[c].used = 0;
+            ++g_nchunks;
+        }
+        Chunk &k = g_chunks[c];
+        if (k.used == (1u << kTablesPerChunk) - 1u) continue;
+        uint32_t i = 0;
+        while (k.used & (1u << i)) ++i;
+        k.used |= 1u << i;
+        auto *t = reinterpret_cast<uint64_t *>(k.r.uncached_va + i * 4096u);
+        zero_table(t);
+        *phys = k.r.phys + i * 4096u;
+        return t;
+    }
+}
+
+Chunk *chunk_of(uint64_t phys, uint32_t &index) noexcept {
+    for (uint32_t c = 0; c < g_nchunks; ++c)
+        if (phys >= g_chunks[c].r.phys && phys - g_chunks[c].r.phys < kChunkBytes) {
+            index = uint32_t((phys - g_chunks[c].r.phys) / 4096u);
+            return &g_chunks[c];
+        }
+    return nullptr;
+}
+
+void table_free(void *, uint64_t phys) noexcept {
+    uint32_t i = 0;
+    if (Chunk *k = chunk_of(phys, i)) k->used &= ~(1u << i);
+}
+
+uint64_t *table_va(void *, uint64_t phys) noexcept {
+    uint32_t i = 0;
+    Chunk *k = chunk_of(phys & ~0xfffull, i);
+    return k ? reinterpret_cast<uint64_t *>(k->r.uncached_va + i * 4096u) : nullptr;
+}
+
+int smmu_flush(void *, int bank) noexcept { return g_h.flush(g_h.ctx, bank); }
+void barrier(void *) noexcept { platform::dsb_sy(); }
+
+/* ---- buffer backings: wired IOBufferMemoryDescriptors; the cookie is the descriptor ---- */
+IOMemoryDescriptor *md_of(uint64_t cookie) noexcept { return reinterpret_cast<IOMemoryDescriptor *>(cookie); }
+
+uint64_t mem_alloc(void *, uint64_t bytes) noexcept {
+    if (bytes == 0 || bytes > a690vm::kMaxBoBytes) return 0;
+    auto *buf = kpi_IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut,
+                                                         size_t(bytes), 4096u);
+    if (!buf) return 0;
+    auto *md = reinterpret_cast<IOMemoryDescriptor *>(buf);
+    if (kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess) {
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(buf));
+        return 0;
+    }
+    if (void *va = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(buf)) {
+        mem_zero(va, size_t(bytes));
+        cpu_cache_clean_inv(va, size_t(bytes)); /* the GPU and a write-combined client map see the zeros */
+    }
+    return reinterpret_cast<uint64_t>(md);
+}
+
+void mem_free(void *, uint64_t cookie) noexcept {
+    IOMemoryDescriptor *md = md_of(cookie);
+    kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(md)); /* a client mapping keeps its own reference */
+}
+
+uint64_t mem_phys(void *, uint64_t cookie, uint64_t off) noexcept {
+    IOByteCount len = 0;
+    return kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md_of(cookie), off, &len, 0u);
+}
+
+void *obj_alloc(void *, size_t n) noexcept {
+    void *p = kpi_IOMallocData(n);
+    if (p) mem_zero(p, n);
+    return p;
+}
+void obj_free(void *, void *p, size_t n) noexcept { kpi_IOFreeData(p, n); }
+
+void q_kick(void *, uint32_t wptr) noexcept { g_h.kick(g_h.ctx, wptr); }
+uint64_t q_now(void *) noexcept { return now_usec(); }
+void q_delay(void *, uint32_t us) noexcept { kpi_IODelay(us); }
+int q_set_ttbr0(void *, uint64_t table) noexcept { return g_h.set_ttbr0(g_h.ctx, table); }
+
+/* WAIT's sleep with the lock dropped: spins for the first 2 ms (short jobs), then sleeps 1 ms at a time. */
+uint32_t sleep_unlocked(void *ctx, uint32_t us) noexcept {
+    uint32_t &spun = *static_cast<uint32_t *>(ctx);
+    kpi_IOLockUnlock(g_lock);
+    uint32_t slept = us;
+    if (spun < 2000u) {
+        kpi_IODelay(us);
+        spun += us;
+    } else {
+        kpi_IOSleep(1u);
+        slept = 1000u;
+    }
+    kpi_IOLockLock(g_lock);
+    return slept;
+}
+
+/* ---- MalumA690UserClient ---- */
+CustomMetaClass g_svc_meta{};
+CustomMetaClass g_uc_meta{};
+uint64_t *g_svc_vptr;
+uint64_t *g_uc_vptr;
+using DtorFn = void (*)(void *);
+DtorFn g_uc_base_dtor;
+
+const OSMetaClass *uc_getMetaClass(const void *) noexcept { return g_uc_meta.as_meta(); }
+OSObject *no_alloc(const OSMetaClass *) noexcept { return nullptr; }
+
+void uc_close_client(void *self) noexcept {
+    kpi_IOLockLock(g_lock);
+    UcState &st = uc_state(self);
+    if (st.open) {
+        const int rc = g_svc->close(st.client); /* the client is gone either way (a zombie until idle) */
+        if (rc != a690svc::kOk) klog("[Q8B-GPU] client %u closed with %d (retired later)\n", st.client, rc);
+        st.open = 0;
+    }
+    kpi_IOLockUnlock(g_lock);
+}
+
+void uc_dtor_d1(void *self) noexcept {
+    uc_close_client(self);
+    if (g_uc_base_dtor) g_uc_base_dtor(self);
+}
+void uc_dtor_d0(void *self) noexcept {
+    uc_dtor_d1(self);
+    kpi_IOFreeData(self, kUcInstanceSize);
+}
+
+IOReturn uc_clientClose(void *self) noexcept {
+    uc_close_client(self);
+    kpi_IOService_terminate(static_cast<IOService *>(self), 0u);
+    return kIOReturnSuccess;
+}
+
+IOReturn uc_clientMemoryForType(void *self, uint32_t type, IOOptionBits *options,
+                                IOMemoryDescriptor **memory) noexcept {
+    if (!memory) return kIOReturnBadArgument;
+    kpi_IOLockLock(g_lock);
+    const UcState &st = uc_state(self);
+    a690vm::BoInfo bi{};
+    const int rc = st.open ? g_svc->gem_info(st.client, type, bi) : a690svc::kNoEnt;
+    if (rc == a690svc::kOk) {
+        IOMemoryDescriptor *md = md_of(bi.cookie);
+        kpi_OSObject_retain(reinterpret_cast<const OSObject *>(md));
+        *memory = md;
+        if (options) *options = (bi.flags & a690vm::kBoCpuCached) ? 0u : kIOMapWriteCombineCache;
+    }
+    kpi_IOLockUnlock(g_lock);
+    return IOReturn(a690uc::to_ioreturn(rc));
+}
+
+IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
+                           IOExternalMethodDispatch *, OSObject *, void *) noexcept {
+    if (!args || args->structureInputDescriptor) return kIOReturnBadArgument; /* submits fit inline */
+    uint32_t spun = 0;
+    a690uc::Call c{selector,        args->scalarInput,         args->scalarInputCount,
+                   args->scalarOutput, args->scalarOutputCount, args->structureInput,
+                   args->structureInputSize, &spun,             sleep_unlocked};
+    kpi_IOLockLock(g_lock);
+    const UcState &st = uc_state(self);
+    const int rc = st.open ? a690uc::dispatch(*g_svc, st.client, c) : a690svc::kNoEnt;
+    kpi_IOLockUnlock(g_lock);
+    args->scalarOutputCount = c.nout;
+    return IOReturn(a690uc::to_ioreturn(rc));
+}
+
+/* ---- MalumA690Accelerator ---- */
+const OSMetaClass *svc_getMetaClass(const void *) noexcept { return g_svc_meta.as_meta(); }
+void dtor_noop(void *) noexcept {}
+
+IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t type, OSDictionary *props,
+                            IOUserClient **handler) noexcept {
+    if (!handler) return kIOReturnBadArgument;
+    void *mem = kpi_IOMallocData(kUcInstanceSize);
+    if (!mem) return kIOReturnNoMemory;
+    mem_zero(mem, kUcInstanceSize);
+    kpi_IOUserClient_ctor(mem, g_uc_meta.as_meta());
+    install_vptr(mem, g_uc_vptr);
+    kpi_OSMetaClass_instanceConstructed(g_uc_meta.as_meta());
+    auto *uc = static_cast<IOService *>(mem);
+    IOReturn rc = kIOReturnError;
+    if (kpi_IOUserClient_initWithTask4(mem, task, security, type, props)) {
+        kpi_IOLockLock(g_lock);
+        uint32_t client = 0;
+        const int orc = g_svc->open(client);
+        if (orc == a690svc::kOk) uc_state(mem) = UcState{client, 1u};
+        kpi_IOLockUnlock(g_lock);
+        rc = IOReturn(a690uc::to_ioreturn(orc));
+    }
+    if (rc == kIOReturnSuccess && kpi_IOService_attach(uc, static_cast<IOService *>(self)) &&
+        kpi_IOService_start(uc, static_cast<IOService *>(self))) {
+        *handler = static_cast<IOUserClient *>(mem);
+        return kIOReturnSuccess;
+    }
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(mem)); /* the dtor closes an opened client */
+    return rc == kIOReturnSuccess ? kIOReturnError : rc;
+}
+
+IOReturn svc_newUserClient4(void *self, task_t task, void *security, uint32_t type,
+                            IOUserClient **handler) noexcept {
+    return svc_newUserClient5(self, task, security, type, nullptr, handler);
+}
+
+bool build_service() noexcept {
+    g_lock = kpi_IOLockAlloc();
+    g_chunks = static_cast<Chunk *>(obj_alloc(nullptr, sizeof(Chunk) * kMaxChunks));
+    void *qmem = obj_alloc(nullptr, sizeof(a690queue::Queue));
+    void *smem = obj_alloc(nullptr, sizeof(a690svc::Service));
+    if (!g_lock || !g_chunks || !qmem || !smem) return false;
+    for (uint32_t i = 0; i < kMaxChunks; ++i) new (&g_chunks[i]) Chunk{};
+    g_queue = new (qmem) a690queue::Queue(*g_h.ring, g_h.fence, g_h.fence_iova, g_h.info_iova, g_h.user_table,
+                                          a690queue::Env{nullptr, q_kick, q_now, q_delay, q_set_ttbr0});
+    g_svc = new (smem) a690svc::Service(*g_queue,
+                                        gpu_smmu::Env{nullptr, table_alloc, table_free, table_va, smmu_flush, barrier},
+                                        a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys},
+                                        a690svc::ObjEnv{nullptr, obj_alloc, obj_free});
+    return true;
+}
+
+} // namespace
+
+bool start(const gpu_spike::Handoff &h) noexcept {
+    if (g_svc || !h.ring || !h.fence || !h.flush || !h.set_ttbr0 || !h.kick) return false;
+    g_h = h;
+    if (!build_service()) {
+        klog("[Q8B-GPU] accelerator: out of memory\n");
+        return false;
+    }
+    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
+    const bool metas = g_uc_meta.init("MalumA690UserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize,
+                                      no_alloc) &&
+                       g_svc_meta.init("MalumA690Accelerator", &kpi_gMetaClass_IOService, kSvcInstanceSize,
+                                       no_alloc);
+    mod_load_end(mod);
+    g_uc_vptr = metas ? clone_vtable(kpi_vtable_IOUserClient, kpi::kVtableSlotsIOUserClient) : nullptr;
+    g_svc_vptr = metas ? clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService) : nullptr;
+    void *inst = kpi_IOMallocData(kSvcInstanceSize);
+    if (!g_uc_vptr || !g_svc_vptr || !inst) {
+        klog("[Q8B-GPU] accelerator: class setup failed\n");
+        return false;
+    }
+    g_uc_base_dtor = reinterpret_cast<DtorFn>(g_uc_vptr[kpi::kSlotDtorD1]);
+    set_vslot(g_uc_vptr, kpi::kSlotDtorD1, uc_dtor_d1);
+    set_vslot(g_uc_vptr, kpi::kSlotDtorD0, uc_dtor_d0);
+    set_vslot(g_uc_vptr, kpi::kSlotGetMetaClass, uc_getMetaClass);
+    set_vslot(g_uc_vptr, kpi::kSlotUCClientClose, uc_clientClose);
+    set_vslot(g_uc_vptr, kpi::kSlotUCClientMemoryForType, uc_clientMemoryForType);
+    set_vslot(g_uc_vptr, kpi::kSlotUCExternalMethod, uc_externalMethod);
+    set_vslot(g_svc_vptr, kpi::kSlotDtorD1, dtor_noop);
+    set_vslot(g_svc_vptr, kpi::kSlotDtorD0, dtor_noop);
+    set_vslot(g_svc_vptr, kpi::kSlotGetMetaClass, svc_getMetaClass);
+    set_vslot(g_svc_vptr, kpi::kSlotNewUserClient5, svc_newUserClient5);
+    set_vslot(g_svc_vptr, kpi::kSlotNewUserClient4, svc_newUserClient4);
+
+    mem_zero(inst, kSvcInstanceSize);
+    auto *svc = static_cast<IOService *>(inst);
+    kpi_IOService_ctor(svc, g_svc_meta.as_meta());
+    install_vptr(svc, g_svc_vptr);
+    kpi_OSMetaClass_instanceConstructed(g_svc_meta.as_meta());
+    if (!kpi_IOService_init(svc, nullptr)) return false;
+    kpi_IORegistryEntry_setName(svc, "MalumA690Accelerator", nullptr);
+    kpi_IORegistryEntry_setPropStr(svc, "IOClass", "MalumA690Accelerator");
+    kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "MalumA690UserClient");
+    kpi_IORegistryEntry_setPropStr(svc, "model", "Qualcomm Adreno 690");
+    kpi_IORegistryEntry_setPropU64(svc, "malum-gpu-abi", 1ULL, 32u);
+    kpi_IORegistryEntry_setPropU64(svc, "gpu-id", a690svc::kGpuId, 32u);
+    kpi_IORegistryEntry_setPropU64(svc, "chip-id", a690svc::kChipId, 32u);
+    IOService *resources = kpi_IOService_getResourceService();
+    if (!resources || !kpi_IOService_attach(svc, resources)) return false;
+    kpi_IOService_start(svc, resources);
+    kpi_IOService_registerService(svc, 0u);
+    klog("[Q8B-GPU] MalumA690Accelerator registered (P3 service, ABI 1)\n");
+    return true;
+}
+
+} // namespace ravyn::gpu_a690_accel

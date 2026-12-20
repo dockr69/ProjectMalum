@@ -1,0 +1,18 @@
+#pragma once
+/* The A690 P3 service in IOKit: `MalumA690Accelerator` (an IOService) and its `MalumA690UserClient`. The logic
+ * is host-tested elsewhere (a690svc::Service, a690uc::dispatch); this file only wires it to the kernel:
+ * one IOLock around the service, buffer backings as IOBufferMemoryDescriptors (mapped to the client by
+ * clientMemoryForType with the buffer's handle as the type), client page tables from uncached DMA chunks.
+ *
+ * Open to any task, like the Pi5 accelerator (single-user bring-up policy): each client gets its own GPU
+ * address space (TTBR0 table), and its buffers are reachable only through its own handles. */
+
+#include "gpu_spike.hpp"
+
+namespace ravyn::gpu_a690_accel {
+
+/* Builds the queue and the service on a bring-up's handoff and registers the accelerator. False (logged) when
+ * memory or the registration fails; the GPU is then left as the spike left it. Called once. */
+bool start(const gpu_spike::Handoff &h) noexcept;
+
+} // namespace ravyn::gpu_a690_accel

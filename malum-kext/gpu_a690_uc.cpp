@@ -81,14 +81,15 @@ int dispatch(a690svc::Service &svc, uint32_t client, Call &c) noexcept {
     case kWait: {
         if (c.in[1] > kMaxWaitUs) return a690svc::kInval;
         const uint32_t fence = static_cast<uint32_t>(c.in[0]), timeout = static_cast<uint32_t>(c.in[1]);
-        for (uint32_t slept = 0;; slept += kWaitPollUs) {
+        for (uint32_t slept = 0;;) {
             rc = svc.poll(client, fence); /* re-checks the client: it may have closed while we slept */
             if (rc != a690svc::kAgain) break;
             if (slept >= timeout || !c.sleep_unlocked) {
                 rc = a690svc::kTimeout;
                 break;
             }
-            c.sleep_unlocked(c.sleep_ctx, kWaitPollUs);
+            const uint32_t us = c.sleep_unlocked(c.sleep_ctx, kWaitPollUs);
+            slept = us > timeout - slept ? timeout : slept + (us ? us : 1); /* no overflow, always progresses */
         }
         break;
     }

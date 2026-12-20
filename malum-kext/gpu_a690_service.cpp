@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gpu_a690_service.hpp"
 
-#include <new> /* placement new only */
+#include "placement_new.hpp" /* placement new only */
 
 namespace ravyn::a690svc {
 
