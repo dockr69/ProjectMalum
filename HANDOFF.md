@@ -80,7 +80,7 @@ Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifi
   `docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md`,
   `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`.
 
-## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Code-Stand `q8b-port` @ `91e543f`, 2026-12-20)
+## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Code-Stand `q8b-port` @ `013c7c6`, 2026-12-20)
 
 Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G1–G11) und USB-NCM-Spec.
 
@@ -118,6 +118,19 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
   Alle Registerwerte nur `[oss]`/`[host]`; offen am Board: BAR-Größen, PHY-ID, Link, MAC-Adressquelle (jetzt aus
   der NVMe-Seriennummer abgeleitet), Linux' QCA808x-Tuning. Board-Dateien in ~/Downloads/radxa-dragon-q8b auf ABI 10
   neu gebaut (relay, relay-8cpu, kext-ncm, neu: userland).
+  **Userland + Crossover [qemu]:** DLIL hängt beide Controller als `en0`/`en1` an (MTU 1500), 0 Panics über ~6 h;
+  der Netzwerk-Stack sendet aber keinen Frame (ohne konfigurierten Netzwerkdienst bleiben die Schnittstellen
+  down) — `outputStart` aus dem Stack ist damit unter QEMU **nicht** belegt (Log `userland-eth.log`).
+- **USB-Minors (efc595c, 60e221a):** M1 ZLP nach Wire-MPS, M2 ep0-IN-ZLP bei Länge < wLength (verkettetes
+  ControlData-TRB-Paar), M3 ep0-Stall nicht gelatcht, M4 Bounce-Puffer wächst (Endpoint vorher per EndTransfer
+  stillgelegt), M5 EndTransfer vor Reaktivierung, M6 Control-OUT > Puffer → Stall, M8 Tests Bulk-ZLP-Paar und
+  Control-OUT-Datenphase. M7 (CSFTRST vor PRTCAPDIR) bleibt fürs Board.
+- **air2v3d `enable_pcc` (3cd74a7):** Ursache war die Substring-Suche `.f.f` in `air.convert.f.f32.u.i8` (Ziel-
+  typ als Quelle gelesen → `f2f32` aus 8 Bit → Mesa-Assert). Jetzt tokenweise geparst (host-getestet), ungültige
+  Float-Breiten → `UNSUPPORTED_IR`. Gegen die echte SkyLight-Metallib noch nicht neu gelaufen (braucht Mesa-Build).
+- **GPU P1 Slice 1 (013c7c6):** `malum-kext/gpu_a690_init.{hpp,cpp}` — `a6xx_hw_init` (148 Writes) + CP-Protect-
+  Tabelle als Daten aus PDDRMmsm @ 6c726b7 (MIT-Option, Hinweis erhalten), noch nicht im Kext verlinkt; Test pinnt
+  die Sequenz per Hash, unabhängig aus dem PDDRMmsm-Quelltext nachgerechnet.
 - **Stub G11 (ABI 9, 0aa6f54):** Loader übergibt die gpucc-Basis; der Stub liest CX/GX-GDSC nach EBS und loggt
   sie (QEMU: Skip-Pfad ohne gpucc-Knoten belegt).
 - **Board-Dateien:** `~/Downloads/radxa-dragon-q8b` (noch ABI 8, Neubau nach Ethernet Task 8; Bundles relay / relay-8cpu / kext-ncm +
@@ -228,13 +241,12 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    nicht). Danach Bundles laut `LIESMICH.txt`; zuletzt USB-NCM mit dem Mac über ein USB-C-Messgerät.
 
 **Ohne Board:**
-1. **Ethernet-Sendeseite über den Netzwerk-Stack** (`outputStart`) im Userland-Lauf mit `--eth-crossover`
-   belegen, BSD-Namen von configd festhalten; `qemu_xnu`-Userland-Checks aus echten Logzeilen.
+1. **Ethernet-Sendeseite über den Netzwerk-Stack** (`outputStart`): im Userland-Lauf ein Interface hochbringen
+   (z. B. `ifconfig en0 inet … up` in Single-User über `--send`) und den ersten Stack-Frame belegen.
 2. **NVMe-Userland:** `mobileactivation`-Abstürze ansehen (vermutlich fehlende Geräteidentität, nicht blockierend).
-3. **GPU** (Priorität 5): P0-Rest (Task 2/4/5/7), P1 host-testbare Extraktion, Offline-Compiler AIR→NIR→ir3
-   (33 WindowServer-Shader); `enable_pcc`-Absturz in `malum-air2v3d` beheben.
-4. Kleinkram: aufgeschobene USB-Minors M1–M8
-   (`.superpowers/sdd/2026-12-18-q8b-usb-ncm/progress.md`).
+3. **GPU** (Priorität 5): P0-Rest (Task 2/4/5/7), P1 weitere Slices (GPU-SMMU-500, GMU/HFI/Firmware-Parsing,
+   CP/Ring/PM4), Offline-Compiler AIR→NIR→ir3 (33 WindowServer-Shader); `enable_pcc`-Fix gegen die echte
+   Metallib nachprüfen.
 
 ## 8. Offene Fragen / Blocker
 
