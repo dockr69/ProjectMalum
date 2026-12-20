@@ -267,7 +267,11 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 
 **Ohne Board:**
 1. **Ethernet:** unter QEMU durch (Opkts bestätigt 2026-12-20); Board offen.
-2. **NVMe-Userland:** `mobileactivation`-Abstürze ansehen (vermutlich fehlende Geräteidentität, nicht blockierend).
+2. **NVMe-Userland:** Geräteidentität im DT gesetzt (80687e2: Seriennummern, Modell, Region, chip-id FE00,
+   board-id 0x20). QEMU-Lauf 2026-12-20 (30 min, `userland-identity.log`): 0 Panics, **0** „crashed:
+   mobileactivation“-Zeilen (vorher 8, erste ab Zeile 1214; der neue Log läuft bis Zeile 1682).
+   `ReportCrashService` ist ähnlich aktiv wie vorher (32 vs. 33 Keystore-Anfragen): stille, gemeldete Abstürze
+   sind damit nicht ausgeschlossen. Aktivierungs-Attestierung scheitert in VMs ohnehin by design (Recherche B1).
 3. **GPU** (Priorität 5): P2-Spike Schritte 0–12 gebaut und host-getestet (10 = ir3-Compute cs_iota per IB,
    11 = cs_saxpy mit Float-FMA und Konstanten-Buffer, 12 = erster Draw: RECTLIST über VS+FS in ein 32×32-RGBA8-
    Target im Sysmem, nach turnips r3d-Pfad; Dispatch- und Draw-Wörter gegen Mesas a6xx-Header geprüft;
