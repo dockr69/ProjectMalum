@@ -87,6 +87,28 @@ class TestAir2Ir3SkyLight(unittest.TestCase):
                 with self.subTest(f.name):
                     self.assertEqual(f.read_bytes(), (self.out[1] / f.name).read_bytes())
 
+    def compile_uber(self, *fc: str) -> subprocess.CompletedProcess:
+        args = [BIN, str(METALLIB), "--entry", "UberCompositeFragment", "--out-dir", self.tmp.name]
+        for f in fc:
+            args += ["--fc", f]
+        return subprocess.run(args, capture_output=True, text=True, timeout=120)
+
+    def test_enable_pcc_compiles(self) -> None:
+        """Function constant 7 (enable_pcc) once crashed the frontend (air.convert kinds, then u2f32 of a 1-bit
+        bool, which ir3's NIR validation rejects)."""
+        r = self.compile_uber("7=true")
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+
+    def test_enable_cc_is_an_explicit_reject(self) -> None:
+        r = self.compile_uber("6=true")  # air.sample_texture_1d_array, the one AIR call the frontend lacks
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("UNSUPPORTED_IR", r.stderr)
+
+    def test_malformed_function_constant(self) -> None:
+        for bad in ("x=true", "7", "7=", "=1", "7=1.5x"):
+            with self.subTest(bad):
+                self.assertEqual(self.compile_uber(bad).returncode, 1)
+
     @unittest.skipUnless(DISASM and Path(DISASM).is_file(), "set IR3_DISASM to Mesa's ir3-disasm")
     def test_every_instruction_decodes(self) -> None:
         """Mesa's standalone decoder, not the compiler's own printout: every instruction word decodes once

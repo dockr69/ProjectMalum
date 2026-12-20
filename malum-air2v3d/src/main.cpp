@@ -1,4 +1,5 @@
 #include "air2v3d/air2v3d.h"
+#include "fc_arg.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -17,7 +18,8 @@ void print_usage(const char *argv0) {
               << "  --bgra              Enable BGRA8Unorm R/B channel swap\n"
               << "  --dump-nir          Print translated Mesa NIR before V3D lowering\n"
               << "  --disasm            Print Broadcom V3D 7.1.7 QPU disassembly\n"
-              << "  --out-bin <path>    Write raw 64-bit QPU binary instructions\n";
+              << "  --out-bin <path>    Write raw 64-bit QPU binary instructions\n"
+              << "  --fc N=VALUE        Metal function constant N: true|false, INT or FLOAT (repeatable)\n";
 }
 
 } // namespace
@@ -31,6 +33,7 @@ int main(int argc, char **argv) {
     std::string input_path = argv[1];
     std::string out_bin;
     Air2V3DCompileOptions opts = air2v3d_default_options();
+    air2v3d::FcArgs fcs;
 
     for (int i = 2; i < argc; ++i) {
         std::string arg = argv[i];
@@ -52,12 +55,18 @@ int main(int argc, char **argv) {
             opts.emit_disassembly = true;
         } else if (arg == "--out-bin" && i + 1 < argc) {
             out_bin = argv[++i];
+        } else if (arg == "--fc" && i + 1 < argc) {
+            if (!fcs.add(argv[++i])) {
+                print_usage(argv[0]);
+                return 1;
+            }
         } else {
             print_usage(argv[0]);
             return 1;
         }
     }
 
+    fcs.apply(opts);
     std::ifstream ifs(input_path, std::ios::binary);
     if (!ifs) {
         std::cerr << "Error: cannot open " << input_path << "\n";

@@ -27,6 +27,34 @@ namespace air2v3d {
 
 namespace {
 
+nir_def *emit_int_to_float(nir_builder *b, nir_def *src, unsigned dst_bits, bool is_signed) {
+    switch (air2v3d::int_to_float(src->bit_size, is_signed)) {
+    case air2v3d::IntToFloat::B2F:
+        return nir_b2fN(b, src, dst_bits);
+    case air2v3d::IntToFloat::NegB2F:
+        return nir_fneg(b, nir_b2fN(b, src, dst_bits));
+    case air2v3d::IntToFloat::I2F:
+        return nir_i2fN(b, src, dst_bits);
+    case air2v3d::IntToFloat::U2F:
+        break;
+    }
+    return nir_u2fN(b, src, dst_bits);
+}
+
+nir_def *emit_int_widen(nir_builder *b, nir_def *src, unsigned dst_bits, bool is_signed) {
+    switch (air2v3d::int_widen(src->bit_size, is_signed)) {
+    case air2v3d::IntWiden::B2I:
+        return nir_b2iN(b, src, dst_bits);
+    case air2v3d::IntWiden::NegB2I:
+        return nir_ineg(b, nir_b2iN(b, src, dst_bits));
+    case air2v3d::IntWiden::I2I:
+        return nir_i2iN(b, src, dst_bits);
+    case air2v3d::IntWiden::U2U:
+        break;
+    }
+    return nir_u2uN(b, src, dst_bits);
+}
+
 mesa_shader_stage to_mesa_stage(Air2V3DStage s) {
     switch (s) {
     case AIR2V3D_STAGE_VERTEX:
@@ -767,18 +795,14 @@ class AirToNirTranslator {
             }
             if (dst_f && src_f)
                 values_[&ci] = nir_f2fN(&b_, a, dst_bits);
-            else if (dst_f && src_s)
-                values_[&ci] = nir_i2fN(&b_, a, dst_bits);
             else if (dst_f)
-                values_[&ci] = nir_u2fN(&b_, a, dst_bits);
+                values_[&ci] = emit_int_to_float(&b_, a, dst_bits, src_s);
             else if (src_f && dst_s)
                 values_[&ci] = nir_f2iN(&b_, a, dst_bits);
             else if (src_f)
                 values_[&ci] = nir_f2uN(&b_, a, dst_bits);
-            else if (src_s)
-                values_[&ci] = nir_i2iN(&b_, a, dst_bits);
             else
-                values_[&ci] = nir_u2uN(&b_, a, dst_bits);
+                values_[&ci] = emit_int_widen(&b_, a, dst_bits, src_s);
             return true;
         }
         if (op.starts_with("air.abs.") || callee->getIntrinsicID() == llvm::Intrinsic::abs) {
@@ -1392,10 +1416,9 @@ class AirToNirTranslator {
                     unsigned dst_bits = llvm_scalar_bits(cast->getType());
                     switch (cast->getOpcode()) {
                     case llvm::Instruction::SIToFP:
-                        values_[&inst] = nir_i2fN(&b_, src, dst_bits);
-                        break;
                     case llvm::Instruction::UIToFP:
-                        values_[&inst] = nir_u2fN(&b_, src, dst_bits);
+                        values_[&inst] =
+                            emit_int_to_float(&b_, src, dst_bits, cast->getOpcode() == llvm::Instruction::SIToFP);
                         break;
                     case llvm::Instruction::FPToSI:
                         values_[&inst] = nir_f2iN(&b_, src, dst_bits);
@@ -1413,10 +1436,8 @@ class AirToNirTranslator {
                         values_[&inst] = nir_f2fN(&b_, src, dst_bits);
                         break;
                     case llvm::Instruction::SExt:
-                        values_[&inst] = nir_i2iN(&b_, src, dst_bits);
-                        break;
                     case llvm::Instruction::ZExt:
-                        values_[&inst] = nir_u2uN(&b_, src, dst_bits);
+                        values_[&inst] = emit_int_widen(&b_, src, dst_bits, cast->getOpcode() == llvm::Instruction::SExt);
                         break;
                     case llvm::Instruction::Trunc:
                         values_[&inst] = nir_u2uN(&b_, src, dst_bits);

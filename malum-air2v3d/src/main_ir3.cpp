@@ -3,8 +3,10 @@
  * .dis (ir3's disassembly). Design: docs/superpowers/specs/2026-12-20-q8b-air-ir3-offline-compiler-design.md */
 #include "air_module.hpp"
 #include "air_to_nir.hpp"
+#include "fc_arg.hpp"
 #include "ir3_backend.hpp"
 
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -149,8 +151,16 @@ const char *status_name(Air2V3DStatus st) {
     return "UNKNOWN";
 }
 
+/* The entry name comes from the input file: it becomes a file name only if it cannot leave out_dir. */
+bool safe_file_name(const std::string &n) {
+    if (n.empty() || n[0] == '.' || n.size() > 200) return false;
+    for (unsigned char c : n)
+        if (!(std::isalnum(c) || c == '_' || c == '-' || c == '.')) return false;
+    return true;
+}
+
 int usage(const char *argv0) {
-    std::cerr << "Usage: " << argv0 << " <input.metallib|.air|.ll> --entry <name> --out-dir <dir> [--dump-nir]\n";
+    std::cerr << "Usage: " << argv0 << " <input.metallib|.air|.ll> --entry <name> --out-dir <dir> [--fc N=true|false|INT|FLOAT]... [--dump-nir]\n";
     return 1;
 }
 
@@ -160,18 +170,22 @@ int main(int argc, char **argv) {
     if (argc < 2) return usage(argv[0]);
     std::string out_dir;
     Air2V3DCompileOptions opts = default_options();
+    air2v3d::FcArgs fcs;
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
         if (a == "--entry" && i + 1 < argc)
             opts.entry_name = argv[++i];
         else if (a == "--out-dir" && i + 1 < argc)
             out_dir = argv[++i];
-        else if (a == "--dump-nir")
+        else if (a == "--fc" && i + 1 < argc) {
+            if (!fcs.add(argv[++i])) return usage(argv[0]);
+        } else if (a == "--dump-nir")
             opts.emit_nir_text = true;
         else
             return usage(argv[0]);
     }
     if (out_dir.empty()) return usage(argv[0]);
+    fcs.apply(opts);
 
     std::ifstream ifs(argv[1], std::ios::binary);
     if (!ifs) {
@@ -206,6 +220,10 @@ int main(int argc, char **argv) {
         return 2;
     }
 
+    if (!safe_file_name(prog.entry_name)) {
+        std::cerr << "Error: entry name is not a safe file name (allowed: A-Z a-z 0-9 _ - ., no leading .)\n";
+        return 1;
+    }
     const std::string base = out_dir + "/" + prog.entry_name + "." + stage_tag(prog.stage);
     const std::string json = program_json(prog);
     if (!write_file(base + ".ir3", prog.bin.data(), prog.bin.size() * 4) ||

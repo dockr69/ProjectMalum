@@ -36,6 +36,18 @@ it is skipped.
   layout the PM4 emitter will use is open (research §5.3).
 - Register pressure is tiny (highest `max_reg` 3, 16 waves): these are 2D compositing shaders.
 
+## Function constants of `UberCompositeFragment` (both backends, `--fc N=true`, one at a time)
+
+12 of the 14 branches compile with V3D and ir3. FC 6 (`enable_cc`) is an explicit `UNSUPPORTED_IR`
+(`air.sample_texture_1d_array`, the one AIR call the frontend lacks). FC 7 (`enable_pcc`) used to crash:
+
+- 3cd74a7 fixed reading `air.convert` kinds by substring.
+- ir3's NIR validation then found a second fault the V3D path had let through: `u2f32` on a 1-bit boolean.
+  `uitofp`/`sitofp`/`zext`/`sext` and `air.convert` from `i1` now use `b2f`/`b2i`, with a negation for the signed
+  forms, decided in `air_convert.hpp` (host-tested).
+- FC 7 now compiles to 104 V3D and 137 ir3 instructions. The 33 default binaries of both backends are
+  byte-identical before and after the fix.
+
 ## Per shader
 
 | Entry | Stage | Instrs (rpt unrolled) | Code slots | max_reg | constlen (vec4) | Preamble | nops | Const data (B) | Bindings | Notable ops |

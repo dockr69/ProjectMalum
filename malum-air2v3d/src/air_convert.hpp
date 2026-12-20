@@ -28,6 +28,21 @@ inline bool parse_air_convert(std::string_view op, ConvertKinds &out) noexcept {
     return true;
 }
 
+/* NIR booleans are 1 bit, and u2f/i2f/u2u/i2i reject 1-bit sources: a bool becomes 0/1 through b2f/b2i, and a
+ * signed bool (LLVM sitofp/sext of i1) is 0/-1. */
+enum class IntToFloat { U2F, I2F, B2F, NegB2F };
+enum class IntWiden { U2U, I2I, B2I, NegB2I };
+
+inline IntToFloat int_to_float(unsigned src_bits, bool is_signed) noexcept {
+    if (src_bits == 1) return is_signed ? IntToFloat::NegB2F : IntToFloat::B2F;
+    return is_signed ? IntToFloat::I2F : IntToFloat::U2F;
+}
+
+inline IntWiden int_widen(unsigned src_bits, bool is_signed) noexcept {
+    if (src_bits == 1) return is_signed ? IntWiden::NegB2I : IntWiden::B2I;
+    return is_signed ? IntWiden::I2I : IntWiden::U2U;
+}
+
 /* NIR's float conversions take only 16-, 32- and 64-bit floats. */
 inline bool nir_float_bits(unsigned bits) noexcept {
     return bits == 16 || bits == 32 || bits == 64;
