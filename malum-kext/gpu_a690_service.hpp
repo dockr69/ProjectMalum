@@ -46,9 +46,13 @@ inline constexpr uint32_t kMaxClients = 32;
 /* No fence progress for this long with work outstanding: the watchdog declares a hang (msm's hangcheck looks
  * at CP progress every 500 ms; with only the fence to go by, a generous window keeps long jobs alive). */
 inline constexpr uint32_t kHangUs = 5u * 1000u * 1000u;
-/* Hangs after which the queue still re-arms when the fence catches up; past that it stays stopped (a client
- * reopening to hang the GPU again costs everyone at most this many stalls; the glue also bans its task). */
+/* The queue re-arms after a hang (when the fence catches up) only while at most kMaxRevives hangs fell within
+ * the last kReviveWindowUs: a client reopening to hang the GPU again costs everyone at most that many stalls a
+ * minute, and cannot stop the GPU for good either (the glue also refuses the culprit's task). */
 inline constexpr uint32_t kMaxRevives = 3;
+inline constexpr uint64_t kReviveWindowUs = 60ull * 1000u * 1000u;
+/* Owners of outstanding submissions by seqno: more than the ring can hold (8192 words, >= 15 a submission). */
+inline constexpr uint32_t kOwnerSlots = 1024;
 
 struct ObjEnv {
     void *ctx;
@@ -85,15 +89,19 @@ public:
     /* The caller decided the GPU hung: counts a fault and stops the queue. */
     void hang() noexcept;
     /* Called with the time on every entry and while waiters sleep: hang() once the fence has not moved for
-     * kHangUs with work outstanding; every client with a submission still outstanding then is refused from
-     * then on (kIo: it hung the GPU, or was queued behind the job that did). Should the fence still reach the
-     * last submission, the queue re-arms for the others. A GPU that never finishes needs the reset (open). */
+     * kHangUs with work outstanding. The client whose submission is at the head of the queue (the oldest not
+     * completed) is refused from then on (kIo); clients merely queued behind it are not. Should the fence still
+     * reach the last submission, the queue re-arms (bounded, see kMaxRevives). A GPU that never finishes needs
+     * the reset (open). */
     void watchdog(uint64_t now_us) noexcept;
     /* Frees closed buffers and zombie clients whose fences passed. */
     void reap() noexcept;
 
     /* True for a live client a declared hang shut out (unknown handles: false). */
     bool banned(uint32_t client) const noexcept;
+    /* The client handle whose submission was at the head of the queue at the last declared hang (0: none). It
+     * may have closed since; the handle stays unique (generation-tagged). */
+    uint32_t culprit() const noexcept { return culprit_; }
     uint32_t clients() const noexcept;
     uint32_t zombies() const noexcept;
     /* Destroys every client and zombie: only with the GPU stopped. */
@@ -108,6 +116,8 @@ private:
         bool live, zombie, retiring; /* retiring: the switch off its table is on the ring */
     };
     Client *find(uint32_t client) noexcept;
+    bool may_revive() const noexcept;
+    int retire(a690vm::Vm &vm, uint32_t &seqno) noexcept; /* retire_vm, recording the seqno as no client's */
     void destroy(Client &c) noexcept;
 
     a690queue::Queue &q_;
@@ -116,6 +126,11 @@ private:
     ObjEnv obj_;
     Client clients_[kMaxClients]{};
     uint32_t faults_ = 0;
+    uint32_t culprit_ = 0;
+    uint32_t owner_[kOwnerSlots]{}; /* client handle by seqno % kOwnerSlots, 0 for the service's own */
+    uint64_t now_us_ = 0;           /* the watchdog's last time */
+    uint64_t hang_us_[kMaxRevives + 1]{};
+    uint32_t nhangs_ = 0;
     uint32_t seen_fence_ = 0; /* the watchdog's last observed fence and when it moved (or work began) */
     uint64_t seen_us_ = 0;
     bool watching_ = false;

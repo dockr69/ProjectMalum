@@ -26,8 +26,10 @@ UcState &uc_state(void *self) noexcept {
 }
 
 IOLock *g_lock;
-/* who owns each service client slot, and the tasks a declared hang shut out: they may not reconnect (a raw
- * task pointer: a later process reusing the address is refused too, an accepted bring-up trade-off) */
+/* who owned each service client slot (kept after close until the slot is reused, so a culprit that already
+ * closed is still found by its generation-tagged handle), and the tasks a declared hang named as culprit: they
+ * may not reconnect. Bring-up trade-offs: a raw task pointer (no task reference KPI here), so a later process
+ * reusing the address is refused too; the 8-entry list forgets its oldest culprit. */
 struct SlotOwner {
     uint32_t client;
     task_t task;
@@ -150,9 +152,10 @@ int q_set_ttbr0(void *, uint64_t table) noexcept { return g_h.set_ttbr0(g_h.ctx,
 void tick() noexcept {
     const bool was_dead = g_queue->dead();
     g_svc->watchdog(now_usec());
-    if (!was_dead && g_queue->dead())
+    if (!was_dead && g_queue->dead() && g_svc->culprit())
         for (const SlotOwner &o : g_owner)
-            if (o.task && g_svc->banned(o.client) && !task_banned(o.task)) g_banned[g_nbanned++ % kBannedTasks] = o.task;
+            if (o.task && o.client == g_svc->culprit() && !task_banned(o.task))
+                g_banned[g_nbanned++ % kBannedTasks] = o.task;
     if (!was_dead && g_queue->dead())
         klog("[Q8B-GPU] no fence progress for %u ms with work queued: GPU declared hung, submissions stopped\n",
              a690svc::kHangUs / 1000u);
@@ -191,7 +194,6 @@ void uc_close_client(void *self) noexcept {
     kpi_IOLockLock(g_lock);
     UcState &st = uc_state(self);
     if (st.open) {
-        owner_of(st.client) = SlotOwner{};
         const int rc = g_svc->close(st.client); /* the client is gone either way (a zombie until idle) */
         if (rc != a690svc::kOk) klog("[Q8B-GPU] client %u closed with %d (retired later)\n", st.client, rc);
         st.open = 0;

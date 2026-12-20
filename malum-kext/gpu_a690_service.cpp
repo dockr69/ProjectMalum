@@ -83,7 +83,7 @@ int Service::close(uint32_t client) noexcept {
     Client *c = find(client);
     if (!c) return kNoEnt;
     uint32_t seqno = 0;
-    const int rc = q_.retire_vm(*c->vm, seqno);
+    const int rc = retire(*c->vm, seqno);
     c->live = false;
     c->zombie = true;
     /* without the switch on the ring the table may stay current until the GPU is reset */
@@ -146,6 +146,7 @@ int Service::submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &
     if (rc == kOk) {
         c->last_seqno = fence;
         c->submitted = true;
+        owner_[fence % kOwnerSlots] = client;
     }
     return rc;
 }
@@ -167,15 +168,31 @@ int Service::wait(uint32_t client, uint32_t fence, uint32_t timeout_us) noexcept
 
 void Service::hang() noexcept {
     ++faults_;
-    q_.fail();
+    hang_us_[nhangs_++ % (kMaxRevives + 1)] = now_us_;
     const uint32_t done = q_.completed();
-    for (Client &c : clients_)
-        if (c.live && c.submitted && !gpu_ring::fence_passed(done, c.last_seqno)) c.banned = true;
+    culprit_ = done != q_.last() ? owner_[(done + 1) % kOwnerSlots] : 0;
+    q_.fail();
+    if (Client *c = find(culprit_)) c->banned = true;
+}
+
+int Service::retire(a690vm::Vm &vm, uint32_t &seqno) noexcept {
+    const uint32_t before = q_.last();
+    const int rc = q_.retire_vm(vm, seqno);
+    if (rc == a690queue::kOk && seqno != before) owner_[seqno % kOwnerSlots] = 0; /* the service's own */
+    return rc;
+}
+
+bool Service::may_revive() const noexcept {
+    if (nhangs_ <= kMaxRevives) return true;
+    /* the (kMaxRevives + 1)-th most recent hang must have left the window */
+    const uint64_t oldest = hang_us_[nhangs_ % (kMaxRevives + 1)];
+    return now_us_ - oldest > kReviveWindowUs;
 }
 
 void Service::watchdog(uint64_t now_us) noexcept {
     const uint32_t done = q_.completed();
-    if (q_.dead() && done == q_.last() && faults_ <= kMaxRevives) q_.revive(); /* finished after all */
+    now_us_ = now_us;
+    if (q_.dead() && done == q_.last() && may_revive()) q_.revive(); /* finished after all */
     if (q_.dead() || done == q_.last()) { /* stopped, or nothing outstanding */
         watching_ = false;
         return;
@@ -200,7 +217,7 @@ void Service::reap() noexcept {
         } else if (c.zombie && !c.retiring && !q_.dead()) {
             /* the switch off its table could not be queued at close: try again */
             uint32_t seqno = 0;
-            if (q_.retire_vm(*c.vm, seqno) == a690queue::kOk) {
+            if (retire(*c.vm, seqno) == a690queue::kOk) {
                 c.retiring = true;
                 c.retire_seqno = seqno;
             }

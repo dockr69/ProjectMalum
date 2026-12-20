@@ -180,6 +180,10 @@ bool watchdog_declares_hang() {
     CHECK(f.svc->poll(c, fence) == kOk);
     g_hung = true;
     CHECK(f.svc->submit(c, aq::SubmitReq{&r, 1, nullptr, 0}, fence) == kOk);
+    uint32_t e = 0, he = 0, fe = 0; /* queued behind the hung job: innocent */
+    CHECK(f.svc->open(e) == kOk && f.svc->gem_new(e, kPage, 0, he, iova) == kOk);
+    const aq::IbRef re{he, 4, 0};
+    CHECK(f.svc->submit(e, aq::SubmitReq{&re, 1, nullptr, 0}, fe) == kOk && fe == fence + 1);
     f.svc->watchdog(t0 + kHangUs);
     run_cp();
     f.svc->watchdog(t0 + 2 * kHangUs - 1);
@@ -187,6 +191,7 @@ bool watchdog_declares_hang() {
     f.svc->watchdog(t0 + 2 * kHangUs);
     uint64_t v = 0;
     CHECK(f.q->dead() && f.svc->get_param(c, kParamFaults, v) == kOk && v == 1);
+    CHECK(f.svc->culprit() == c && f.svc->banned(c) && !f.svc->banned(e)); /* only the head of the queue */
     CHECK(f.svc->poll(c, fence) == kIo); /* a waiter learns at once */
     f.svc->watchdog(t0 + 10 * kHangUs);
     CHECK(f.svc->get_param(c, kParamFaults, v) == kOk && v == 1); /* counted once */
@@ -203,7 +208,10 @@ bool watchdog_declares_hang() {
     run_cp();
     CHECK(f.svc->poll(d, fence) == kOk);
     CHECK(f.svc->banned(c) && !f.svc->banned(d) && !f.svc->banned(0xdead));
-    /* re-arming is bounded: after kMaxRevives hangs the queue stays stopped until a reset */
+    CHECK(f.svc->submit(e, aq::SubmitReq{&re, 1, nullptr, 0}, fe) == kOk); /* e was never shut out */
+    run_cp();
+    /* re-arming is bounded in time: at most kMaxRevives hangs per kReviveWindowUs re-arm (hangs at 2, 11, 12, 12) */
+    static_assert(kReviveWindowUs == 12ull * kHangUs, "the times below assume a 60 s window");
     for (uint32_t i = 1; i < kMaxRevives; ++i) {
         f.svc->hang();
         f.svc->watchdog(t0 + 12 * kHangUs);
@@ -212,6 +220,10 @@ bool watchdog_declares_hang() {
     f.svc->hang();
     f.svc->watchdog(t0 + 13 * kHangUs);
     CHECK(f.q->dead());
+    f.svc->watchdog(t0 + 14 * kHangUs);     /* the hang at 2 is still in the window */
+    CHECK(f.q->dead());
+    f.svc->watchdog(t0 + 14 * kHangUs + 1); /* now it has left it: the GPU is not locked for good */
+    CHECK(!f.q->dead());
     f.svc->shutdown();
     std::printf("PASS watchdog_declares_hang\n");
     return true;

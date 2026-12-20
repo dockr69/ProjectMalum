@@ -5,7 +5,7 @@
  * clientMemoryForType with the buffer's handle as the type), client page tables from uncached DMA chunks.
  *
  * Table switches: by the CPU with the GPU idle (default), or with boot-arg malum_gpu_cp_switch=1 and the SCM
- * aperture call accepted by TrustZone, by the CP on the ring (Linux's way; it lacks the perf-counter clear yet).
+ * aperture call accepted by TrustZone, by the CP on the ring (Linux's way, perf counters cleared on each switch).
  *
  * Open to any task, like the Pi5 accelerator (single-user bring-up policy): each client gets its own GPU
  * address space (TTBR0 table), and its buffers are reachable only through its own handles. */

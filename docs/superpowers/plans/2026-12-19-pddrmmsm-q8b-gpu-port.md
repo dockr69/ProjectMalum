@@ -211,8 +211,8 @@ TrustZone accepts, lets the CP switch tables on the ring. Host evidence: spike s
 `service_on_bringup` (a client IB fetched and run through its own TTBR0 after the fake bring-up; a write into
 its read-only IB page faults). Board check: boot-args `malum_gpu_spike=9 malum_gpu_cooled=1 malum_gpu_accel=1`,
 then `malum-xlate/q8b/a690_probe` (CP_MEM_WRITE through a client buffer, read back). Open: the Turnip shim
-(msm ioctls onto this method table), GPU reset/recovery, interrupt-driven fences, the perf-counter clear
-Linux adds to the table switch (needed before `malum_gpu_cp_switch=1` is more than a test).
+(msm ioctls onto this method table), GPU reset/recovery, interrupt-driven fences, board evidence for the CP-side switch
+(`malum_gpu_cp_switch=1`; the perf-counter clear Linux adds is in the ring sequence since 2026-12-20).
 
 ### P4 — Stock macOS Metal/WindowServer endpoint
 
