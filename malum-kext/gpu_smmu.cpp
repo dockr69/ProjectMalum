@@ -76,7 +76,8 @@ int map(const Env &e, const Root &r, int bank, bool kernel_half, uint64_t iova, 
     for (uint64_t off = 0; off < size; off += kPage) {
         const uint64_t l3 = leaf_table(e, r.phys, iova + off, true);
         if (l3 == 0) {
-            return unmap(e, r, bank, iova, off) == kOk ? kNoMem : kTimeout;
+            /* nothing mapped yet: nothing to undo (unmap() rejects an empty range) */
+            return off == 0 || unmap(e, r, bank, iova, off) == kOk ? kNoMem : kTimeout;
         }
         e.table_va(e.ctx, l3)[pt_index(iova + off, 3)] = ((phys + off) & kDescAddr) | attr;
     }

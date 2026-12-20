@@ -129,6 +129,13 @@ bool nomem_undoes_partial_map() {
     CHECK(map(e, r, 0, true, iova, 0x40000000ull, 4 * kPage) == kNoMem);
     for (uint64_t off = 0; off < 4 * kPage; off += kPage) CHECK(lookup(e, r, iova + off) == 0);
     CHECK(g_live == 3); /* the emptied level-3 table went back; root and levels 1, 2 stay */
+    /* no table at all for the first page: nothing was mapped, nothing to undo */
+    Root r2{};
+    g_alloc_left = -1;
+    CHECK(root_new(e, r2) == kOk);
+    g_alloc_left = 0;
+    CHECK(map(e, r2, 0, false, 0x100000000ull, 0x40000000ull, kPage) == kNoMem);
+    CHECK(lookup(e, r2, 0x100000000ull) == 0);
     return true;
 }
 

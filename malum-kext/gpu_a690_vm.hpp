@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+/* P3, one client's A690 address space: its own TTBR0 table (the lower half of the GPU VA space; the kernel's
+ * ring, memptrs and firmware live in the TTBR1 half, privileged, out of a client's reach) and the buffer objects
+ * mapped into it. KPI-free: backing memory comes through MemEnv, tables, TLB flush and barriers through
+ * gpu_smmu::Env, so tests/gpu_a690_vm_driver.cpp drives it against fakes.
+ *
+ * - Handles carry a generation: a freed slot's old handle is rejected, handle 0 is never valid.
+ * - Every buffer is followed by an unmapped guard page, so a GPU overrun faults instead of reaching the next
+ *   buffer.
+ * - A buffer the GPU may still use (its last submission's fence not passed) is not freed (kBusy).
+ * - When the TLB flush of an unmap times out, the walker may still translate the old pages: the buffer is
+ *   quarantined, its backing and address range stay reserved until destroy(), which the caller runs only with
+ *   the GPU stopped. */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "gpu_ring.hpp"
+#include "gpu_smmu.hpp"
+
+namespace ravyn::a690vm {
+
+enum : int { kOk = 0, kNoEnt = -2, kNoMem = -12, kBusy = -16, kInval = -22, kNoSpc = -28, kTimeout = -60 };
+
+/* The client half: [kVaBase, kVaBase + kVaSize). Above 0 so a null GPU pointer faults. */
+inline constexpr uint64_t kVaBase = 0x0000000100000000ull, kVaSize = 0x0000000100000000ull;
+inline constexpr uint64_t kMaxBoBytes = 256ull << 20;
+inline constexpr uint32_t kMaxBos = 256;
+
+/* Buffer flags. kBoGpuReadOnly: the GPU may not write it (shaders, indirect buffers, constants). */
+enum : uint32_t { kBoGpuReadOnly = 1u << 0, kBoFlagsKnown = kBoGpuReadOnly };
+
+struct MemEnv {
+    void *ctx;
+    /* Zeroed backing of `bytes` (a page multiple); a nonzero cookie, or 0 when out of memory. */
+    uint64_t (*alloc)(void *ctx, uint64_t bytes);
+    void (*free)(void *ctx, uint64_t cookie);
+    /* Physical address of the page at `offset` (page-aligned, inside the backing). */
+    uint64_t (*phys)(void *ctx, uint64_t cookie, uint64_t offset);
+};
+
+struct BoInfo {
+    uint64_t iova, size, cookie;
+    uint32_t flags;
+};
+
+class Vm {
+public:
+    /* A fresh, empty address space on context bank `bank`. kNoMem without a root table. */
+    int init(const gpu_smmu::Env &smmu, const MemEnv &mem, int bank) noexcept;
+    /* Frees every buffer (quarantined ones too) and the tables: only with the GPU stopped or switched to
+     * another table and the TLB flushed. */
+    void destroy() noexcept;
+
+    /* `size` rounds up to pages; the backing is mapped in physically contiguous runs (one flush each). kInval
+     * for 0, above kMaxBoBytes or unknown flags, kNoSpc without a slot or address range, kNoMem without backing
+     * or tables (nothing kept), kTimeout when a flush failed (the backing is quarantined). */
+    int bo_new(uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept;
+    /* kNoEnt for an unknown or stale handle, kBusy while `completed` has not reached the buffer's last use,
+     * kTimeout when the unmap flush failed (the buffer is then quarantined and its handle gone). */
+    int bo_free(uint32_t handle, uint32_t completed) noexcept;
+    int bo_info(uint32_t handle, BoInfo &out) const noexcept;
+    /* Records that submission `seqno` uses the buffer (bo_free waits for it). */
+    int bo_use(uint32_t handle, uint32_t seqno) noexcept;
+
+    /* An indirect buffer inside a live buffer: `offset` 4-byte aligned, `dwords` nonzero and below 2^20, the
+     * range inside the buffer. kNoEnt for the handle, kInval for the rest. */
+    int resolve_ib(uint32_t handle, uint64_t offset, uint32_t dwords, gpu_ring::Ib &out) const noexcept;
+
+    uint64_t table() const noexcept { return root_.phys; }
+    uint32_t live() const noexcept;
+    uint32_t quarantined() const noexcept;
+
+private:
+    struct Slot {
+        uint64_t iova, size, cookie;
+        uint32_t flags, last_use;
+        uint16_t gen;
+        bool live, used, quarantined;
+    };
+    const Slot *find(uint32_t handle) const noexcept;
+    bool range_free(uint64_t iova, uint64_t span) const noexcept;
+    uint64_t place(uint64_t span) const noexcept;
+
+    gpu_smmu::Env smmu_{};
+    MemEnv mem_{};
+    gpu_smmu::Root root_{};
+    int bank_ = 0;
+    Slot slots_[kMaxBos]{};
+};
+
+} // namespace ravyn::a690vm
