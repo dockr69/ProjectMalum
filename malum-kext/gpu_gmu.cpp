@@ -88,8 +88,8 @@ int hfi_send(const HfiEnv &e, uint32_t *region, uint32_t &seq, uint32_t id, cons
     e.barrier(e.ctx);
     e.doorbell(e.ctx);
     for (uint32_t i = 0; !e.ack_pending(e.ctx); ++i) {
-        if (i == 1000) return kTimeout;
-        e.delay_us(e.ctx, 10);
+        if (i == kHfiAckPolls) return kTimeout;
+        e.delay_us(e.ctx, kHfiAckPollUs);
     }
     e.ack_clear(e.ctx);
     const uint32_t r = ah[kQhRead], aw = ah[kQhWrite];

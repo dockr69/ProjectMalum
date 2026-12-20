@@ -185,7 +185,7 @@ bool timeout_is_bounded() {
     g_answer = false;
     uint32_t seq = 0;
     CHECK(hfi_send(e, g_region, seq, 1, nullptr, 0) == kTimeout);
-    CHECK(g_delays == 10000); /* 1000 polls of 10 us */
+    CHECK(g_delays == 1000000); /* upstream's 1 s: 10000 polls of 100 us */
     return true;
 }
 

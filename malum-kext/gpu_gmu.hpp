@@ -5,7 +5,8 @@
  * commit 6c726b7b339d3bf6b71544f23198d8774e521647, src/Kernel/Extensions/PDDRMmsm/.
  * Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR MIT (used under MIT).
  * Deliberate differences: the whole image is validated before anything is placed; a send checks the queue's
- * free space; an acknowledgement's read index and size are checked before use. Not board-verified. */
+ * free space; an acknowledgement's read index and size are checked before use; the acknowledgement wait is
+ * upstream's 1 s, not the source's 10 ms. Not board-verified. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -64,7 +65,10 @@ struct HfiEnv {
     void (*delay_us)(void *ctx, uint32_t us);
 };
 
-/* Queues message `id` with `n` payload words on queue 0, rings the doorbell, waits up to 10 ms for the GMU and
+/* Acknowledgement budget: upstream a6xx_hfi.c polls GMU2HOST_INTR_INFO every 100 us for up to 1 s (PDDRMmsm: 10 ms). */
+inline constexpr uint32_t kHfiAckPollUs = 100, kHfiAckPolls = 10000;
+
+/* Queues message `id` with `n` payload words on queue 0, rings the doorbell, waits up to 1 s for the GMU and
  * reads its acknowledgement from queue 1. kNoSpace when queue 0 lacks room (nothing written), kTimeout without an
  * acknowledgement, kIo for an empty, malformed or mismatched one or a non-zero error. */
 int hfi_send(const HfiEnv &e, uint32_t *region, uint32_t &seq, uint32_t id, const uint32_t *payload,

@@ -52,8 +52,10 @@ Do not start with Route B (keep the Linux MSM/DRM uAPI and turn Metal into Vulka
 
 Status 2026-12-19: Task 1 and Task 3 done — the EL1/EL2 wording is corrected in
 `2026-12-17-q8b-display-gpu.md` and `2026-12-17-q8b-a690-bringup.md`, and the chip-ID register read is
-replaced by the DT compatible (`qcom,adreno-690.0`). Tasks 2, 4, 5 and 6 remain open; Task 6 needs the
-board.
+replaced by the DT compatible (`qcom,adreno-690.0`). 2026-12-20: Task 2 done (the GMU start, HFI and
+`hw_init` tails point at the P1 data modules), Task 5 done (wait budgets table in the bring-up spec, upstream
+values adopted in code: HFI ack 1 s, HFI_CTRL_STATUS wait), Task 4 proposed (bundle segments + `/chosen/
+malum-gpu-fw` pairs, ABI change deferred to P2 with approval). Tasks 6 and 7 need the board.
 
 Files:
 - `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`

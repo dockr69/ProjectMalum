@@ -32,6 +32,18 @@ inline constexpr size_t kBootWrites = 25;
 extern const Write kBoot[kBootWrites];
 inline constexpr uint32_t kFwInitResultOff = (0x1f81c - 0x1a800) * 4, kFwInitDone = 0x100;
 inline constexpr uint32_t kHfiCtrlInitOff = (0x1f986 - 0x1a800) * 4;
+/* After HFI_CTRL_INIT: wait for HFI_CTRL_STATUS bit 0 (upstream: 100 us polls, 10 ms; PDDRMmsm only logs it). */
+inline constexpr uint32_t kHfiCtrlStatusOff = (0x1f980 - 0x1a800) * 4;
+
+/* Wait budgets (poll interval, total), upstream a6xx_gmu.c / a6xx_hfi.c / adreno_gpu.h [oss]. */
+struct Budget {
+    uint32_t poll_us, total_us;
+};
+inline constexpr Budget kFwInitBudget{100, 100000};     /* CM3_FW_INIT_RESULT */
+inline constexpr Budget kHfiStatusBudget{100, 10000};   /* HFI_CTRL_STATUS */
+inline constexpr Budget kOobBudget{100, 10000};         /* GPU OOB granted */
+inline constexpr Budget kCxIdleBudget{100, 100000};     /* AO_GPU_CX_BUSY_STATUS settles */
+inline constexpr Budget kGpuIdleBudget{10, 1000000};    /* ring drained / GPU idle (ADRENO_IDLE_TIMEOUT) */
 
 /* After HFI_CTRL_INIT: perf table, bandwidth table, core firmware start, feature control; then the interrupt
  * writes in kAfterInit; then the GX vote; then kScache. */
