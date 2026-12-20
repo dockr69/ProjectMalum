@@ -203,12 +203,16 @@ polls; nothing waits under the lock, a CPU table switch with the GPU busy is kAg
 IOBufferMemoryDescriptors mapped by clientMemoryForType(type = handle), write-combined unless CPU-cached,
 client page tables from uncached 64 KiB chunks), the spike handoff (`gpu_spike::Handoff`, only from a run that
 stopped at step 9: steps 10-12 leave unprivileged buffers in the kernel half), and a watchdog (no fence progress
-for 5 s with work outstanding: hang, queue stopped, waiters get kIo). Host evidence: spike scenario
+for 5 s with work outstanding: hang, waiters get kIo; clients with work outstanding are banned, their task may not
+reconnect; the queue re-arms if the fence still catches up, at most 3 times, then stays stopped until a reset).
+SCM aperture: the Q8B EL2 stub passes on exactly the aperture call and its availability query (`q8b_scm.h`,
+encoding from mainline `qcom_scm.h`/`qcom_scm-smc.c`); boot-arg `malum_gpu_cp_switch=1` asks for it and, if
+TrustZone accepts, lets the CP switch tables on the ring. Host evidence: spike scenario
 `service_on_bringup` (a client IB fetched and run through its own TTBR0 after the fake bring-up; a write into
 its read-only IB page faults). Board check: boot-args `malum_gpu_spike=9 malum_gpu_cooled=1 malum_gpu_accel=1`,
 then `malum-xlate/q8b/a690_probe` (CP_MEM_WRITE through a client buffer, read back). Open: the Turnip shim
 (msm ioctls onto this method table), GPU reset/recovery, interrupt-driven fences, the perf-counter clear
-Linux adds to the table switch, the SCM aperture call (then the CP can switch tables on the ring).
+Linux adds to the table switch (needed before `malum_gpu_cp_switch=1` is more than a test).
 
 ### P4 — Stock macOS Metal/WindowServer endpoint
 
