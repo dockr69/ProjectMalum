@@ -1,0 +1,69 @@
+#pragma once
+/* State the spike's steps share (gpu_spike*.cpp only): DMA chunks, the GPU SMMU's geometry and tables, the GMU's
+ * memory, the HFI queues, the SQE image. Nothing is freed: the spike leaves the board in a documented state. */
+
+#include "gpu_smmu.hpp"
+#include "gpu_spike.hpp"
+
+namespace ravyn::gpu_spike {
+
+/* ~22 GMU chunks (gmu::kRanges, 16.6 MiB) + ~20 page tables + the SQE image */
+inline constexpr uint32_t kMaxAllocs = 64;
+inline constexpr uint32_t kChunk = 1u << 20; /* GMU memory comes in chunks of at most 1 MiB (contiguity) */
+
+/* SMMU-500 (arm,mmu-500): global space 0, global space 1 one page above, context banks from NUMPAGE pages up */
+inline constexpr uint32_t kSmmuCr0 = 0x0, kSmmuIdr0 = 0x20, kSmmuIdr1 = 0x24, kSmmuSmr = 0x800, kSmmuS2cr = 0xc00;
+inline constexpr uint32_t kCr0ClientPd = 1u << 0, kSmrValid = 1u << 31;
+inline constexpr uint32_t kCbTlbiAll = 0x618, kCbTlbSync = 0x7f0, kCbTlbStatus = 0x7f4;
+inline constexpr int kBankGpu = 0, kBankGmu = 1;
+/* Stream IDs (board DT iommus): GPU 0x0 and 0x1, GMU 0x5, each with mask 0xc00 */
+inline constexpr uint32_t kSidMask = 0xc00;
+
+/* The SQE image in the GPU's kernel half (TTBR1), privileged read-only */
+inline constexpr uint64_t kSqeIova = gpu_smmu::kVaHalf + 0x10000000ull;
+
+struct Alloc {
+    uint64_t phys;
+    uint8_t *cpu;
+    uint32_t size;
+};
+
+struct GmuMap {
+    uint32_t va, size;
+    uint8_t *cpu;
+};
+
+struct State {
+    Env e{};
+    Firmware fw{};
+    Alloc allocs[kMaxAllocs];
+    uint32_t nallocs = 0;
+    /* SMMU */
+    uint32_t page = 0, cb_base = 0, num_smr = 0;
+    gpu_smmu::Env smmu{};
+    gpu_smmu::Root gpu_user{}, gpu_kernel{}, gmu_root{};
+    /* GMU memory, by GMU address */
+    GmuMap gmu_maps[kMaxAllocs];
+    uint32_t ngmu = 0;
+    uint32_t hfi_seq = 0;
+    /* SQE */
+    uint64_t sqe_iova = 0;
+};
+
+/* Fresh state for one run, field by field (no large temporary on the kernel stack). */
+void reset(State &s, const Env &e, const Firmware &fw) noexcept;
+/* Zeroed, 4 KiB-aligned, physically contiguous; false when the allocator fails or the table is full. */
+bool alloc(State &s, uint32_t size, Alloc &out) noexcept;
+/* CPU view of a DMA physical address (page tables), nullptr when not ours. */
+uint8_t *cpu_of(const State &s, uint64_t phys) noexcept;
+/* CPU view of GMU address `va` with `len` bytes behind it in one chunk, nullptr otherwise. */
+uint8_t *gmu_cpu(const State &s, uint32_t va, uint32_t len) noexcept;
+/* Bounded poll of (rd & mask) == want; true when it matched. */
+bool poll(const Env &e, Win w, uint32_t off, uint32_t mask, uint32_t want, uint32_t poll_us,
+          uint32_t total_us) noexcept;
+
+int step_smmu(State &s) noexcept; /* 3 */
+int step_gmu(State &s) noexcept;  /* 4 */
+int step_sqe(State &s) noexcept;  /* 5 */
+
+} // namespace ravyn::gpu_spike

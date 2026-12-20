@@ -19,7 +19,7 @@ namespace ravyn::gpu_spike {
 
 enum class Win : uint8_t { Gcc, Gpucc, Gpu, Gmu, Rscc, Pdc, Smmu };
 
-enum : int { kOk = 0, kSkipped = 1, kInval = -22, kNotBuilt = -38, kTimeout = -60 };
+enum : int { kOk = 0, kSkipped = 1, kIo = -5, kNoMem = -12, kInval = -22, kNotBuilt = -38, kTimeout = -60 };
 
 inline constexpr uint32_t kLastStep = 9;
 inline constexpr uint64_t kMaxFirmware = 16u << 20; /* a660_gmu.bin is ~40 KiB, a660_sqe.fw ~30 KiB */
@@ -30,6 +30,9 @@ struct Env {
     void (*wr)(void *ctx, Win w, uint32_t off, uint32_t v);
     void (*delay_us)(void *ctx, uint32_t us);
     void (*log)(const char *fmt, uint32_t a, uint32_t b);
+    /* Zeroed, 4 KiB-aligned, physically contiguous memory with an uncached CPU view; false on failure. */
+    bool (*dma_alloc)(void *ctx, uint32_t size, uint64_t *phys, uint8_t **cpu);
+    void (*barrier)(void *ctx); /* dsb: CPU writes to DMA memory visible to the GPU, the GMU and the walker */
 };
 
 struct Firmware {

@@ -115,9 +115,13 @@ through an Env, host-tested by `tests/test_q8b_gpu.py` `TestGpuSpike`); `gpu_a69
 (boot-args, `/chosen/malum-gpu-fw` through `ml_static_ptovirt`, window mapping) and runs from
 `malum_q8b_before_find_bsd_root` after display/NVMe/Ethernet/USB. `malum_gpu_spike=N` is the last step to run;
 the cooling gate is boot-arg `malum_gpu_cooled=1` (the user confirms fan or heatsink), without it only the
-read-only steps 0-1 run. Built: steps 0-2 (firmware shape, G11 words, CX GDSC + GMU/hub roots + branches);
-steps 3-9 log `not built yet`. Step 3 needs stage-1 tables, not a bypass: the GMU firmware uses fixed IOVAs
-(HFI `0x60008000`, `gmu::kRanges`) that must point at kext DMA memory.
+read-only steps 0-1 run. Built: steps 0-5. Step 3 uses stage-1 tables, not a bypass: the GMU firmware uses
+fixed IOVAs (HFI `0x60008000`, `gmu::kRanges`) that must point at kext DMA memory; banks 0 (GPU: TTBR0 empty,
+TTBR1 kernel) and 1 (GMU) with non-cacheable walks, SIDs 0x0/0x1/0x5 (mask 0xc00) in SMRs the firmware left
+free, sCR0.CLIENTPD cleared. Step 4: 16.6 MiB GMU memory in 1 MiB chunks, RSCC start, `kRscc`, firmware
+blocks, HFI table, `kBoot`, CM3 boot poll, HFI start and the five messages, GPU OOB, then GX must read on
+(no GPU register read otherwise). Step 5: SQE image (from offset 4) privileged read-only at a kernel-half
+IOVA. The host fake GMU reaches HFI through the GMU bank's real tables. Steps 6-9 log `not built yet`.
 
 Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
 0. Thermal gate: run only if the stub/boot log shows the fan path (G1a) or the bundle sets a clock limit; otherwise log `[Q8B-GPU] skipped: no cooling evidence` and return.

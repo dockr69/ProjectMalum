@@ -149,7 +149,8 @@ class TestGpucc(unittest.TestCase):
 class TestGpuSpike(unittest.TestCase):
     """P2 spike orchestration (gpu_spike): gates, firmware checks, step order, bounded failures."""
 
-    SOURCES = ("gpu_spike.cpp", "gpu_gpucc.cpp", "gpu_gmu.cpp")
+    SOURCES = ("gpu_spike.cpp", "gpu_spike_mem.cpp", "gpu_spike_gmu.cpp", "gpu_gpucc.cpp", "gpu_gmu.cpp",
+               "gpu_gmu_boot.cpp", "gpu_smmu.cpp")
 
     def test_scenarios(self) -> None:
         cxx = shutil.which("clang++") or shutil.which("g++")
@@ -163,14 +164,14 @@ class TestGpuSpike(unittest.TestCase):
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("FAIL", r.stdout)
-        self.assertEqual(r.stdout.count("PASS "), 9, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 15, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
         if not cxx:
             self.skipTest("no clang++")
         subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
-                        "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "gpu_spike.cpp"], check=True)
+                        "-Werror", "-fsyntax-only", "-I", KEXT, *(KEXT / s for s in self.SOURCES[:3])], check=True)
 
 
 if __name__ == "__main__":

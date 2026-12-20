@@ -2,6 +2,7 @@
 
 #include "gpu_gmu.hpp"
 #include "gpu_gpucc.hpp"
+#include "gpu_spike_state.hpp"
 
 namespace ravyn::gpu_spike {
 
@@ -28,7 +29,8 @@ void cc_delay(void *ctx, uint32_t us) {
 }
 
 /* Step 1 (G11): what UEFI left; the same words the EL2 stub prints after ExitBootServices. Read-only. */
-int step_g11(const Env &e) noexcept {
+int step_g11(State &s) noexcept {
+    const Env &e = s.e;
     const uint32_t cx = e.rd(e.ctx, Win::Gpucc, gpucc::kCxGdscr);
     const uint32_t cx_status = e.rd(e.ctx, Win::Gpucc, gpucc::kCxGdscStatus);
     const uint32_t gx = e.rd(e.ctx, Win::Gpucc, kGxGdscr);
@@ -42,7 +44,8 @@ int step_g11(const Env &e) noexcept {
 }
 
 /* Step 2: spec sequence step 1 (Linux: pm_runtime on the cx domain, clk_set_rate, clk_bulk_prepare_enable). */
-int step_power(const Env &e) noexcept {
+int step_power(State &s) noexcept {
+    const Env &e = s.e;
     ClockCtx cc{&e};
     const gpucc::Mmio m{&cc, cc_rd, cc_wr, cc_delay};
     if (gpucc::cx_gdsc_on(m) != gpucc::kOk) {
@@ -135,8 +138,10 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req) noexcept {
     }
     e.log("[Q8B-GPU] step 0 ok: SQE %u bytes, GMU %u bytes\n", uint32_t(fw.sqe_len), uint32_t(fw.gmu_len));
 
-    using Step = int (*)(const Env &);
-    constexpr Step kSteps[] = {nullptr, step_g11, step_power};
+    using Step = int (*)(State &);
+    constexpr Step kSteps[] = {nullptr, step_g11, step_power, step_smmu, step_gmu, step_sqe};
+    static State state; /* ~6 KiB of tables: static, not on the kernel stack */
+    reset(state, e, fw);
     constexpr uint32_t kBuilt = sizeof(kSteps) / sizeof(kSteps[0]) - 1;
     uint32_t reached = 0;
     for (uint32_t s = 1; s <= last; ++s) {
@@ -144,7 +149,7 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req) noexcept {
             e.log("[Q8B-GPU] step %u not built yet (built: 1..%u)\n", s, kBuilt);
             return Outcome{reached, kNotBuilt};
         }
-        const int rc = kSteps[s](e);
+        const int rc = kSteps[s](state);
         if (rc != kOk) return Outcome{reached, rc};
         e.log("[Q8B-GPU] step %u ok\n", s, 0);
         reached = s;

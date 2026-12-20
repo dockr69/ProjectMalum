@@ -1,6 +1,8 @@
 #include "gpu_a690_spike.hpp"
 
 #include "gpu_spike.hpp"
+#include "gpu_spike_state.hpp"
+#include "malum_platform.hpp"
 #include "q8b_devtree.hpp"
 #include "vma2_kpi.hpp"
 
@@ -10,17 +12,18 @@ namespace {
 
 using gpu_spike::Win;
 
-/* Register windows, from the SC8280XP DT (gcc clock-controller@100000, gpucc clock-controller@3d90000). Only
- * the windows the built steps use are mapped; the others come with their steps, checked against the board's
- * firmware DTB first (G11). ml_io_map only builds the mapping: no bus access before a step reads. */
+/* Register windows from the board DT (docs/superpowers/plans/2026-12-17-q8b-display-gpu.md): gcc@100000,
+ * gpucc@3d90000, gpu kgsl_3d0_reg_memory, gmu@3d6a000 with its rscc and gmu_pdc, the adreno SMMU. ml_io_map only
+ * builds the mapping: no bus access before a step reads. */
 struct Window {
     Win win;
     uint64_t phys;
     uint32_t size;
 };
 constexpr Window kWindows[] = {
-    {Win::Gcc, 0x00100000, 0x1f0000},
-    {Win::Gpucc, 0x03d90000, 0x9000},
+    {Win::Gcc, 0x00100000, 0x1f0000},  {Win::Gpucc, 0x03d90000, 0x9000}, {Win::Gpu, 0x03d00000, 0x40000},
+    {Win::Gmu, 0x03d6a000, 0x34000},   {Win::Rscc, 0x03de0000, 0x10000}, {Win::Pdc, 0x0b290000, 0x10000},
+    {Win::Smmu, 0x03da0000, 0x20000},
 };
 constexpr uint32_t kWins = 7;
 
@@ -51,6 +54,22 @@ void wr(void *ctx, Win w, uint32_t off, uint32_t v) {
 }
 
 void delay(void *, uint32_t us) { kpi_IODelay(us); }
+
+/* Never released: the spike leaves its memory to the GPU it started (no teardown yet, plan step 9). */
+platform::UncachedDmaRegion g_dma[gpu_spike::kMaxAllocs];
+uint32_t g_ndma;
+
+bool dma_alloc(void *, uint32_t size, uint64_t *phys, uint8_t **cpu) {
+    if (g_ndma >= gpu_spike::kMaxAllocs) return false;
+    platform::UncachedDmaRegion &r = g_dma[g_ndma];
+    if (!r.alloc(size)) return false;
+    ++g_ndma;
+    *phys = r.phys;
+    *cpu = r.as<uint8_t>();
+    return true;
+}
+
+void barrier(void *) { platform::dsb_sy(); }
 
 void log(const char *fmt, uint32_t a, uint32_t b) { klog(fmt, a, b); }
 
@@ -87,7 +106,7 @@ bool run_if_requested() noexcept {
         }
         g_ctx.size[i] = w.size;
     }
-    const gpu_spike::Env env{&g_ctx, rd, wr, delay, log};
+    const gpu_spike::Env env{&g_ctx, rd, wr, delay, log, dma_alloc, barrier};
     const gpu_spike::Outcome o =
         gpu_spike::run(env, fw, gpu_spike::Request{uint32_t(steps), cooled == 1});
     klog("[Q8B-GPU] spike ended after step %u (err %d)\n", o.reached, o.err);

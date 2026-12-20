@@ -1,7 +1,12 @@
 // Host scenarios for malum-kext/gpu_spike.cpp: the gated A690 spike against a fake register file.
+#include "gpu_gmu.hpp"
+#include "gpu_gmu_boot.hpp"
+#include "gpu_smmu.hpp"
 #include "gpu_spike.hpp"
+#include "gpu_spike_state.hpp"
 
 #include <cstdarg>
+#include <cstdlib>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -10,6 +15,8 @@
 #include <vector>
 
 using namespace ravyn::gpu_spike;
+namespace gpu_smmu = ravyn::gpu_smmu;
+namespace gmu = ravyn::gmu;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \
@@ -21,14 +28,72 @@ using namespace ravyn::gpu_spike;
 
 namespace {
 
+constexpr uint32_t gmu_off(uint32_t word) { return (word - 0x1a800) * 4; }
+constexpr uint32_t kCbBase = 0x10000, kSmmuPage = 0x1000;
+
 struct Fake {
     std::map<std::pair<int, uint32_t>, uint32_t> regs;
     std::vector<std::string> logs;
-    uint32_t reads = 0, writes = 0, gpu_accesses = 0, delay = 0;
-    bool cx_powers = true; /* the CX GDSC reports PWR_ON once COLLAPSE is clear */
+    uint32_t reads = 0, writes = 0, gpu_accesses = 0, delay = 0, hfi_msgs = 0;
+    bool cx_powers = true;  /* the CX GDSC reports PWR_ON once COLLAPSE is clear */
+    bool cm3_boots = true;  /* FW_INIT_RESULT = 0x100 after the reset is released (with the ITCM loaded) */
+    bool gx_powers = true;  /* the GMU firmware powers GX on the OOB request */
+    std::map<uint64_t, std::pair<uint8_t *, uint32_t>> dma; /* phys -> (cpu, size) */
+    uint64_t next_phys = 0x880f00000ull;
 } g;
 
+void free_dma() {
+    for (auto &[phys, m] : g.dma) std::free(m.first);
+    g.dma.clear();
+}
+
 uint32_t &reg(Win w, uint32_t off) { return g.regs[{int(w), off}]; }
+
+bool dma_alloc(void *, uint32_t size, uint64_t *phys, uint8_t **cpu) {
+    auto *p = static_cast<uint8_t *>(std::aligned_alloc(4096, size));
+    if (!p) return false;
+    std::memset(p, 0, size);
+    *phys = g.next_phys;
+    *cpu = p;
+    g.dma[g.next_phys] = {p, size};
+    g.next_phys += size;
+    return true;
+}
+void barrier(void *) {}
+
+uint64_t *table_va(void *, uint64_t phys) {
+    auto it = g.dma.upper_bound(phys);
+    if (it == g.dma.begin()) return nullptr;
+    --it;
+    if (phys - it->first >= it->second.second) return nullptr;
+    return reinterpret_cast<uint64_t *>(it->second.first + (phys - it->first));
+}
+
+/* What a bank's TTBR0/TTBR1 makes of an address: the CPU bytes behind it, as the walker would find them. */
+uint8_t *translate(int bank, int ttbr, uint64_t iova) {
+    const uint32_t off = kCbBase + uint32_t(bank) * kSmmuPage + (ttbr ? 0x28 : 0x20);
+    const uint64_t t = (uint64_t(reg(Win::Smmu, off + 4)) << 32 | reg(Win::Smmu, off)) & gpu_smmu::kDescAddr;
+    const gpu_smmu::Env e{nullptr, nullptr, nullptr, table_va, nullptr, nullptr};
+    const uint64_t d = gpu_smmu::lookup(e, gpu_smmu::Root{t}, iova);
+    if (!d) return nullptr;
+    return reinterpret_cast<uint8_t *>(table_va(nullptr, (d & gpu_smmu::kDescAddr) + (iova & 0xfff)));
+}
+
+/* The GMU's side of an HFI message: read queue 0 through the GMU bank, acknowledge on queue 1. */
+void gmu_answers_hfi() {
+    auto *region = reinterpret_cast<uint32_t *>(translate(1, 0, gmu::kHfiTable));
+    if (!region) return;
+    uint32_t *qh = gmu::hfi_qhdr(region, 0), *ah = gmu::hfi_qhdr(region, 1);
+    uint32_t *q0 = region + (gmu::kHfiQ0 - gmu::kHfiTable) / 4, *q1 = region + (gmu::kHfiQ1 - gmu::kHfiTable) / 4;
+    const uint32_t hdr = q0[qh[gmu::kQhRead]], w = ah[gmu::kQhWrite];
+    q1[w] = (hdr & 0xffu) | 3u << 8 | 2u << 16;
+    q1[(w + 1) % gmu::kQWords] = hdr;
+    q1[(w + 2) % gmu::kQWords] = 0;
+    ah[gmu::kQhWrite] = (w + 4) % gmu::kQWords;
+    qh[gmu::kQhRead] = qh[gmu::kQhWrite];
+    reg(Win::Gmu, gmu_off(0x1f992)) |= 1u;
+    ++g.hfi_msgs;
+}
 
 uint32_t rd(void *, Win w, uint32_t off) {
     ++g.reads;
@@ -42,8 +107,20 @@ void wr(void *, Win w, uint32_t off, uint32_t v) {
     uint32_t &r = reg(w, off);
     r = v;
     if (w == Win::Gpucc && (off == 0x1120 || off == 0x117c)) r &= ~1u;     /* RCG update done at once */
-    if ((v & 1u) && off != 0x106c && off != 0x1120 && off != 0x117c) r &= ~0x80000000u; /* branch running */
+    if ((w == Win::Gcc || w == Win::Gpucc) && (v & 1u) && off != 0x106c && off != 0x1120 && off != 0x117c)
+        r &= ~0x80000000u; /* branch running */
     if (w == Win::Gpucc && off == 0x106c && !(v & 1u) && g.cx_powers) reg(Win::Gpucc, 0x1540) |= 0x80000000u;
+    if (w != Win::Gmu) return;
+    if (off == gmu_off(0x23b07) && (v & 2u)) reg(Win::Gmu, gmu_off(0x23b08)) |= 2u; /* RSCC ack */
+    if (off == gmu_off(0x1f800) && v == 0 && g.cm3_boots && reg(Win::Gmu, 0x3000) == 0xddccbbaau)
+        reg(Win::Gmu, gmu_off(0x1f81c)) = 0x100; /* CM3 up, and only with the ITCM loaded */
+    if (off == gmu_off(0x1f986) && v == 1) reg(Win::Gmu, gmu_off(0x1f980)) |= 1u;
+    if (off == gmu_off(0x1f991)) reg(Win::Gmu, gmu_off(0x1f992)) &= ~v;
+    if (off == gmu_off(0x1f994) && v == 1) gmu_answers_hfi();
+    if (off == gmu_off(0x1f994) && v == gmu::kOobGpuRequest) {
+        reg(Win::Gmu, gmu_off(0x1f992)) |= gmu::kOobGpuGranted;
+        if (g.gx_powers) reg(Win::Gpucc, 0x100c) |= 0x80000000u;
+    }
 }
 
 void delay(void *, uint32_t us) { g.delay += us; }
@@ -55,13 +132,17 @@ void log(const char *fmt, uint32_t a, uint32_t b) {
 }
 
 Env env() {
+    free_dma();
     g = Fake{};
+    reg(Win::Smmu, 0x20) = 0x10;            /* IDR0: 16 stream-match registers */
+    reg(Win::Smmu, 0x24) = 3u << 28 | 8u;   /* IDR1: 4 KiB pages, 16 global pages, 8 context banks */
+    reg(Win::Smmu, 0x0) = 0x1;              /* sCR0: client ports bypass (as reset) */
     /* after UEFI: CX collapsed, every branch off, roots at the crystal */
     reg(Win::Gpucc, 0x106c) = 0x1;
     reg(Win::Gpucc, 0x100c) = 0x1;
     for (uint32_t off : {0x1078u, 0x1098u, 0x1178u, 0x1204u, 0x5000u}) reg(Win::Gpucc, off) = 0x80000000u;
     for (uint32_t off : {0x71010u, 0x71020u, 0x7115cu}) reg(Win::Gcc, off) = 0x80000000u;
-    return Env{nullptr, rd, wr, delay, log};
+    return Env{nullptr, rd, wr, delay, log, dma_alloc, barrier};
 }
 
 std::vector<uint8_t> g_sqe(8, 0x11), g_gmu;
@@ -70,6 +151,9 @@ Firmware fw() {
     g_gmu.assign(16, 0);
     g_gmu[4] = 4; /* block {va 0 (ITCM), size 4} */
     g_gmu.insert(g_gmu.end(), {0xaa, 0xbb, 0xcc, 0xdd});
+    const uint8_t mem_block[16] = {0x00, 0x40, 0, 0, 8, 0, 0, 0}; /* {va 0x4000 (GMU memory), size 8} */
+    g_gmu.insert(g_gmu.end(), mem_block, mem_block + 16);
+    g_gmu.insert(g_gmu.end(), {1, 2, 3, 4, 5, 6, 7, 8});
     return Firmware{g_sqe.data(), g_sqe.size(), g_gmu.data(), g_gmu.size()};
 }
 
@@ -160,9 +244,78 @@ bool step2_timeout_is_named() {
 
 bool later_steps_are_explicit() {
     const Env e = env();
+    const Outcome o = run(e, fw(), Request{6, true});
+    CHECK(o.reached == 5 && o.err == kNotBuilt);
+    CHECK(logged("step 6 not built"));
+    return true;
+}
+
+bool step3_smmu_banks_and_streams() {
+    const Env e = env();
+    reg(Win::Smmu, 0x800) = 0x80000123u; /* firmware left SMR 0 in use: keep it */
     const Outcome o = run(e, fw(), Request{3, true});
-    CHECK(o.reached == 2 && o.err == kNotBuilt);
-    CHECK(logged("step 3 not built"));
+    CHECK(o.reached == 3 && o.err == kOk);
+    CHECK(reg(Win::Smmu, 0x800) == 0x80000123u);
+    CHECK(reg(Win::Smmu, 0x804) == (0x80000000u | 0xc00u << 16 | 0x0) && reg(Win::Smmu, 0xc04) == 0);
+    CHECK(reg(Win::Smmu, 0x808) == (0x80000000u | 0xc00u << 16 | 0x1) && reg(Win::Smmu, 0xc08) == 0);
+    CHECK(reg(Win::Smmu, 0x80c) == (0x80000000u | 0xc00u << 16 | 0x5) && reg(Win::Smmu, 0xc0c) == 1);
+    CHECK((reg(Win::Smmu, 0x0) & 1u) == 0);                                   /* client ports translate */
+    CHECK(reg(Win::Smmu, kCbBase) == 0x1167 && reg(Win::Smmu, kCbBase + kSmmuPage) == 0x1167); /* SCTLR on */
+    CHECK(reg(Win::Smmu, kSmmuPage + 0x0) == 0x1f300 && reg(Win::Smmu, kSmmuPage + 0x4) == 0x1f300); /* CBAR */
+    const uint32_t gmu_ttbr0 = kCbBase + kSmmuPage + 0x20;
+    const uint64_t root = (uint64_t(reg(Win::Smmu, gmu_ttbr0 + 4)) << 32 | reg(Win::Smmu, gmu_ttbr0)) & gpu_smmu::kDescAddr;
+    CHECK(root >= 0x880f00000ull && table_va(nullptr, root) != nullptr); /* the GMU bank walks our table */
+    CHECK((reg(Win::Smmu, gmu_ttbr0 + 4) >> 16) == 1);                   /* ASID 1 */
+    CHECK(logged("SID 0x5 -> SMR 3"));
+    return true;
+}
+
+bool step3_no_free_stream_match() {
+    const Env e = env();
+    for (uint32_t i = 0; i < 16; ++i) reg(Win::Smmu, 0x800 + 4 * i) = 0x80000000u | i;
+    const Outcome o = run(e, fw(), Request{3, true});
+    CHECK(o.reached == 2 && o.err == kInval && logged("no free stream-match"));
+    return true;
+}
+
+bool step4_gmu_boots_and_powers_gx() {
+    const Env e = env();
+    const Outcome o = run(e, fw(), Request{4, true});
+    CHECK(o.reached == 4 && o.err == kOk);
+    CHECK(reg(Win::Gmu, 0x3000) == 0xddccbbaau); /* ITCM block */
+    const uint8_t *mem = translate(1, 0, 0x4000);
+    CHECK(mem && mem[0] == 1 && mem[7] == 8);   /* memory block, reached through the GMU bank */
+    CHECK(g.hfi_msgs == 5);                     /* perf, bandwidth, core start, feature, GX vote */
+    CHECK(reg(Win::Gmu, gmu_off(0x1f985)) == 0x60008000u && reg(Win::Pdc, 0x4500) == 0x80000001u);
+    CHECK(reg(Win::Gmu, gmu_off(0x23b07)) == 0); /* RSCC request released */
+    CHECK(logged("GX on"));
+    return true;
+}
+
+bool step4_cm3_timeout_is_bounded() {
+    const Env e = env();
+    g.cm3_boots = false;
+    const Outcome o = run(e, fw(), Request{4, true});
+    CHECK(o.reached == 3 && o.err == kTimeout && logged("CM3_FW_INIT_RESULT"));
+    CHECK(g.hfi_msgs == 0 && g.delay <= 100000 + 20000 + 1000);
+    return true;
+}
+
+bool step4_gx_off_stops() {
+    const Env e = env();
+    g.gx_powers = false;
+    const Outcome o = run(e, fw(), Request{5, true});
+    CHECK(o.reached == 3 && o.err == kIo && logged("still off"));
+    return true;
+}
+
+bool step5_sqe_in_kernel_half() {
+    const Env e = env();
+    for (size_t i = 0; i < g_sqe.size(); ++i) g_sqe[i] = uint8_t(0x10 + i);
+    const Outcome o = run(e, fw(), Request{5, true});
+    CHECK(o.reached == 5 && o.err == kOk);
+    const uint8_t *sqe = translate(0, 1, kSqeIova);
+    CHECK(sqe && sqe[0] == 0x14 && sqe[3] == 0x17); /* the version word skipped */
     return true;
 }
 
@@ -202,6 +355,12 @@ const Scenario kScenarios[] = {
     {"step2_powers_cx_and_clocks", step2_powers_cx_and_clocks},
     {"step2_timeout_is_named", step2_timeout_is_named},
     {"later_steps_are_explicit", later_steps_are_explicit},
+    {"step3_smmu_banks_and_streams", step3_smmu_banks_and_streams},
+    {"step3_no_free_stream_match", step3_no_free_stream_match},
+    {"step4_gmu_boots_and_powers_gx", step4_gmu_boots_and_powers_gx},
+    {"step4_cm3_timeout_is_bounded", step4_cm3_timeout_is_bounded},
+    {"step4_gx_off_stops", step4_gx_off_stops},
+    {"step5_sqe_in_kernel_half", step5_sqe_in_kernel_half},
     {"fw_place_parses", fw_place_parses},
 };
 
@@ -217,5 +376,6 @@ int main() {
             for (const auto &l : g.logs) std::printf("  log: %s", l.c_str());
         }
     }
+    free_dma();
     return fails ? 1 : 0;
 }

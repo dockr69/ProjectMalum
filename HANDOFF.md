@@ -266,8 +266,8 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 **Ohne Board:**
 1. **Ethernet:** Opkts-Zählung (5947940) im nächsten QEMU-Lauf bestätigen; sonst unter QEMU durch (Board offen).
 2. **NVMe-Userland:** `mobileactivation`-Abstürze ansehen (vermutlich fehlende Geräteidentität, nicht blockierend).
-3. **GPU** (Priorität 5): P2-Spike Schritte 3–9 (SMMU Stage-1 + SMR/S2CR, GMU-Boot/HFI, SQE, Secure,
-   hw_init/Ring/CP, Sentinel). Schritte 0–2 gebaut (`gpu_spike.cpp`, `gpu_a690_spike.cpp`).
+3. **GPU** (Priorität 5): P2-Spike Schritte 6–9 (hw_init/Ring/CP-Start, zap-lose Freigabe, Sentinel,
+   Rücklesen). Schritte 0–5 gebaut und host-getestet (`gpu_spike*.cpp`, `gpu_a690_spike.cpp`).
 4. **Vor Dienstag (Board kommt 2026-12-22):** Board-Bundles neu bauen (Ethernet-Fixes c91e341/5947940 fehlen
    in den Dateien von 91e543f), dazu ein Bundle mit `--gpu-fw` für den Spike.
    (`gpu_a690_spike`, Boot-Arg-gated) auf den P1-Modulen, inkl. Lesen von `/chosen/malum-gpu-fw`.
