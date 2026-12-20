@@ -399,3 +399,19 @@ class TestA690Draw(unittest.TestCase):
                 subprocess.run([sys.executable, KEXT / "gen_gpu_cs.py", Path(tmp) / f"{entry}.{stage}.json",
                                 "--namespace", ns, "--source", src, "-o", out], check=True)
                 self.assertEqual(out.read_text(), (KEXT / f"{ns}.inc").read_text())
+
+
+class TestA690Probe(unittest.TestCase):
+    """The board's user-space probe (malum-xlate/q8b/a690_probe.c) builds and sends the submit size the kernel
+    expects: header + IbRef[1] + u32[1] = 28 bytes."""
+
+    def test_builds(self) -> None:
+        cc = shutil.which("clang")
+        if not cc or sys.platform != "darwin":
+            self.skipTest("needs clang on macOS (IOKit)")
+        src = TESTS.parent / "malum-xlate" / "q8b" / "a690_probe.c"
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([cc, "-arch", "arm64", "-O2", "-Wall", "-Wextra", "-Werror", "-o", Path(tmp) / "p", src,
+                            "-framework", "IOKit"], check=True)
+        text = src.read_text()
+        self.assertIn("offsetof(struct SubmitBlob, bos) + sizeof b.bos", text)
