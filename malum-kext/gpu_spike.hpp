@@ -71,7 +71,8 @@ struct Handoff {
     void (*kick)(void *ctx, uint32_t wptr);
 };
 
-/* `out`, when given, is filled once step 9 passed (the run stops at req.last_step as always). */
+/* `out`, when given, is filled only by a run with req.last_step == 9 that passed it: later steps leave
+ * unprivileged buffers in the kernel half, so a GPU that ran them is never handed to clients. */
 Outcome run(const Env &e, const Firmware &fw, const Request &req, Handoff *out = nullptr) noexcept;
 
 /* /chosen/malum-gpu-fw `reg`: four little-endian u64 <sqe_pa sqe_size gmu_pa gmu_size> (q8b_dt.py). False for an

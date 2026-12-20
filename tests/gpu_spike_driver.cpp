@@ -668,6 +668,8 @@ bool service_on_bringup() {
     const Env e = env();
     g_h = Handoff{};
     CHECK(run(e, fw(), Request{8, true}, &g_h).reached == 8 && g_h.ring == nullptr); /* not before step 9 */
+    const Env e1 = env();
+    CHECK(run(e1, fw(), Request{12, true}, &g_h).reached == 12 && g_h.ring == nullptr); /* nor after 10-12 */
     const Env e2 = env();
     const Outcome o = run(e2, fw(), Request{9, true}, &g_h);
     CHECK(o.reached == 9 && g_h.ring && g_h.fence && g_h.user_table == bank0_ttbr0());

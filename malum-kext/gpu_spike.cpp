@@ -158,7 +158,9 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req, Handoff *out) 
         }
         e.log("[Q8B-GPU] step %u ok\n", s, 0);
         reached = s;
-        if (s == 9 && out)
+        /* only a run that stops at 9: steps 10-12 leave unprivileged compute/draw buffers in the kernel half,
+         * which a client's IB could reach (only the SQE stays unprivileged-readable, read-only firmware) */
+        if (s == 9 && req.last_step == 9 && out)
             *out = Handoff{&state.ring, state.memptrs, kMemptrsIova, kMemptrsIova + gpu_ring::kMemptrsSmmuInfo,
                            state.gpu_user.phys, &state, handoff_flush, handoff_set_ttbr0, handoff_kick};
     }
