@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+/* P3, the A690 user client's method table, KPI-free: decodes an externalMethod call (selector, scalars, one
+ * input structure) into a690svc::Service calls. Every count and size must match exactly and every scalar that
+ * names a 32-bit quantity must fit in 32 bits, so a malformed call never reaches the service. The IOKit part
+ * (the IOUserClient, its lock around the service, mapping a buffer for clientMemoryForType) stays outside.
+ *
+ * Selectors (scalars in -> scalars out):
+ *   0 GET_PARAM  param                    -> value
+ *   1 GEM_NEW    size, msm flags          -> handle, iova
+ *   2 GEM_INFO   handle                   -> iova, size, buffer flags
+ *   3 GEM_CLOSE  handle                   -> -
+ *   4 SUBMIT     structure SubmitHeader + IbRef[nib] + uint32_t bos[nbo] -> fence
+ *   5 WAIT       fence, timeout_us (<= kMaxWaitUs) -> - */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "gpu_a690_service.hpp"
+
+namespace ravyn::a690uc {
+
+enum : uint32_t { kGetParam = 0, kGemNew = 1, kGemInfo = 2, kGemClose = 3, kSubmit = 4, kWait = 5, kSelectors = 6 };
+inline constexpr uint32_t kMaxWaitUs = 10u * 1000u * 1000u;
+
+struct SubmitHeader {
+    uint32_t nib, nbo;
+};
+static_assert(sizeof(a690queue::IbRef) == 16, "IbRef is part of the user ABI");
+
+struct Call {
+    uint32_t selector;
+    const uint64_t *in;
+    uint32_t nin;
+    uint64_t *out;
+    uint32_t nout; /* capacity in, count written out */
+    const void *sin;
+    size_t sin_size;
+};
+
+/* a690svc error codes; kInval for an unknown selector or a malformed call. */
+int dispatch(a690svc::Service &svc, uint32_t client, Call &call) noexcept;
+
+} // namespace ravyn::a690uc

@@ -124,7 +124,8 @@ class TestA690Service(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             exe = Path(tmp) / "gpu_a690_service"
             subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
-                            "-I", KEXT, TESTS / "gpu_a690_service_driver.cpp", *(KEXT / s for s in self.SOURCES),
+                            "-I", KEXT, "-I", TESTS, TESTS / "gpu_a690_service_driver.cpp",
+                            *(KEXT / s for s in self.SOURCES),
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -136,6 +137,37 @@ class TestA690Service(unittest.TestCase):
             self.skipTest("no clang++")
         subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-fno-builtin", "-Wall",
                         "-Wextra", "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "gpu_a690_service.cpp"], check=True)
+
+
+class TestA690UserClient(unittest.TestCase):
+    """P3: the user client's method table (decoding and rejection of malformed calls)."""
+
+    SOURCES = ("gpu_a690_uc.cpp", *TestA690Service.SOURCES)
+
+    def test_scenarios(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_a690_uc"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, "-I", TESTS, TESTS / "gpu_a690_uc_driver.cpp",
+                            *(KEXT / s for s in self.SOURCES), "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 3, r.stdout)
+
+    def test_no_fp_registers(self) -> None:
+        """Kernel code must not touch FP/SIMD registers: every P3 module compiles with -mgeneral-regs-only."""
+        cxx = shutil.which("clang++")
+        if not cxx or sys.platform != "darwin":
+            self.skipTest("needs Apple clang")
+        with tempfile.TemporaryDirectory() as tmp:
+            for src in ("gpu_a690_vm.cpp", "gpu_a690_queue.cpp", "gpu_a690_service.cpp", "gpu_a690_uc.cpp"):
+                subprocess.run([cxx, "-target", "arm64-apple-macos14", "-std=c++20", "-ffreestanding",
+                                "-fno-exceptions", "-fno-rtti", "-fno-builtin", "-mgeneral-regs-only", "-O2", "-Wall",
+                                "-Wextra", "-Werror", "-I", KEXT, "-c", KEXT / src, "-o", Path(tmp) / "x.o"],
+                               check=True)
 
 
 class TestGmu(unittest.TestCase):
