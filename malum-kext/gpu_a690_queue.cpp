@@ -17,11 +17,9 @@ int ring_err(int rc) noexcept {
 } // namespace
 
 int Queue::cpu_switch(uint64_t table) noexcept {
-    const uint64_t start = env_.now_us(env_.ctx);
-    while (!(gpu_ring::fence_passed(*fence_, last_) && ring_.idle())) {
-        if (env_.now_us(env_.ctx) - start >= kSwitchWaitUs) return kAgain;
-        env_.delay_us(env_.ctx, kSwitchPollUs);
-    }
+    /* never waits here: the caller holds the service lock, and one client's long work must not stall the
+     * others' calls; a caller that gets kAgain waits for its own fence outside the lock and retries */
+    if (!(gpu_ring::fence_passed(*fence_, last_) && ring_.idle())) return kAgain;
     if (env_.set_ttbr0(env_.ctx, table) != 0) return kIo;
     current_ = table;
     return kOk;

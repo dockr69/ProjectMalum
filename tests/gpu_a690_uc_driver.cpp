@@ -17,9 +17,22 @@ using namespace ravyn::a690uc;
 
 namespace {
 
+/* the user client's lock, released while a wait sleeps */
+bool g_locked;
+uint32_t g_sleeps;
+void sleep_unlocked(void *, uint32_t us) {
+    if (!g_locked) std::abort(); /* sleeping without the lock held: the glue would unlock twice */
+    g_locked = false;
+    ++g_sleeps;
+    delay_us(nullptr, us);
+    g_locked = true;
+}
+
 int call(Service &svc, uint32_t client, uint32_t sel, std::vector<uint64_t> in, uint64_t *out, uint32_t nout,
          const void *sin = nullptr, size_t sin_size = 0, uint32_t *written = nullptr) {
-    Call c{sel, in.empty() ? nullptr : in.data(), uint32_t(in.size()), out, nout, sin, sin_size};
+    Call c{sel, in.empty() ? nullptr : in.data(), uint32_t(in.size()), out, nout, sin, sin_size, nullptr,
+           sleep_unlocked};
+    g_locked = true;
     const int rc = dispatch(svc, client, c);
     if (written) *written = c.nout;
     return rc;
@@ -55,6 +68,30 @@ bool round_trip() {
     CHECK(call(*f.svc, c, kGemInfo, {rt}, out, 3, nullptr, 0, &n) == kNoEnt && n == 0);
     f.svc->shutdown();
     std::printf("PASS round_trip\n");
+    return true;
+}
+
+bool waits_sleep_unlocked() {
+    Fixture f;
+    uint32_t c = 0;
+    CHECK(f.svc->open(c) == kOk);
+    uint64_t out[2] = {};
+    CHECK(call(*f.svc, c, kGemNew, {kPage, 0}, out, 2) == kOk);
+    const auto blob = submit_blob({aq::IbRef{uint32_t(out[0]), 4, 0}}, {});
+    g_lazy = true; /* the CP runs only while the caller sleeps */
+    CHECK(call(*f.svc, c, kSubmit, {}, out, 1, blob.data(), blob.size()) == kOk);
+    const uint32_t fence = uint32_t(out[0]);
+    g_sleeps = 0;
+    CHECK(call(*f.svc, c, kWait, {fence, 1000}, out, 0) == kOk && g_sleeps >= 1);
+    g_hung = true;
+    CHECK(call(*f.svc, c, kSubmit, {}, out, 1, blob.data(), blob.size()) == kOk);
+    g_sleeps = 0;
+    const uint64_t t0 = g_now;
+    CHECK(call(*f.svc, c, kWait, {uint32_t(out[0]), 500}, out, 0) == kTimeout);
+    CHECK(g_now - t0 >= 500 && g_now - t0 < 600 && g_sleeps >= 5);
+    CHECK(call(*f.svc, c, kWait, {fence, 0}, out, 0) == kOk); /* passed: no sleep needed */
+    f.svc->shutdown();
+    std::printf("PASS waits_sleep_unlocked\n");
     return true;
 }
 
@@ -100,7 +137,7 @@ bool malformed_calls() {
 } // namespace
 
 int main() {
-    if (!(round_trip() && malformed_calls())) return 1;
+    if (!(round_trip() && waits_sleep_unlocked() && malformed_calls())) return 1;
     std::printf("PASS gpu_a690_uc\n");
     return 0;
 }

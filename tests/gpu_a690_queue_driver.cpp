@@ -274,7 +274,7 @@ bool ring_full_is_again() {
     return true;
 }
 
-bool cpu_switch_waits_for_idle() {
+bool cpu_switch_only_when_idle() {
     Fixture f;
     f.cpu_mode();
     uint32_t ha = 0, hb = 0;
@@ -287,23 +287,28 @@ bool cpu_switch_waits_for_idle() {
     CHECK(g_exec.size() == 1 && g_exec[0].table == f.a->table());
     g_lazy = true;
     CHECK(f.q->submit(*f.a, 1, SubmitReq{&ra, 1, nullptr, 0}, s2) == kOk && g_cpu_switches == 1);
-    /* b needs the table while a's work is queued: the queue waits for idle (the delay runs the CP) */
+    /* b needs the table while a's work is queued: kAgain at once, no waiting inside the call */
+    const uint64_t t0 = g_now;
+    CHECK(f.q->submit(*f.b, 2, SubmitReq{&rb, 1, nullptr, 0}, s3) == kAgain && f.q->last() == s2);
+    CHECK(g_now == t0 && g_cpu_switches == 1);
+    CHECK(f.q->wait(s2, 1000, 10) == kOk && g_exec.size() == 2 && g_exec[1].table == f.a->table());
     CHECK(f.q->submit(*f.b, 2, SubmitReq{&rb, 1, nullptr, 0}, s3) == kOk && s3 == s2 + 1);
-    CHECK(g_cpu_switches == 2 && g_exec.size() == 2 && g_exec[1].table == f.a->table());
+    CHECK(g_cpu_switches == 2);
     CHECK(f.q->wait(s3, 1000, 10) == kOk && g_exec.size() == 3 && g_exec[2].table == f.b->table());
     /* a hung GPU never goes idle: kAgain, nothing queued */
     g_hung = true;
     CHECK(f.q->submit(*f.b, 2, SubmitReq{&rb, 1, nullptr, 0}, s3) == kOk);
     const uint32_t last = f.q->last();
+    const uint64_t t1 = g_now;
     CHECK(f.q->submit(*f.a, 1, SubmitReq{&ra, 1, nullptr, 0}, s1) == kAgain && f.q->last() == last);
-    CHECK(f.q->retire_vm(*f.b, s1) == kAgain && g_table == f.b->table());
+    CHECK(f.q->retire_vm(*f.b, s1) == kAgain && g_table == f.b->table() && g_now == t1);
     g_hung = false;
     run_cp();
     CHECK(f.q->retire_vm(*f.b, s1) == kOk && s1 == f.q->last() && g_table == kEmpty);
     /* a failing switch is reported, the table stays */
     g_cpu_switch_rc = kTimeout;
     CHECK(f.q->submit(*f.a, 1, SubmitReq{&ra, 1, nullptr, 0}, s1) == kIo && g_table == kEmpty);
-    std::printf("PASS cpu_switch_waits_for_idle\n");
+    std::printf("PASS cpu_switch_only_when_idle\n");
     return true;
 }
 
@@ -312,7 +317,7 @@ bool cpu_switch_waits_for_idle() {
 int main() {
     const bool ok = runs_and_switches_tables() && rejects_without_side_effects() && marks_buffers_busy() &&
                     waits_are_bounded() && retire_switches_away() && ring_full_is_again() &&
-                    cpu_switch_waits_for_idle();
+                    cpu_switch_only_when_idle();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_queue\n");
     return 0;

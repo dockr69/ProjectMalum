@@ -69,6 +69,10 @@ public:
     int gem_info(uint32_t client, uint32_t handle, a690vm::BoInfo &out) noexcept;
     int gem_close(uint32_t client, uint32_t handle) noexcept;
     int submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &fence) noexcept;
+    /* Non-blocking: kOk once `fence` passed, kAgain before, kInval for a fence not issued. */
+    int poll(uint32_t client, uint32_t fence) noexcept;
+    /* Polls until `fence` passed or `timeout_us`: blocks, so never under a lock other callers need (the user
+     * client waits with poll() and drops its lock between polls). */
     int wait(uint32_t client, uint32_t fence, uint32_t timeout_us) noexcept;
 
     /* The caller decided the GPU hung: counts a fault and stops the queue. */

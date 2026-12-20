@@ -144,6 +144,14 @@ int Service::submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &
     return queue_err(q_.submit(*c->vm, client, req, fence));
 }
 
+int Service::poll(uint32_t client, uint32_t fence) noexcept {
+    if (!find(client)) return kNoEnt;
+    if (!gpu_ring::fence_passed(q_.last(), fence)) return kInval;
+    if (!gpu_ring::fence_passed(q_.completed(), fence)) return kAgain;
+    reap();
+    return kOk;
+}
+
 int Service::wait(uint32_t client, uint32_t fence, uint32_t timeout_us) noexcept {
     if (!find(client)) return kNoEnt;
     const int rc = q_.wait(fence, timeout_us, kPollUs);

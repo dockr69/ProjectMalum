@@ -11,7 +11,9 @@
  *   2 GEM_INFO   handle                   -> iova, size, buffer flags
  *   3 GEM_CLOSE  handle                   -> -
  *   4 SUBMIT     structure SubmitHeader + IbRef[nib] + uint32_t bos[nbo] -> fence
- *   5 WAIT       fence, timeout_us (<= kMaxWaitUs) -> - */
+ *   5 WAIT       fence, timeout_us (<= kMaxWaitUs) -> -
+ * WAIT never sleeps with the caller's lock held: between polls it calls Call::sleep_unlocked, which drops the
+ * user client's lock, sleeps and takes it again (without that callback a pending fence is kTimeout at once). */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -21,7 +23,7 @@
 namespace ravyn::a690uc {
 
 enum : uint32_t { kGetParam = 0, kGemNew = 1, kGemInfo = 2, kGemClose = 3, kSubmit = 4, kWait = 5, kSelectors = 6 };
-inline constexpr uint32_t kMaxWaitUs = 10u * 1000u * 1000u;
+inline constexpr uint32_t kMaxWaitUs = 10u * 1000u * 1000u, kWaitPollUs = 50;
 
 struct SubmitHeader {
     uint32_t nib, nbo;
@@ -36,6 +38,8 @@ struct Call {
     uint32_t nout; /* capacity in, count written out */
     const void *sin;
     size_t sin_size;
+    void *sleep_ctx;
+    void (*sleep_unlocked)(void *ctx, uint32_t us);
 };
 
 /* a690svc error codes; kInval for an unknown selector or a malformed call. */

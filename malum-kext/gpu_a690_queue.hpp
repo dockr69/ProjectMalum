@@ -11,7 +11,8 @@
  * Table switch: by the CP on the ring (CP_SMMU_TABLE_UPDATE) or, when Env::set_ttbr0 is given, by the CPU.
  * Linux lets the CP switch only after TrustZone opened the context bank's aperture to it
  * (qcom_scm_set_gpu_smmu_aperture(0) in adreno_hw_init); without that call the CPU switches, and only with the
- * GPU idle: the queue waits up to kSwitchWaitUs for the earlier submissions, else kAgain.
+ * GPU idle. The queue never waits for that inside a call (the service lock is held): with earlier work still
+ * running it returns kAgain at once, and the caller waits on last() outside the lock and retries.
  *
  * Recovery policy: a wait that times out reports kTimeout and changes nothing; the caller (the service)
  * decides that the GPU hung, calls fail(), and every later submission is refused with kIo until the GPU is
@@ -52,7 +53,6 @@ struct Env {
      * and flushes its TLB; kOk or an error (the switch did not happen). */
     int (*set_ttbr0)(void *ctx, uint64_t table);
 };
-inline constexpr uint32_t kSwitchWaitUs = 200000, kSwitchPollUs = 50;
 
 class Queue {
 public:
@@ -82,7 +82,7 @@ public:
 
 private:
     int emit(const gpu_ring::Ib *ibs, uint32_t nib, uint64_t table, uint32_t vm_id, uint32_t &seqno) noexcept;
-    /* CPU switch: waits (bounded) for every submission and the ring, then switches. */
+    /* CPU switch: kAgain unless every submission completed and the ring is drained, then switches. */
     int cpu_switch(uint64_t table) noexcept;
 
     gpu_ring::Ring &ring_;

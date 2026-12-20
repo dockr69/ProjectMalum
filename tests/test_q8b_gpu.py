@@ -155,7 +155,7 @@ class TestA690UserClient(unittest.TestCase):
                             *(KEXT / s for s in self.SOURCES), "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 3, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 4, r.stdout)
 
     def test_no_fp_registers(self) -> None:
         """Kernel code must not touch FP/SIMD registers: every P3 module compiles with -mgeneral-regs-only."""
