@@ -302,7 +302,8 @@ class TestEthernetControllerSlots(unittest.TestCase):
                     "kpi_IONetworkInterface_inputPacket", "kpi_IONetworkInterface_flushInputQueue",
                     "kpi_IONetworkInterface_configureOutputPullModel", "kpi_IONetworkInterface_dequeueOutputPackets",
                     "kpi_IONetworkInterface_signalOutputThread", "kpi_IONetworkInterface_startOutputThread",
-                    "kpi_IONetworkInterface_stopOutputThread", "kpi_IONetworkMedium_medium",
+                    "kpi_IONetworkInterface_stopOutputThread", "kpi_IONetworkInterface_getIfnet",
+                    "kpi_ifnet_stat_increment_out", "kpi_IONetworkMedium_medium",
                     "kpi_IONetworkMedium_addMedium", "kpi_IONetworkController_publishMediumDictionary",
                     "kpi_mbuf_copydata", "kpi_mbuf_allocpacket", "kpi_mbuf_freem"):
             self.assertIn(f"PROVIDE({kpi} = ", ld)

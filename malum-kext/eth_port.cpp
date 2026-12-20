@@ -39,27 +39,38 @@ bool Port::bring_up(const EthHw &hw, const Family &fam, uint32_t port, const uin
 
 int Port::output() noexcept {
     stalled_ = false;
+    uint32_t packets = 0, bytes = 0, errors = 0;
+    int result = kOutputDone;
     for (;;) {
         fam_.lock(fam_.ctx, port_);
         const uint32_t room = hw_.tx_room(hw_.ctx, port_);
         fam_.unlock(fam_.ctx, port_);
         if (room == 0) { /* dequeue only what the ring takes: the family cannot take a packet back */
             stalled_ = true;
-            return kOutputNoResources;
+            result = kOutputNoResources;
+            break;
         }
         void *pkt = fam_.dequeue(fam_.ctx, port_);
-        if (!pkt) return kOutputDone;
+        if (!pkt) break;
         const uint32_t len = fam_.copy(fam_.ctx, pkt, frame_, kMaxFrame);
         fam_.free_pkt(fam_.ctx, pkt);
         if (len == 0 || len > kMaxFrame) {
-            ++tx_errors_;
+            ++errors;
             continue;
         }
         fam_.lock(fam_.ctx, port_);
         const int r = hw_.tx(hw_.ctx, port_, frame_, len);
         fam_.unlock(fam_.ctx, port_);
-        if (r < 0) ++tx_errors_;
+        if (r < 0) {
+            ++errors;
+        } else {
+            ++packets;
+            bytes += len;
+        }
     }
+    tx_errors_ += errors;
+    if (fam_.count_tx && (packets || errors)) fam_.count_tx(fam_.ctx, port_, packets, bytes, errors);
+    return result;
 }
 
 void Port::deliver(void *self, const uint8_t *frame, uint32_t len) noexcept {

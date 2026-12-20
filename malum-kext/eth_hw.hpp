@@ -44,6 +44,9 @@ struct Family {
     void (*lock)(void *, uint32_t port);   /* serialises the TX ring between output and poll */
     void (*unlock)(void *, uint32_t port);
     void (*log)(const char *fmt, uint32_t a, uint32_t b);
+    /* optional: frames handed to the ring and frames dropped in one output pass, for the interface's
+     * statistics (the pull model counts nothing itself) */
+    void (*count_tx)(void *, uint32_t port, uint32_t packets, uint32_t bytes, uint32_t errors);
 };
 
 } // namespace ravyn::eth

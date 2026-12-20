@@ -298,6 +298,7 @@ ravyn::IOReturn kpi_IONetworkInterface_dequeueOutputPackets(void *iface, uint32_
 void kpi_IONetworkInterface_signalOutputThread(void *iface, uint32_t options);
 ravyn::IOReturn kpi_IONetworkInterface_startOutputThread(void *iface, uint32_t options);
 ravyn::IOReturn kpi_IONetworkInterface_stopOutputThread(void *iface, uint32_t options);
+ravyn::ifnet_t kpi_IONetworkInterface_getIfnet(void *iface);
 void *kpi_IONetworkMedium_medium(uint32_t type, uint64_t speed, uint32_t flags, uint32_t index, const char *name);
 bool kpi_IONetworkMedium_addMedium(ravyn::OSObject *dict, const void *medium);
 bool kpi_IONetworkController_publishMediumDictionary(void *self, const ravyn::OSObject *dict);

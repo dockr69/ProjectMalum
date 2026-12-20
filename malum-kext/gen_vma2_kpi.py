@@ -260,6 +260,8 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     # the pull model's output thread starts stopped: enable() starts it, disable() stops it
     ("kpi_IONetworkInterface_startOutputThread", "__ZN18IONetworkInterface17startOutputThreadEj"),
     ("kpi_IONetworkInterface_stopOutputThread", "__ZN18IONetworkInterface16stopOutputThreadEj"),
+    # the pull model counts no output statistics itself (eth_q8b.cpp f_count_tx)
+    ("kpi_IONetworkInterface_getIfnet", "__ZNK18IONetworkInterface8getIfnetEv"),
     ("kpi_IONetworkMedium_medium", "__ZN15IONetworkMedium6mediumEjyjjPKc"),
     ("kpi_IONetworkMedium_addMedium", "__ZN15IONetworkMedium9addMediumEP12OSDictionaryPKS_"),
     ("kpi_IONetworkController_publishMediumDictionary",

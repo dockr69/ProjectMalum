@@ -137,6 +137,10 @@ class TestEthPort(unittest.TestCase):
         """Review Focus 4: each change, and only a change, reaches setLinkStatus."""
         self.scenario("link_changes_reach_family")
 
+    def test_tx_counted_for_the_interface(self) -> None:
+        """Opkts stayed 0 under QEMU: the port reports sent packets, bytes and errors once per output pass."""
+        self.scenario("tx_counted_for_the_interface")
+
     def test_output_stalls_when_tx_full(self) -> None:
         """Review Focus 5: nothing dequeued that the ring cannot take; resumes after completions."""
         self.scenario("output_stalls_when_tx_full")

@@ -40,6 +40,7 @@ struct FakeFamily {
     std::vector<std::vector<uint8_t>> received;
     int lock_depth = 0;
     bool lock_misuse = false;
+    uint32_t tx_calls = 0, tx_packets = 0, tx_bytes = 0, tx_errors = 0; /* count_tx: the interface's Opkts */
 } g_fam;
 
 EthHw hw() {
@@ -126,6 +127,12 @@ Family fam() {
         return true;
     };
     f.flush = [](void *, uint32_t) { ++g_fam.flushes; };
+    f.count_tx = [](void *, uint32_t, uint32_t packets, uint32_t bytes, uint32_t errors) {
+        ++g_fam.tx_calls;
+        g_fam.tx_packets += packets;
+        g_fam.tx_bytes += bytes;
+        g_fam.tx_errors += errors;
+    };
     f.signal = [](void *, uint32_t) { ++g_fam.signals; };
     f.lock = [](void *, uint32_t) { ++g_fam.lock_depth; };
     f.unlock = [](void *, uint32_t) { --g_fam.lock_depth; };
@@ -259,6 +266,29 @@ bool bad_output_lengths_counted() {
     return true;
 }
 
+bool tx_counted_for_the_interface() {
+    reset();
+    Port ports[2];
+    CHECK(bring_up_all(hw(), fam(), ports, kSerial, kSerialLen) == 3);
+    CHECK(ports[0].output() == kOutputDone);
+    CHECK(g_fam.tx_calls == 0); // nothing sent: nothing reported
+    for (uint8_t i = 0; i < 3; ++i) g_fam.out_q[0].push_back(frame(60, i));
+    g_fam.out_q[0].push_back(std::vector<uint8_t>{});
+    CHECK(ports[0].output() == kOutputDone);
+    CHECK(g_fam.tx_calls == 1); // once per output pass, not per frame
+    CHECK(g_fam.tx_packets == 3 && g_fam.tx_bytes == 180 && g_fam.tx_errors == 1);
+    for (uint8_t i = 0; i < 3; ++i) g_fam.out_q[0].push_back(frame(100, i)); // ring holds 4: one fits
+    CHECK(ports[0].output() == kOutputNoResources);
+    CHECK(g_fam.tx_calls == 2 && g_fam.tx_packets == 4 && g_fam.tx_bytes == 280); // reported on a stall too
+    Family no_count = fam();
+    no_count.count_tx = nullptr; // optional
+    Port q;
+    CHECK(q.bring_up(hw(), no_count, 1, kSerial, kSerialLen));
+    g_fam.out_q[1].push_back(frame(60, 9));
+    CHECK(q.output() == kOutputDone && g_hw.sent[1].size() == 1);
+    return true;
+}
+
 bool rx_delivered_and_flushed() {
     reset();
     Port ports[2];
@@ -333,6 +363,7 @@ const Scenario kScenarios[] = {
     {"link_changes_reach_family", link_changes_reach_family},
     {"output_stalls_when_tx_full", output_stalls_when_tx_full},
     {"bad_output_lengths_counted", bad_output_lengths_counted},
+    {"tx_counted_for_the_interface", tx_counted_for_the_interface},
     {"rx_delivered_and_flushed", rx_delivered_and_flushed},
     {"mac_fallback_from_serial", mac_fallback_from_serial},
     {"filter_passthrough", filter_passthrough},

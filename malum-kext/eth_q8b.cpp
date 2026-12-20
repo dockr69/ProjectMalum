@@ -135,9 +135,14 @@ void f_unlock(void *, uint32_t port) noexcept {
 void f_log(const char *fmt, uint32_t a, uint32_t b) noexcept {
     klog(fmt, a, b);
 }
+/* The pull model leaves Opkts/Obytes/Oerrors to the driver (QEMU showed Opkts 0 while frames went out). */
+void f_count_tx(void *, uint32_t port, uint32_t packets, uint32_t bytes, uint32_t errors) noexcept {
+    ravyn::ifnet_t ifp = g_ps[port].iface ? kpi_IONetworkInterface_getIfnet(g_ps[port].iface) : nullptr;
+    if (ifp) kpi_ifnet_stat_increment_out(ifp, packets, bytes, errors);
+}
 
-const eth::Family kFamily{nullptr, f_set_link, f_dequeue, f_copy,  f_free,  f_input,
-                          f_flush, f_signal,   f_lock,    f_unlock, f_log};
+const eth::Family kFamily{nullptr, f_set_link, f_dequeue, f_copy,   f_free, f_input,   f_flush,
+                          f_signal, f_lock,    f_unlock,  f_log,    f_count_tx};
 
 /* ---- controller hooks ---- */
 
