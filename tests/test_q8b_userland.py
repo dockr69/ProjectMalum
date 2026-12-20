@@ -72,6 +72,24 @@ class TestTrustCache(unittest.TestCase):
             trustcache.macho_cdhashes(struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 0, 0, 0, 0))
 
 
+class TestIdentity(unittest.TestCase):
+    """The identity AVPBooter writes on a real virtual Mac (CPID FE00, BDID 0x20, syscfg strings), so userland
+    does not see empty serial, model and region; the values are synthetic and name the port."""
+
+    def test_identity_is_filled(self) -> None:
+        dt = apply(*build())
+        root = "/device-tree"
+        for name, value in ((b"serial-number", q8b_dt.SERIAL), (b"mlb-serial-number", q8b_dt.MLB_SERIAL),
+                            (b"model-number", q8b_dt.MODEL_NUMBER), (b"region-info", q8b_dt.REGION)):
+            got = dt.get(root, name.decode())
+            self.assertEqual(len(got), 0x20, name)
+            self.assertEqual(got.rstrip(b"\0"), value, name)
+        self.assertTrue(q8b_dt.SERIAL.startswith(b"MALUM"))
+        self.assertEqual(dt.get(root + "/chosen", "chip-id"), (0xFE00).to_bytes(4, "little"))
+        self.assertEqual(dt.get(root + "/chosen", "board-id"), (0x20).to_bytes(4, "little"))
+        self.assertNotIn("unique-chip-id", dt.nodes[root + "/chosen"])  # left as the stock tree has it
+
+
 class TestRootSelection(unittest.TestCase):
     def test_root_matching_selects_the_apfs_system_role(self) -> None:
         dt = apply(*build(root_matching=True))

@@ -76,7 +76,7 @@ class TestA690Vm(unittest.TestCase):
                             KEXT / "gpu_smmu.cpp", "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 9, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 10, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")

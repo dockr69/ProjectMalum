@@ -44,7 +44,7 @@ const Vm::Slot *Vm::find(uint32_t handle) const noexcept {
     const uint32_t idx = (handle & 0xffffu) - 1, gen = handle >> 16;
     if ((handle & 0xffffu) == 0 || idx >= kMaxBos || gen == 0) return nullptr;
     const Slot &s = slots_[idx];
-    return s.live && s.gen == gen ? &s : nullptr;
+    return s.live && !s.closing && s.gen == gen ? &s : nullptr;
 }
 
 bool Vm::range_free(uint64_t iova, uint64_t span) const noexcept {
@@ -71,7 +71,9 @@ uint64_t Vm::place(uint64_t span) const noexcept {
 }
 
 int Vm::bo_new(uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept {
-    if (size == 0 || size > kMaxBoBytes || (flags & ~kBoFlagsKnown) != 0) return kInval;
+    if (size == 0 || size > kMaxBoBytes || (flags & ~kBoFlagsKnown) != 0 ||
+        (flags & (kBoCpuCached | kBoCpuWc)) == (kBoCpuCached | kBoCpuWc))
+        return kInval;
     size = (size + kPage - 1) & ~(kPage - 1);
     uint32_t idx = kMaxBos;
     for (uint32_t i = 0; i < kMaxBos; ++i)
@@ -100,7 +102,7 @@ int Vm::bo_new(uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) 
     Slot &s = slots_[idx];
     const uint16_t gen = static_cast<uint16_t>(s.gen + 1 == 0x10000 ? 1 : s.gen + 1);
     if (rc == gpu_smmu::kOk) {
-        s = Slot{at, size, cookie, flags, 0, gen, true, false, false};
+        s = Slot{at, size, cookie, flags, 0, gen, true, false, false, false};
         handle = make_handle(idx, gen);
         iova = at;
         return kOk;
@@ -111,18 +113,19 @@ int Vm::bo_new(uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) 
         mem_.free(mem_.ctx, cookie);
         return map_err(rc);
     }
-    s = Slot{at, size, cookie, flags, 0, gen, false, false, true};
+    s = Slot{at, size, cookie, flags, 0, gen, false, false, true, false};
     return kTimeout;
 }
 
-int Vm::bo_free(uint32_t handle, uint32_t completed) noexcept {
-    const Slot *found = find(handle);
-    if (!found) return kNoEnt;
-    Slot &s = slots_[(handle & 0xffffu) - 1];
-    if (s.used && !gpu_ring::fence_passed(completed, s.last_use)) return kBusy;
-    if (submitted_ && !gpu_ring::fence_passed(completed, last_submit_)) return kBusy;
+bool Vm::busy(const Slot &s, uint32_t completed) const noexcept {
+    return (s.used && !gpu_ring::fence_passed(completed, s.last_use)) ||
+           (submitted_ && !gpu_ring::fence_passed(completed, last_submit_));
+}
+
+/* Unmaps and frees `s`; a flush timeout quarantines it instead. */
+int Vm::release(Slot &s) noexcept {
     if (gpu_smmu::unmap(smmu_, root_, bank_, s.iova, s.size) != gpu_smmu::kOk) {
-        s.live = false;
+        s.live = s.closing = false;
         s.quarantined = true;
         return kTimeout;
     }
@@ -131,6 +134,30 @@ int Vm::bo_free(uint32_t handle, uint32_t completed) noexcept {
     s = Slot{};
     s.gen = gen;
     return kOk;
+}
+
+int Vm::bo_free(uint32_t handle, uint32_t completed) noexcept {
+    if (!find(handle)) return kNoEnt;
+    Slot &s = slots_[(handle & 0xffffu) - 1];
+    if (busy(s, completed)) return kBusy;
+    return release(s);
+}
+
+int Vm::bo_close(uint32_t handle, uint32_t completed) noexcept {
+    if (!find(handle)) return kNoEnt;
+    Slot &s = slots_[(handle & 0xffffu) - 1];
+    if (busy(s, completed))
+        s.closing = true;
+    else
+        (void)release(s); /* freed, or quarantined after a flush timeout: the handle is gone either way */
+    return kOk;
+}
+
+uint32_t Vm::reap(uint32_t completed) noexcept {
+    uint32_t n = 0;
+    for (Slot &s : slots_)
+        if (s.live && s.closing && !busy(s, completed) && release(s) == kOk) ++n;
+    return n;
 }
 
 int Vm::bo_info(uint32_t handle, BoInfo &out) const noexcept {

@@ -120,6 +120,15 @@ def _add_node(dt: DeviceTree, parent: str, name: str) -> str:
 
 # /chosen/root-matching: IOFindBSDRoot prefers it over rd=. It picks the APFS volume with the System role,
 # because the OS and iSC containers come up as disk2/disk3 in either order (as malum_pack.py on the Pi 5).
+# Identity AVPBooter writes on a real virtual Mac (its USB_SERIAL_NUMBER line: CPID:FE00 BDID:20) and the
+# syscfg strings it fills; ours are synthetic and name the port, so userland sees no empty serial, model or
+# region. unique-chip-id (ECID) stays 0: installed images' keybags may depend on it.
+SERIAL = b"MALUMQ8B01"
+MLB_SERIAL = b"MALUMQ8BMLB000001"
+MODEL_NUMBER = b"Q8B01LL/A"
+REGION = b"LL/A"
+CHIP_ID, BOARD_ID = 0xFE00, 0x20
+
 ROOT_MATCH_SYSTEM = (b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</string><key>IOPropertyMatch</key>"
                      b"<dict><key>Role</key><array><string>System</string></array></dict></dict>\x00")
 
@@ -137,6 +146,11 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
         raise ValueError(f"console {console!r} is not available on profile {profile!r}")
     dt = DeviceTree(stock)
     dt.resolve_placeholders()
+    for name, value in (("serial-number", SERIAL), ("mlb-serial-number", MLB_SERIAL),
+                        ("model-number", MODEL_NUMBER), ("region-info", REGION)):
+        dt.set("/device-tree", name, value.ljust(0x20, b"\0"))
+    dt.set_u32("/device-tree/chosen", "chip-id", CHIP_ID)
+    dt.set_u32("/device-tree/chosen", "board-id", BOARD_ID)
     fx = _Fixups()
 
     dt.set_u32("/device-tree", "clock-frequency", fx.u32(qb.FIX_TIMEBASE))

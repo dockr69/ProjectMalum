@@ -30,8 +30,14 @@ inline constexpr uint64_t kVaBase = 0x0000000100000000ull, kVaSize = 0x000000010
 inline constexpr uint64_t kMaxBoBytes = 256ull << 20;
 inline constexpr uint32_t kMaxBos = 256;
 
-/* Buffer flags. kBoGpuReadOnly: the GPU may not write it (shaders, indirect buffers, constants). */
-enum : uint32_t { kBoGpuReadOnly = 1u << 0, kBoFlagsKnown = kBoGpuReadOnly };
+/* Buffer flags. kBoGpuReadOnly: the GPU may not write it (shaders, indirect buffers, constants). kBoCpuCached /
+ * kBoCpuWc: how the CPU mapping is made (at most one; neither: uncached), kept for the service's mapper. */
+enum : uint32_t {
+    kBoGpuReadOnly = 1u << 0,
+    kBoCpuCached = 1u << 1,
+    kBoCpuWc = 1u << 2,
+    kBoFlagsKnown = kBoGpuReadOnly | kBoCpuCached | kBoCpuWc,
+};
 
 struct MemEnv {
     void *ctx;
@@ -62,6 +68,11 @@ public:
     /* kNoEnt for an unknown or stale handle, kBusy while `completed` has not reached the buffer's last use,
      * kTimeout when the unmap flush failed (the buffer is then quarantined and its handle gone). */
     int bo_free(uint32_t handle, uint32_t completed) noexcept;
+    /* Like bo_free, but a busy buffer is closed anyway: its handle is gone at once, the mapping and backing
+     * stay until reap() sees its fences passed. kNoEnt for an unknown or stale handle. */
+    int bo_close(uint32_t handle, uint32_t completed) noexcept;
+    /* Frees closed buffers whose fences passed; returns how many (a flush timeout quarantines instead). */
+    uint32_t reap(uint32_t completed) noexcept;
     int bo_info(uint32_t handle, BoInfo &out) const noexcept;
     /* Records that submission `seqno` uses the buffer (bo_free waits for it). */
     int bo_use(uint32_t handle, uint32_t seqno) noexcept;
@@ -84,8 +95,10 @@ private:
         uint64_t iova, size, cookie;
         uint32_t flags, last_use;
         uint16_t gen;
-        bool live, used, quarantined;
+        bool live, used, quarantined, closing;
     };
+    bool busy(const Slot &s, uint32_t completed) const noexcept;
+    int release(Slot &s) noexcept;
     const Slot *find(uint32_t handle) const noexcept;
     bool range_free(uint64_t iova, uint64_t span) const noexcept;
     uint64_t place(uint64_t span) const noexcept;

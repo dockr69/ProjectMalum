@@ -271,12 +271,43 @@ bool flush_timeouts_quarantine() {
     return true;
 }
 
+bool deferred_close() {
+    Fixture f;
+    uint32_t h = 0, idle = 0;
+    uint64_t iova = 0, iova2 = 0;
+    CHECK(f.vm->bo_new(kPage, kBoCpuWc, h, iova) == kOk);
+    BoInfo bi{};
+    CHECK(f.vm->bo_info(h, bi) == kOk && bi.flags == kBoCpuWc);
+    CHECK(f.vm->bo_new(kPage, kBoCpuWc | kBoCpuCached, idle, iova2) == kInval); /* one cache mode */
+    CHECK(f.vm->bo_new(kPage, 0, idle, iova2) == kOk);
+    CHECK(f.vm->bo_close(idle, 0) == kOk && f.vm->live() == 1 && mem_live() == 1); /* idle: at once */
+    f.vm->submitted(4);
+    CHECK(f.vm->bo_close(h, 3) == kOk);              /* busy: deferred, but the handle is gone */
+    gpu_ring::Ib ib{};
+    CHECK(f.vm->bo_info(h, bi) == kNoEnt && f.vm->resolve_ib(h, 0, 4, ib) == kNoEnt && f.vm->bo_use(h, 5) == kNoEnt);
+    CHECK(f.vm->bo_close(h, 3) == kNoEnt && f.vm->bo_free(h, 9) == kNoEnt);
+    CHECK(f.desc(iova) != 0 && mem_live() == 1);     /* still mapped for the GPU */
+    CHECK(f.vm->reap(3) == 0 && f.desc(iova) != 0);
+    CHECK(f.vm->reap(4) == 1 && f.desc(iova) == 0 && mem_live() == 0 && f.vm->live() == 0);
+    uint32_t again = 0;
+    CHECK(f.vm->bo_new(kPage, 0, again, iova2) == kOk && iova2 == iova); /* range reusable after the reap */
+    /* a deferred close whose unmap flush times out ends in quarantine */
+    f.vm->submitted(6);
+    CHECK(f.vm->bo_close(again, 5) == kOk);
+    g_flush_fail_at = g_flushes + 1;
+    CHECK(f.vm->reap(6) == 0 && f.vm->quarantined() == 1);
+    f.vm->destroy();
+    CHECK(mem_live() == 0 && tables_live() == 0);
+    std::printf("PASS deferred_close\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
     const bool ok = maps_pages_and_guard() && scattered_backing() && rejects_bad_arguments() &&
                     stale_handles_and_reuse() && busy_until_fence() && resolves_indirect_buffers() &&
-                    runs_out_cleanly() && flush_timeouts_quarantine();
+                    runs_out_cleanly() && flush_timeouts_quarantine() && deferred_close();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_vm\n");
     return 0;
