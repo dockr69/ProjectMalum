@@ -80,7 +80,7 @@ Alle folgenden Befunde sind **Doku-/Code-/Host-Analysen**, keine Hardware-Verifi
   `docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md`,
   `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`.
 
-## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Code-Stand `q8b-port` @ `9a761e0`, 2026-12-19)
+## 2a. Boot-Pfad / Loader / Kext — gebaut, Host+QEMU-belegt (Code-Stand `q8b-port` @ `91e543f`, 2026-12-20)
 
 Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G1–G11) und USB-NCM-Spec.
 
@@ -104,11 +104,20 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
   (`-sh-3.2#`). Dafür nötig war Konsolen-*Eingabe* über den Stub (`RAVYN_HVC_CONSOLE_GETC`, 9a761e0): die
   Relay-Konsole liegt auf einer RAM-Seite, XNUs pl011-getc las dort „Zeichen da“ und flutete das TTY mit NULs.
   GENI-RX im Stub folgt Linux' Poll-Pfad, ist aber erst am Board belegbar (Annahme 4 Byte/FIFO-Wort).
-  `qemu_xnu.py --send/--until/--live-log/--monitor` treiben den Lauf; offen: xART-Rolle setzen, Lauf ohne `-s`.
+  `qemu_xnu.py --send/--until/--live-log/--monitor` treiben den Lauf. xART-Rolle per `apfs_grow_xart` gesetzt
+  (`VolumeRole … new_role=256 kr=0x0`). **Mehrbenutzer-Lauf ohne `-s` [qemu]:** alle Volumes gemountet (auch
+  Update-Volume neu angelegt), launchd startet Dienste, über 3 h stabil, 0 Panics; `mobileactivation` stürzt
+  wiederholt ab, kein WindowServer (ohne GPU-Treiber erwartet). Log `~/Downloads/macos27-vma2/userland-multi.log`.
 - **Ethernet (Plan `docs/superpowers/plans/2026-12-19-q8b-ethernet-tc956x.md`, Spec freigegeben):**
   Task 1 KPIs/Slots (eccad2c), Task 2 Loader-G10 + ABI 10 (`/chosen/malum-eth`, Fixups 13–20, eecc422; QEMU mit
-  virtio-rng-Stand-in für 2 Funktionen), Task 3 Funktion-0-Bring-up nach Linux tc956x_pci (17ea197, Registermodell).
-  Offen: Task 4 XGMAC/XPCS/PMA/DMA, 5 PHY, 6 IOEthernetController, 7 QEMU-Crossover, 8 Board-Dateien.
+  virtio-rng-Stand-in für 2 Funktionen), Task 3 Funktion-0-Bring-up nach Linux tc956x_pci (17ea197, Registermodell),
+  Task 4 XGMAC/XPCS/PMA/DMA/MDIO (2761907), Task 5 QEP8121-PHY (5c6a115), Task 6 `MalumQ8BEthernet` (a2e2037:
+  Port-Logik `eth_port.cpp` gegen Fakes getestet, TC956x-Backend, IOEthernetController mit Pull-Model-Output,
+  1-ms-Poll), Task 7 Crossover (a1f0043): **[qemu]** `qemu_xnu.py --eth-crossover` → beide Controller
+  angehängt, je ein Frame pro Richtung bis in die Family, 0 Panics; ohne TC956x laufen alle Kext-Checks grün.
+  Alle Registerwerte nur `[oss]`/`[host]`; offen am Board: BAR-Größen, PHY-ID, Link, MAC-Adressquelle (jetzt aus
+  der NVMe-Seriennummer abgeleitet), Linux' QCA808x-Tuning. Board-Dateien in ~/Downloads/radxa-dragon-q8b auf ABI 10
+  neu gebaut (relay, relay-8cpu, kext-ncm, neu: userland).
 - **Stub G11 (ABI 9, 0aa6f54):** Loader übergibt die gpucc-Basis; der Stub liest CX/GX-GDSC nach EBS und loggt
   sie (QEMU: Skip-Pfad ohne gpucc-Knoten belegt).
 - **Board-Dateien:** `~/Downloads/radxa-dragon-q8b` (noch ABI 8, Neubau nach Ethernet Task 8; Bundles relay / relay-8cpu / kext-ncm +
@@ -219,9 +228,9 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    nicht). Danach Bundles laut `LIESMICH.txt`; zuletzt USB-NCM mit dem Mac über ein USB-C-Messgerät.
 
 **Ohne Board:**
-1. **NVMe-Userland in QEMU:** Single-User-Shell erreicht; xART-Rolle setzen (`apfs_grow_xart setrole`), dann
-   Lauf ohne `-s` bis launchd-Dienste/Login, Belege als `qemu_xnu`-Checks aus echten Logzeilen.
-2. **Ethernet** Tasks 4–8 laut Plan.
+1. **Ethernet-Sendeseite über den Netzwerk-Stack** (`outputStart`) im Userland-Lauf mit `--eth-crossover`
+   belegen, BSD-Namen von configd festhalten; `qemu_xnu`-Userland-Checks aus echten Logzeilen.
+2. **NVMe-Userland:** `mobileactivation`-Abstürze ansehen (vermutlich fehlende Geräteidentität, nicht blockierend).
 3. **GPU** (Priorität 5): P0-Rest (Task 2/4/5/7), P1 host-testbare Extraktion, Offline-Compiler AIR→NIR→ir3
    (33 WindowServer-Shader); `enable_pcc`-Absturz in `malum-air2v3d` beheben.
 4. Kleinkram: aufgeschobene USB-Minors M1–M8

@@ -1,6 +1,7 @@
 # Q8B Ethernet: both 2.5GbE ports through TC956x/QPS615 as IOEthernetControllers (design)
 
-Status: design, for approval. Evidence levels as in the port spec: **[src]** read in a named source,
+Status: approved 2026-12-19; built through the QEMU crossover proof (plan Tasks 1-7, see the plan's
+as-built note); board evidence open. Evidence levels as in the port spec: **[src]** read in a named source,
 **[KC]** seen in the vma2 kernelcache (26B131), **[QEMU]**, **[board]**, **[open]** not known yet.
 Facts about the chip: `docs/research/2026-12-18-q8b-tc956x-ethernet.md`; topology and SError traps:
 `docs/research/2026-12-19-q8b-pcie-rc-stock-iosource-findings.md` §6; contract summary:

@@ -229,7 +229,10 @@ first one changes nothing on the board.
    cb=N` or `fault`) and one `pcie_smmu` line (`bypass`, `abort` or `per-stream`). It decides whether USB and
    NVMe DMA can reach memory. If the probe stops right after G8, the firmware protects an SMMU: `probe.txt`
    still holds G1–G8. G10 lists every NVMe controller UEFI enumerated (`SSSS:BB:DD.F VVVV:DDDD BAR0=…`);
-   `no NVMe controller` means UEFI did not train the M.2 link or no SSD is fitted. G11 reads the GPU's power
+   `no NVMe controller` means UEFI did not train the M.2 link or no SSD is fitted. G10 also lists the TC956x
+   Ethernet functions (`G10 Ethernet SSSS:BB:DD.F 1179:0220 BAR0=… BAR4=… -> handed to XNU`, one per port);
+   `no TC956x Ethernet enumerated by UEFI` means the QPS615 behind pcie3a was not powered or enumerated, and
+   both ports stay off. G11 reads the GPU's power
    domains (`G11 gpucc … CX GDSC=… on|off GX GDSC=… on|off`), where the Adreno bring-up would start; if the
    probe stops right after G9, the gpucc is protected and `probe.txt` still holds everything before it. Keep `probe.txt` and `fw.dtb`: they are the evidence for the board.
 4. **First XNU boot, one CPU.** Copy the `make_bundle.py` output to `malum/bundle.bin` and boot again. On
@@ -250,6 +253,12 @@ first one changes nothing on the board.
    After a Stage 2 root filesystem exists, the desktop should appear at the GOP resolution, CPU-rendered;
    only a person at the monitor can confirm that (the UART cannot see the DP output). `admin command … timed out
    (DMA blocked?)` means the SSD's DMA does not reach memory: check both `pcie_smmu` lines (probe and stub).
+
+   Ethernet (with `--kext` and both functions in G10), in order: `[Q8B-ETH] function N BAR0 … BAR4 …`,
+   `TC956x revision 0x…` (`reads all ones` = function 0 not powered), per port `eMACn up: XGMAC, XPCS
+   2500BASE-X, QEP8121 autonegotiating` (`PHY at 0x1c has ID 0x…, not the QEP8121` = another PHY: report the
+   ID), `eMACn address …`, `eMACn controller MalumQ8BEthernet attached`, and with a cable `eMACn link up
+   2500 Mb/s` (or 1000/100). `XGMAC/PMA/DMA reset did not complete` names the step that timed out.
 
    If the board resets within a minute of `ExitBootServices`, rebuild with `--watchdog disable` (gate G7).
    If XNU stops after the banner with no further timed messages, the timer is not arriving: check G8.
