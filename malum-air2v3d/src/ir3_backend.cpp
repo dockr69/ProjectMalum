@@ -134,6 +134,9 @@ Air2V3DStatus Ir3Backend::compile(const AirEntryPoint &entry, TranslatedNir &tra
      * locations; only the variables still need lowering. */
     NIR_PASS(_, nir, nir_lower_vars_to_ssa);
     NIR_PASS(_, nir, nir_lower_system_values);
+    /* global_invocation_id and friends: ir3 reads only workgroup_id, local_invocation_id and the workgroup size
+     * (as Gallium's frontends do before handing NIR to the driver) */
+    if (nir->info.stage == MESA_SHADER_COMPUTE) NIR_PASS(_, nir, nir_lower_compute_system_values, nullptr);
     ir3_nir_lower_io_vars_to_temporaries(nir);
     nir_assign_io_var_locations(nir, nir_var_shader_in);
     nir_assign_io_var_locations(nir, nir_var_shader_out);
