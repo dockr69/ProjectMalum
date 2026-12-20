@@ -124,5 +124,26 @@ class TestGmuBoot(unittest.TestCase):
                         "-Werror", "-fsyntax-only", KEXT / "gpu_gmu_boot.cpp"], check=True)
 
 
+class TestGpucc(unittest.TestCase):
+    def test_scenarios(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_gpucc"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, TESTS / "gpu_gpucc_driver.cpp", KEXT / "gpu_gpucc.cpp", "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
+
+    def test_freestanding(self) -> None:
+        cxx = shutil.which("clang++")
+        if not cxx:
+            self.skipTest("no clang++")
+        subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
+                        "-Werror", "-fsyntax-only", KEXT / "gpu_gpucc.cpp"], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()
