@@ -266,8 +266,9 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 **Ohne Board:**
 1. **Ethernet:** Opkts-Zählung (5947940) im nächsten QEMU-Lauf bestätigen; sonst unter QEMU durch (Board offen).
 2. **NVMe-Userland:** `mobileactivation`-Abstürze ansehen (vermutlich fehlende Geräteidentität, nicht blockierend).
-3. **GPU** (Priorität 5): P2-Spike Schritte 6–9 (hw_init/Ring/CP-Start, zap-lose Freigabe, Sentinel,
-   Rücklesen). Schritte 0–5 gebaut und host-getestet (`gpu_spike*.cpp`, `gpu_a690_spike.cpp`).
+3. **GPU** (Priorität 5): P2-Spike Schritte 0–9 gebaut und host-getestet (`gpu_spike*.cpp` mit Fake-GMU/-CP,
+   `gpu_a690_spike.cpp`); am Board schrittweise mit `malum_gpu_spike=N` (+ `malum_gpu_cooled=1` ab Schritt 2).
+   Ohne Board offen: Bundle mit `--gpu-fw` (a660_sqe.fw, a660_gmu.bin aus linux-firmware) bauen; danach P3.
 4. **Vor Dienstag (Board kommt 2026-12-22):** Board-Bundles neu bauen (Ethernet-Fixes c91e341/5947940 fehlen
    in den Dateien von 91e543f), dazu ein Bundle mit `--gpu-fw` für den Spike.
    (`gpu_a690_spike`, Boot-Arg-gated) auf den P1-Modulen, inkl. Lesen von `/chosen/malum-gpu-fw`.
@@ -286,8 +287,9 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 - **`malum-air2v3d`:** LLVM nicht gepinnt (`llvm-config` vom PATH); 64-Bit-Int-Mappping auf 32 Bit
   korrektheitskritisch zu prüfen.
 - **Prior Art:** Chlorophyll-Archivgründe (a6xx AIR→ir3) vor Neuentwicklung lesen.
-- **AIR→NIR→IR3 für A6xx** bleibt der größte offene Blocker für „echtes" Metal; gecaptete
-  WindowServer-Shaders sind **kein** allgemeiner Metal-Support.
+- **AIR→NIR→IR3 für A6xx** steht offline (`air2ir3`, 33/33 SkyLight + 14/14 FC-Zweige, Golden-Tests); offen
+  bleiben GPU-Ausführung (P2-Board-Spike), Kernel-Dienst (P3) und die Metal-/WindowServer-Anbindung (P4), der
+  größte Block. Gecaptete WindowServer-Shaders sind **kein** allgemeiner Metal-Support.
 - **33/33-SkyLight-Claim** (`ROADMAP.md`/`README.md`/Porting-Guide): **verifiziert `[host]` 2026-12-19** —
   33/33 kompilieren fehlerfrei aus dem aktuellen Baum (`air2v3d-skylight-verification-run`-Notiz);
   der `sample_texture_1d_array`-Hard-Reject (`air_to_nir.cpp:918`) wird nicht ausgelöst, weil der Call in

@@ -5,12 +5,12 @@
  *
  * Each step logs "[Q8B-GPU] step N ..." and the spike stops at the first failure; every wait is bounded
  * (spec "Wait budgets"). Steps:
- *   0 firmware check (no hardware) and the cooling gate     5 SQE load
- *   1 G11: the three gpucc GDSC words, read-only            6 zap-less secure fallback
- *   2 CX GDSC on, GMU/hub roots 200 MHz, the branches       7 hw_init, ring, CP start
- *   3 GPU SMMU                                              8 sentinel PM4 submit
- *   4 GMU firmware, boot, HFI                               9 read back and compare
- * Steps past the last one built report kNotBuilt; nothing claims a step it did not run. */
+ *   0 firmware check (no hardware) and the cooling gate     5 SQE image in the GPU's kernel half
+ *   1 G11: the three gpucc GDSC words, read-only            6 hw_init, ring, CP start, ME_INIT
+ *   2 CX GDSC on, GMU/hub roots 200 MHz, the branches       7 zap-less trust fallback (after CP init, as upstream)
+ *   3 GPU SMMU stage 1, stream matches                      8 sentinel CP_MEM_WRITE + fence submission
+ *   4 GMU memory, firmware, boot, HFI, GX on                9 read back: fence, then the GPU-written value
+ * Nothing claims a step it did not run. */
 
 #include <stddef.h>
 #include <stdint.h>

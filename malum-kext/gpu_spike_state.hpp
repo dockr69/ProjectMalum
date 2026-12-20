@@ -2,6 +2,7 @@
 /* State the spike's steps share (gpu_spike*.cpp only): DMA chunks, the GPU SMMU's geometry and tables, the GMU's
  * memory, the HFI queues, the SQE image. Nothing is freed: the spike leaves the board in a documented state. */
 
+#include "gpu_ring.hpp"
 #include "gpu_smmu.hpp"
 #include "gpu_spike.hpp"
 
@@ -19,8 +20,13 @@ inline constexpr int kBankGpu = 0, kBankGmu = 1;
 /* Stream IDs (board DT iommus): GPU 0x0 and 0x1, GMU 0x5, each with mask 0xc00 */
 inline constexpr uint32_t kSidMask = 0xc00;
 
-/* The SQE image in the GPU's kernel half (TTBR1), privileged read-only */
+/* Kernel-half (TTBR1) IOVAs: SQE image and ring privileged read-only, memptrs and the sentinel buffer
+ * privileged read-write */
 inline constexpr uint64_t kSqeIova = gpu_smmu::kVaHalf + 0x10000000ull;
+inline constexpr uint64_t kRingIova = gpu_smmu::kVaHalf + 0x10100000ull;
+inline constexpr uint64_t kMemptrsIova = gpu_smmu::kVaHalf + 0x10200000ull;
+inline constexpr uint64_t kSentinelIova = gpu_smmu::kVaHalf + 0x10300000ull;
+inline constexpr uint32_t kSentinel = 0x600d0690u, kCpuInit = 0xdeadbeefu;
 
 struct Alloc {
     uint64_t phys;
@@ -46,8 +52,10 @@ struct State {
     GmuMap gmu_maps[kMaxAllocs];
     uint32_t ngmu = 0;
     uint32_t hfi_seq = 0;
-    /* SQE */
+    /* SQE, ring, memptrs (fence at 0, read pointer at gpu_ring::kMemptrsRptr), sentinel buffer */
     uint64_t sqe_iova = 0;
+    gpu_ring::Ring ring{nullptr, nullptr};
+    volatile uint32_t *memptrs = nullptr, *sentinel = nullptr;
 };
 
 /* Fresh state for one run, field by field (no large temporary on the kernel stack). */
@@ -65,5 +73,9 @@ bool poll(const Env &e, Win w, uint32_t off, uint32_t mask, uint32_t want, uint3
 int step_smmu(State &s) noexcept; /* 3 */
 int step_gmu(State &s) noexcept;  /* 4 */
 int step_sqe(State &s) noexcept;  /* 5 */
+int step_cp(State &s) noexcept;      /* 6 */
+int step_trust(State &s) noexcept;   /* 7 */
+int step_submit(State &s) noexcept;  /* 8 */
+int step_readback(State &s) noexcept; /* 9 */
 
 } // namespace ravyn::gpu_spike

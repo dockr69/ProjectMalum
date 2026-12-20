@@ -38,6 +38,9 @@ struct Fake {
     bool cx_powers = true;  /* the CX GDSC reports PWR_ON once COLLAPSE is clear */
     bool cm3_boots = true;  /* FW_INIT_RESULT = 0x100 after the reset is released (with the ITCM loaded) */
     bool gx_powers = true;  /* the GMU firmware powers GX on the OOB request */
+    bool cp_runs = true;    /* the CP consumes the ring once CP_SQE_CNTL = 1 */
+    bool cp_writes = true;  /* CP_MEM_WRITE lands (false: only the fence does) */
+    uint32_t cp_rptr = 0, wptr_kicks = 0, trust_after_kick = 0;
     std::map<uint64_t, std::pair<uint8_t *, uint32_t>> dma; /* phys -> (cpu, size) */
     uint64_t next_phys = 0x880f00000ull;
 } g;
@@ -79,6 +82,33 @@ uint8_t *translate(int bank, int ttbr, uint64_t iova) {
     return reinterpret_cast<uint8_t *>(table_va(nullptr, (d & gpu_smmu::kDescAddr) + (iova & 0xfff)));
 }
 
+uint64_t reg64(Win w, uint32_t word) { return uint64_t(reg(w, (word + 1) * 4)) << 32 | reg(w, word * 4); }
+
+/* The CP: reads the ring through the GPU bank's kernel half, runs CP_MEM_WRITE and CACHE_FLUSH_TS, writes its
+ * read pointer back. Every other packet is skipped by its count. */
+void cp_runs_ring(uint32_t wptr) {
+    ++g.wptr_kicks;
+    if (!g.cp_runs || reg(Win::Gpu, 0x0808 * 4) != 1 || reg64(Win::Gpu, 0x0830) != kSqeIova) return;
+    const uint64_t base = reg64(Win::Gpu, 0x0800);
+    auto word = [&](uint32_t i) {
+        const uint8_t *p = translate(0, 1, base + 4 * (i % 8192));
+        return p ? *reinterpret_cast<const uint32_t *>(p) : 0u;
+    };
+    auto store = [&](uint64_t iova, uint32_t v) {
+        if (uint8_t *p = translate(0, 1, iova)) *reinterpret_cast<uint32_t *>(p) = v;
+    };
+    for (uint32_t i = g.cp_rptr; i != wptr;) {
+        const uint32_t h = word(i), type = h >> 28;
+        const uint32_t count = type == 7 ? h & 0x3fffu : h & 0x7fu, op = (h >> 16) & 0x7fu;
+        if (type == 7 && op == 0x3d && count == 3 && g.cp_writes)
+            store(uint64_t(word(i + 2)) << 32 | word(i + 1), word(i + 3));
+        if (type == 7 && op == 0x46 && count == 4) store(uint64_t(word(i + 3)) << 32 | word(i + 2), word(i + 4));
+        i = (i + 1 + count) % 8192;
+    }
+    g.cp_rptr = wptr;
+    store(reg64(Win::Gpu, 0x0804), wptr);
+}
+
 /* The GMU's side of an HFI message: read queue 0 through the GMU bank, acknowledge on queue 1. */
 void gmu_answers_hfi() {
     auto *region = reinterpret_cast<uint32_t *>(translate(1, 0, gmu::kHfiTable));
@@ -110,6 +140,8 @@ void wr(void *, Win w, uint32_t off, uint32_t v) {
     if ((w == Win::Gcc || w == Win::Gpucc) && (v & 1u) && off != 0x106c && off != 0x1120 && off != 0x117c)
         r &= ~0x80000000u; /* branch running */
     if (w == Win::Gpucc && off == 0x106c && !(v & 1u) && g.cx_powers) reg(Win::Gpucc, 0x1540) |= 0x80000000u;
+    if (w == Win::Gpu && off == 0x0807 * 4) cp_runs_ring(v);
+    if (w == Win::Gpu && off == 0xf400 * 4 && v == 0) g.trust_after_kick = g.wptr_kicks;
     if (w != Win::Gmu) return;
     if (off == gmu_off(0x23b07) && (v & 2u)) reg(Win::Gmu, gmu_off(0x23b08)) |= 2u; /* RSCC ack */
     if (off == gmu_off(0x1f800) && v == 0 && g.cm3_boots && reg(Win::Gmu, 0x3000) == 0xddccbbaau)
@@ -242,11 +274,32 @@ bool step2_timeout_is_named() {
     return true;
 }
 
-bool later_steps_are_explicit() {
+bool full_spike_reads_back_the_sentinel() {
     const Env e = env();
-    const Outcome o = run(e, fw(), Request{6, true});
-    CHECK(o.reached == 5 && o.err == kNotBuilt);
-    CHECK(logged("step 6 not built"));
+    reg(Win::Gpu, 0xf400 * 4) = 1;
+    const Outcome o = run(e, fw(), Request{9, true});
+    CHECK(o.reached == 9 && o.err == kOk);
+    CHECK(logged("GPU wrote 0x600d0690 over the CPU's 0xdeadbeef"));
+    CHECK(reg(Win::Gpu, 0xf400 * 4) == 0 && g.trust_after_kick == 1); /* trust after ME_INIT, before the submit */
+    CHECK(reg(Win::Gpu, 0x0802 * 4) == 0x20c && reg64(Win::Gpu, 0x0804) == kMemptrsIova + 0x100);
+    CHECK(g.writes > 148);
+    return true;
+}
+
+bool cp_hang_is_reported() {
+    const Env e = env();
+    g.cp_runs = false;
+    const Outcome o = run(e, fw(), Request{9, true});
+    CHECK(o.reached == 5 && o.err == kTimeout && logged("ME_INIT") && logged("CP_HW_FAULT"));
+    CHECK(g.delay <= 1000000 + 200000);
+    return true;
+}
+
+bool fence_without_value_fails() {
+    const Env e = env();
+    g.cp_writes = false;
+    const Outcome o = run(e, fw(), Request{9, true});
+    CHECK(o.reached == 8 && o.err == kIo && logged("holds 0xdeadbeef"));
     return true;
 }
 
@@ -354,7 +407,9 @@ const Scenario kScenarios[] = {
     {"uncooled_stops_after_step1", uncooled_stops_after_step1},
     {"step2_powers_cx_and_clocks", step2_powers_cx_and_clocks},
     {"step2_timeout_is_named", step2_timeout_is_named},
-    {"later_steps_are_explicit", later_steps_are_explicit},
+    {"full_spike_reads_back_the_sentinel", full_spike_reads_back_the_sentinel},
+    {"cp_hang_is_reported", cp_hang_is_reported},
+    {"fence_without_value_fails", fence_without_value_fails},
     {"step3_smmu_banks_and_streams", step3_smmu_banks_and_streams},
     {"step3_no_free_stream_match", step3_no_free_stream_match},
     {"step4_gmu_boots_and_powers_gx", step4_gmu_boots_and_powers_gx},

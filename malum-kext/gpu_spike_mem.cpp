@@ -52,6 +52,8 @@ void reset(State &s, const Env &e, const Firmware &fw) noexcept {
     s.smmu = gpu_smmu::Env{};
     s.gpu_user = s.gpu_kernel = s.gmu_root = gpu_smmu::Root{};
     s.sqe_iova = 0;
+    s.ring = gpu_ring::Ring(nullptr, nullptr);
+    s.memptrs = s.sentinel = nullptr;
 }
 
 bool alloc(State &s, uint32_t size, Alloc &out) noexcept {

@@ -121,7 +121,13 @@ TTBR1 kernel) and 1 (GMU) with non-cacheable walks, SIDs 0x0/0x1/0x5 (mask 0xc00
 free, sCR0.CLIENTPD cleared. Step 4: 16.6 MiB GMU memory in 1 MiB chunks, RSCC start, `kRscc`, firmware
 blocks, HFI table, `kBoot`, CM3 boot poll, HFI start and the five messages, GPU OOB, then GX must read on
 (no GPU register read otherwise). Step 5: SQE image (from offset 4) privileged read-only at a kernel-half
-IOVA. The host fake GMU reaches HFI through the GMU bank's real tables. Steps 6-9 log `not built yet`.
+IOVA. The host fake GMU reaches HFI through the GMU bank's real tables. Steps 6-9 (built the same day): hw_init's
+148 writes, `CP_SQE_INSTR_BASE`, a 32 KiB ring and the memptrs page in the kernel half, `CP_RB_*`,
+`CP_SQE_CNTL = 1`, `ME_INIT` drained within 1 s; then the zap-less trust write; then a `CP_MEM_WRITE` of
+`0x600d0690` over the CPU's `0xdeadbeef` plus a `CACHE_FLUSH_TS` fence; step 9 waits for the fence and compares.
+A timed-out CP wait logs `CP_RB_RPTR`, `RBBM_STATUS`, `CP_HW_FAULT`, `CP_INTERRUPT_STATUS`, `RBBM_INT_0_STATUS`.
+The host fake CP reads the ring through the GPU bank's kernel-half tables. Steps 6 and 7 are swapped against
+the list below: upstream `a6xx_hw_init` writes `RBBM_SECVID_TRUST_CNTL` only after `a6xx_cp_init`.
 
 Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
 0. Thermal gate: run only if the stub/boot log shows the fan path (G1a) or the bundle sets a clock limit; otherwise log `[Q8B-GPU] skipped: no cooling evidence` and return.
@@ -130,8 +136,8 @@ Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failur
 3. GPU SMMU: choose either validated bypass or ported stage-1 tables; document SID/mask and fault behavior.
 4. Load `a660_gmu.bin`, place blocks per GMU memory layout, initialize HFI and start; bounded boot/init polls.
 5. Load `a660_sqe.fw` (SQE payload from file offset 4).
-6. Secure branch: when no zap carve-out exists on Q8B, apply the reviewed gated `RBBM_SECVID_TRUST_CNTL = 0` fallback (upstream standard zap-less path, `a6xx_gpu.c:1499-1520`) and log that this bypasses the secure-firmware gate.
-7. CP initialization, ring setup and SQE/CP start.
+6. (Built as step 7, after CP init as upstream.) Secure branch: when no zap carve-out exists on Q8B, apply the reviewed gated `RBBM_SECVID_TRUST_CNTL = 0` fallback (upstream standard zap-less path, `a6xx_gpu.c:1499-1520`) and log that this bypasses the secure-firmware gate.
+7. (Built as step 6.) CP initialization, ring setup and SQE/CP start.
 8. Submit a minimal PM4 stream that writes a unique sentinel/fence value into a mapped BO.
 9. Read back/verify the GPU-written value, confirm B2B ordering/fence ack, then leave the board in a documented state (no teardown guarantee yet).
 
