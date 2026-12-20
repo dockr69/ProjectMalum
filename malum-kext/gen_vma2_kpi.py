@@ -257,6 +257,9 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IONetworkInterface_configureOutputPullModel", "__ZN18IONetworkInterface24configureOutputPullModelEjjjjj"),
     ("kpi_IONetworkInterface_dequeueOutputPackets", "__ZN18IONetworkInterface20dequeueOutputPacketsEjPP6__mbufS2_PjPy"),
     ("kpi_IONetworkInterface_signalOutputThread", "__ZN18IONetworkInterface18signalOutputThreadEj"),
+    # the pull model's output thread starts stopped: enable() starts it, disable() stops it
+    ("kpi_IONetworkInterface_startOutputThread", "__ZN18IONetworkInterface17startOutputThreadEj"),
+    ("kpi_IONetworkInterface_stopOutputThread", "__ZN18IONetworkInterface16stopOutputThreadEj"),
     ("kpi_IONetworkMedium_medium", "__ZN15IONetworkMedium6mediumEjyjjPKc"),
     ("kpi_IONetworkMedium_addMedium", "__ZN15IONetworkMedium9addMediumEP12OSDictionaryPKS_"),
     ("kpi_IONetworkController_publishMediumDictionary",

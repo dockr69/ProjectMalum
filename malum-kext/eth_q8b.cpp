@@ -195,11 +195,16 @@ IOReturn h_output_start(void *self, void *, IOOptionBits) noexcept {
     return g_port[port_of(self)].output() == eth::kOutputDone ? kIOReturnSuccess : kIOReturnNoResources;
 }
 
-IOReturn h_enable(void *, void *) noexcept {
-    return kIOReturnSuccess; /* the port runs since bring-up */
+/* The port runs since bring-up; enable/disable only gate the family's output thread. In the pull model
+ * (configureOutputPullModel) that thread starts stopped, and DLIL never reaches outputStart until the
+ * driver starts it: before this, ifconfig up plus ping sent no frame at all (QEMU, 2026-12-20). */
+IOReturn h_enable(void *, void *iface) noexcept {
+    if (!iface) return kIOReturnSuccess; /* the kernel debugger client: no output thread */
+    return kpi_IONetworkInterface_startOutputThread(iface, 0u);
 }
-IOReturn h_disable(void *, void *) noexcept {
-    return kIOReturnSuccess;
+IOReturn h_disable(void *, void *iface) noexcept {
+    if (!iface) return kIOReturnSuccess;
+    return kpi_IONetworkInterface_stopOutputThread(iface, 0u);
 }
 
 IOReturn h_get_hw_address(void *self, uint8_t *addr) noexcept {
