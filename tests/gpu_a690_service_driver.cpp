@@ -160,6 +160,41 @@ bool hang_stops_and_counts() {
     return true;
 }
 
+bool watchdog_declares_hang() {
+    Fixture f;
+    uint32_t c = 0, h = 0;
+    uint64_t iova = 0;
+    CHECK(f.svc->open(c) == kOk && f.svc->gem_new(c, kPage, 0, h, iova) == kOk);
+    f.svc->watchdog(0);
+    f.svc->watchdog(uint64_t(kHangUs) * 10); /* idle: no outstanding work is never a hang */
+    CHECK(!f.q->dead());
+    const aq::IbRef r{h, 4, 0};
+    uint32_t fence = 0;
+    g_lazy = true; /* the CP runs only when told */
+    CHECK(f.svc->submit(c, aq::SubmitReq{&r, 1, nullptr, 0}, fence) == kOk);
+    const uint64_t t0 = 1000000;
+    f.svc->watchdog(t0);
+    f.svc->watchdog(t0 + kHangUs - 1);
+    CHECK(!f.q->dead() && f.svc->poll(c, fence) == kAgain);
+    run_cp(); /* progress restarts the window */
+    CHECK(f.svc->poll(c, fence) == kOk);
+    g_hung = true;
+    CHECK(f.svc->submit(c, aq::SubmitReq{&r, 1, nullptr, 0}, fence) == kOk);
+    f.svc->watchdog(t0 + kHangUs);
+    run_cp();
+    f.svc->watchdog(t0 + 2 * kHangUs - 1);
+    CHECK(!f.q->dead());
+    f.svc->watchdog(t0 + 2 * kHangUs);
+    uint64_t v = 0;
+    CHECK(f.q->dead() && f.svc->get_param(c, kParamFaults, v) == kOk && v == 1);
+    CHECK(f.svc->poll(c, fence) == kIo); /* a waiter learns at once */
+    f.svc->watchdog(t0 + 10 * kHangUs);
+    CHECK(f.svc->get_param(c, kParamFaults, v) == kOk && v == 1); /* counted once */
+    f.svc->shutdown();
+    std::printf("PASS watchdog_declares_hang\n");
+    return true;
+}
+
 bool retire_retried_until_idle() {
     Fixture f;
     f.cpu_mode();
@@ -204,7 +239,7 @@ bool runs_out_cleanly() {
 int main() {
     const bool ok = params() && buffer_flags() && submit_wait_and_isolation() && close_is_deferred() &&
                     client_close_retires() && hang_stops_and_counts() && runs_out_cleanly() &&
-                    retire_retried_until_idle();
+                    retire_retried_until_idle() && watchdog_declares_hang();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_service\n");
     return 0;

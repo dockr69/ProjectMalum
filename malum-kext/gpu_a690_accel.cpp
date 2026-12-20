@@ -129,6 +129,15 @@ uint64_t q_now(void *) noexcept { return now_usec(); }
 void q_delay(void *, uint32_t us) noexcept { kpi_IODelay(us); }
 int q_set_ttbr0(void *, uint64_t table) noexcept { return g_h.set_ttbr0(g_h.ctx, table); }
 
+/* With the lock held: lets the service's watchdog look at fence progress, and logs a hang it declared. */
+void tick() noexcept {
+    const bool was_dead = g_queue->dead();
+    g_svc->watchdog(now_usec());
+    if (!was_dead && g_queue->dead())
+        klog("[Q8B-GPU] no fence progress for %u ms with work queued: GPU declared hung, submissions stopped\n",
+             a690svc::kHangUs / 1000u);
+}
+
 /* WAIT's sleep with the lock dropped: spins for the first 2 ms (short jobs), then sleeps 1 ms at a time. */
 uint32_t sleep_unlocked(void *ctx, uint32_t us) noexcept {
     uint32_t &spun = *static_cast<uint32_t *>(ctx);
@@ -142,6 +151,7 @@ uint32_t sleep_unlocked(void *ctx, uint32_t us) noexcept {
         slept = 1000u;
     }
     kpi_IOLockLock(g_lock);
+    tick();
     return slept;
 }
 
@@ -207,6 +217,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                    args->scalarOutput, args->scalarOutputCount, args->structureInput,
                    args->structureInputSize, &spun,             sleep_unlocked};
     kpi_IOLockLock(g_lock);
+    tick();
     const UcState &st = uc_state(self);
     const int rc = st.open ? a690uc::dispatch(*g_svc, st.client, c) : a690svc::kNoEnt;
     kpi_IOLockUnlock(g_lock);

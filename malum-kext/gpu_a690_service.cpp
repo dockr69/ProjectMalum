@@ -147,7 +147,7 @@ int Service::submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &
 int Service::poll(uint32_t client, uint32_t fence) noexcept {
     if (!find(client)) return kNoEnt;
     if (!gpu_ring::fence_passed(q_.last(), fence)) return kInval;
-    if (!gpu_ring::fence_passed(q_.completed(), fence)) return kAgain;
+    if (!gpu_ring::fence_passed(q_.completed(), fence)) return q_.dead() ? kIo : kAgain;
     reap();
     return kOk;
 }
@@ -162,6 +162,24 @@ int Service::wait(uint32_t client, uint32_t fence, uint32_t timeout_us) noexcept
 void Service::hang() noexcept {
     ++faults_;
     q_.fail();
+}
+
+void Service::watchdog(uint64_t now_us) noexcept {
+    const uint32_t done = q_.completed();
+    if (q_.dead() || done == q_.last()) { /* stopped, or nothing outstanding */
+        watching_ = false;
+        return;
+    }
+    if (!watching_ || done != seen_fence_) {
+        watching_ = true;
+        seen_fence_ = done;
+        seen_us_ = now_us;
+        return;
+    }
+    if (now_us - seen_us_ >= kHangUs) {
+        hang();
+        watching_ = false;
+    }
 }
 
 void Service::reap() noexcept {

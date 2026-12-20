@@ -43,6 +43,9 @@ enum : uint32_t {
 };
 
 inline constexpr uint32_t kMaxClients = 32;
+/* No fence progress for this long with work outstanding: the watchdog declares a hang (msm's hangcheck looks
+ * at CP progress every 500 ms; with only the fence to go by, a generous window keeps long jobs alive). */
+inline constexpr uint32_t kHangUs = 5u * 1000u * 1000u;
 
 struct ObjEnv {
     void *ctx;
@@ -69,7 +72,8 @@ public:
     int gem_info(uint32_t client, uint32_t handle, a690vm::BoInfo &out) noexcept;
     int gem_close(uint32_t client, uint32_t handle) noexcept;
     int submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &fence) noexcept;
-    /* Non-blocking: kOk once `fence` passed, kAgain before, kInval for a fence not issued. */
+    /* Non-blocking: kOk once `fence` passed, kAgain before, kIo when it never will (the queue was stopped),
+     * kInval for a fence not issued. */
     int poll(uint32_t client, uint32_t fence) noexcept;
     /* Polls until `fence` passed or `timeout_us`: blocks, so never under a lock other callers need (the user
      * client waits with poll() and drops its lock between polls). */
@@ -77,6 +81,9 @@ public:
 
     /* The caller decided the GPU hung: counts a fault and stops the queue. */
     void hang() noexcept;
+    /* Called with the time on every entry and while waiters sleep: hang() once the fence has not moved for
+     * kHangUs with work outstanding. */
+    void watchdog(uint64_t now_us) noexcept;
     /* Frees closed buffers and zombie clients whose fences passed. */
     void reap() noexcept;
 
@@ -101,6 +108,9 @@ private:
     ObjEnv obj_;
     Client clients_[kMaxClients]{};
     uint32_t faults_ = 0;
+    uint32_t seen_fence_ = 0; /* the watchdog's last observed fence and when it moved (or work began) */
+    uint64_t seen_us_ = 0;
+    bool watching_ = false;
 };
 
 } // namespace ravyn::a690svc
