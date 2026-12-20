@@ -285,8 +285,9 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    `malum_gpu_spike=9 malum_gpu_cooled=1 malum_gpu_accel=1`, dann `malum-xlate/q8b/a690_probe` (Build-Zeile im
    Kopf der Datei). Danach: Turnip-Shim (msm-ioctls → diese Methoden), Reset/Recovery, IRQ-Fences,
    SCM-Aperture (CP-seitiger Tabellenwechsel). Details im Plan, Abschnitt „P3 progress“.
-4. **Vor Dienstag (Board kommt 2026-12-22):** Board-Bundles neu bauen (Ethernet-Fixes c91e341/5947940 fehlen
-   in den Dateien von 91e543f), dazu ein Bundle mit `--gpu-fw` für den Spike.
+4. **Board-Dateien für Dienstag (2026-12-22) gebaut, Stand 0bdabce:** Loader + 11 Bundles (relay, relay-8cpu,
+   kext-ncm, userland, gpu-step1/9/10/11/12, gpu-accel) + `a690_probe` in `~/Downloads/radxa-dragon-q8b/bundles`
+   (LIESMICH Schritt 11 für den Accelerator); alte Dateien in `alt-1884f2e/`. QEMU-Smoke (Loader+Stub) grün.
    (`gpu_a690_spike`, Boot-Arg-gated) auf den P1-Modulen, inkl. Lesen von `/chosen/malum-gpu-fw`.
 
 ## 8. Offene Fragen / Blocker
