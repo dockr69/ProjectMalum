@@ -41,6 +41,7 @@ struct Fake {
     bool cp_runs = true;    /* the CP consumes the ring once CP_SQE_CNTL = 1 */
     bool cp_writes = true;  /* CP_MEM_WRITE lands (false: only the fence does) */
     uint32_t cp_rptr = 0, wptr_kicks = 0, trust_after_kick = 0;
+    uint32_t itcm0 = 0xddccbbaau; /* the first ITCM word the CM3 expects (test image; real image: its own) */
     std::map<uint64_t, std::pair<uint8_t *, uint32_t>> dma; /* phys -> (cpu, size) */
     uint64_t next_phys = 0x880f00000ull;
 } g;
@@ -144,7 +145,7 @@ void wr(void *, Win w, uint32_t off, uint32_t v) {
     if (w == Win::Gpu && off == 0xf400 * 4 && v == 0) g.trust_after_kick = g.wptr_kicks;
     if (w != Win::Gmu) return;
     if (off == gmu_off(0x23b07) && (v & 2u)) reg(Win::Gmu, gmu_off(0x23b08)) |= 2u; /* RSCC ack */
-    if (off == gmu_off(0x1f800) && v == 0 && g.cm3_boots && reg(Win::Gmu, 0x3000) == 0xddccbbaau)
+    if (off == gmu_off(0x1f800) && v == 0 && g.cm3_boots && reg(Win::Gmu, 0x3000) == g.itcm0)
         reg(Win::Gmu, gmu_off(0x1f81c)) = 0x100; /* CM3 up, and only with the ITCM loaded */
     if (off == gmu_off(0x1f986) && v == 1) reg(Win::Gmu, gmu_off(0x1f980)) |= 1u;
     if (off == gmu_off(0x1f991)) reg(Win::Gmu, gmu_off(0x1f992)) &= ~v;
@@ -421,7 +422,55 @@ const Scenario kScenarios[] = {
 
 } // namespace
 
-int main() {
+std::vector<uint8_t> read_file(const char *path) {
+    std::vector<uint8_t> v;
+    if (FILE *f = std::fopen(path, "rb")) {
+        for (int c; (c = std::fgetc(f)) != EOF;) v.push_back(uint8_t(c));
+        std::fclose(f);
+    }
+    return v;
+}
+
+/* The real a660_sqe.fw / a660_gmu.bin (user inputs, never in the repository) through all ten steps. */
+bool real_firmware(const char *sqe_path, const char *gmu_path) {
+    const std::vector<uint8_t> sqe = read_file(sqe_path), gmu_img = read_file(gmu_path);
+    CHECK(sqe.size() >= 8 && gmu_img.size() >= 16);
+    const Env e = env();
+    const Firmware f{sqe.data(), sqe.size(), gmu_img.data(), gmu_img.size()};
+    ravyn::gmu::Block b[64];
+    size_t n = 0;
+    CHECK(ravyn::gmu::parse_image(gmu_img.data(), gmu_img.size(), b, 64, &n) == ravyn::gmu::kOk);
+    for (size_t i = 0; i < n; ++i)
+        if (b[i].dest == ravyn::gmu::Dest::Itcm && b[i].va == 0)
+            g.itcm0 = uint32_t(gmu_img[b[i].payload]) | uint32_t(gmu_img[b[i].payload + 1]) << 8 |
+                      uint32_t(gmu_img[b[i].payload + 2]) << 16 | uint32_t(gmu_img[b[i].payload + 3]) << 24;
+    const Outcome o = run(e, f, Request{9, true});
+    CHECK(o.reached == 9 && o.err == kOk);
+    for (size_t i = 0; i < n; ++i) { /* every loadable block where the GMU will look for it */
+        const ravyn::gmu::Block &blk = b[i];
+        if (blk.dest == ravyn::gmu::Dest::Memory) {
+            const uint8_t *m = translate(1, 0, blk.va);
+            CHECK(m && std::memcmp(m, gmu_img.data() + blk.payload, blk.size) == 0);
+        } else if (blk.dest == ravyn::gmu::Dest::Dtcm) {
+            CHECK(reg(Win::Gmu, 0x7000 + (blk.va - ravyn::gmu::kDtcmBase)) ==
+                  (uint32_t(gmu_img[blk.payload]) | uint32_t(gmu_img[blk.payload + 1]) << 8 |
+                   uint32_t(gmu_img[blk.payload + 2]) << 16 | uint32_t(gmu_img[blk.payload + 3]) << 24));
+        }
+    }
+    const uint8_t *s = translate(0, 1, kSqeIova);
+    CHECK(s && std::memcmp(s, sqe.data() + 4, sqe.size() - 4) == 0);
+    return true;
+}
+
+int main(int argc, char **argv) {
+    if (argc == 3) {
+        const bool ok = real_firmware(argv[1], argv[2]);
+        std::printf("%s real_firmware\n", ok ? "PASS" : "FAIL");
+        if (!ok)
+            for (const auto &l : g.logs) std::printf("  log: %s", l.c_str());
+        free_dma();
+        return ok ? 0 : 1;
+    }
     int fails = 0;
     for (const Scenario &s : kScenarios) {
         const bool ok = s.fn();

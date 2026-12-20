@@ -1,4 +1,5 @@
 """Host tests for the KPI-free A690 GPU slices in malum-kext (no hardware, no KPIs)."""
+import os
 import re
 import shutil
 import subprocess
@@ -172,6 +173,20 @@ class TestGpuSpike(unittest.TestCase):
             self.skipTest("no clang++")
         subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
                         "-Werror", "-fsyntax-only", "-I", KEXT, *(KEXT / s for s in self.SOURCES[:4])], check=True)
+
+    @unittest.skipUnless(os.environ.get("Q8B_GPU_FW"), "set Q8B_GPU_FW to a directory with a660_sqe.fw, a660_gmu.bin")
+    def test_real_firmware(self) -> None:
+        """The linux-firmware images (never committed) through steps 0-9 against the fake GMU and CP."""
+        fw = Path(os.environ["Q8B_GPU_FW"])
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_spike"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, TESTS / "gpu_spike_driver.cpp", *(KEXT / s for s in self.SOURCES),
+                            "-o", exe], check=True)
+            r = subprocess.run([exe, fw / "a660_sqe.fw", fw / "a660_gmu.bin"], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PASS real_firmware", r.stdout)
 
 
 if __name__ == "__main__":

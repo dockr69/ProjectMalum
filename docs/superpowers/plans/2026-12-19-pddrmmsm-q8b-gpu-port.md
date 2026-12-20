@@ -128,6 +128,9 @@ IOVA. The host fake GMU reaches HFI through the GMU bank's real tables. Steps 6-
 A timed-out CP wait logs `CP_RB_RPTR`, `RBBM_STATUS`, `CP_HW_FAULT`, `CP_INTERRUPT_STATUS`, `RBBM_INT_0_STATUS`.
 The host fake CP reads the ring through the GPU bank's kernel-half tables. Steps 6 and 7 are swapped against
 the list below: upstream `a6xx_hw_init` writes `RBBM_SECVID_TRUST_CNTL` only after `a6xx_cp_init`.
+The linux-firmware images (`a660_gmu.bin` sha256 `8acab7b4…`, 55252 bytes: 15 blocks, 11 descriptors, ITCM
+0x1dc, memory 0xd4c8 at GMU 0x4000, two DTCM blocks; `a660_sqe.fw` `d222f3fe…`, 43292 bytes) pass step 0 and
+run through steps 0-9 against the fakes (`Q8B_GPU_FW=<dir>`, test skipped without it).
 
 Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
 0. Thermal gate: run only if the stub/boot log shows the fan path (G1a) or the bundle sets a clock limit; otherwise log `[Q8B-GPU] skipped: no cooling evidence` and return.
