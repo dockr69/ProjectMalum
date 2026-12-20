@@ -188,7 +188,7 @@ Tasks:
 
 Acceptance gate **G-User**: GPU-produced output differs from CPU-written/stale/zero buffers and matches a software reference over multiple inputs; cleanup/timeout tests pass; no WindowServer claim yet. Cumulative first headless A690 execution/offscreen milestone is an indicative 1-3 person-months of engineering on top of the existing scaffolding (~2-5k new/changed LOC), excluding hardware availability and board-failure loops.
 
-**P3 progress (host-tested, not in the kext yet; 2026-12-20):** `gpu_a690_vm` (a client's TTBR0 address space:
+**P3 progress (host-tested; 2026-12-20):** `gpu_a690_vm` (a client's TTBR0 address space:
 generation-tagged handles, guard page after every buffer, busy until the address space's last submission,
 deferred close, quarantine on flush timeout), `gpu_a690_queue` (all-or-nothing validation, table switch per
 client change, bounded waits, fail() after a hang, retire_vm before a client's tables go) and
@@ -196,8 +196,19 @@ client change, bounded waits, fail() after a hang, retire_vm before a client's t
 0x06090000, GMEM 4 MiB at 0, VA range; GEM new/info/close, submit, wait; zombie clients until their table
 switch completed). The ABI follows the msm UAPI subset (research A5: Turnip's msm backend needs GET_PARAM
 GPU_ID/CHIP_ID/GMEM_SIZE/GMEM_BASE/FAULTS, GEM_NEW/INFO/CLOSE, GEM_SUBMIT, WAIT_FENCE, SUBMITQUEUE_NEW/CLOSE;
-relocs are done in user space). Open: the IOUserClient glue and the user-space shim, GPU reset/recovery,
-interrupt-driven fences, the perf-counter clear Linux adds to the table switch.
+relocs are done in user space). Since then in the kext (Q8B build, untested on hardware): `gpu_a690_uc` (the
+method table: GET_PARAM, GEM_NEW/INFO/CLOSE, SUBMIT, WAIT; exact argument counts; waits drop the lock between
+polls; nothing waits under the lock, a CPU table switch with the GPU busy is kAgain at once), `gpu_a690_accel`
+(`MalumA690Accelerator` IOService + `MalumA690UserClient`: one IOLock, buffers as wired
+IOBufferMemoryDescriptors mapped by clientMemoryForType(type = handle), write-combined unless CPU-cached,
+client page tables from uncached 64 KiB chunks), the spike handoff (`gpu_spike::Handoff`, only from a run that
+stopped at step 9: steps 10-12 leave unprivileged buffers in the kernel half), and a watchdog (no fence progress
+for 5 s with work outstanding: hang, queue stopped, waiters get kIo). Host evidence: spike scenario
+`service_on_bringup` (a client IB fetched and run through its own TTBR0 after the fake bring-up; a write into
+its read-only IB page faults). Board check: boot-args `malum_gpu_spike=9 malum_gpu_cooled=1 malum_gpu_accel=1`,
+then `malum-xlate/q8b/a690_probe` (CP_MEM_WRITE through a client buffer, read back). Open: the Turnip shim
+(msm ioctls onto this method table), GPU reset/recovery, interrupt-driven fences, the perf-counter clear
+Linux adds to the table switch, the SCM aperture call (then the CP can switch tables on the ring).
 
 ### P4 — Stock macOS Metal/WindowServer endpoint
 

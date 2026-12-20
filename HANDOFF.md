@@ -273,7 +273,14 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    Target im Sysmem, nach turnips r3d-Pfad; Dispatch- und Draw-Wörter gegen Mesas a6xx-Header geprüft;
    SMMU-Fault-Dump bei Fehlern ab Schritt 4) (`gpu_spike*.cpp` mit Fake-GMU/-CP,
    `gpu_a690_spike.cpp`); am Board schrittweise mit `malum_gpu_spike=N` (+ `malum_gpu_cooled=1` ab Schritt 2).
-   Ohne Board offen: Bundle mit `--gpu-fw` (a660_sqe.fw, a660_gmu.bin aus linux-firmware) bauen; danach P3.
+   Ohne Board offen: Bundle mit `--gpu-fw` (a660_sqe.fw, a660_gmu.bin aus linux-firmware) bauen.
+   **P3 (Kernel-Dienst) im Q8B-Kext `[host]`, am Board ungetestet:** `gpu_a690_vm/queue/service/uc` +
+   `gpu_a690_accel` (`MalumA690Accelerator`/`MalumA690UserClient`, msm-artige Methoden GET_PARAM, GEM_NEW/INFO/
+   CLOSE, SUBMIT, WAIT; Puffer per clientMemoryForType(Handle)); Übergabe nur aus einem Spike-Lauf, der bei
+   Schritt 9 endet; Watchdog (5 s ohne Fence-Fortschritt → Hang, Queue gestoppt). Board-Test:
+   `malum_gpu_spike=9 malum_gpu_cooled=1 malum_gpu_accel=1`, dann `malum-xlate/q8b/a690_probe` (Build-Zeile im
+   Kopf der Datei). Danach: Turnip-Shim (msm-ioctls → diese Methoden), Reset/Recovery, IRQ-Fences,
+   SCM-Aperture (CP-seitiger Tabellenwechsel). Details im Plan, Abschnitt „P3 progress“.
 4. **Vor Dienstag (Board kommt 2026-12-22):** Board-Bundles neu bauen (Ethernet-Fixes c91e341/5947940 fehlen
    in den Dateien von 91e543f), dazu ein Bundle mit `--gpu-fw` für den Spike.
    (`gpu_a690_spike`, Boot-Arg-gated) auf den P1-Modulen, inkl. Lesen von `/chosen/malum-gpu-fw`.
