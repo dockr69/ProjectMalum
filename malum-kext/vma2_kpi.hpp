@@ -168,6 +168,7 @@ void kpi_IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 void kpi_IODelay(unsigned int microseconds);
 void kpi_IOSleep(unsigned int milliseconds);
 uintptr_t kpi_ml_io_map(uint64_t phys_addr, uint64_t size);
+uintptr_t kpi_ml_static_ptovirt(uint64_t paddr); /* 0 outside XNU's static mapping */
 void *kpi_IOMallocData(size_t size);
 void kpi_IOFreeData(void *address, size_t size);
 ravyn::IOLock *kpi_IOLockAlloc(void);

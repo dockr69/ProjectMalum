@@ -6,6 +6,7 @@
 #include "display_q8b.hpp"
 #include "eth_q8b.hpp"
 #include "eth_tc956x.hpp"
+#include "gpu_a690_spike.hpp"
 #ifdef MALUM_ETH_CROSSOVER
 #include "eth_crossover.hpp"
 #endif
@@ -48,6 +49,8 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
 #else
             const bool usb = ravyn::usb_q8b::start_gadget(); /* silent without /chosen/malum-usb */
 #endif
+            /* Board-only GPU spike after display, NVMe, Ethernet and USB; silent without malum_gpu_spike=N */
+            (void)ravyn::gpu_a690_spike::run_if_requested();
             ravyn::klog(
                 "[MALUM-Q8B] bring-up complete (display=%u nvme=%u usb=%u eth=%u) -> entering IOFindBSDRoot\n",
                 display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u, eth ? 1u : 0u);

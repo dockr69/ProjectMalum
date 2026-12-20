@@ -145,5 +145,33 @@ class TestGpucc(unittest.TestCase):
                         "-Werror", "-fsyntax-only", KEXT / "gpu_gpucc.cpp"], check=True)
 
 
+
+class TestGpuSpike(unittest.TestCase):
+    """P2 spike orchestration (gpu_spike): gates, firmware checks, step order, bounded failures."""
+
+    SOURCES = ("gpu_spike.cpp", "gpu_gpucc.cpp", "gpu_gmu.cpp")
+
+    def test_scenarios(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_spike"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, TESTS / "gpu_spike_driver.cpp", *(KEXT / s for s in self.SOURCES),
+                            "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("FAIL", r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 9, r.stdout)
+
+    def test_freestanding(self) -> None:
+        cxx = shutil.which("clang++")
+        if not cxx:
+            self.skipTest("no clang++")
+        subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
+                        "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "gpu_spike.cpp"], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()

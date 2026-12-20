@@ -110,6 +110,15 @@ Tasks:
 - Use existing primitives: `MmioRegion`/`kpi_ml_io_map` in `vma2_kpi.hpp`, `UncachedDmaRegion`/`wait_us_until` in `malum_platform.hpp`, `read_property` in `q8b_devtree.hpp`. There is no current interrupt KPI; the spike must be polled with bounded waits and no speculative register reads.
 - Add sources to `SOURCES_Q8B` in `build_malum_kext.py`; stay within RX `0x6f000` / RW `0x6000` limits.
 
+Status 2026-12-20 `[host]`: the sequence lives in `malum-kext/gpu_spike.cpp` (KPI-free, register windows
+through an Env, host-tested by `tests/test_q8b_gpu.py` `TestGpuSpike`); `gpu_a690_spike.cpp` is the kext side
+(boot-args, `/chosen/malum-gpu-fw` through `ml_static_ptovirt`, window mapping) and runs from
+`malum_q8b_before_find_bsd_root` after display/NVMe/Ethernet/USB. `malum_gpu_spike=N` is the last step to run;
+the cooling gate is boot-arg `malum_gpu_cooled=1` (the user confirms fan or heatsink), without it only the
+read-only steps 0-1 run. Built: steps 0-2 (firmware shape, G11 words, CX GDSC + GMU/hub roots + branches);
+steps 3-9 log `not built yet`. Step 3 needs stage-1 tables, not a bypass: the GMU firmware uses fixed IOVAs
+(HFI `0x60008000`, `gmu::kRanges`) that must point at kext DMA memory.
+
 Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
 0. Thermal gate: run only if the stub/boot log shows the fan path (G1a) or the bundle sets a clock limit; otherwise log `[Q8B-GPU] skipped: no cooling evidence` and return.
 1. G11/readiness gate: only read documented gpucc/GDSC ranges, verify power-state bits; compare with the stub's post-EBS G11 line.

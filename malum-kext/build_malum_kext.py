@@ -55,7 +55,7 @@ SOURCES = [
 SOURCES_Q8B = ["kext_runtime.cpp", "nvme_core.cpp", "nvme_q8b.cpp", "iomfb_pi5.cpp", "display_q8b.cpp",
                "usbdev_q8b.cpp", "dwc3_proto.cpp", "dwc3_dev.cpp", "usb_q8b.cpp", "tc956x_common.cpp",
                "tc956x_mac.cpp", "qep8121_phy.cpp", "eth_port.cpp", "eth_tc956x.cpp", "eth_q8b.cpp",
-               "malum_q8b_entry.cpp"]
+               "gpu_gpucc.cpp", "gpu_gmu.cpp", "gpu_spike.cpp", "gpu_a690_spike.cpp", "malum_q8b_entry.cpp"]
 TARGET_SOURCES = {"pi5": SOURCES, "q8b": SOURCES_Q8B}
 ENTRY_SYMBOL = {"pi5": "ravyn_pi5_before_find_bsd_root", "q8b": "malum_q8b_before_find_bsd_root"}
 

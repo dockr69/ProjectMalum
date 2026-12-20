@@ -1,0 +1,65 @@
+#pragma once
+/* The gated A690 board spike (P2, docs/superpowers/plans/2026-12-19-pddrmmsm-q8b-gpu-port.md): its steps in
+ * order over abstract register windows, so the whole sequence is host-tested (tests/test_q8b_gpu.py). KPI-free;
+ * gpu_a690_spike.cpp maps the windows and calls run() only when boot-arg malum_gpu_spike=N is set.
+ *
+ * Each step logs "[Q8B-GPU] step N ..." and the spike stops at the first failure; every wait is bounded
+ * (spec "Wait budgets"). Steps:
+ *   0 firmware check (no hardware) and the cooling gate     5 SQE load
+ *   1 G11: the three gpucc GDSC words, read-only            6 zap-less secure fallback
+ *   2 CX GDSC on, GMU/hub roots 200 MHz, the branches       7 hw_init, ring, CP start
+ *   3 GPU SMMU                                              8 sentinel PM4 submit
+ *   4 GMU firmware, boot, HFI                               9 read back and compare
+ * Steps past the last one built report kNotBuilt; nothing claims a step it did not run. */
+
+#include <stddef.h>
+#include <stdint.h>
+
+namespace ravyn::gpu_spike {
+
+enum class Win : uint8_t { Gcc, Gpucc, Gpu, Gmu, Rscc, Pdc, Smmu };
+
+enum : int { kOk = 0, kSkipped = 1, kInval = -22, kNotBuilt = -38, kTimeout = -60 };
+
+inline constexpr uint32_t kLastStep = 9;
+inline constexpr uint64_t kMaxFirmware = 16u << 20; /* a660_gmu.bin is ~40 KiB, a660_sqe.fw ~30 KiB */
+
+struct Env {
+    void *ctx;
+    uint32_t (*rd)(void *ctx, Win w, uint32_t off);
+    void (*wr)(void *ctx, Win w, uint32_t off, uint32_t v);
+    void (*delay_us)(void *ctx, uint32_t us);
+    void (*log)(const char *fmt, uint32_t a, uint32_t b);
+};
+
+struct Firmware {
+    const uint8_t *sqe;
+    size_t sqe_len;
+    const uint8_t *gmu;
+    size_t gmu_len;
+};
+
+struct Request {
+    uint32_t last_step; /* malum_gpu_spike=N; 0 = do nothing */
+    bool cooled;        /* malum_gpu_cooled=1: fan or heatsink confirmed; without it only steps 0-1 run */
+};
+
+struct Outcome {
+    uint32_t reached; /* last step completed */
+    int err;          /* kOk, kSkipped (stopped at the cooling gate) or the failing step's error */
+};
+
+Outcome run(const Env &e, const Firmware &fw, const Request &req) noexcept;
+
+/* /chosen/malum-gpu-fw `reg`: four little-endian u64 <sqe_pa sqe_size gmu_pa gmu_size> (q8b_dt.py). False for an
+ * empty or oversized image or a range that wraps. */
+struct FwPlace {
+    uint64_t sqe_pa, sqe_size, gmu_pa, gmu_size;
+};
+bool parse_fw_place(const uint8_t raw[32], FwPlace &out) noexcept;
+
+/* Shape checks before any register access: SQE whole dwords and at least the version word plus one
+ * instruction; GMU parses (gpu_gmu::parse_image) into at least one loadable block. */
+int check_firmware(const Firmware &fw, void (*log)(const char *, uint32_t, uint32_t)) noexcept;
+
+} // namespace ravyn::gpu_spike
