@@ -39,5 +39,26 @@ class TestA690Init(unittest.TestCase):
         self.assertTrue(re.search(r"MPL-2\.0 OR BSD-2-Clause OR MIT", text))
 
 
+class TestGpuSmmu(unittest.TestCase):
+    def test_scenarios(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_smmu"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, TESTS / "gpu_smmu_driver.cpp", KEXT / "gpu_smmu.cpp", "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 10, r.stdout)
+
+    def test_freestanding(self) -> None:
+        cxx = shutil.which("clang++")
+        if not cxx:
+            self.skipTest("no clang++")
+        subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
+                        "-Werror", "-fsyntax-only", KEXT / "gpu_smmu.cpp"], check=True)
+
+
 if __name__ == "__main__":
     unittest.main()
