@@ -79,8 +79,9 @@ ASan/UBSan and a freestanding compile, mutation-checked:
 `gpu_smmu` (stage-1 tables, map/unmap, bank setup; walk cacheability a parameter; fails closed on a flush
 timeout; privileged/read-only mappings), `gpu_gmu` (firmware block parsing, HFI table/send/ack),
 `gpu_ring` (PM4 headers, ring, ME_INIT, submit, TTBR0 switch, wrap-safe fences). Each documents where it is
-stricter than the source. Still open in P1: gpucc rate checks (`pd_msm_gpucc8280.c`), the GMU start/RSCC
-sequence as data, zap-shader MDT parsing.
+stricter than the source. Later the same day: `gpu_gmu_boot` (RSCC/PDC, the 25 boot writes, HFI messages,
+OOB bits; hash recomputed from the PDDRMmsm source) and `gpu_gpucc` (GCC/GPUCC branches, 200 MHz roots, CX
+GDSC). Still open in P1: zap-shader MDT parsing (only needed if SCM PAS works without Gunyah, §9).
 
 Order and source mapping:
 1. **A690 register database and policy helpers** from `pd_msm_a6xx_regs.h` and `pd_msm_gpucc8280.c` (`gdsc_on`/rate checks).
