@@ -268,8 +268,9 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 **Ohne Board:**
 1. **Ethernet:** unter QEMU durch (Opkts bestätigt 2026-12-20); Board offen.
 2. **NVMe-Userland:** `mobileactivation`-Abstürze ansehen (vermutlich fehlende Geräteidentität, nicht blockierend).
-3. **GPU** (Priorität 5): P2-Spike Schritte 0–10 gebaut und host-getestet (10 = ir3-Compute-Shader cs_iota per IB,
-   Dispatch-Wörter gegen Mesas a6xx-Header geprüft) (`gpu_spike*.cpp` mit Fake-GMU/-CP,
+3. **GPU** (Priorität 5): P2-Spike Schritte 0–11 gebaut und host-getestet (10 = ir3-Compute cs_iota per IB,
+   11 = cs_saxpy mit Float-FMA und Konstanten-Buffer; Dispatch-Wörter gegen Mesas a6xx-Header geprüft;
+   SMMU-Fault-Dump bei Fehlern ab Schritt 4) (`gpu_spike*.cpp` mit Fake-GMU/-CP,
    `gpu_a690_spike.cpp`); am Board schrittweise mit `malum_gpu_spike=N` (+ `malum_gpu_cooled=1` ab Schritt 2).
    Ohne Board offen: Bundle mit `--gpu-fw` (a660_sqe.fw, a660_gmu.bin aus linux-firmware) bauen; danach P3.
 4. **Vor Dienstag (Board kommt 2026-12-22):** Board-Bundles neu bauen (Ethernet-Fixes c91e341/5947940 fehlen

@@ -18,6 +18,13 @@ inline constexpr uint32_t kInvalidReg = 0xfc;
 inline constexpr uint32_t kDescDwords = 16; /* one UAV descriptor */
 inline constexpr uint32_t kMaxUavs = 8;
 inline constexpr uint32_t kInstrCacheSize = 127; /* a6xx_gen4: instructions preloaded by CP_LOAD_STATE6 */
+inline constexpr uint32_t kMaxUboRanges = 4;
+
+/* A constant-buffer range ir3 pushed into the constant file: bytes [start, end) of UBO `block` go to constants
+ * from byte `offset` (ir3_ubo_range; all three 16-byte aligned). */
+struct UboRange {
+    uint32_t block, offset, start, end;
+};
 
 /* What air2ir3 reports about a compute shader (its .cs.json), plus the code. */
 struct Program {
@@ -37,12 +44,15 @@ struct Program {
     const uint32_t *imm;
     uint32_t imm_dwords;
     uint32_t num_uavs;
+    uint32_t num_ubo_ranges; /* pushed ranges; UBOs read through descriptors (num_ubos) are not supported */
+    UboRange ubo[kMaxUboRanges];
 };
 
 struct Dispatch {
     uint64_t shader_iova; /* the code, 128-byte aligned */
     uint64_t desc_iova;   /* num_uavs descriptors from uav_descriptor(), 64-byte aligned */
     uint32_t grid[3];     /* workgroups; 0 ends the dimension count */
+    uint64_t ubo_iova[kMaxUboRanges]; /* by UBO block; 16-byte aligned */
 };
 
 /* A linear R32_UINT buffer view (Mesa fdl6_buffer_view_init, struct size 1 texel, no SSBO emulation). */

@@ -130,6 +130,19 @@ std::vector<uint32_t> reference(const a690cs::Program &p, const a690cs::Dispatch
     if (p.imm_dwords)
         o.consts(p.imm_vec4, p.imm, std::min<uint32_t>(p.imm_dwords, (p.constlen - p.imm_vec4) * 4));
 
+    for (uint32_t i = 0; i < p.num_ubo_ranges; ++i) { /* ir3_emit_user_consts -> fd6_emit_const_bo */
+        const a690cs::UboRange &r = p.ubo[i];
+        if (16 * p.constlen <= r.offset) continue;
+        const uint32_t size = std::min(r.end - r.start, 16 * p.constlen - r.offset);
+        const uint64_t src = d.ubo_iova[r.block] + r.start;
+        o.w(gpu_ring::pkt7(CP_LOAD_STATE6_FRAG, 3));
+        o.w(CP_LOAD_STATE6_0_DST_OFF(r.offset / 4 / 4) | CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS) |
+            CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) | CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) |
+            CP_LOAD_STATE6_0_NUM_UNIT((size / 4 + 3) / 4));
+        o.w(CP_LOAD_STATE6_1_EXT_SRC_ADDR(uint32_t(src)));
+        o.w(CP_LOAD_STATE6_2_EXT_SRC_ADDR_HI(uint32_t(src >> 32)));
+    }
+
     o.w(gpu_ring::pkt7(CP_LOAD_STATE6_FRAG, 3));
     o.w(CP_LOAD_STATE6_0_STATE_TYPE(ST6_UAV) | CP_LOAD_STATE6_0_STATE_SRC(SS6_INDIRECT) |
         CP_LOAD_STATE6_0_STATE_BLOCK(SB6_CS_SHADER) | CP_LOAD_STATE6_0_NUM_UNIT(p.num_uavs));
@@ -193,8 +206,8 @@ void compare(const char *name, const a690cs::Program &p, const a690cs::Dispatch 
 int main() {
     static const uint32_t code[64] = {};
     static const uint32_t imm[6] = {0x3fffffff, 3, 5, 7, 11, 13};
-    a690cs::Program iota{code, 32, 1, 8, 0, -1, 0, false, true, 0, 192, {16, 1, 1}, 0, 0, 0, 4, 4, imm, 2, 1};
-    const a690cs::Dispatch d{0x1000110000000ull, 0x1000120000040ull, {4, 1, 1}};
+    a690cs::Program iota{code, 32, 1, 8, 0, -1, 0, false, true, 0, 192, {16, 1, 1}, 0, 0, 0, 4, 4, imm, 2, 1, 0, {}};
+    const a690cs::Dispatch d{0x1000110000000ull, 0x1000120000040ull, {4, 1, 1}, {}};
     compare("iota_shape", iota, d);
 
     a690cs::Program wide = iota;
@@ -214,12 +227,24 @@ int main() {
     wide.imm_vec4 = 8;
     wide.imm_dwords = 6;
     wide.num_uavs = 3;
-    compare("wide_program", wide, a690cs::Dispatch{d.shader_iova, d.desc_iova, {3, 2, 0}});
+    compare("wide_program", wide, a690cs::Dispatch{d.shader_iova, d.desc_iova, {3, 2, 0}, {}});
+
+    a690cs::Program ubo = iota; /* saxpy's shape: alpha in UBO 2's first 16 bytes, pushed to c4 */
+    ubo.constlen = 12;
+    ubo.imm_vec4 = 8;
+    ubo.num_uavs = 2;
+    ubo.num_ubo_ranges = 2;
+    ubo.ubo[0] = {0, 64, 0, 64};
+    ubo.ubo[1] = {1, 160, 32, 96}; /* runs past constlen (192 bytes): cut to 32 */
+    a690cs::Dispatch du = d;
+    du.ubo_iova[0] = 0x1000130000000ull;
+    du.ubo_iova[1] = 0x1000130000100ull;
+    compare("ubo_ranges", ubo, du);
 
     a690cs::Program cut = iota;
     cut.constlen = 5; /* driver params c0-c3 whole, immediates at c4 cut to one vec4 */
     cut.imm_dwords = 6;
-    compare("constants_cut_at_constlen", cut, a690cs::Dispatch{d.shader_iova, d.desc_iova, {2, 0, 0}});
+    compare("constants_cut_at_constlen", cut, a690cs::Dispatch{d.shader_iova, d.desc_iova, {2, 0, 0}, {}});
 
     const int before = fails;
     /* descriptor: Mesa's fields for a linear R32_UINT buffer, unaligned start */

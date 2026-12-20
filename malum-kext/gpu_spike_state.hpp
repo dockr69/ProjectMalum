@@ -28,12 +28,12 @@ inline constexpr uint64_t kRingIova = gpu_smmu::kVaHalf + 0x10100000ull;
 inline constexpr uint64_t kMemptrsIova = gpu_smmu::kVaHalf + 0x10200000ull;
 inline constexpr uint64_t kSentinelIova = gpu_smmu::kVaHalf + 0x10300000ull;
 inline constexpr uint32_t kSentinel = 0x600d0690u, kCpuInit = 0xdeadbeefu;
-/* Step 10: shader, UAV descriptors and IB read-only, the UAV read-write, all unprivileged (SP and IB fetches
- * are not APRIV accesses) */
-inline constexpr uint64_t kCsCodeIova = gpu_smmu::kVaHalf + 0x10400000ull;
-inline constexpr uint64_t kCsDescIova = gpu_smmu::kVaHalf + 0x10500000ull;
-inline constexpr uint64_t kCsIbIova = gpu_smmu::kVaHalf + 0x10600000ull;
-inline constexpr uint64_t kCsOutIova = gpu_smmu::kVaHalf + 0x10700000ull;
+/* Steps 10 and up, one 16 MiB window per step: shader, UAV descriptors, IB and constant buffer read-only, the
+ * UAVs read-write, all unprivileged (SP, IB and indirect constant fetches are not APRIV accesses). */
+enum CsSlot : uint32_t { kCsCode, kCsDesc, kCsIb, kCsUbo, kCsUav0 };
+inline constexpr uint64_t cs_iova(uint32_t step, uint32_t slot) {
+    return gpu_smmu::kVaHalf + 0x10400000ull + uint64_t(step - 10) * 0x1000000ull + uint64_t(slot) * 0x100000ull;
+}
 
 struct Alloc {
     uint64_t phys;
@@ -85,6 +85,7 @@ int step_trust(State &s) noexcept;   /* 7 */
 int step_submit(State &s) noexcept;  /* 8 */
 int step_readback(State &s) noexcept; /* 9 */
 int step_compute(State &s) noexcept;  /* 10 */
+int step_saxpy(State &s) noexcept;    /* 11 */
 
 /* Shared by steps 6-10 (gpu_spike_cp.cpp): a fresh buffer mapped in the GPU bank's kernel half (logs `what`
  * with the failing stage and error), the write pointer to the CP with a bounded drain, the CP status dump. */

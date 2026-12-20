@@ -167,7 +167,7 @@ class TestGpuSpike(unittest.TestCase):
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("FAIL", r.stdout)
-        self.assertEqual(r.stdout.count("PASS "), 19, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 21, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
@@ -227,15 +227,16 @@ class TestA690Cs(unittest.TestCase):
             r = subprocess.run([self.build(Path(tmp), "gpu_a690_cs_ref.cpp", "-Wno-unused-function", "-I", tmp)],
                                capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 4, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 5, r.stdout)
 
     @unittest.skipUnless(os.environ.get("AIR2IR3_BIN"), "set AIR2IR3_BIN to a built air2ir3")
-    def test_iota_include_is_current(self) -> None:
-        fixture = TESTS.parent / "malum-air2v3d/tests/air/cs_iota.ll"
-        with tempfile.TemporaryDirectory() as tmp:
-            subprocess.run([os.environ["AIR2IR3_BIN"], fixture, "--entry", "cs_iota", "--out-dir", tmp], check=True,
-                           capture_output=True)
-            out = Path(tmp) / "gpu_iota_cs.inc"
-            subprocess.run([sys.executable, KEXT / "gen_gpu_cs.py", Path(tmp) / "cs_iota.cs.json", "--namespace",
-                            "gpu_iota", "--source", "malum-air2v3d/tests/air/cs_iota.ll", "-o", out], check=True)
-            self.assertEqual(out.read_text(), (KEXT / "gpu_iota_cs.inc").read_text())
+    def test_includes_are_current(self) -> None:
+        for entry, ns in (("cs_iota", "gpu_iota"), ("cs_saxpy", "gpu_saxpy")):
+            src = f"malum-air2v3d/tests/air/{entry}.ll"
+            with self.subTest(entry), tempfile.TemporaryDirectory() as tmp:
+                subprocess.run([os.environ["AIR2IR3_BIN"], TESTS.parent / src, "--entry", entry, "--out-dir", tmp],
+                               check=True, capture_output=True)
+                out = Path(tmp) / "out.inc"
+                subprocess.run([sys.executable, KEXT / "gen_gpu_cs.py", Path(tmp) / f"{entry}.cs.json",
+                                "--namespace", ns, "--source", src, "-o", out], check=True)
+                self.assertEqual(out.read_text(), (KEXT / f"{ns}_cs.inc").read_text())

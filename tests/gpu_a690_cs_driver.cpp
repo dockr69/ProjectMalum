@@ -20,7 +20,7 @@ int fails = 0;
         }                                                                                                              \
     } while (0)
 
-const Dispatch kD{0x1000110000000ull, 0x1000120000000ull, {4, 1, 1}};
+const Dispatch kD{0x1000110000000ull, 0x1000120000000ull, {4, 1, 1}, {}};
 uint32_t ib[1024];
 
 size_t emit(const Program &p, const Dispatch &d = kD, size_t cap = 1024) { return emit_dispatch(ib, cap, p, d); }

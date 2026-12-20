@@ -102,6 +102,12 @@ bool valid(const Program &p, const Dispatch &d) {
     if (p.imm_dwords && (!p.imm || p.imm_vec4 >= p.constlen)) return false;
     if (d.shader_iova == 0 || (d.shader_iova & 127) || d.desc_iova == 0 || (d.desc_iova & 63)) return false;
     if (d.grid[0] == 0) return false;
+    if (p.num_ubo_ranges > kMaxUboRanges) return false;
+    for (uint32_t i = 0; i < p.num_ubo_ranges; ++i) {
+        const UboRange &r = p.ubo[i];
+        if (r.block >= kMaxUboRanges || ((r.offset | r.start | r.end) & 15) || r.end <= r.start) return false;
+        if (d.ubo_iova[r.block] == 0 || (d.ubo_iova[r.block] & 15)) return false;
+    }
     return true;
 }
 
@@ -173,6 +179,19 @@ size_t emit_dispatch(uint32_t *ib, size_t cap, const Program &p, const Dispatch 
         uint32_t n = p.imm_dwords;
         if (n > (p.constlen - p.imm_vec4) * 4) n = (p.constlen - p.imm_vec4) * 4;
         load_consts(o, p.imm_vec4, p.imm, n);
+    }
+
+    /* pushed constant-buffer ranges, cut at constlen (ir3_emit_user_consts) */
+    for (uint32_t i = 0; i < p.num_ubo_ranges; ++i) {
+        const UboRange &r = p.ubo[i];
+        if (r.offset >= 16 * p.constlen) continue;
+        uint32_t bytes = r.end - r.start;
+        if (bytes > 16 * p.constlen - r.offset) bytes = 16 * p.constlen - r.offset;
+        const uint64_t src = d.ubo_iova[r.block] + r.start;
+        o.w(pkt7(CP_LOAD_STATE6_FRAG, 3));
+        o.w(load_state6_0(r.offset / 16, ST6_CONSTANTS, SS6_INDIRECT, bytes / 16));
+        o.w(uint32_t(src));
+        o.w(uint32_t(src >> 32));
     }
 
     /* UAVs */

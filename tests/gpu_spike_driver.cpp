@@ -4,8 +4,10 @@
 #include "gpu_smmu.hpp"
 #include "gpu_spike.hpp"
 #include "gpu_iota_cs.inc"
+#include "gpu_saxpy_cs.inc"
 #include "gpu_spike_state.hpp"
 
+#include <cmath>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstdio>
@@ -43,6 +45,8 @@ struct Fake {
     bool cp_writes = true;  /* CP_MEM_WRITE lands (false: only the fence does) */
     bool cs_runs = true;    /* CP_EXEC_CS runs the expected shader (false: the dispatch is dropped) */
     uint32_t cs_dispatches = 0;
+    bool ubo_loads = true;  /* indirect constant loads land (false: the constant file keeps zeros) */
+    uint64_t const_src[64] = {}; /* indirect CP_LOAD_STATE6 constant sources by destination vec4 */
     uint32_t cp_rptr = 0, wptr_kicks = 0, trust_after_kick = 0;
     uint32_t itcm0 = 0xddccbbaau; /* the first ITCM word the CM3 expects (test image; real image: its own) */
     std::map<uint64_t, std::pair<uint8_t *, uint32_t>> dma; /* phys -> (cpu, size) */
@@ -102,16 +106,45 @@ uint32_t gpu_word(uint64_t iova) {
 
 /* CP_EXEC_CS as cs_iota would run it: only when the shader, its descriptor and the IB came through the GPU's
  * tables with the page rights the hardware needs. A model of the plumbing, not of the shader cores. */
+bool code_is(uint64_t code, const ravyn::a690cs::Program &p) {
+    for (uint32_t i = 0; i < p.code_dwords; ++i)
+        if (gpu_word(code + 4 * i) != p.code[i]) return false;
+    return true;
+}
+
+/* UAV `slot`'s element i, through its descriptor (base, start offset, width) */
+uint32_t *uav_elem(uint64_t desc, uint32_t slot, uint32_t i) {
+    const uint64_t d = desc + 64 * slot;
+    if (!unpriv_readable(d) || i >= (gpu_word(d + 4) & 0x7fff)) return nullptr;
+    const uint64_t base = (uint64_t(gpu_word(d + 20)) << 32 | gpu_word(d + 16)) + ((gpu_word(d + 8) >> 16) & 0x3f) * 4;
+    return reinterpret_cast<uint32_t *>(translate(0, 1, base + 4 * i));
+}
+
 void exec_cs() {
     ++g.cs_dispatches;
     const uint64_t code = reg64(Win::Gpu, 0xa9b4), desc = reg64(Win::Gpu, 0xa9f2);
-    if (!g.cs_runs || !unpriv_readable(code) || !unpriv_readable(desc)) return;
-    for (uint32_t i = 0; i < ravyn::gpu_iota::kProgram.code_dwords; ++i)
-        if (gpu_word(code + 4 * i) != ravyn::gpu_iota::kCode[i]) return;
-    const uint64_t base = (uint64_t(gpu_word(desc + 20)) << 32 | gpu_word(desc + 16)) + ((gpu_word(desc + 8) >> 16) & 0x3f) * 4;
-    const uint32_t width = gpu_word(desc + 4) & 0x7fff, global = reg(Win::Gpu, 0xb991 * 4);
-    for (uint32_t i = 0; i < global && i < width; ++i)
-        if (uint8_t *p = translate(0, 1, base + 4 * i)) *reinterpret_cast<uint32_t *>(p) = i * 3 + 7;
+    const uint32_t global = reg(Win::Gpu, 0xb991 * 4);
+    if (!g.cs_runs || !unpriv_readable(code)) return;
+    if (code_is(code, ravyn::gpu_iota::kProgram)) {
+        for (uint32_t i = 0; i < global; ++i)
+            if (uint32_t *o = uav_elem(desc, 0, i)) *o = i * 3 + 7;
+    } else if (code_is(code, ravyn::gpu_saxpy::kProgram)) {
+        const uint64_t src = g.const_src[4]; /* alpha: c4.x, pushed from the constant buffer */
+        float a = 0;
+        if (src && unpriv_readable(src)) {
+            const uint32_t bits = gpu_word(src);
+            std::memcpy(&a, &bits, 4);
+        }
+        for (uint32_t i = 0; i < global; ++i) {
+            uint32_t *x = uav_elem(desc, 0, i), *y = uav_elem(desc, 1, i);
+            if (!x || !y) continue;
+            float fx, fy;
+            std::memcpy(&fx, x, 4);
+            std::memcpy(&fy, y, 4);
+            const float r = std::fma(a, fx, fy);
+            std::memcpy(y, &r, 4);
+        }
+    }
 }
 
 /* An IB: register writes land in the GPU window, CP_EXEC_CS dispatches; the IB must be readable unprivileged. */
@@ -124,6 +157,11 @@ void run_ib(uint64_t iova, uint32_t dwords) {
             for (uint32_t k = 0; k < count; ++k) reg(Win::Gpu, (((h >> 8) & 0x3ffffu) + k) * 4) = gpu_word(iova + 4 * (i + 1 + k));
         else if (type == 7 && ((h >> 16) & 0x7fu) == 0x33)
             exec_cs();
+        else if (type == 7 && ((h >> 16) & 0x7fu) == 0x34 && g.ubo_loads) {
+            const uint32_t w0 = gpu_word(iova + 4 * (i + 1));
+            if (((w0 >> 14) & 3) == 1 && ((w0 >> 16) & 3) == 2 && (w0 & 0x3fff) < 64) /* constants, indirect */
+                g.const_src[w0 & 0x3fff] = uint64_t(gpu_word(iova + 4 * (i + 3))) << 32 | gpu_word(iova + 4 * (i + 2));
+        }
         i += 1 + count;
     }
 }
@@ -345,10 +383,10 @@ bool compute_shader_runs() {
     const Env e = env();
     const Outcome o = run(e, fw(), Request{10, true});
     CHECK(o.reached == 10 && o.err == kOk && g.cs_dispatches == 1);
-    CHECK(logged("A690 ran an ir3 compute shader: 64 results"));
-    const uint8_t *out = translate(0, 1, kCsOutIova);
+    CHECK(logged("step 10 A690 ran an ir3 compute shader") && logged("64 results match"));
+    const uint8_t *out = translate(0, 1, cs_iova(10, kCsUav0));
     CHECK(out && reinterpret_cast<const uint32_t *>(out)[63] == 63 * 3 + 7);
-    CHECK(!unpriv_readable(kRingIova) && unpriv_readable(kCsIbIova)); /* ring privileged, IB not */
+    CHECK(!unpriv_readable(kRingIova) && unpriv_readable(cs_iova(10, kCsIb))); /* ring privileged, IB not */
     return true;
 }
 
@@ -357,7 +395,25 @@ bool dropped_dispatch_is_caught() {
     g.cs_runs = false;
     const Outcome o = run(e, fw(), Request{10, true});
     CHECK(o.reached == 9 && o.err == kIo && g.cs_dispatches == 1);
-    CHECK(logged("out[0] = 0xdeadbeef after the fence"));
+    CHECK(logged("UAV 0") && logged(" [0] = 0xdeadbeef after the fence"));
+    return true;
+}
+
+bool saxpy_runs() {
+    const Env e = env();
+    const Outcome o = run(e, fw(), Request{11, true});
+    CHECK(o.reached == 11 && o.err == kOk && g.cs_dispatches == 2);
+    CHECK(logged("float FMA, two UAVs, a constant buffer"));
+    const uint32_t *y = reinterpret_cast<const uint32_t *>(translate(0, 1, cs_iova(11, kCsUav0 + 1)));
+    CHECK(y && y[0] == 0x3f800000u && y[63] == 0x431e8000u); /* 1.0, 2.5 * 63 + 1 = 158.5 */
+    return true;
+}
+
+bool lost_constant_buffer_is_caught() {
+    const Env e = env();
+    g.ubo_loads = false; /* alpha reads as 0: y stays 1 */
+    const Outcome o = run(e, fw(), Request{11, true});
+    CHECK(o.reached == 10 && o.err == kIo && logged("UAV 1") && logged(" [1] = 0x3f800000"));
     return true;
 }
 
@@ -491,6 +547,8 @@ const Scenario kScenarios[] = {
     {"cp_hang_is_reported", cp_hang_is_reported},
     {"compute_shader_runs", compute_shader_runs},
     {"dropped_dispatch_is_caught", dropped_dispatch_is_caught},
+    {"saxpy_runs", saxpy_runs},
+    {"lost_constant_buffer_is_caught", lost_constant_buffer_is_caught},
     {"fence_without_value_fails", fence_without_value_fails},
     {"step3_smmu_banks_and_streams", step3_smmu_banks_and_streams},
     {"step3_no_free_stream_match", step3_no_free_stream_match},
@@ -525,8 +583,8 @@ bool real_firmware(const char *sqe_path, const char *gmu_path) {
         if (b[i].dest == ravyn::gmu::Dest::Itcm && b[i].va == 0)
             g.itcm0 = uint32_t(gmu_img[b[i].payload]) | uint32_t(gmu_img[b[i].payload + 1]) << 8 |
                       uint32_t(gmu_img[b[i].payload + 2]) << 16 | uint32_t(gmu_img[b[i].payload + 3]) << 24;
-    const Outcome o = run(e, f, Request{10, true});
-    CHECK(o.reached == 10 && o.err == kOk);
+    const Outcome o = run(e, f, Request{11, true});
+    CHECK(o.reached == 11 && o.err == kOk);
     for (size_t i = 0; i < n; ++i) { /* every loadable block where the GMU will look for it */
         const ravyn::gmu::Block &blk = b[i];
         if (blk.dest == ravyn::gmu::Dest::Memory) {

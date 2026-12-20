@@ -142,6 +142,11 @@ immediates, one R32_UINT buffer UAV, `CP_EXEC_CS`); `tests/gpu_a690_cs_ref.cpp` 
 Mesa's generated a6xx headers (`MESA_SRC`), which caught `SP_CS_CONST_CONFIG.CONSTLEN` being in units of four
 vec4. Shader, descriptors and IB are mapped read-only and unprivileged, the output read-write. The fake CP only
 models the plumbing (IB, register writes, descriptor, page rights); the shader cores need the board.
+Step 11: `cs_saxpy` (`y[i] = alpha*x[i] + y[i]`, alpha in a Metal constant buffer that ir3 pushes into c4)
+exercises float FMA, two UAVs and the pushed-UBO path (indirect `CP_LOAD_STATE6` constants, as
+`ir3_emit_user_consts`); x = i, y = 1, alpha = 2.5 keep every result exact, and the kernel builds and checks
+them as binary32 bit patterns (no FPU in the kext). On a failed step from 4 on, both SMMU context banks' FSR
+(and FAR/FSYNR0 on a fault) are logged.
 
 Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
 0. Thermal gate: run only if the stub/boot log shows the fan path (G1a) or the bundle sets a clock limit; otherwise log `[Q8B-GPU] skipped: no cooling evidence` and return.

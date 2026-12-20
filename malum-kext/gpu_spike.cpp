@@ -141,7 +141,7 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req) noexcept {
     using Step = int (*)(State &);
     constexpr Step kSteps[] = {nullptr,  step_g11,   step_power,  step_smmu,     step_gmu,
                                step_sqe, step_cp,    step_trust,  step_submit,   step_readback,
-                               step_compute};
+                               step_compute, step_saxpy};
     static State state; /* ~6 KiB of tables: static, not on the kernel stack */
     reset(state, e, fw);
     constexpr uint32_t kBuilt = sizeof(kSteps) / sizeof(kSteps[0]) - 1;

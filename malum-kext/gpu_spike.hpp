@@ -11,6 +11,7 @@
  *   3 GPU SMMU stage 1, stream matches                      8 sentinel CP_MEM_WRITE + fence submission
  *   4 GMU memory, firmware, boot, HFI, GX on                9 read back: fence, then the GPU-written value
  *                                                          10 an ir3 compute shader (cs_iota) through an IB
+ *                                                          11 cs_saxpy: float FMA, two UAVs, a constant buffer
  * Nothing claims a step it did not run. */
 
 #include <stddef.h>
@@ -22,7 +23,7 @@ enum class Win : uint8_t { Gcc, Gpucc, Gpu, Gmu, Rscc, Pdc, Smmu };
 
 enum : int { kOk = 0, kSkipped = 1, kIo = -5, kNoMem = -12, kInval = -22, kNotBuilt = -38, kTimeout = -60 };
 
-inline constexpr uint32_t kLastStep = 10;
+inline constexpr uint32_t kLastStep = 11;
 inline constexpr uint64_t kMaxFirmware = 16u << 20; /* a660_gmu.bin is ~40 KiB, a660_sqe.fw ~30 KiB */
 
 struct Env {

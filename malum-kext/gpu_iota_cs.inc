@@ -7,6 +7,8 @@
 
 namespace ravyn::gpu_iota {
 
+/* UAV 0 = Metal buffer 0 (out) */
+
 inline constexpr uint32_t kCode[32] = {
     0x100400c0, 0x421000c0, 0x200400c0, 0x46d000c0, 0x000000c0, 0x42181800,
     0x20030000, 0x46500803, 0x00031011, 0x61800003, 0x10100000, 0x43980000,
@@ -25,6 +27,7 @@ inline constexpr a690cs::Program kProgram{
     0x00, 0xc0,
     {16, 1, 1}, 0, 0,
     0, 4,
-    4, kImm, 2, 1};
+    4, kImm, 2, 1,
+    0, {}};
 
 } // namespace ravyn::gpu_iota
