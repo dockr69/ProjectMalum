@@ -96,6 +96,11 @@ void kick(void *, uint32_t wptr) {
     if (!g_lazy) run_cp();
 }
 uint64_t now_us(void *) { return g_now; }
+int set_ttbr0(void *, uint64_t table) {
+    if (g_memptrs[gpu_ring::kMemptrsRptr / 4] != g_wptr) return -5; /* only with the CP idle */
+    g_table = table;
+    return 0;
+}
 void delay_us(void *, uint32_t us) {
     g_now += us;
     run_cp();
@@ -120,7 +125,14 @@ struct Fixture {
         g_hung = g_lazy = false;
         g_now = 1000;
         q = std::make_unique<aq::Queue>(ring, g_memptrs, kFenceIova, kInfoIova, kEmpty,
-                                        aq::Env{nullptr, kick, now_us, delay_us});
+                                        aq::Env{nullptr, kick, now_us, delay_us, nullptr});
+        svc = std::make_unique<Service>(*q, smmu, mem, ObjEnv{nullptr, obj_alloc, obj_free});
+    }
+    /* the CPU switches TTBR0 (no CP aperture) */
+    void cpu_mode() {
+        svc.reset();
+        q = std::make_unique<aq::Queue>(ring, g_memptrs, kFenceIova, kInfoIova, kEmpty,
+                                        aq::Env{nullptr, kick, now_us, delay_us, set_ttbr0});
         svc = std::make_unique<Service>(*q, smmu, mem, ObjEnv{nullptr, obj_alloc, obj_free});
     }
 };

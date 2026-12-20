@@ -11,8 +11,9 @@
  *
  * Client close: the GPU is switched off the client's table first (Queue::retire_vm); its address space is
  * destroyed once that switch completed, so a closed client whose switch is still pending stays a zombie that
- * every later call tries to reap. After hang() every submission fails with kIo; zombies then wait for the GPU
- * reset (not part of this module). */
+ * every later call tries to reap; when the switch itself could not be queued (kAgain: ring full, or a CPU
+ * switch found the GPU busy) every later call retries it. After hang() every submission fails with kIo; zombies
+ * then wait for the GPU reset (not part of this module). */
 
 #include <stddef.h>
 #include <stdint.h>

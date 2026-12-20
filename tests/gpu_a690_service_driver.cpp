@@ -160,6 +160,32 @@ bool hang_stops_and_counts() {
     return true;
 }
 
+bool retire_retried_until_idle() {
+    Fixture f;
+    f.cpu_mode();
+    uint32_t a = 0, b = 0, h = 0;
+    uint64_t iova = 0;
+    CHECK(f.svc->open(a) == kOk && f.svc->open(b) == kOk && f.svc->gem_new(a, kPage, 0, h, iova) == kOk);
+    const aq::IbRef r{h, 4, 0};
+    uint32_t fence = 0;
+    CHECK(f.svc->submit(a, aq::SubmitReq{&r, 1, nullptr, 0}, fence) == kOk);
+    g_hung = true;
+    CHECK(f.svc->submit(a, aq::SubmitReq{&r, 1, nullptr, 0}, fence) == kOk);
+    CHECK(f.svc->close(a) == kAgain && f.svc->zombies() == 1); /* never idle: no switch yet */
+    f.svc->reap();
+    CHECK(f.svc->zombies() == 1 && g_table != kEmpty);
+    g_hung = false;
+    run_cp();
+    uint64_t v = 0;
+    CHECK(f.svc->get_param(b, kParamGpuId, v) == kOk);
+    f.svc->reap(); /* retries the switch, then destroys */
+    f.svc->reap();
+    CHECK(f.svc->zombies() == 0 && g_table == kEmpty && g_obj_live == 1);
+    f.svc->shutdown();
+    std::printf("PASS retire_retried_until_idle\n");
+    return true;
+}
+
 bool runs_out_cleanly() {
     Fixture f;
     uint32_t ids[kMaxClients] = {}, extra = 0;
@@ -177,7 +203,8 @@ bool runs_out_cleanly() {
 
 int main() {
     const bool ok = params() && buffer_flags() && submit_wait_and_isolation() && close_is_deferred() &&
-                    client_close_retires() && hang_stops_and_counts() && runs_out_cleanly();
+                    client_close_retires() && hang_stops_and_counts() && runs_out_cleanly() &&
+                    retire_retried_until_idle();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_service\n");
     return 0;

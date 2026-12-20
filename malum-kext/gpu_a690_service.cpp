@@ -161,6 +161,13 @@ void Service::reap() noexcept {
     for (Client &c : clients_) {
         if (c.live) {
             c.vm->reap(done);
+        } else if (c.zombie && !c.retiring && !q_.dead()) {
+            /* the switch off its table could not be queued at close: try again */
+            uint32_t seqno = 0;
+            if (q_.retire_vm(*c.vm, seqno) == a690queue::kOk) {
+                c.retiring = true;
+                c.retire_seqno = seqno;
+            }
         } else if (c.zombie && c.retiring && gpu_ring::fence_passed(done, c.retire_seqno)) {
             destroy(c);
         }

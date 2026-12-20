@@ -16,8 +16,22 @@ int ring_err(int rc) noexcept {
 
 } // namespace
 
+int Queue::cpu_switch(uint64_t table) noexcept {
+    const uint64_t start = env_.now_us(env_.ctx);
+    while (!(gpu_ring::fence_passed(*fence_, last_) && ring_.idle())) {
+        if (env_.now_us(env_.ctx) - start >= kSwitchWaitUs) return kAgain;
+        env_.delay_us(env_.ctx, kSwitchPollUs);
+    }
+    if (env_.set_ttbr0(env_.ctx, table) != 0) return kIo;
+    current_ = table;
+    return kOk;
+}
+
 int Queue::emit(const gpu_ring::Ib *ibs, uint32_t nib, uint64_t table, uint32_t vm_id, uint32_t &seqno) noexcept {
     if (dead_ || !ring_.rptr_valid()) return kIo;
+    if (table != current_ && env_.set_ttbr0) {
+        if (const int rc = cpu_switch(table); rc != kOk) return rc;
+    }
     const uint32_t next = last_ + 1;
     const gpu_ring::VmSwitch sw{table, info_iova_, vm_id};
     const int rc = gpu_ring::emit_submit(ring_, ibs, nib, next, fence_iova_, table != current_ ? &sw : nullptr);
@@ -54,6 +68,12 @@ int Queue::submit(a690vm::Vm &vm, uint32_t vm_id, const SubmitReq &req, uint32_t
 int Queue::retire_vm(const a690vm::Vm &vm, uint32_t &seqno) noexcept {
     if (vm.table() == 0 || vm.table() != current_) {
         seqno = last_;
+        return kOk;
+    }
+    if (env_.set_ttbr0) {
+        if (dead_) return kIo;
+        if (const int rc = cpu_switch(empty_); rc != kOk) return rc;
+        seqno = last_; /* passed: the switch waited for it */
         return kOk;
     }
     return emit(nullptr, 0, empty_, 0, seqno);
