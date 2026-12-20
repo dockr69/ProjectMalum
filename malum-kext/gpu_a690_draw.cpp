@@ -20,7 +20,8 @@ using gpu_ring::pkt7;
 /* PM4 */
 constexpr uint32_t CP_SKIP_IB2_ENABLE_GLOBAL = 29, CP_LOAD_STATE6_GEOM = 50, CP_LOAD_STATE6_FRAG = 52,
                    CP_DRAW_INDX_OFFSET = 56, CP_EVENT_WRITE = 70, CP_SET_MODE = 99, CP_SET_VISIBILITY_OVERRIDE = 100;
-constexpr uint32_t PC_CCU_INVALIDATE_DEPTH = 24, PC_CCU_INVALIDATE_COLOR = 25, PC_CCU_FLUSH_COLOR_TS = 29;
+constexpr uint32_t PC_CCU_INVALIDATE_DEPTH = 24, PC_CCU_INVALIDATE_COLOR = 25, PC_CCU_FLUSH_COLOR_TS = 29,
+                   CACHE_INVALIDATE = 49;
 constexpr uint32_t RM6_DIRECT_RENDER = 1;
 constexpr uint32_t ST6_SHADER = 0, ST6_CONSTANTS = 1, SS6_DIRECT = 0, SS6_INDIRECT = 2, SB6_VS_SHADER = 8,
                    SB6_FS_SHADER = 12;
@@ -77,6 +78,43 @@ constexpr uint32_t SP_PS_MRT_CNTL = 0xa98d, RB_PS_MRT_CNTL = 0x880c, SP_BLEND_CN
                    RB_LRZ_CNTL = 0x8898, GRAS_SC_CNTL = 0x80a0, RB_SAMPLE_COUNTER_CNTL = 0x8891,
                    RB_DITHER_CNTL = 0x880e;
 
+/* tu6_init_static_regs (A6XX, FD690) after the magic registers: register, value */
+struct Fixed {
+    uint32_t reg, value;
+};
+constexpr Fixed kStatic[] = {
+    {0xae04, 0},          /* SP_NC_MODE_CNTL_2 */
+    {0xae0f, 0x3f},       /* SP_PERFCTR_SHADER_MASK */
+    {0xb605, 0x44},       /* TPL1_UNKNOWN_B605 */
+    {0xbe00, 0x80},       /* HLSQ_UNKNOWN_BE00 */
+    {0xbe01, 0},          /* HLSQ_UNKNOWN_BE01 */
+    {0xab20, 0},          /* SP_GFX_USIZE */
+    {0xb182, 0},          /* TPL1_PS_ROTATION_CNTL */
+    {0xbb11, 0},          /* HLSQ_SHARED_CONSTS: off */
+    {0xa9a8, 0},          /* SP_UNKNOWN_A9A8 */
+    {a690pm4::SP_MODE_CNTL, a690pm4::kSpModeCntl},
+    {0xa009, 3},          /* VFD_MODE_CNTL: vertex, instance */
+    {0x8811, 0x10},       /* RB_MODE_CNTL */
+    {0x8110, 0x2},        /* GRAS_MODE_CNTL */
+    {0x8818, 0}, {0x8819, 0}, {0x881a, 0}, {0x881b, 0}, {0x881c, 0}, {0x881d, 0}, {0x881e, 0}, /* RB_UNKNOWN_88xx */
+    {0x88f0, 0},          /* RB_UNKNOWN_88F0 */
+    {0x9236, 0},          /* VPC_REPLACE_MODE_CNTL */
+    {0x9300, 0},          /* VPC_ROTATION_CNTL */
+    {0x9306, 1},          /* VPC_SO_OVERRIDE: disable */
+    {0xb183, 0},          /* TPL1_PS_SWIZZLE_CNTL */
+    {0x80af, 0},          /* GRAS_SC_SCREEN_SCISSOR_CNTL */
+    {0x8099, 0},          /* GRAS_SU_CONSERVATIVE_RAS_CNTL */
+    {0x980a, 0},          /* PC_DGEN_SU_CONSERVATIVE_RAS_CNTL */
+    {0x9210, 0},          /* VPC_UNKNOWN_9210 */
+    {0x9211, 0},          /* VPC_UNKNOWN_9211 */
+    {0x9602, 0},          /* VPC_LB_MODE_CNTL */
+    {0x9e72, 0},          /* PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE */
+    {0xb309, 0xa2},       /* TPL1_MODE_CNTL: ISAMMODE_GL, truncate, CLAMP_ROUND_TRUNCATE, dest type override */
+    {0xb986, 0xfc},       /* SP_REG_PROG_ID_3 */
+    {0xa007, 0},          /* VFD_RENDER_MODE */
+    {0x8864, 0},          /* RB_ALPHA_TEST_CNTL: off */
+};
+
 constexpr uint32_t kInv = kInvalidReg;
 constexpr uint32_t kInv4 = kInv | kInv << 8 | kInv << 16 | kInv << 24;
 
@@ -131,8 +169,16 @@ size_t emit_draw(uint32_t *ib, size_t cap, const Shader &vs, const Shader &fs, c
     const Target &t = d.rt;
     const uint32_t fs_thr = fs.double_threadsize ? THREAD128 : 0;
 
+    /* tu_init_hw: invalidate, every state group dirty, idle, then the static registers (FD690's magic values
+     * carry neither the linear-mipmap block-threshold bit nor EOLM, so they go out unchanged); no border colors:
+     * nothing samples */
+    o.pkt(CP_EVENT_WRITE, CACHE_INVALIDATE);
+    o.reg(SP_UPDATE_CNTL, 0x3fu /* vs hs ds gs fs cs state */ | 1u << 6 /* cs uav */ | 1u << 7 /* gfx uav */ |
+                              1u << 19 /* cs shared const */ | 1u << 8 /* gfx shared const */ |
+                              0x1fu << 9 /* cs bindless */ | 0x1fu << 14 /* gfx bindless */);
+    o.w(pkt7(a690pm4::CP_WAIT_FOR_IDLE, 0));
     a690pm4::emit_magic(o);
-    o.reg(a690pm4::SP_MODE_CNTL, a690pm4::kSpModeCntl);
+    for (const Fixed &f : kStatic) o.reg(f.reg, f.value);
 
     /* CCU into sysmem mode: invalidate, idle, then the layout (depth at 0, color after it, full caches) */
     o.pkt(CP_EVENT_WRITE, PC_CCU_INVALIDATE_COLOR);

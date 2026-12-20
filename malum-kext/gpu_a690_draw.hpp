@@ -3,9 +3,10 @@
 /* One sysmem draw on the A690 as an indirect buffer: a two-vertex RECTLIST with no vertex attributes and no
  * varyings, the vertex shader writing window coordinates (viewport transform, clipping and perspective
  * division off), the fragment shader writing color 0 into a linear RGBA8 UNORM render target. The state is
- * what turnip's r3d blit path programs on an A6XX (tu_clear_blit.cc r3d_setup / r3d_common / r3d_dst_buffer,
- * tu_cmd_buffer.cc tu6_sysmem_render_begin), single sample, no depth, stencil, blending or LRZ. The IB ends with
- * a CCU color flush (its timestamp lands at flush_iova) and a wait for idle.
+ * what turnip programs on an A6XX: its one-time init (tu_cmd_buffer.cc tu_init_hw, tu6_init_static_regs), then
+ * the r3d blit path (tu_clear_blit.cc r3d_setup / r3d_common / r3d_dst_buffer, tu6_sysmem_render_begin), single
+ * sample, no depth, stencil, blending or LRZ. The IB ends with a CCU color flush (its timestamp lands at
+ * flush_iova) and a wait for idle.
  *
  * Freestanding and KPI-free; registers, fields and packets are checked word for word against Mesa's generated
  * a6xx headers by tests/gpu_a690_draw_ref.cpp. */

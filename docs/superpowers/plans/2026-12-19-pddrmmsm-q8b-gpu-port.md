@@ -153,10 +153,10 @@ two auto-index vertices) and ends with `PC_CCU_FLUSH_COLOR_TS` and a wait for id
 rebuilds every word from Mesa's headers. `vs_rect` (vertex id -> (id*32, id*32, 0, 1), viewport transform and
 clipping off) and `fs_green` (constant (0, 1, 0, 1)) come from air2ir3 (`gpu_rect_vs.inc`, `gpu_green_fs.inc`);
 the target is 32x32 linear RGBA8 UNORM, so every pixel must read 0xff00ff00 exactly. Shaders and IB are
-read-only unprivileged, target and flush timestamp read-write unprivileged. Not covered: the one-time
-`tu6_init_hw` graphics state beyond what r3d programs (registers keep their reset values), so a board failure
-here points first at missing init state; the log counts green and untouched pixels and reports the CCU
-timestamp. The fake models only the plumbing (registers, shader identity, pixels landing at the CCU flush).
+read-only unprivileged, target and flush timestamp read-write unprivileged. The IB starts with turnip's
+one-time `tu_init_hw` / `tu6_init_static_regs` state for FD690 (cache invalidate, all state groups dirty, magic
+and fixed registers); left out are the border-color bases (nothing samples) and the draw-state disable (no draw
+states are used). On failure the log counts green and untouched pixels and reports the CCU timestamp. The fake models only the plumbing (registers, shader identity, pixels landing at the CCU flush).
 
 Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
 0. Thermal gate: run only if the stub/boot log shows the fan path (G1a) or the bundle sets a clock limit; otherwise log `[Q8B-GPU] skipped: no cooling evidence` and return.

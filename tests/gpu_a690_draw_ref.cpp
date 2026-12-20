@@ -89,8 +89,59 @@ uint32_t bs_hw(uint32_t b) { return ((b < 64 ? b : 64) + 1) & ~1u; }
 
 std::vector<uint32_t> reference(const a690draw::Shader &vs, const a690draw::Shader &fs, const a690draw::Draw &d) {
     Ref o;
-    for (const auto &m : kMagicRef) o.reg(m[0], m[1]);
+    /* tu_init_hw (A6XX): invalidate, every state group dirty, idle */
+    o.event(CACHE_INVALIDATE);
+    o.reg(REG_A6XX_SP_UPDATE_CNTL, A6XX_SP_UPDATE_CNTL_VS_STATE | A6XX_SP_UPDATE_CNTL_HS_STATE |
+                                       A6XX_SP_UPDATE_CNTL_DS_STATE | A6XX_SP_UPDATE_CNTL_GS_STATE |
+                                       A6XX_SP_UPDATE_CNTL_FS_STATE | A6XX_SP_UPDATE_CNTL_CS_STATE |
+                                       A6XX_SP_UPDATE_CNTL_CS_UAV | A6XX_SP_UPDATE_CNTL_GFX_UAV |
+                                       A6XX_SP_UPDATE_CNTL_CS_SHARED_CONST | A6XX_SP_UPDATE_CNTL_GFX_SHARED_CONST |
+                                       A6XX_SP_UPDATE_CNTL_CS_BINDLESS(0x1f) | A6XX_SP_UPDATE_CNTL_GFX_BINDLESS(0x1f));
+    o.w(gpu_ring::pkt7(CP_WAIT_FOR_IDLE, 0));
+    /* tu6_init_static_regs (A6XX, FD690): the magic registers (FD690 has neither the linear-mipmap block
+     * threshold nor EOLM, and its values carry neither bit), then the fixed state. The border-color bases are
+     * left out: nothing samples. */
+    for (const auto &m : kMagicRef) {
+        uint32_t v = m[1];
+        if (m[0] == REG_A6XX_TPL1_DBG_ECO_CNTL) v &= ~A6XX_TPL1_DBG_ECO_CNTL_LINEAR_MIPMAP_FALLBACK_IN_BLOCKS;
+        if (m[0] == REG_A6XX_SP_CHICKEN_BITS) v &= ~A6XX_SP_CHICKEN_BITS_EOLM_ENABLE;
+        o.reg(m[0], v);
+    }
+    o.reg(REG_A6XX_SP_NC_MODE_CNTL_2, 0);
+    o.reg(REG_A6XX_SP_PERFCTR_SHADER_MASK, 0x3f);
+    o.reg(REG_A6XX_TPL1_UNKNOWN_B605, 0x44);
+    o.reg(REG_A6XX_HLSQ_UNKNOWN_BE00, 0x80);
+    o.reg(REG_A6XX_HLSQ_UNKNOWN_BE01, 0);
+    o.reg(REG_A6XX_SP_GFX_USIZE, 0);
+    o.reg(REG_A6XX_TPL1_PS_ROTATION_CNTL, 0);
+    o.reg(REG_A6XX_HLSQ_SHARED_CONSTS, 0);
+    o.reg(REG_A6XX_SP_UNKNOWN_A9A8, 0);
     o.reg(REG_A6XX_SP_MODE_CNTL, A6XX_SP_MODE_CNTL_CONSTANT_DEMOTION_ENABLE | A6XX_SP_MODE_CNTL_ISAMMODE(ISAMMODE_GL));
+    o.reg(REG_A6XX_VFD_MODE_CNTL, A6XX_VFD_MODE_CNTL_VERTEX | A6XX_VFD_MODE_CNTL_INSTANCE);
+    o.reg(REG_A6XX_RB_MODE_CNTL, 0x00000010);
+    o.reg(REG_A6XX_GRAS_MODE_CNTL, 0x2);
+    for (uint32_t r : {REG_A6XX_RB_UNKNOWN_8818, REG_A6XX_RB_UNKNOWN_8819, REG_A6XX_RB_UNKNOWN_881A,
+                       REG_A6XX_RB_UNKNOWN_881B, REG_A6XX_RB_UNKNOWN_881C, REG_A6XX_RB_UNKNOWN_881D,
+                       REG_A6XX_RB_UNKNOWN_881E, REG_A6XX_RB_UNKNOWN_88F0})
+        o.reg(r, 0);
+    o.reg(REG_A6XX_VPC_REPLACE_MODE_CNTL, 0);
+    o.reg(REG_A6XX_VPC_ROTATION_CNTL, 0);
+    o.reg(REG_A6XX_VPC_SO_OVERRIDE, A6XX_VPC_SO_OVERRIDE_DISABLE);
+    o.reg(REG_A6XX_TPL1_PS_SWIZZLE_CNTL, 0);
+    o.reg(REG_A6XX_GRAS_SC_SCREEN_SCISSOR_CNTL, 0);
+    o.reg(REG_A6XX_GRAS_SU_CONSERVATIVE_RAS_CNTL, 0);
+    o.reg(REG_A6XX_PC_DGEN_SU_CONSERVATIVE_RAS_CNTL, 0);
+    o.reg(REG_A6XX_VPC_UNKNOWN_9210, 0);
+    o.reg(REG_A6XX_VPC_UNKNOWN_9211, 0);
+    o.reg(REG_A6XX_VPC_LB_MODE_CNTL, 0);
+    o.reg(REG_A6XX_PC_CONTEXT_SWITCH_GFX_PREEMPTION_MODE, 0);
+    o.reg(REG_A6XX_TPL1_MODE_CNTL, A6XX_TPL1_MODE_CNTL_ISAMMODE(ISAMMODE_GL) |
+                                       A6XX_TPL1_MODE_CNTL_TEXCOORDROUNDMODE(COORD_TRUNCATE) |
+                                       A6XX_TPL1_MODE_CNTL_NEARESTMIPSNAP(CLAMP_ROUND_TRUNCATE) |
+                                       A6XX_TPL1_MODE_CNTL_DESTDATATYPEOVERRIDE);
+    o.reg(REG_A6XX_SP_REG_PROG_ID_3, 0xfc);
+    o.reg(REG_A6XX_VFD_RENDER_MODE, 0);
+    o.reg(REG_A6XX_RB_ALPHA_TEST_CNTL, 0);
 
     /* tu_emit_cache_flush_ccu(SYSMEM) from an unknown CCU state: invalidate both, WFI, then RB_CCU_CNTL with
      * FD690's sysmem layout (8 CCUs x 64 KiB depth at 0, color after it, full caches) */
