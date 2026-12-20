@@ -12,6 +12,7 @@ default virt_base maps the kernel to its link address 0xfffffe0007004000). Each 
   0x100000          kernel image (entry at kernel_offset + --entry-offset)
   next              boot_args (4 KiB)
   next              ramdisk (optional)
+  next              GPU firmware: SQE, then GMU (optional; /chosen/malum-gpu-fw)
   next              DeviceTree (optional; q8b_dt.py)
   top_of_kernel     end + 64 KiB, rounded up to 4 MiB
 """
@@ -23,8 +24,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-# DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size) -> (blob, [(kind, width, offset, addend)])
-DtFactory = Callable[[int, int, int, int], tuple[bytes, list[tuple[int, int, int, int]]]]
+# DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size,
+# gpu_fw) -> (blob, [(kind, width, offset, addend)]); gpu_fw is (sqe_offset, sqe_size, gmu_offset, gmu_size) or None
+GpuFwPlace = tuple[int, int, int, int]
+DtFactory = Callable[[int, int, int, int, GpuFwPlace | None], tuple[bytes, list[tuple[int, int, int, int]]]]
 
 ABI_VERSION = 10
 BUNDLE_MAGIC = 0x4238514D
@@ -244,11 +247,20 @@ def parse_usb_gadget(spec: str) -> UsbGadget | None:
     return USB_GADGETS[spec]
 
 
+def check_gpu_fw(sqe: bytes, gmu: bytes) -> None:
+    """Shape checks only (the kext parses both): SQE dwords after its 4-byte header, GMU block headers."""
+    if len(sqe) < 8 or len(sqe) % 4:
+        raise ValueError(f"SQE firmware is {len(sqe)} bytes; expected a whole number of dwords, at least 8 bytes")
+    if len(gmu) < 16:
+        raise ValueError(f"GMU firmware is {len(gmu)} bytes; it has to hold at least one 16-byte block header")
+
+
 def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, console: str,
           mem_size: int = DEFAULT_MEM_SIZE, virt_base: int = DEFAULT_VIRT_BASE, cmdline: str = "",
           trustcache: bytes = b"", ramdisk: bytes = b"", devicetree: DtFactory | None = None,
           console_page: bool = False, watchdog: str = "none", cpu_aff_shift: int = 0,
-          gic_relay: str = "off", pcie_smmu: str = "none", usb_gadget: UsbGadget | None = None) -> bytes:
+          gic_relay: str = "off", pcie_smmu: str = "none", usb_gadget: UsbGadget | None = None,
+          gpu_fw: tuple[bytes, bytes] | None = None) -> bytes:
     file_bytes, mem_bytes = elf_load_extent(el2_elf)
     psmmu_mode, psmmu_base = parse_pcie_smmu(pcie_smmu)
     wdt_mode, wdt_base = parse_watchdog(watchdog)
@@ -265,11 +277,20 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
     page = 0x4000
     ba_offset = align_up(KERNEL_OFFSET + len(kernel), page)
     rd_offset = ba_offset + page
-    dt_offset = align_up(rd_offset + len(ramdisk), page)
-    dt_blob, dt_fixups = devicetree(0, len(trustcache), rd_offset, len(ramdisk)) if devicetree else (b"", [])
+    fw_end = align_up(rd_offset + len(ramdisk), page)
+    fw_place: GpuFwPlace | None = None
+    if gpu_fw is not None:
+        sqe, gmu = gpu_fw
+        check_gpu_fw(sqe, gmu)
+        gmu_offset = align_up(fw_end + len(sqe), page)
+        fw_place = (fw_end, len(sqe), gmu_offset, len(gmu))
+        fw_end = align_up(gmu_offset + len(gmu), page)
+    dt_offset = fw_end
+    dt_blob, dt_fixups = (devicetree(0, len(trustcache), rd_offset, len(ramdisk), fw_place) if devicetree
+                          else (b"", []))
     top = align_up(dt_offset + len(dt_blob) + 0x10000, 0x400000)
     if top > mem_size:
-        raise ValueError("kernel, boot_args, ramdisk and DeviceTree do not fit in mem_size")
+        raise ValueError("kernel, boot_args, ramdisk, GPU firmware and DeviceTree do not fit in mem_size")
     ba, ba_fixups = boot_args(virt_base=virt_base, mem_size=mem_size, top_of_kernel_offset=top,
                               dt_va=virt_base + dt_offset if dt_blob else 0, dt_size=len(dt_blob),
                               cmdline=cmdline, segment=2)
@@ -283,6 +304,9 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
         segments.append(Segment(SEG_MANAGED, b"", 0x4000, CONSOLE_PAGE_OFFSET))
     if ramdisk:
         segments.append(Segment(SEG_MANAGED, ramdisk, align_up(len(ramdisk), page), rd_offset))
+    if gpu_fw is not None and fw_place is not None:
+        segments.append(Segment(SEG_MANAGED, gpu_fw[0], align_up(len(gpu_fw[0]), page), fw_place[0]))
+        segments.append(Segment(SEG_MANAGED, gpu_fw[1], align_up(len(gpu_fw[1]), page), fw_place[2]))
     if dt_blob:
         segments.append(Segment(SEG_MANAGED, dt_blob, align_up(len(dt_blob), page), dt_offset))
         fixups += [Fixup(kind, len(segments) - 1, width, off, addend) for kind, width, off, addend in dt_fixups]

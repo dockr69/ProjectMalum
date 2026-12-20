@@ -54,8 +54,9 @@ Status 2026-12-19: Task 1 and Task 3 done — the EL1/EL2 wording is corrected i
 `2026-12-17-q8b-display-gpu.md` and `2026-12-17-q8b-a690-bringup.md`, and the chip-ID register read is
 replaced by the DT compatible (`qcom,adreno-690.0`). 2026-12-20: Task 2 done (the GMU start, HFI and
 `hw_init` tails point at the P1 data modules), Task 5 done (wait budgets table in the bring-up spec, upstream
-values adopted in code: HFI ack 1 s, HFI_CTRL_STATUS wait), Task 4 proposed (bundle segments + `/chosen/
-malum-gpu-fw` pairs, ABI change deferred to P2 with approval). Tasks 6 and 7 need the board.
+values adopted in code: HFI ack 1 s, HFI_CTRL_STATUS wait), Task 4 done (approved 2026-12-20: bundle segments
++ `/chosen/malum-gpu-fw` pairs through `FIX_PHYS`, no ABI change; host-tested through the loader harness).
+Tasks 6 and 7 need the board.
 
 Files:
 - `docs/superpowers/plans/2026-12-17-q8b-display-gpu.md`
@@ -103,8 +104,8 @@ Loader/ABI files:
 
 Tasks:
 - **Stub G11 after EBS (first, before any spike):** the EL2 stub reads only the gpucc GDSC words (CX `gds_hw_ctrl` `+0x1540`, GX GDSCR `+0x100c`, `PWR_ON` bit 31; gpucc base from the handoff, default `0x3d90000`) after `ExitBootServices` and prints `[Q8B-EL2] G11 gpucc … CX GDSC=… on|off GX GDSC=… on|off`, like its SMMU reports. Host test for the decode (`mq8b_gdsc_on` exists); Pi 5 and QEMU stubs stay byte-identical (Q8B build only). This is the G11 evidence P0 Task 6 records.
-- Bump ABI/fixups for GPU register bases and firmware segment physical/size info; update C validator, Python builder and DT exporter together.
-- Add `/chosen/malum-gpu` and `/chosen/malum-gpu-fw` nodes in `q8b_dt.py`; firmware remains external from a user-provided directory (`make_bundle.py --gpu-fw DIR`), never committed.
+- ~~Bump ABI/fixups for firmware segment physical/size info~~: not needed; firmware segments and `/chosen/malum-gpu-fw` landed in P0 Task 4 without an ABI change. GPU register bases stay constants checked against the firmware DTB (G11), as gpucc does; an ABI bump only if the board shows they move.
+- `/chosen/malum-gpu-fw` exists (`make_bundle.py --gpu-fw DIR`, firmware never committed); `/chosen/malum-gpu` only if register bases need to come from the loader.
 - Add `malum-kext/gpu_a690_spike.hpp/.cpp`; register nothing globally yet; call from `malum_q8b_before_find_bsd_root` after display/NVMe/USB only when boot-arg `malum_gpu_spike=N` is set.
 - Use existing primitives: `MmioRegion`/`kpi_ml_io_map` in `vma2_kpi.hpp`, `UncachedDmaRegion`/`wait_us_until` in `malum_platform.hpp`, `read_property` in `q8b_devtree.hpp`. There is no current interrupt KPI; the spike must be polled with bounded waits and no speculative register reads.
 - Add sources to `SOURCES_Q8B` in `build_malum_kext.py`; stay within RX `0x6f000` / RW `0x6000` limits.

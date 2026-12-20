@@ -133,6 +133,17 @@ class TestDeviceTree(unittest.TestCase):
         self.assertEqual(dt.get("/device-tree/chosen/malum-eth", "name"), b"malum-eth\0")
         self.assertEqual(struct.unpack("<8Q", dt.get("/device-tree/chosen/malum-eth", "reg")), ETH)
 
+    def test_dt_has_malum_gpu_fw_node(self) -> None:
+        """GPU P0 Task 4: SQE and GMU firmware as <phys size> pairs, phys through FIX_PHYS (no new ABI)."""
+        blob, fixups = build(gpu_fw=(0x5100000, 0x1234, 0x5104000, 0x5678))
+        dt = apply(blob, fixups)
+        node = "/device-tree/chosen/malum-gpu-fw"
+        self.assertEqual(dt.get(node, "name"), b"malum-gpu-fw\0")
+        self.assertEqual(struct.unpack("<4Q", dt.get(node, "reg")),
+                         (PHYS + 0x5100000, 0x1234, PHYS + 0x5104000, 0x5678))
+        blob, fixups = build()
+        self.assertIsNone(apply(blob, fixups).nodes.get(node))
+
     def test_dt_has_malum_usb_node(self) -> None:
         blob, fixups = build(usb_gadget=qb.parse_usb_gadget("usb0"))
         self.assertIn((qb.FIX_USB_DMA, 4), {(k, w) for k, w, *_ in fixups})
@@ -658,6 +669,21 @@ class TestQemuXnuKext(unittest.TestCase):
         self.assertFalse(all(ok for ok, _ in qemu_xnu.kext_checks(log.splitlines()[0], nvme=False)))
 
 
+class TestGpuFirmwareFiles(unittest.TestCase):
+    def test_read_gpu_fw(self) -> None:
+        import tempfile
+
+        import make_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "a660_sqe.fw").write_bytes(b"\x01" * 8)
+            with self.assertRaises(SystemExit) as cm:
+                make_bundle.read_gpu_fw(d)
+            self.assertIn("a660_gmu.bin", str(cm.exception))
+            (d / "a660_gmu.bin").write_bytes(b"\x02" * 16)
+            self.assertEqual(make_bundle.read_gpu_fw(d), (b"\x01" * 8, b"\x02" * 16))
+
+
 class TestBundleLayout(HarnessTestCase):
     def test_usb_dma_cell_is_found_for_the_stub(self) -> None:
         """Final review finding 8: the stub clears the DT dma cell when its S2CR write does not take, so the
@@ -711,6 +737,37 @@ class TestBundleLayout(HarnessTestCase):
         ba = bytes.fromhex(segs[2])
         dt_offset = [s[5] for s in self.segments(blob)][-1]
         self.assertEqual(struct.unpack_from("<Q", ba, 0x60)[0], qb.DEFAULT_VIRT_BASE + dt_offset)
+
+    def test_gpu_firmware_segments(self) -> None:
+        """The firmware files become managed segments below topOfKernelData, and the DT points at them."""
+        sqe, gmu = bytes(range(256)) * 9 + b"\x55" * 4, b"\x10" * 0x4100
+        blob = self.bundle(gpu_fw=(sqe, gmu), ramdisk=b"\x77" * 0x3000,
+                           devicetree=lambda tc, ts, ro, rs, gf: build(mem_size=0x10000000, gpu_fw=gf))
+        self.assertEqual(self.validate(blob), "OK")
+        p = self.tmp / "gpufw.bin"
+        p.write_bytes(blob)
+        out = self.run_harness("fixup", str(p), hex(PHYS), str(TIMEBASE), "0", "0", "0", "0", "0", "0")
+        self.assertFalse(out.startswith("ERR"), out)
+        lines = out.splitlines()
+        dt = appledt.DeviceTree(bytes.fromhex(lines[-1]))
+        sqe_pa, sqe_size, gmu_pa, gmu_size = struct.unpack("<4Q", dt.get("/device-tree/chosen/malum-gpu-fw", "reg"))
+        self.assertEqual((sqe_size, gmu_size), (len(sqe), len(gmu)))
+        segs = self.segments(blob)
+        by_load = {s[5]: i for i, s in enumerate(segs) if s[0] == qb.SEG_MANAGED}
+        for pa, data in ((sqe_pa, sqe), (gmu_pa, gmu)):
+            off = pa - PHYS
+            self.assertEqual(off % 0x4000, 0)
+            self.assertEqual(bytes.fromhex(lines[by_load[off]])[:len(data)], data)
+        ram_end = max(s[5] + s[4] for s in segs if s[0] == qb.SEG_MANAGED and s[5] < sqe_pa - PHYS)
+        self.assertGreaterEqual(sqe_pa - PHYS, ram_end)  # after the ramdisk, nothing overlaps
+        self.assertGreaterEqual(gmu_pa - PHYS, sqe_pa - PHYS + len(sqe))
+        top = struct.unpack_from("<Q", bytes.fromhex(lines[2]), 32)[0] - PHYS  # boot_args topOfKernelData
+        self.assertLessEqual(gmu_pa - PHYS + len(gmu), top)  # XNU leaves it alone
+
+    def test_gpu_firmware_is_checked(self) -> None:
+        for bad in ((b"", b"\x10" * 16), (b"\x01\x02\x03", b"\x10" * 16), (b"\0" * 8, b"\x10" * 15)):
+            with self.assertRaises(ValueError):
+                self.bundle(gpu_fw=bad)
 
     def nvme_reg(self, bar0: str, size: str) -> tuple[int, int]:
         p = self.tmp / "nvme.bin"

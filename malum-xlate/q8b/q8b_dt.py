@@ -126,8 +126,8 @@ ROOT_MATCH_SYSTEM = (b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</
 
 def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offset: int, tc_size: int,
              cpus: int = 1, rd_offset: int = 0, rd_size: int = 0, random_seed: bytes | None = None,
-             usb_gadget: qb.UsbGadget | None = None,
-             root_matching: bool = False) -> tuple[bytes, list[tuple[int, int, int, int]]]:
+             usb_gadget: qb.UsbGadget | None = None, root_matching: bool = False,
+             gpu_fw: qb.GpuFwPlace | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
     """Returns the serialized DT and its fixups as (kind, width, offset_in_blob, addend). root_matching: boot
     from the APFS System-role volume (ROOT_MATCH_SYSTEM)."""
     p = PROFILES[profile]
@@ -181,6 +181,14 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
     for name, kind in (("stride", qb.FIX_FB_STRIDE), ("width", qb.FIX_FB_WIDTH), ("height", qb.FIX_FB_HEIGHT),
                        ("depth", qb.FIX_FB_DEPTH)):
         dt.set(fb, name, struct.pack("<I", fx.u32(kind)))
+
+    # GPU firmware (GPU P0 Task 4): SQE then GMU image as <phys size> pairs inside the kernel data, which XNU
+    # leaves alone (below topOfKernelData); phys through FIX_PHYS, so the bundle ABI is unchanged. Absent: none.
+    if gpu_fw is not None:
+        sqe_offset, sqe_size, gmu_offset, gmu_size = gpu_fw
+        fw = _add_node(dt, "/device-tree/chosen", "malum-gpu-fw")
+        dt.set(fw, "reg", struct.pack("<4Q", fx.u64(qb.FIX_PHYS, sqe_offset), sqe_size,
+                                      fx.u64(qb.FIX_PHYS, gmu_offset), gmu_size))
 
     # USB gadget (ABI 6): the controller the kext runs under IOUSBDeviceFamily, and whether its stream reaches
     # memory untranslated after the EL2 stub (the loader's apps_smmu check, fixup 12). Absent: no gadget.
