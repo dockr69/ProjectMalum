@@ -91,6 +91,18 @@ class TestAir2Ir3Golden(unittest.TestCase):
         bindings = {b["name"]: (b["kind"], b["slot"]) for b in prog["bindings"]}
         self.assertEqual(bindings, {"x": (SSBO, 0), "y": (SSBO, 1), "alpha": (UBO, 0)})
 
+    def test_1d_array_lut(self) -> None:
+        """Metal passes the layer as an integer; NIR wants it as the last float coordinate of an array sample.
+        ir3 samples 1D as 2D at y = 0.5 and adds 0.5 to the layer (the hardware truncates it), so each lookup is
+        (u|v, 0.5, layer + 0.5): 0.5 for layer 0, 2.5 (0x40200000) for layer 2."""
+        prog, code = self.compile("fs_lut1d_array", "fs")
+        sam = [ln for ln in code if ln.split()[-1] == "t#0"]
+        self.assertEqual(len(sam), 2, code)
+        self.assertTrue(all(ln.startswith("sam.a ") for ln in sam), sam)  # array sample
+        imms = [ln.split(", ")[-1] for ln in code if ln.startswith("mov.u32u32")]
+        self.assertEqual(sorted(imms), ["0x3f000000"] * 3 + ["0x40200000"], code)
+        self.assertEqual(len([ln for ln in code if ln.startswith("bary.f")]), 2, code)
+
     def test_entry_name_cannot_leave_out_dir(self) -> None:
         """The entry name comes from the input file; it must not become a path."""
         src = (FIXTURES / "fs_const.ll").read_text().replace("@fs_const", '@"../escape"')

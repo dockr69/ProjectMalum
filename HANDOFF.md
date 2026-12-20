@@ -133,8 +133,13 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 - **air2v3d `enable_pcc` (3cd74a7 + Bool-Fix):** Erste Ursache war die Substring-Suche `.f.f` in `air.convert`
   (jetzt tokenweise). ir3 fand eine zweite: `u2f32` auf 1-Bit-Bool (V3D hatte das ungültige NIR durchgelassen);
   `i1`-Konvertierungen laufen jetzt über `b2f`/`b2i` (signed: negiert). Gegen die echte Metallib geprüft: FC 7
-  kompiliert mit V3D (104) und ir3 (137); 12/14 FC-Zweige von `UberCompositeFragment` gehen, FC 6 ist ein
-  sauberes `UNSUPPORTED_IR` (`sample_texture_1d_array`). Beide CLIs haben jetzt `--fc N=Wert`.
+  kompiliert mit V3D (104) und ir3 (137). Mit `sample_texture_1d_array`/`2d_array` im Frontend gehen jetzt alle
+  14 FC-Zweige von `UberCompositeFragment` auf beiden Backends. Beide CLIs haben `--fc N=Wert`.
+- **air2ir3 Task 3:** Golden-Tests aus handgeschriebenem AIR (`malum-air2v3d/tests/air/*.ll`: Konstantfarbe,
+  Textur+UBO, Vertex, Compute-SAXPY über SSBOs, 1D-Array-LUT) prüfen die ir3-Instruktionen. Compute brauchte
+  `nir_lower_compute_system_values` (sonst Abbruch bei `load_global_invocation_id`).
+- **Ethernet Opkts:** der Port meldet gesendete Pakete/Bytes/Fehler pro Ausgabe-Durchlauf
+  (`ifnet_stat_increment_out`); host-getestet, QEMU-Lauf zur Bestätigung steht aus.
 - **GPU P1 (013c7c6 … 9301572), alles `[host]`, noch nicht im Kext verlinkt:** aus PDDRMmsm @ 6c726b7 (MIT-Option,
   Hinweis erhalten) portiert und unter ASan/UBSan + freestanding getestet, mutationsgeprüft (`tests/test_q8b_gpu.py`):
   `gpu_a690_init` (hw_init 148 Writes + CP-Protect), `gpu_smmu` (Tabellen, map/unmap, Bank-Setup; fail-closed bei
@@ -259,10 +264,9 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    nicht). Danach Bundles laut `LIESMICH.txt`; zuletzt USB-NCM mit dem Mac über ein USB-C-Messgerät.
 
 **Ohne Board:**
-1. **Ethernet-Sendestatistik** (Opkts) nachziehen; sonst ist Ethernet unter QEMU durch (Board offen).
+1. **Ethernet:** Opkts-Zählung (5947940) im nächsten QEMU-Lauf bestätigen; sonst unter QEMU durch (Board offen).
 2. **NVMe-Userland:** `mobileactivation`-Abstürze ansehen (vermutlich fehlende Geräteidentität, nicht blockierend).
-3. **GPU** (Priorität 5): ir3-Task 3 (Golden-Tests aus handgebautem AIR, Compute; `--fc` existiert);
-   `sample_texture_1d_array` im Frontend (öffnet FC 6); P2-Spike-Gerüst
+3. **GPU** (Priorität 5): P2-Spike-Gerüst (`gpu_a690_spike`, Boot-Arg `malum_gpu_spike=N`)
    (`gpu_a690_spike`, Boot-Arg-gated) auf den P1-Modulen, inkl. Lesen von `/chosen/malum-gpu-fw`.
 
 ## 8. Offene Fragen / Blocker

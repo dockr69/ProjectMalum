@@ -38,8 +38,10 @@ it is skipped.
 
 ## Function constants of `UberCompositeFragment` (both backends, `--fc N=true`, one at a time)
 
-12 of the 14 branches compile with V3D and ir3. FC 6 (`enable_cc`) is an explicit `UNSUPPORTED_IR`
-(`air.sample_texture_1d_array`, the one AIR call the frontend lacks). FC 7 (`enable_pcc`) used to crash:
+All 14 branches compile with V3D and ir3. FC 6 (`enable_cc`) needed `air.sample_texture_1d_array` (three per-channel
+LUT lookups, layers 0-2), which the frontend now emits as an array sample with the integer layer as the last float
+coordinate (2D arrays the same way); ir3 samples it as a 2D array at `(u, 0.5, layer + 0.5)`
+(`tests/test_air2ir3_golden.py`). FC 7 (`enable_pcc`) used to crash:
 
 - 3cd74a7 fixed reading `air.convert` kinds by substring.
 - ir3's NIR validation then found a second fault the V3D path had let through: `u2f32` on a 1-bit boolean.

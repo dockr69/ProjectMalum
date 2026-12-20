@@ -855,7 +855,8 @@ class AirToNirTranslator {
         /* --- Metal 1D / 2D / 3D / Cube Texture Sampling (Core for WindowServer & Liquid Glass!) --- */
         if (op.starts_with("air.sample_texture_2d.") || op.starts_with("air.sample_texture_1d.") ||
             op.starts_with("air.sample_texture_2d_grad.") || op.starts_with("air.sample_texture_2d_lod.") ||
-            op.starts_with("air.sample_texture_3d.") || op.starts_with("air.sample_texture_cube.")) {
+            op.starts_with("air.sample_texture_3d.") || op.starts_with("air.sample_texture_cube.") ||
+            op.starts_with("air.sample_texture_1d_array.") || op.starts_with("air.sample_texture_2d_array.")) {
             if (ci.arg_size() < 3) {
                 err = "air.sample_texture expects at least (texture, sampler, coord)";
                 return false;
@@ -865,10 +866,29 @@ class AirToNirTranslator {
             nir_def *coord = arg(2);
             if (!coord) return false;
 
-            const bool is_1d = op.starts_with("air.sample_texture_1d.");
+            const bool is_array =
+                op.starts_with("air.sample_texture_1d_array.") || op.starts_with("air.sample_texture_2d_array.");
+            const bool is_1d = op.starts_with("air.sample_texture_1d.") || op.starts_with("air.sample_texture_1d_array.");
             const bool is_3d = op.starts_with("air.sample_texture_3d.");
             const bool is_cube = op.starts_with("air.sample_texture_cube.");
-            const unsigned coord_comps = is_1d ? 1u : (is_3d || is_cube) ? 3u : 2u;
+            const unsigned base_comps = is_1d ? 1u : (is_3d || is_cube) ? 3u : 2u;
+            const unsigned coord_comps = base_comps + (is_array ? 1u : 0u);
+            nir_def *c_f32 = ensure_f32(coord);
+            if (c_f32->num_components != base_comps) c_f32 = nir_trim_vector(&b_, c_f32, base_comps);
+            if (is_array) {
+                /* Metal: (texture, sampler, coord, uint array_index, ...); NIR: the layer is the last coordinate,
+                 * as a float the sampler rounds, so an exact integer stays exact. */
+                if (ci.arg_size() < 4) {
+                    err = "air.sample_texture_*_array expects (texture, sampler, coord, array_index)";
+                    return false;
+                }
+                nir_def *layer = arg(3);
+                if (!layer) return false;
+                nir_def *comps[4];
+                for (unsigned i = 0; i < base_comps; ++i) comps[i] = nir_channel(&b_, c_f32, i);
+                comps[base_comps] = nir_u2f32(&b_, nir_channel(&b_, layer, 0));
+                c_f32 = nir_vec(&b_, comps, coord_comps);
+            }
 
             nir_tex_instr *tex = nir_tex_instr_create(shader_, 1);
             tex->op = nir_texop_tex;
@@ -877,13 +897,11 @@ class AirToNirTranslator {
                                : is_cube ? GLSL_SAMPLER_DIM_CUBE
                                          : GLSL_SAMPLER_DIM_2D;
             tex->dest_type = nir_type_float32;
+            tex->is_array = is_array;
             tex->coord_components = coord_comps;
             tex->texture_index = tex_b.slot;
             tex->sampler_index = smp_b.slot;
-            nir_def *c_f32 = ensure_f32(coord);
-            tex->src[0] = nir_tex_src_for_ssa(
-                nir_tex_src_coord,
-                (c_f32->num_components == coord_comps) ? c_f32 : nir_trim_vector(&b_, c_f32, coord_comps));
+            tex->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, c_f32);
             nir_def_init(&tex->instr, &tex->def, 4, 32);
             nir_builder_instr_insert(&b_, &tex->instr);
 
