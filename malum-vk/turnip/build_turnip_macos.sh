@@ -102,5 +102,5 @@ EOF
 codesign -s - -f "$OUT/libvulkan_freedreno.dylib" "$OUT/libdrm.dylib" "$OUT/turnip_smoke" >/dev/null 2>&1
 echo "built: $OUT"
 if [ $FAKE = 1 ]; then
-    "$OUT/turnip_smoke" "$OUT/libvulkan_freedreno.dylib"
+    MALUM_FAKE_REPORT=1 "$OUT/turnip_smoke" "$OUT/libvulkan_freedreno.dylib" --no-gpu
 fi

@@ -482,8 +482,11 @@ class TestLibdrmMalum(unittest.TestCase):
         out = TURNIP_WORK / "out-fake"
         if not (out / "turnip_smoke").exists():
             self.skipTest("no fake Turnip build: malum-vk/turnip/build_turnip_macos.sh --fake")
-        r = subprocess.run([out / "turnip_smoke", out / "libvulkan_freedreno.dylib"], capture_output=True,
-                           text=True, timeout=120)
+        r = subprocess.run([out / "turnip_smoke", out / "libvulkan_freedreno.dylib", "--no-gpu"],
+                           capture_output=True, text=True, timeout=120, env={**os.environ, "MALUM_FAKE_REPORT": "1"})
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("PASS turnip_smoke", r.stdout)
         self.assertIn("Adreno (TM) 690", r.stdout)
+        self.assertIn("PASS fill_fence", r.stdout)
+        m = re.search(r"malum fake CP: (\d+) IBs", r.stderr)
+        self.assertTrue(m and int(m.group(1)) > 0, r.stderr)  # the fill's command buffer reached the ring

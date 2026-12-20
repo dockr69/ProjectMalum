@@ -6,6 +6,8 @@
 #include "libdrm_malum.h"
 #include "malum_msm.h"
 
+#include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <time.h>
 
@@ -47,8 +49,13 @@ void sleep_us(void *, uint32_t us) { delay_us(nullptr, us); }
 const malum_conn_ops kOps{call, map, unmap, now_ns, sleep_us};
 
 int present(void *) { return 1; }
+/* MALUM_FAKE_REPORT=1: how much reached the fake CP, at exit (the smoke test checks it) */
+void report() { std::fprintf(stderr, "malum fake CP: %u IBs, fence %u\n", g_ibs, g_memptrs[0]); }
 malum_msm *open_conn(void *) {
-    if (!g_fx) g_fx = new Fixture;
+    if (!g_fx) {
+        g_fx = new Fixture;
+        if (std::getenv("MALUM_FAKE_REPORT")) std::atexit(report);
+    }
     auto *c = new Conn;
     if (g_fx->svc->open(c->client) != kOk) {
         delete c;

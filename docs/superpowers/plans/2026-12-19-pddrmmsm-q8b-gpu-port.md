@@ -224,10 +224,11 @@ through `drmMalumMap`, drops placed mappings, links weak entrypoints with `-unde
 the cache line size from `hw.cachelinesize` (XNU traps EL0 reads of CTR_EL0: SIGILL without it);
 `malum-vk/turnip/build_turnip_macos.sh` builds it reproducibly (libdrm 2.4.124 headers, sha256-pinned).
 Host evidence: `tests/turnip_smoke.c` drives the real Turnip ICD (instance, "Turnip Adreno (TM) 690", device,
-allocate/map/remap, empty submit, fence) through libdrm_malum on the real service/queue/ring code and the fake
+allocate/map/remap, empty submit, fence, and a vkCmdFillBuffer command buffer whose IB reaches the fake ring)
+through libdrm_malum on the real service/queue/ring code and the fake
 CP (`build_turnip_macos.sh --fake`); `tests/libdrm_malum_driver.cpp` covers descriptors and return conventions.
-Board check: `turnip_smoke` next to the two dylibs (all three in the gpu-accel bundle's TrustCache). Open: a
-command buffer that draws or dispatches (needs the shader path on the board), GPU reset/recovery, interrupt-driven fences, board evidence for the CP-side switch
+Board check: `turnip_smoke` next to the two dylibs (all three in the gpu-accel bundle's TrustCache); on the
+board the fill is read back (16384 words). Open: draws and dispatches through Turnip on the board, GPU reset/recovery, interrupt-driven fences, board evidence for the CP-side switch
 (`malum_gpu_cp_switch=1`; the perf-counter clear Linux adds is in the ring sequence since 2026-12-20).
 
 ### P4 — Stock macOS Metal/WindowServer endpoint
