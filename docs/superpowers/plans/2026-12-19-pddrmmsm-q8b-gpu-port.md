@@ -210,8 +210,13 @@ encoding from mainline `qcom_scm.h`/`qcom_scm-smc.c`); boot-arg `malum_gpu_cp_sw
 TrustZone accepts, lets the CP switch tables on the ring. Host evidence: spike scenario
 `service_on_bringup` (a client IB fetched and run through its own TTBR0 after the fake bring-up; a write into
 its read-only IB page faults). Board check: boot-args `malum_gpu_spike=9 malum_gpu_cooled=1 malum_gpu_accel=1`,
-then `malum-xlate/q8b/a690_probe` (CP_MEM_WRITE through a client buffer, read back). Open: the Turnip shim
-(msm ioctls onto this method table), GPU reset/recovery, interrupt-driven fences, board evidence for the CP-side switch
+then `malum-xlate/q8b/a690_probe` (CP_MEM_WRITE through a client buffer, read back).
+Turnip shim (`malum-vk/malum_msm.{h,c}`, IOKit backend `malum_msm_iokit.c`): the msm commands Turnip's msm
+backend issues (GET_PARAM with VA_START/VA_SIZE hidden so Turnip keeps kernel addresses, GEM_NEW/INFO/CPU_PREP/
+CPU_FINI/MADVISE/close, mmap tokens, GEM_SUBMIT split into ≤16-IB kernel submissions, WAIT_FENCE, submit queues,
+binary syncobjs emulated in user space) on this method table; host evidence `tests/malum_msm_driver.cpp` end to end
+through the real method table, service and fake CP. Not yet wired into Turnip (needs a drm device shim or a
+patched `tu_knl`). Open: that wiring, GPU reset/recovery, interrupt-driven fences, board evidence for the CP-side switch
 (`malum_gpu_cp_switch=1`; the perf-counter clear Linux adds is in the ring sequence since 2026-12-20).
 
 ### P4 — Stock macOS Metal/WindowServer endpoint

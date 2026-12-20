@@ -415,3 +415,34 @@ class TestA690Probe(unittest.TestCase):
                             "-framework", "IOKit"], check=True)
         text = src.read_text()
         self.assertIn("offsetof(struct SubmitBlob, bos) + sizeof b.bos", text)
+
+
+class TestMalumMsm(unittest.TestCase):
+    """The Turnip msm shim (malum-vk/malum_msm.c) end to end over the kernel's method table, service and fake CP;
+    and its IOKit backend builds on macOS."""
+
+    VK = TESTS.parent / "malum-vk"
+
+    def test_scenarios(self) -> None:
+        cc, cxx = shutil.which("clang"), shutil.which("clang++")
+        if not cc or not cxx:
+            self.skipTest("needs clang")
+        flags = ["-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined"]
+        with tempfile.TemporaryDirectory() as tmp:
+            obj, exe = Path(tmp) / "malum_msm.o", Path(tmp) / "malum_msm"
+            subprocess.run([cc, "-std=c11", *flags, "-c", self.VK / "malum_msm.c", "-o", obj], check=True)
+            subprocess.run([cxx, "-std=c++20", *flags, "-I", KEXT, "-I", TESTS, "-I", self.VK,
+                            TESTS / "malum_msm_driver.cpp", obj, *(KEXT / s for s in TestA690UserClient.SOURCES),
+                            "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
+
+    def test_iokit_backend_builds(self) -> None:
+        cc = shutil.which("clang")
+        if not cc or sys.platform != "darwin":
+            self.skipTest("needs clang on macOS (IOKit)")
+        with tempfile.TemporaryDirectory() as tmp:
+            for src in ("malum_msm.c", "malum_msm_iokit.c"):
+                subprocess.run([cc, "-std=c11", "-arch", "arm64", "-Wall", "-Wextra", "-Werror", "-c",
+                                self.VK / src, "-o", Path(tmp) / "x.o"], check=True)
