@@ -86,6 +86,32 @@ class TestA690Vm(unittest.TestCase):
                         "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "gpu_a690_vm.cpp"], check=True)
 
 
+class TestA690Queue(unittest.TestCase):
+    """P3: submissions from two clients through the kernel ring against a fake CP."""
+
+    SOURCES = ("gpu_a690_queue.cpp", "gpu_a690_vm.cpp", "gpu_smmu.cpp", "gpu_ring.cpp")
+
+    def test_scenarios(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_a690_queue"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, TESTS / "gpu_a690_queue_driver.cpp", *(KEXT / s for s in self.SOURCES),
+                            "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 7, r.stdout)
+
+    def test_freestanding(self) -> None:
+        cxx = shutil.which("clang++")
+        if not cxx:
+            self.skipTest("no clang++")
+        subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
+                        "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "gpu_a690_queue.cpp"], check=True)
+
+
 class TestGmu(unittest.TestCase):
     def test_scenarios(self) -> None:
         cxx = shutil.which("clang++") or shutil.which("g++")
