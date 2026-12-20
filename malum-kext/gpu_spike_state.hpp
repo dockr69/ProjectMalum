@@ -8,8 +8,10 @@
 
 namespace ravyn::gpu_spike {
 
-/* ~22 GMU chunks (gmu::kRanges, 16.6 MiB) + ~20 page tables + the SQE image */
-inline constexpr uint32_t kMaxAllocs = 64;
+/* ~22 GMU chunks (gmu::kRanges, 16.6 MiB) + ~20 page tables + the SQE image + ring, memptrs, sentinel + the
+ * buffers of steps 10-12 (4 + 6 + 5) and their page tables: 70 through step 12 (host-counted), 10 spare */
+inline constexpr uint32_t kMaxAllocs = 80;
+inline constexpr uint32_t kIbScratch = 512; /* dwords: IBs are built here, then copied with word stores */
 inline constexpr uint32_t kChunk = 1u << 20; /* GMU memory comes in chunks of at most 1 MiB (contiguity) */
 
 /* SMMU-500 (arm,mmu-500): global space 0, global space 1 one page above, context banks from NUMPAGE pages up */
@@ -34,6 +36,11 @@ enum CsSlot : uint32_t { kCsCode, kCsDesc, kCsIb, kCsUbo, kCsUav0 };
 inline constexpr uint64_t cs_iova(uint32_t step, uint32_t slot) {
     return gpu_smmu::kVaHalf + 0x10400000ull + uint64_t(step - 10) * 0x1000000ull + uint64_t(slot) * 0x100000ull;
 }
+/* Step 12 in the same scheme: both shaders and the IB read-only, the render target and the CCU flush timestamp
+ * read-write, all unprivileged. */
+enum DrawSlot : uint32_t { kDrawVs, kDrawFs, kDrawIb, kDrawRt, kDrawFlush };
+inline constexpr uint64_t draw_iova(uint32_t slot) { return cs_iova(12, slot); }
+inline constexpr uint32_t kDrawSize = 32, kDrawPixel = 0xff00ff00u; /* RGBA8 UNORM (0, 1, 0, 1), little endian */
 
 struct Alloc {
     uint64_t phys;
@@ -63,6 +70,7 @@ struct State {
     uint64_t sqe_iova = 0;
     gpu_ring::Ring ring{nullptr, nullptr};
     volatile uint32_t *memptrs = nullptr, *sentinel = nullptr;
+    uint32_t ib[kIbScratch]; /* steps 10-12 build their IB here (normal memory), then copy it word by word */
 };
 
 /* Fresh state for one run, field by field (no large temporary on the kernel stack). */
@@ -86,6 +94,7 @@ int step_submit(State &s) noexcept;  /* 8 */
 int step_readback(State &s) noexcept; /* 9 */
 int step_compute(State &s) noexcept;  /* 10 */
 int step_saxpy(State &s) noexcept;    /* 11 */
+int step_draw(State &s) noexcept;     /* 12 */
 
 /* Shared by steps 6-10 (gpu_spike_cp.cpp): a fresh buffer mapped in the GPU bank's kernel half (logs `what`
  * with the failing stage and error), the write pointer to the CP with a bounded drain, the CP status dump. */

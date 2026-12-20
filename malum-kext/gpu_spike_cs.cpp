@@ -48,7 +48,8 @@ constexpr Kernel kSaxpy{&gpu_saxpy::kProgram, 3,
 int run_kernel(State &s, uint32_t step, const Kernel &k) {
     const Env &e = s.e;
     const a690cs::Program &prog = *k.prog;
-    const char *fail = "[Q8B-GPU] step %u failed: no buffer for the dispatch (err %d)\n";
+    const char *fail = step == 10 ? "[Q8B-GPU] step 10 failed: no buffer for the dispatch (stage %u, err %d)\n"
+                                  : "[Q8B-GPU] step 11 failed: no buffer for the dispatch (stage %u, err %d)\n";
     Alloc code{}, desc{}, ib{}, ubo{}, uav[a690cs::kMaxUavs]{};
     if (!map_new(s, 0x1000, cs_iova(step, kCsCode), gpu_smmu::kPermReadOnly, code, fail) ||
         !map_new(s, 0x1000, cs_iova(step, kCsDesc), gpu_smmu::kPermReadOnly, desc, fail) ||
@@ -70,16 +71,15 @@ int run_kernel(State &s, uint32_t step, const Kernel &k) {
             reinterpret_cast<volatile uint32_t *>(uav[u].cpu)[i] = k.init(u, i);
     }
 
-    static uint32_t words[256]; /* built here, then copied with word stores (device memory) */
     a690cs::Dispatch dispatch{cs_iova(step, kCsCode), cs_iova(step, kCsDesc), {kInvocations / prog.local_size[0], 1, 1},
                               {}};
     dispatch.ubo_iova[0] = cs_iova(step, kCsUbo);
-    const size_t n = a690cs::emit_dispatch(words, 256, prog, dispatch);
+    const size_t n = a690cs::emit_dispatch(s.ib, kIbScratch, prog, dispatch);
     if (n == 0) {
         e.log("[Q8B-GPU] step %u failed: dispatch IB rejected or too long\n", step, 0);
         return kInval;
     }
-    store_words(ib, words, n);
+    store_words(ib, s.ib, n);
     e.barrier(e.ctx);
 
     const gpu_ring::Ib run{cs_iova(step, kCsIb), uint32_t(n)};

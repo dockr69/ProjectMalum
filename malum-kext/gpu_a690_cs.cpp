@@ -5,17 +5,18 @@
 
 #include "gpu_a690_cs.hpp"
 
+#include "gpu_a690_pm4.hpp"
 #include "gpu_ring.hpp"
 
 namespace ravyn::a690cs {
 
 namespace {
 
-using gpu_ring::pkt4;
+using a690pm4::Writer;
 using gpu_ring::pkt7;
 
 /* Registers (dword offsets, A6XX variants) */
-constexpr uint32_t SP_PERFCTR_SHADER_MASK = 0xae0f, SP_NC_MODE_CNTL_2 = 0xae04, SP_MODE_CNTL = 0xab00,
+constexpr uint32_t SP_PERFCTR_SHADER_MASK = 0xae0f, SP_NC_MODE_CNTL_2 = 0xae04,
                    SP_UPDATE_CNTL = 0xbb08, SP_CS_CONST_CONFIG = 0xb987, SP_CS_CONFIG = 0xa9bb,
                    SP_CS_INSTR_SIZE = 0xa9bc, SP_CS_CNTL_0 = 0xa9b0, SP_CS_CNTL_1 = 0xa9b1,
                    HLSQ_CS_CTRL_REG1 = 0xb9d0, SP_CS_CONST_CONFIG_0 = 0xb997, SP_CS_WGE_CNTL = 0xb998,
@@ -23,57 +24,18 @@ constexpr uint32_t SP_PERFCTR_SHADER_MASK = 0xae0f, SP_NC_MODE_CNTL_2 = 0xae04, 
                    SP_CS_UAV_BASE = 0xa9f2, SP_CS_USIZE = 0xaa00, SP_CS_NDRANGE_0 = 0xb990,
                    SP_CS_KERNEL_GROUP_X = 0xb999;
 
-/* FD690 raw_magic_regs (freedreno_devices.py), in table order */
-struct Magic {
-    uint32_t reg, value;
-};
-constexpr Magic kMagic[] = {
-    {0xaaf2, 0x00c00000}, /* SP_UNKNOWN_AAF2 */
-    {0x9804, 0x1f},       /* PC_MODE_CNTL */
-    {0x9805, 7},          /* PC_POWER_CNTL */
-    {0xa0f8, 7},          /* VFD_POWER_CNTL */
-    {0xb600, 0x04c00000}, /* TPL1_DBG_ECO_CNTL */
-    {0x8600, 0},          /* GRAS_DBG_ECO_CNTL */
-    {0xae03, 0x00001400}, /* SP_CHICKEN_BITS */
-    {0xae00, 0x1200000},  /* SP_DBG_ECO_CNTL */
-    {0xbe04, 0},          /* HLSQ_DBG_ECO_CNTL */
-    {0x9600, 0x2000400},  /* VPC_DBG_ECO_CNTL */
-    {0x0e12, 0x1},        /* UCHE_UNKNOWN_0E12 */
-    {0x8e01, 0x0},        /* RB_RBP_CNTL */
-    {0x8e04, 0x100000},   /* RB_DBG_ECO_CNTL */
-};
-
 /* PM4 opcodes and CP_LOAD_STATE6 fields */
-constexpr uint32_t CP_WAIT_FOR_IDLE = 0x26, CP_EXEC_CS = 0x33, CP_LOAD_STATE6_FRAG = 0x34, CP_SET_MARKER = 0x65;
+using a690pm4::CP_SET_MARKER;
+using a690pm4::CP_WAIT_FOR_IDLE;
+constexpr uint32_t CP_EXEC_CS = 0x33, CP_LOAD_STATE6_FRAG = 0x34;
 constexpr uint32_t ST6_SHADER = 0, ST6_CONSTANTS = 1, ST6_UAV = 3, SS6_DIRECT = 0, SS6_INDIRECT = 2,
                    SB6_CS_SHADER = 13, RM6_COMPUTE = 8;
 constexpr uint32_t load_state6_0(uint32_t dst_off, uint32_t type, uint32_t src, uint32_t units) {
     return dst_off | type << 14 | src << 16 | SB6_CS_SHADER << 18 | units << 22;
 }
 
-constexpr uint32_t THREAD64 = 0, THREAD128 = 1, ISAMMODE_GL = 2;
+constexpr uint32_t THREAD64 = 0, THREAD128 = 1;
 constexpr uint32_t FMT6_32_UINT = 75, A6XX_TEX_BUFFER = 4;
-
-/* Bounded writer: once it overflows every later write is dropped and ok() stays false. */
-struct Writer {
-    uint32_t *buf;
-    size_t cap, n = 0;
-    bool overflow = false;
-    void w(uint32_t v) {
-        if (n < cap) buf[n] = v;
-        else overflow = true;
-        ++n;
-    }
-    void reg(uint32_t r, uint32_t v) {
-        w(pkt4(r, 1));
-        w(v);
-    }
-    void reg64(uint32_t r, uint64_t v) {
-        w(pkt4(r, 2));
-        w(uint32_t(v));
-        w(uint32_t(v >> 32));
-    }
-};
 
 uint32_t const_ram_mode(uint32_t constlen) {
     return constlen > 256 ? 3 : constlen > 192 ? 2 : constlen > 128 ? 1 : 0;
@@ -138,10 +100,10 @@ size_t emit_dispatch(uint32_t *ib, size_t cap, const Program &p, const Dispatch 
     /* restore */
     o.reg(SP_PERFCTR_SHADER_MASK, 1u << 5 /* CS */);
     o.reg(SP_NC_MODE_CNTL_2, 0);
-    for (const Magic &m : kMagic) o.reg(m.reg, m.value);
+    a690pm4::emit_magic(o);
 
     /* program */
-    o.reg(SP_MODE_CNTL, 1u /* constant demotion */ | ISAMMODE_GL << 1);
+    o.reg(a690pm4::SP_MODE_CNTL, a690pm4::kSpModeCntl);
     o.reg(SP_UPDATE_CNTL, 0x3fu /* vs hs ds gs fs cs state */ | 1u << 7 /* gfx uav */);
     o.reg(SP_CS_CONST_CONFIG, ((p.constlen + 3) / 4) /* CONSTLEN, shr 2 */ | 1u << 8 /* enabled */);
     o.reg(SP_CS_CONFIG, 1u << 8 /* enabled, no textures or samplers */ | p.num_uavs << 22);
@@ -224,7 +186,7 @@ size_t emit_dispatch(uint32_t *ib, size_t cap, const Program &p, const Dispatch 
     o.w(g1);
     o.w(g2);
     o.w(pkt7(CP_WAIT_FOR_IDLE, 0));
-    return o.overflow ? 0 : o.n;
+    return o.done();
 }
 
 } // namespace ravyn::a690cs

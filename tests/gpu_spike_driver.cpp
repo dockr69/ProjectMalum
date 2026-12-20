@@ -3,7 +3,9 @@
 #include "gpu_gmu_boot.hpp"
 #include "gpu_smmu.hpp"
 #include "gpu_spike.hpp"
+#include "gpu_green_fs.inc"
 #include "gpu_iota_cs.inc"
+#include "gpu_rect_vs.inc"
 #include "gpu_saxpy_cs.inc"
 #include "gpu_spike_state.hpp"
 
@@ -47,6 +49,14 @@ struct Fake {
     uint32_t cs_dispatches = 0;
     bool ubo_loads = true;  /* indirect constant loads land (false: the constant file keeps zeros) */
     uint64_t const_src[64] = {}; /* indirect CP_LOAD_STATE6 constant sources by destination vec4 */
+    bool draw_runs = true;   /* CP_DRAW_INDX_OFFSET rasterizes vs_rect / fs_green (false: the draw is dropped) */
+    bool ccu_flushes = true; /* PC_CCU_FLUSH_COLOR_TS cleans the color CCU (false: pixels stay in the cache) */
+    uint32_t draws = 0;
+    struct Pending {
+        uint64_t base;
+        uint32_t pitch, w, h, color;
+    } pending[4] = {};
+    uint32_t npending = 0;      /* drawn pixels waiting in the color CCU */
     uint32_t cp_rptr = 0, wptr_kicks = 0, trust_after_kick = 0;
     uint32_t itcm0 = 0xddccbbaau; /* the first ITCM word the CM3 expects (test image; real image: its own) */
     std::map<uint64_t, std::pair<uint8_t *, uint32_t>> dma; /* phys -> (cpu, size) */
@@ -147,7 +157,47 @@ void exec_cs() {
     }
 }
 
-/* An IB: register writes land in the GPU window, CP_EXEC_CS dispatches; the IB must be readable unprivileged. */
+bool code_is(uint64_t code, const ravyn::a690draw::Shader &sh) {
+    for (uint32_t i = 0; i < sh.code_dwords; ++i)
+        if (gpu_word(code + 4 * i) != sh.code[i]) return false;
+    return true;
+}
+
+/* CP_DRAW_INDX_OFFSET as vs_rect + fs_green would draw it: a RECTLIST from (0, 0) to (32, 32) in window
+ * coordinates, cut at the window scissor, into the color CCU. Only with the shaders readable unprivileged, the
+ * vertex id and color routed to their registers, the viewport transform off and an RGBA8 sysmem target. */
+void exec_draw(uint64_t iova, uint32_t at) {
+    ++g.draws;
+    const uint64_t vs = reg64(Win::Gpu, 0xa81c), fs = reg64(Win::Gpu, 0xa983);
+    const uint32_t w0 = gpu_word(iova + 4 * (at + 1)), verts = gpu_word(iova + 4 * (at + 3));
+    if (!g.draw_runs || w0 != (8u | 2u << 6) || verts != 2 || !unpriv_readable(vs) || !unpriv_readable(fs)) return;
+    if (!code_is(vs, ravyn::gpu_rect_vs::kShader) || !code_is(fs, ravyn::gpu_green_fs::kShader)) return;
+    if ((reg(Win::Gpu, 0xa001 * 4) & 0xff) != ravyn::gpu_rect_vs::kShader.in_regid ||
+        (reg(Win::Gpu, 0xa803 * 4) & 0xff) != ravyn::gpu_rect_vs::kShader.out_regid ||
+        reg(Win::Gpu, 0xa98e * 4) != ravyn::gpu_green_fs::kShader.out_regid || !(reg(Win::Gpu, 0x8000 * 4) & 0x100) ||
+        (reg(Win::Gpu, 0x8822 * 4) & 0xff) != 48 || ((reg(Win::Gpu, 0x8800 * 4) >> 22) & 3) != 3 || g.npending == 4)
+        return;
+    const uint32_t br = reg(Win::Gpu, 0x80f1 * 4), sw = (br & 0xffff) + 1, sh = (br >> 16) + 1;
+    g.pending[g.npending++] = {reg64(Win::Gpu, 0x8825), (reg(Win::Gpu, 0x8823 * 4) & 0xffff) << 6, sw < 32 ? sw : 32,
+                               sh < 32 ? sh : 32, 0xff00ff00u};
+}
+
+/* PC_CCU_FLUSH_COLOR_TS: the drawn pixels reach memory, then the timestamp */
+void ccu_flush(uint64_t addr, uint32_t value) {
+    if (!g.ccu_flushes) return;
+    for (uint32_t k = 0; k < g.npending; ++k) {
+        const auto &p = g.pending[k];
+        for (uint32_t y = 0; y < p.h; ++y)
+            for (uint32_t x = 0; x < p.w; ++x)
+                if (uint8_t *px = translate(0, 1, p.base + uint64_t(y) * p.pitch + 4 * x))
+                    *reinterpret_cast<uint32_t *>(px) = p.color;
+    }
+    g.npending = 0;
+    if (uint8_t *t = translate(0, 1, addr)) *reinterpret_cast<uint32_t *>(t) = value;
+}
+
+/* An IB: register writes land in the GPU window, CP_EXEC_CS dispatches, CP_DRAW_INDX_OFFSET draws, CP_EVENT_WRITE
+ * cleans the color CCU; the IB must be readable unprivileged. */
 void run_ib(uint64_t iova, uint32_t dwords) {
     if (!unpriv_readable(iova)) return;
     for (uint32_t i = 0; i < dwords;) {
@@ -157,6 +207,11 @@ void run_ib(uint64_t iova, uint32_t dwords) {
             for (uint32_t k = 0; k < count; ++k) reg(Win::Gpu, (((h >> 8) & 0x3ffffu) + k) * 4) = gpu_word(iova + 4 * (i + 1 + k));
         else if (type == 7 && ((h >> 16) & 0x7fu) == 0x33)
             exec_cs();
+        else if (type == 7 && ((h >> 16) & 0x7fu) == 56 && count == 3)
+            exec_draw(iova, i);
+        else if (type == 7 && ((h >> 16) & 0x7fu) == 70 && count == 4 && gpu_word(iova + 4 * (i + 1)) == 29)
+            ccu_flush(uint64_t(gpu_word(iova + 4 * (i + 3))) << 32 | gpu_word(iova + 4 * (i + 2)),
+                      gpu_word(iova + 4 * (i + 4)));
         else if (type == 7 && ((h >> 16) & 0x7fu) == 0x34 && g.ubo_loads) {
             const uint32_t w0 = gpu_word(iova + 4 * (i + 1));
             if (((w0 >> 14) & 3) == 1 && ((w0 >> 16) & 3) == 2 && (w0 & 0x3fff) < 64) /* constants, indirect */
@@ -417,6 +472,36 @@ bool lost_constant_buffer_is_caught() {
     return true;
 }
 
+bool draw_fills_the_target() {
+    const Env e = env();
+    const Outcome o = run(e, fw(), Request{12, true});
+    CHECK(o.reached == 12 && o.err == kOk && g.draws == 1);
+    CHECK(logged("step 12 A690 drew a RECTLIST through VS and FS") && logged("1024 pixels green"));
+    const uint32_t *px = reinterpret_cast<const uint32_t *>(translate(0, 1, draw_iova(kDrawRt)));
+    CHECK(px && px[0] == kDrawPixel && px[1023] == kDrawPixel);
+    CHECK(unpriv_readable(draw_iova(kDrawVs)) && unpriv_readable(draw_iova(kDrawIb)));
+    CHECK(!logged("CCU flush timestamp"));
+    return true;
+}
+
+bool dropped_draw_is_caught() {
+    const Env e = env();
+    g.draw_runs = false;
+    const Outcome o = run(e, fw(), Request{12, true});
+    CHECK(o.reached == 11 && o.err == kIo && g.draws == 1);
+    CHECK(logged("0 pixels green") && logged("1024 untouched") && logged("first other pixel 0 = 0xdeadbeef"));
+    return true;
+}
+
+bool missing_ccu_flush_is_caught() {
+    const Env e = env();
+    g.ccu_flushes = false; /* the pixels stay in the color cache, the timestamp never lands */
+    const Outcome o = run(e, fw(), Request{12, true});
+    CHECK(o.reached == 11 && o.err == kIo);
+    CHECK(logged("CCU flush timestamp 0x00000000 (not written)") && logged("0 pixels green"));
+    return true;
+}
+
 bool cp_hang_is_reported() {
     const Env e = env();
     g.cp_runs = false;
@@ -549,6 +634,9 @@ const Scenario kScenarios[] = {
     {"dropped_dispatch_is_caught", dropped_dispatch_is_caught},
     {"saxpy_runs", saxpy_runs},
     {"lost_constant_buffer_is_caught", lost_constant_buffer_is_caught},
+    {"draw_fills_the_target", draw_fills_the_target},
+    {"dropped_draw_is_caught", dropped_draw_is_caught},
+    {"missing_ccu_flush_is_caught", missing_ccu_flush_is_caught},
     {"fence_without_value_fails", fence_without_value_fails},
     {"step3_smmu_banks_and_streams", step3_smmu_banks_and_streams},
     {"step3_no_free_stream_match", step3_no_free_stream_match},
@@ -583,8 +671,8 @@ bool real_firmware(const char *sqe_path, const char *gmu_path) {
         if (b[i].dest == ravyn::gmu::Dest::Itcm && b[i].va == 0)
             g.itcm0 = uint32_t(gmu_img[b[i].payload]) | uint32_t(gmu_img[b[i].payload + 1]) << 8 |
                       uint32_t(gmu_img[b[i].payload + 2]) << 16 | uint32_t(gmu_img[b[i].payload + 3]) << 24;
-    const Outcome o = run(e, f, Request{11, true});
-    CHECK(o.reached == 11 && o.err == kOk);
+    const Outcome o = run(e, f, Request{12, true});
+    CHECK(o.reached == 12 && o.err == kOk);
     for (size_t i = 0; i < n; ++i) { /* every loadable block where the GMU will look for it */
         const ravyn::gmu::Block &blk = b[i];
         if (blk.dest == ravyn::gmu::Dest::Memory) {

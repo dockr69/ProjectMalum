@@ -147,6 +147,16 @@ exercises float FMA, two UAVs and the pushed-UBO path (indirect `CP_LOAD_STATE6`
 `ir3_emit_user_consts`); x = i, y = 1, alpha = 2.5 keep every result exact, and the kernel builds and checks
 them as binary32 bit patterns (no FPU in the kext). On a failed step from 4 on, both SMMU context banks' FSR
 (and FAR/FSYNR0 on a fault) are logged.
+Step 12: the first draw. `gpu_a690_draw` builds a sysmem IB the way turnip's r3d blit path does on an A6XX
+(CCU into sysmem mode, `tu6_sysmem_render_begin`, `r3d_dst_buffer`, `r3d_common`, `r3d_setup`, one RECTLIST of
+two auto-index vertices) and ends with `PC_CCU_FLUSH_COLOR_TS` and a wait for idle; `tests/gpu_a690_draw_ref.cpp`
+rebuilds every word from Mesa's headers. `vs_rect` (vertex id -> (id*32, id*32, 0, 1), viewport transform and
+clipping off) and `fs_green` (constant (0, 1, 0, 1)) come from air2ir3 (`gpu_rect_vs.inc`, `gpu_green_fs.inc`);
+the target is 32x32 linear RGBA8 UNORM, so every pixel must read 0xff00ff00 exactly. Shaders and IB are
+read-only unprivileged, target and flush timestamp read-write unprivileged. Not covered: the one-time
+`tu6_init_hw` graphics state beyond what r3d programs (registers keep their reset values), so a board failure
+here points first at missing init state; the log counts green and untouched pixels and reports the CCU
+timestamp. The fake models only the plumbing (registers, shader identity, pixels landing at the CCU flush).
 
 Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
 0. Thermal gate: run only if the stub/boot log shows the fan path (G1a) or the bundle sets a clock limit; otherwise log `[Q8B-GPU] skipped: no cooling evidence` and return.
