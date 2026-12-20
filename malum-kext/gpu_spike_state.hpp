@@ -20,8 +20,8 @@ inline constexpr int kBankGpu = 0, kBankGmu = 1;
 /* Stream IDs (board DT iommus): GPU 0x0 and 0x1, GMU 0x5, each with mask 0xc00 */
 inline constexpr uint32_t kSidMask = 0xc00;
 
-/* Kernel-half (TTBR1) IOVAs: SQE image and ring privileged read-only, memptrs and the sentinel buffer
- * privileged read-write */
+/* Kernel-half (TTBR1) IOVAs: the SQE image read-only (unprivileged: its fetch is not APRIV), the ring
+ * privileged read-only, memptrs and the sentinel buffer privileged read-write */
 inline constexpr uint64_t kSqeIova = gpu_smmu::kVaHalf + 0x10000000ull;
 inline constexpr uint64_t kRingIova = gpu_smmu::kVaHalf + 0x10100000ull;
 inline constexpr uint64_t kMemptrsIova = gpu_smmu::kVaHalf + 0x10200000ull;

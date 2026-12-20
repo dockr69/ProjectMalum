@@ -161,8 +161,10 @@ int step_sqe(State &s) noexcept {
         *reinterpret_cast<volatile uint32_t *>(a.cpu + i) = w; /* word stores: the CPU view is device memory */
     }
     s.e.barrier(s.e.ctx);
+    /* Read-only but NOT privileged: CP_APRIV_CNTL (0x6e) raises ring fetch, PM4 accesses and the RPTR shadow,
+     * not the SQE's own instruction fetch. Upstream maps it the same way (adreno_fw_create_bo, no MAP_PRIV). */
     const int rc = gpu_smmu::map(s.smmu, s.gpu_kernel, kBankGpu, true, kSqeIova, a.phys, a.size,
-                                 gpu_smmu::kPermPriv | gpu_smmu::kPermReadOnly);
+                                 gpu_smmu::kPermReadOnly);
     if (rc != gpu_smmu::kOk) {
         s.e.log("[Q8B-GPU] step 5 failed: mapping the SQE image (err %d)\n", uint32_t(rc), 0);
         return rc;

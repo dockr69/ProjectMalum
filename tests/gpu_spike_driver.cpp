@@ -90,6 +90,15 @@ uint64_t reg64(Win w, uint32_t word) { return uint64_t(reg(w, (word + 1) * 4)) <
 void cp_runs_ring(uint32_t wptr) {
     ++g.wptr_kicks;
     if (!g.cp_runs || reg(Win::Gpu, 0x0808 * 4) != 1 || reg64(Win::Gpu, 0x0830) != kSqeIova) return;
+    /* CP_APRIV_CNTL 0x6e (hw_init) makes ring fetch, PM4 memory accesses and the RPTR shadow privileged, not
+     * the SQE's instruction fetch: its page must allow unprivileged reads (AP[1], descriptor bit 6), or the CP
+     * faults instead of running. */
+    {
+        const uint32_t off = kCbBase + 0x28;
+        const uint64_t t = (uint64_t(reg(Win::Smmu, off + 4)) << 32 | reg(Win::Smmu, off)) & gpu_smmu::kDescAddr;
+        const gpu_smmu::Env le{nullptr, nullptr, nullptr, table_va, nullptr, nullptr};
+        if (!(gpu_smmu::lookup(le, gpu_smmu::Root{t}, kSqeIova) & 0x40u)) return;
+    }
     const uint64_t base = reg64(Win::Gpu, 0x0800);
     auto word = [&](uint32_t i) {
         const uint8_t *p = translate(0, 1, base + 4 * (i % 8192));
