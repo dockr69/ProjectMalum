@@ -27,23 +27,27 @@ UcState &uc_state(void *self) noexcept {
 
 IOLock *g_lock;
 /* who owned each service client slot (kept after close until the slot is reused, so a culprit that already
- * closed is still found by its generation-tagged handle), and the tasks a declared hang named as culprit: they
- * may not reconnect. Bring-up trade-offs: a raw task pointer (no task reference KPI here), so a later process
- * reusing the address is refused too; the 8-entry list forgets its oldest culprit. */
+ * closed is still found by its generation-tagged handle), and the processes a declared hang named as culprit:
+ * they may not reconnect. A process is its proc_uniqueid (never reused while the system runs; newUserClient
+ * runs in the opening process). The 8-entry list forgets its oldest culprit. */
 struct SlotOwner {
     uint32_t client;
-    task_t task;
+    uint64_t proc; /* proc_uniqueid; 0: none */
 };
 SlotOwner g_owner[a690svc::kMaxClients];
 inline constexpr uint32_t kBannedTasks = 8;
-task_t g_banned[kBannedTasks];
+uint64_t g_banned[kBannedTasks];
 uint32_t g_nbanned;
 
 SlotOwner &owner_of(uint32_t client) noexcept { return g_owner[((client & 0xffffu) - 1u) % a690svc::kMaxClients]; }
-bool task_banned(task_t t) noexcept {
-    for (task_t b : g_banned)
-        if (b && b == t) return true;
+bool proc_banned(uint64_t id) noexcept {
+    for (uint64_t b : g_banned)
+        if (b && b == id) return true;
     return false;
+}
+uint64_t caller_proc() noexcept {
+    void *p = kpi_current_proc();
+    return p ? kpi_proc_uniqueid(p) : 0;
 }
 gpu_spike::Handoff g_h;
 a690queue::Queue *g_queue;
@@ -154,8 +158,8 @@ void tick() noexcept {
     g_svc->watchdog(now_usec());
     if (!was_dead && g_queue->dead() && g_svc->culprit())
         for (const SlotOwner &o : g_owner)
-            if (o.task && o.client == g_svc->culprit() && !task_banned(o.task))
-                g_banned[g_nbanned++ % kBannedTasks] = o.task;
+            if (o.proc && o.client == g_svc->culprit() && !proc_banned(o.proc))
+                g_banned[g_nbanned++ % kBannedTasks] = o.proc;
     if (!was_dead && g_queue->dead())
         klog("[Q8B-GPU] no fence progress for %u ms with work queued: GPU declared hung, submissions stopped\n",
              a690svc::kHangUs / 1000u);
@@ -267,10 +271,11 @@ IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t ty
     if (kpi_IOUserClient_initWithTask4(mem, task, security, type, props)) {
         kpi_IOLockLock(g_lock);
         uint32_t client = 0;
-        const int orc = task_banned(task) ? a690svc::kIo : g_svc->open(client);
+        const uint64_t proc = caller_proc();
+        const int orc = proc_banned(proc) ? a690svc::kIo : g_svc->open(client);
         if (orc == a690svc::kOk) {
             uc_state(mem) = UcState{client, 1u};
-            owner_of(client) = SlotOwner{client, task};
+            owner_of(client) = SlotOwner{client, proc};
         }
         kpi_IOLockUnlock(g_lock);
         rc = IOReturn(a690uc::to_ioreturn(orc));

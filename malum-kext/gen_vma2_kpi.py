@@ -23,6 +23,8 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOLog", "_IOLog"),
     ("kpi_IODelay", "_IODelay"),
     ("kpi_IOSleep", "_IOSleep"),
+    ("kpi_current_proc", "_current_proc"),
+    ("kpi_proc_uniqueid", "_proc_uniqueid"),
     ("kpi_ml_io_map", "_ml_io_map"),
     ("kpi_IOMallocData", "_IOMallocData"),
     ("kpi_IOFreeData", "_IOFreeData"),
