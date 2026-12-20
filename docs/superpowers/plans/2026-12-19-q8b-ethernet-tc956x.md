@@ -25,7 +25,7 @@ QEMU virt + edk2.
 - No writes to the switch's EEPROM, firmware or straps.
 - No hard-coded kernel addresses: every KPI and vtable slot comes from `gen_vma2_kpi.py`.
 - Evidence tags in docs: `[host]`, `[oss]`, `[forum]`, `[open]`, `[qemu]`, `[board]`; no board claims.
-- Commits: `git -c user.name=dockr69 -c user.email=fabian.tews1@gmail.com commit`, no Claude/Anthropic mention, no trailers.
+- Commits: `git -c user.name=dockr69 -c user.email=fabian.tews1@gmail.com commit`, no AI-tool attribution, no trailers.
 - Before each commit: `LLVM_BIN=/opt/homebrew/opt/llvm/bin python3 -m unittest discover -s tests`,
   `uvx ruff@0.9.6 check malum-xlate/q8b tests`, `git diff --check`, stub check. `qemu_smoke.py` after loader changes.
 

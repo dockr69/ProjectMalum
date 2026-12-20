@@ -257,7 +257,7 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
 - **Kein fake Erfolg / keine Platzhalter** als fertige Implementierung (`AGENTS.md` §3).
 - **Teststand (2026-12-19, `e62fc00`):** `LLVM_BIN=/opt/homebrew/opt/llvm/bin python3 -m unittest discover -s
   tests` → 262 OK, 7 skipped; `malum-xlate/q8b/qemu_smoke.py` ALL PASSED; Pi-5-/QEMU-EL2-Stubs byte-identisch
-  zur Baseline. Commits ohne Claude/Anthropic-Erwähnung, keine Trailer.
+  zur Baseline. Commits ohne Hinweise auf KI-Werkzeuge, keine Trailer.
 
 ## 7. Nächste Schritte (priorisiert nach den Nutzer-Prioritäten, §1)
 

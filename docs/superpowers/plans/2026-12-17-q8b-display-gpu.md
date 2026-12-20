@@ -19,7 +19,7 @@ writes `RBBM_SECVID_TRUST_CNTL = 0` itself (upstream `hw_init`'s `-ENODEV` fallb
 
 - `AGENTS.md` applies: no fake success, bounded waits, files under 1000 lines, no unverified hardware claims, keep host, emulator and board evidence apart. `iomfb_pi5.cpp` is already 1157 lines: this plan must not make it longer.
 - The Pi build stays behaviourally identical. Its `Scanout` hooks are the existing `mbox::wait_vsync` and `mbox::blank_screen`, with the same clock fallback.
-- Commits carry the user's git identity, with no Claude/Anthropic mention and no trailers. Push only on request, to the `fork` remote.
+- Commits carry the user's git identity, with no AI-tool attribution and no trailers. Push only on request, to the `fork` remote.
 - Board facts (firmware DTB):
   - `gpu@3d00000`, `qcom,adreno-690.0`: `kgsl_3d0_reg_memory` `0x3d00000`/`0x40000`, `cx_mem` `0x3d9e000`/`0x1000`, `cx_dbgc` `0x3d61000`/`0x800`.
   - `gmu@3d6a000`, `qcom,adreno-gmu-690.0`: `gmu` `0x3d6a000`/`0x34000`, `rscc` `0x3de0000`/`0x10000`, `gmu_pdc` `0xb290000`/`0x10000`. Power domains `cx` and `gx`.
