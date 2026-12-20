@@ -184,6 +184,7 @@ bool hw_activate(uint8_t addr, uint8_t type, uint16_t mps) noexcept {
     if (type == 2u) mps = g_dsts_speed == 1u ? 64u : g_dsts_speed >= 4u ? 1024u : 512u;
     if (type == 3u && g_dsts_speed == 1u && mps > 64u) mps = 64u;
     const bool in = (addr & 0x80u) != 0;
+    if (g_ep[phys].busy) end_transfer_on(phys); /* M5: reconfigured while a transfer runs */
     if (!dep_cmd(phys, depcfg(phys, type, mps, in ? num : 0u, 0u, false)) || !dep_cmd(phys, depxfercfg()))
         return false;
     wr(DALEPENA, rd(DALEPENA) | (1u << phys));
@@ -208,15 +209,17 @@ void hw_deactivate(uint8_t addr) noexcept {
     g_ep[phys].active = false;
 }
 
-bool queue_ep0(uint8_t addr, uint64_t dma, uint32_t len) noexcept {
+bool queue_ep0(uint8_t addr, uint64_t dma, uint32_t len, bool zlp) noexcept {
     const bool in = (addr & 0x80u) != 0;
     if (g_ep0 == Ep0::Data && in == g_plan.data_in) {
         const uint8_t phys = in ? 1u : 0u;
+        const bool extra = in && zlp; /* IN data short of wLength in whole packets ends with a zero-length one */
         const uint32_t trb_len = in ? len : round_up(len, ep0_mps());
-        trbs(phys)[0] = make_trb(dma, trb_len, TrbType::ControlData, true, true, false);
+        trbs(phys)[0] = make_trb(dma, trb_len, TrbType::ControlData, !extra, !extra, extra);
+        if (extra) trbs(phys)[1] = make_trb(dma, 0u, TrbType::ControlData, true, true, false);
         g_ep[phys].req_len = len;
         g_ep[phys].trb_len = trb_len;
-        if (!start_trbs(phys, 1)) return false;
+        if (!start_trbs(phys, extra ? 2u : 1u)) return false;
         ++g_ep[phys].starts;
         return true;
     }
@@ -232,7 +235,7 @@ bool queue_ep0(uint8_t addr, uint64_t dma, uint32_t len) noexcept {
 
 bool hw_queue(uint8_t addr, uint64_t dma, uint32_t len, bool zlp) noexcept {
     Locked l;
-    if ((addr & 0x0fu) == 0u) return queue_ep0(addr, dma, len);
+    if ((addr & 0x0fu) == 0u) return queue_ep0(addr, dma, len, zlp);
     const uint8_t phys = phys_of(addr);
     EpState &e = g_ep[phys];
     if (!e.active || e.busy) return false;

@@ -77,7 +77,13 @@ const OSMetaClass *dev_getMetaClass(const void *) noexcept {
 void dtor_noop(void *) noexcept {}
 
 bool ensure_bounce(Ep &e, uint32_t cap) noexcept {
-    if (e.bounce) return true;
+    if (e.bounce && e.cap >= cap) return true;
+    if (e.bounce) { /* M4: the address was an interrupt endpoint before and is bulk now; it is idle here */
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(e.bounce));
+        e.bounce = nullptr;
+        e.va = nullptr;
+        e.cap = 0u;
+    }
     IOBufferMemoryDescriptor *md = kpi_IOBufferMemoryDescriptor_withOptions(
         kIOMemoryPhysicallyContiguous | kIODirectionBoth, cap, 4096u);
     if (!md) return false;
@@ -114,7 +120,10 @@ int32_t start_request(uint8_t addr, void *tag) noexcept {
         kpi_IOMemoryDescriptor_readBytes(at<IOMemoryDescriptor *>(tag, abi::kReqBuffer), 0u, e.va, len);
     /* The controller is not DMA-coherent: IN data reaches memory, OUT data finds no dirty line over it. */
     if (len != 0u) cpu_cache_clean_inv(e.va, len);
-    const bool zlp = in && e.type == 2u && e.mps != 0u && len != 0u && len % e.mps == 0u;
+    const bool whole = e.mps != 0u && len != 0u && len % e.mps == 0u;
+    const uint32_t w_length = uint32_t(g_setup[6]) | uint32_t(g_setup[7]) << 8;
+    /* bulk IN: a whole number of packets ends with a ZLP; control IN: only when short of wLength (M2) */
+    const bool zlp = in && whole && (e.type == 2u || (addr == 0x80u && len < w_length));
     return g_hw.queue(addr, e.pa, len, zlp) ? kIOReturnSuccess : kIOReturnError;
 }
 
@@ -171,7 +180,7 @@ bool h_accessory_cable(void *) noexcept {
 }
 IOReturn h_stall(void *, int addr, bool stall) noexcept {
     Ep &e = ep(static_cast<uint8_t>(addr));
-    e.stalled = stall;
+    e.stalled = stall && (addr & 0x0f) != 0; /* M3: endpoint 0 clears a protocol stall at the next setup */
     g_hw.stall(static_cast<uint8_t>(addr), stall);
     return kIOReturnSuccess;
 }
@@ -204,6 +213,11 @@ IOReturn h_activate(void *, int addr, int type, int mps, int, uint32_t) noexcept
     Ep &e = ep(a);
     if (!ensure_bounce(e, type == 2 ? kBulkBytes : kSmallBytes)) return kIOReturnNoMemory;
     e.type = static_cast<uint8_t>(type);
+    /* M1: the packet size on the wire, clamped as dwc3_dev's hw_activate does, decides the bulk ZLP */
+    if (type == 2)
+        mps = g_speed == abi::kSpeedFull ? 64 : g_speed >= abi::kSpeedSuper ? 1024 : 512;
+    else if (type == 3 && g_speed == abi::kSpeedFull && mps > 64)
+        mps = 64;
     e.mps = static_cast<uint16_t>(mps);
     e.stalled = false;
     if (!g_hw.activate(a, e.type, e.mps)) return kIOReturnError;
@@ -306,7 +320,12 @@ IOReturn gated_event(OSObject *, void *kind, void *a, void *b, void *c) noexcept
         const uint32_t after = at<uint32_t>(cr, abi::kCrState);
         if (after - abi::kCrStateOutData <= 1u) { /* states 5 and 6 take the OUT data stage */
             g_ctrl_out_len = static_cast<uint32_t>(g_setup[6] | (g_setup[7] << 8));
-            (void)enqueue(0x00u, kTagCtrlOutData);
+            if (g_ctrl_out_len > ep(0x00u).cap) { /* M6: larger than the bounce buffer: refuse, as a stall */
+                klog("[Q8B-USB] control OUT of %u bytes refused (buffer %u)\n", g_ctrl_out_len, ep(0x00u).cap);
+                g_hw.stall(0x00u, true);
+            } else {
+                (void)enqueue(0x00u, kTagCtrlOutData);
+            }
         }
         if (g_setup[0] == 0x00u && g_setup[1] == 0x09u)
             klog("[Q8B-USB] configured (configuration %u)\n", static_cast<uint32_t>(g_setup[2]));

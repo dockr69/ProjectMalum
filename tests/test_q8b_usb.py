@@ -105,6 +105,18 @@ class TestDwc3Dev(unittest.TestCase):
     def test_control_in_transfer(self):
         self.run_case("control_in_transfer")
 
+    def test_control_in_zlp(self):
+        self.run_case("control_in_zlp")
+
+    def test_activate_ends_running_transfer(self):
+        self.run_case("activate_ends_running_transfer")
+
+    def test_bulk_in_zlp_pair(self):
+        self.run_case("bulk_in_zlp_pair")
+
+    def test_control_out_data_stage(self):
+        self.run_case("control_out_data_stage")
+
     def test_trbs_do_not_share_cache_lines(self):
         self.run_case("trbs_do_not_share_cache_lines")
 

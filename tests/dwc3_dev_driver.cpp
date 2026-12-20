@@ -243,6 +243,31 @@ bool control_in_transfer() {
     return true;
 }
 
+/* Final review M2: control IN data shorter than wLength and a whole number of packets ends with a zero-length
+ * packet: a chained ControlData TRB pair, the length counted from the first TRB. */
+bool control_in_zlp() {
+    constexpr uint32_t kLst = 1u << 1, kChn = 1u << 2, kIoc = 1u << 11; /* TRB control (dwc3 databook) */
+    CHECK(dwc3::dev_init(env()));
+    const uint8_t setup[8] = {0x80, 0x06, 0x00, 0x02, 0x00, 0x00, 0xff, 0x00}; /* wLength 255 */
+    std::memcpy(g_dma + 4096 + 2048, setup, 8);
+    inject(ep_event(0, 1));
+    dwc3::dev_poll();
+    const auto hw = dwc3::dev_backend();
+    CHECK(hw.queue(0x80, 0x90000000ull, 64, true));
+    uint32_t t0[4], t1[4];
+    std::memcpy(t0, g_dma + 4096 + 64, 16);
+    std::memcpy(t1, g_dma + 4096 + 64 + 16, 16);
+    CHECK(((t0[3] >> 4) & 0x3fu) == 5u && t0[2] == 64u);
+    CHECK((t0[3] & kChn) && !(t0[3] & kLst) && !(t0[3] & kIoc));
+    CHECK(((t1[3] >> 4) & 0x3fu) == 5u && t1[2] == 0u && (t1[3] & kLst) && (t1[3] & kIoc));
+    t0[2] = 0;
+    std::memcpy(g_dma + 4096 + 64, t0, 16);
+    inject(ep_event(1, 1));
+    dwc3::dev_poll();
+    CHECK(g_calls.back() == "complete 128 64 ok");
+    return true;
+}
+
 /* The StartTransfer parameter 1 (TRB address low word) last written for an endpoint. */
 uint32_t last_start_trb(uint32_t phys) {
     uint32_t par1 = 0;
@@ -296,6 +321,67 @@ bool end_transfer_is_waited_for() {
     return true;
 }
 
+/* Final review M5: reactivating an endpoint with a transfer running ends that transfer first. */
+bool activate_ends_running_transfer() {
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    CHECK(hw.activate(0x81, 2, 512));
+    CHECK(hw.queue(0x81, 0x90000000ull, 1500, false));
+    const uint32_t phys = 3; /* 0x81 */
+    const size_t before = cmds(phys).size();
+    CHECK(hw.activate(0x81, 2, 512));
+    CHECK(cmds(phys).size() > before && cmds(phys)[before].first == 8u); /* EndTransfer before SetEpConfig */
+    CHECK(hw.queue(0x81, 0x90000000ull, 1500, false));
+    CHECK(!g_start_too_soon);
+    return true;
+}
+
+/* Final review M8: a bulk IN transfer of whole packets is a Normal TRB chained to a zero-length one. */
+bool bulk_in_zlp_pair() {
+    constexpr uint32_t kLst = 1u << 1, kChn = 1u << 2, kIoc = 1u << 11;
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    CHECK(hw.activate(0x81, 2, 512));
+    CHECK(hw.queue(0x81, 0x90000000ull, 1024, true));
+    const uint32_t phys = 3;
+    uint32_t t0[4], t1[4];
+    std::memcpy(t0, g_dma + 4096 + 64 * phys, 16);
+    std::memcpy(t1, g_dma + 4096 + 64 * phys + 16, 16);
+    CHECK(((t0[3] >> 4) & 0x3fu) == 1u && t0[2] == 1024u && (t0[3] & kChn) && !(t0[3] & (kLst | kIoc)));
+    CHECK(((t1[3] >> 4) & 0x3fu) == 1u && t1[2] == 0u && (t1[3] & kLst) && (t1[3] & kIoc));
+    t0[2] = 0;
+    std::memcpy(g_dma + 4096 + 64 * phys, t0, 16);
+    inject(ep_event(phys, 1));
+    dwc3::dev_poll();
+    CHECK(g_calls.back() == "complete 129 1024 ok");
+    CHECK(hw.queue(0x81, 0x90000000ull, 1000, false)); /* not whole packets: one TRB, last */
+    std::memcpy(t0, g_dma + 4096 + 64 * phys, 16);
+    CHECK(t0[2] == 1000u && (t0[3] & kLst) && !(t0[3] & kChn));
+    return true;
+}
+
+/* Final review M8: a control OUT data stage takes whole packets and reports the bytes that came. */
+bool control_out_data_stage() {
+    CHECK(dwc3::dev_init(env()));
+    const uint8_t setup[8] = {0x21, 0x20, 0x00, 0x00, 0x00, 0x00, 0x07, 0x00}; /* class OUT, 7 bytes */
+    std::memcpy(g_dma + 4096 + 2048, setup, 8);
+    inject(ep_event(0, 1));
+    dwc3::dev_poll();
+    CHECK(g_calls.back() == "setup 21 20");
+    const auto hw = dwc3::dev_backend();
+    CHECK(!hw.queue(0x80, 0x90000000ull, 7, false)); /* wrong direction for this setup */
+    CHECK(hw.queue(0x00, 0x90000000ull, 7, false));
+    uint32_t t[4];
+    std::memcpy(t, g_dma + 4096, 16);
+    CHECK(((t[3] >> 4) & 0x3fu) == 5u && t[2] == 64u); /* ControlData, one whole packet */
+    t[2] = 64u - 7u;
+    std::memcpy(g_dma + 4096, t, 16);
+    inject(ep_event(0, 1));
+    dwc3::dev_poll();
+    CHECK(g_calls.back() == "complete 0 7 ok");
+    return true;
+}
+
 struct Case {
     const char *name;
     bool (*fn)();
@@ -308,6 +394,10 @@ const Case kCases[] = {
     {"reset_returns_ep0_to_setup", reset_returns_ep0_to_setup},
     {"disconnect_ends_transfers", disconnect_ends_transfers},
     {"control_in_transfer", control_in_transfer},
+    {"control_in_zlp", control_in_zlp},
+    {"activate_ends_running_transfer", activate_ends_running_transfer},
+    {"bulk_in_zlp_pair", bulk_in_zlp_pair},
+    {"control_out_data_stage", control_out_data_stage},
     {"trbs_do_not_share_cache_lines", trbs_do_not_share_cache_lines},
     {"resource_survives_other_commands", resource_survives_other_commands},
     {"end_transfer_is_waited_for", end_transfer_is_waited_for},
