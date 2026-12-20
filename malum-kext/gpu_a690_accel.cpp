@@ -26,6 +26,23 @@ UcState &uc_state(void *self) noexcept {
 }
 
 IOLock *g_lock;
+/* who owns each service client slot, and the tasks a declared hang shut out: they may not reconnect (a raw
+ * task pointer: a later process reusing the address is refused too, an accepted bring-up trade-off) */
+struct SlotOwner {
+    uint32_t client;
+    task_t task;
+};
+SlotOwner g_owner[a690svc::kMaxClients];
+inline constexpr uint32_t kBannedTasks = 8;
+task_t g_banned[kBannedTasks];
+uint32_t g_nbanned;
+
+SlotOwner &owner_of(uint32_t client) noexcept { return g_owner[((client & 0xffffu) - 1u) % a690svc::kMaxClients]; }
+bool task_banned(task_t t) noexcept {
+    for (task_t b : g_banned)
+        if (b && b == t) return true;
+    return false;
+}
 gpu_spike::Handoff g_h;
 a690queue::Queue *g_queue;
 a690svc::Service *g_svc;
@@ -134,6 +151,9 @@ void tick() noexcept {
     const bool was_dead = g_queue->dead();
     g_svc->watchdog(now_usec());
     if (!was_dead && g_queue->dead())
+        for (const SlotOwner &o : g_owner)
+            if (o.task && g_svc->banned(o.client) && !task_banned(o.task)) g_banned[g_nbanned++ % kBannedTasks] = o.task;
+    if (!was_dead && g_queue->dead())
         klog("[Q8B-GPU] no fence progress for %u ms with work queued: GPU declared hung, submissions stopped\n",
              a690svc::kHangUs / 1000u);
     if (was_dead && !g_queue->dead()) klog("[Q8B-GPU] the hung job finished after all: submissions resumed\n");
@@ -171,6 +191,7 @@ void uc_close_client(void *self) noexcept {
     kpi_IOLockLock(g_lock);
     UcState &st = uc_state(self);
     if (st.open) {
+        owner_of(st.client) = SlotOwner{};
         const int rc = g_svc->close(st.client); /* the client is gone either way (a zombie until idle) */
         if (rc != a690svc::kOk) klog("[Q8B-GPU] client %u closed with %d (retired later)\n", st.client, rc);
         st.open = 0;
@@ -244,8 +265,11 @@ IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t ty
     if (kpi_IOUserClient_initWithTask4(mem, task, security, type, props)) {
         kpi_IOLockLock(g_lock);
         uint32_t client = 0;
-        const int orc = g_svc->open(client);
-        if (orc == a690svc::kOk) uc_state(mem) = UcState{client, 1u};
+        const int orc = task_banned(task) ? a690svc::kIo : g_svc->open(client);
+        if (orc == a690svc::kOk) {
+            uc_state(mem) = UcState{client, 1u};
+            owner_of(client) = SlotOwner{client, task};
+        }
         kpi_IOLockUnlock(g_lock);
         rc = IOReturn(a690uc::to_ioreturn(orc));
     }
@@ -263,7 +287,38 @@ IOReturn svc_newUserClient4(void *self, task_t task, void *security, uint32_t ty
     return svc_newUserClient5(self, task, security, type, nullptr, handler);
 }
 
-bool build_service() noexcept {
+/* ---- the SCM GPU SMMU aperture (Linux adreno_hw_init: qcom_scm_set_gpu_smmu_aperture(0)); the Q8B EL2 stub
+ * passes exactly these two SMCs on to TrustZone (malum-xlate/q8b/q8b_scm.h has the encoding and its source) */
+inline constexpr uint64_t kScmIsAvail = 0x42000601ull, kScmGpuAperture = 0x42000c1bull,
+                          kScmApertureQuery = 0x02000c1bull;
+
+uint64_t smc6(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5, uint64_t *r1) noexcept {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uint64_t x4 __asm__("x4") = a4;
+    register uint64_t x5 __asm__("x5") = a5;
+    __asm__ volatile("smc #0" : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5) : : "memory");
+    if (r1) *r1 = x1;
+    return x0;
+}
+
+/* True once TrustZone took the aperture for context bank 0: then the CP may switch tables on the ring. */
+bool scm_gpu_aperture() noexcept {
+    uint64_t avail = 0;
+    const uint64_t q = smc6(kScmIsAvail, 1, kScmApertureQuery, 0, 0, 0, &avail);
+    if (q != 0 || avail == 0) {
+        klog("[Q8B-GPU] SCM aperture call not available (rc 0x%llx, answer %llu)\n",
+             static_cast<unsigned long long>(q), static_cast<unsigned long long>(avail));
+        return false;
+    }
+    const uint64_t rc = smc6(kScmGpuAperture, 4, 0xffff0000ull, 0xffffffffull, 0xffffffffull, 0xffffffffull, nullptr);
+    klog("[Q8B-GPU] SCM GPU SMMU aperture (context bank 0): rc 0x%llx\n", static_cast<unsigned long long>(rc));
+    return rc == 0;
+}
+
+bool build_service(bool cp_switch) noexcept {
     g_lock = kpi_IOLockAlloc();
     g_chunks = static_cast<Chunk *>(obj_alloc(nullptr, sizeof(Chunk) * kMaxChunks));
     void *qmem = obj_alloc(nullptr, sizeof(a690queue::Queue));
@@ -271,7 +326,8 @@ bool build_service() noexcept {
     if (!g_lock || !g_chunks || !qmem || !smem) return false;
     for (uint32_t i = 0; i < kMaxChunks; ++i) new (&g_chunks[i]) Chunk{};
     g_queue = new (qmem) a690queue::Queue(*g_h.ring, g_h.fence, g_h.fence_iova, g_h.info_iova, g_h.user_table,
-                                          a690queue::Env{nullptr, q_kick, q_now, q_delay, q_set_ttbr0});
+                                          a690queue::Env{nullptr, q_kick, q_now, q_delay,
+                                                         cp_switch ? nullptr : q_set_ttbr0});
     g_svc = new (smem) a690svc::Service(*g_queue,
                                         gpu_smmu::Env{nullptr, table_alloc, table_free, table_va, smmu_flush, barrier},
                                         a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys},
@@ -284,7 +340,11 @@ bool build_service() noexcept {
 bool start(const gpu_spike::Handoff &h) noexcept {
     if (g_svc || !h.ring || !h.fence || !h.flush || !h.set_ttbr0 || !h.kick) return false;
     g_h = h;
-    if (!build_service()) {
+    int want_cp = 0;
+    (void)kpi_PE_parse_boot_argn("malum_gpu_cp_switch", &want_cp, sizeof(want_cp));
+    const bool cp_switch = want_cp == 1 && scm_gpu_aperture();
+    klog("[Q8B-GPU] client table switches by the %s\n", cp_switch ? "CP on the ring" : "CPU with the GPU idle");
+    if (!build_service(cp_switch)) {
         klog("[Q8B-GPU] accelerator: out of memory\n");
         return false;
     }

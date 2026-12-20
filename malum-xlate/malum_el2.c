@@ -17,6 +17,7 @@
 #include "q8b/q8b_abi.h"
 #include "q8b/q8b_fbcon.h"
 #include "q8b/q8b_gpucc.h"
+#include "q8b/q8b_scm.h"
 #include "q8b/q8b_smmu500.h"
 #include "q8b/q8b_smmuv3.h"
 #include "q8b/q8b_vgic.h"
@@ -641,6 +642,9 @@ void el2_handle_sync(TrapFrame *tf) {
             tf->x[0] = 0ULL;
         } else if (fid == RAVYN_HVC_CONSOLE_GETC) {
             tf->x[0] = (uint64_t)(int64_t)uart_getc();
+        } else if (ec == 0x17u && q8b_scm_allowed(tf->x)) {
+            /* the GPU SMMU aperture SCM call and its availability query, passed on to TrustZone */
+            q8b_scm_forward(tf->x);
 #endif
         } else if (fid == RAVYN_HVC_BREADCRUMB) {
             uart_puts("[BREADCRUMB] id="); uart_hex(tf->x[1]);

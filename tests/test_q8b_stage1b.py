@@ -12,6 +12,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -814,3 +815,27 @@ class TestBundleLayout(HarnessTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestScmPassThrough(unittest.TestCase):
+    """The Q8B stub passes on only the GPU SMMU aperture SCM call and its availability query (q8b_scm.h)."""
+
+    def test_allow_list(self) -> None:
+        cc = shutil.which("clang")
+        if not cc:
+            self.skipTest("no clang")
+        root = Path(__file__).resolve().parent.parent
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "scm"
+            subprocess.run([cc, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I", root / "malum-xlate",
+                            root / "tests" / "q8b_scm_driver.c", "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("PASS q8b_scm", r.stdout)
+
+    def test_kext_uses_the_same_ids(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        kext = (root / "malum-kext" / "gpu_a690_accel.cpp").read_text()
+        for v in ("0x42000601", "0x42000c1b", "0x02000c1b"):
+            self.assertIn(v, kext)
+            self.assertIn(v, (root / "malum-xlate" / "q8b" / "q8b_scm.h").read_text())
