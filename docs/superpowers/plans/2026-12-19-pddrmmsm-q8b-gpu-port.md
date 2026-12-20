@@ -188,6 +188,17 @@ Tasks:
 
 Acceptance gate **G-User**: GPU-produced output differs from CPU-written/stale/zero buffers and matches a software reference over multiple inputs; cleanup/timeout tests pass; no WindowServer claim yet. Cumulative first headless A690 execution/offscreen milestone is an indicative 1-3 person-months of engineering on top of the existing scaffolding (~2-5k new/changed LOC), excluding hardware availability and board-failure loops.
 
+**P3 progress (host-tested, not in the kext yet; 2026-12-20):** `gpu_a690_vm` (a client's TTBR0 address space:
+generation-tagged handles, guard page after every buffer, busy until the address space's last submission,
+deferred close, quarantine on flush timeout), `gpu_a690_queue` (all-or-nothing validation, table switch per
+client change, bounded waits, fail() after a hang, retire_vm before a client's tables go) and
+`gpu_a690_service` (clients, the msm parameter/flag subset Turnip needs at start: GPU_ID 690, CHIP_ID
+0x06090000, GMEM 4 MiB at 0, VA range; GEM new/info/close, submit, wait; zombie clients until their table
+switch completed). The ABI follows the msm UAPI subset (research A5: Turnip's msm backend needs GET_PARAM
+GPU_ID/CHIP_ID/GMEM_SIZE/GMEM_BASE/FAULTS, GEM_NEW/INFO/CLOSE, GEM_SUBMIT, WAIT_FENCE, SUBMITQUEUE_NEW/CLOSE;
+relocs are done in user space). Open: the IOUserClient glue and the user-space shim, GPU reset/recovery,
+interrupt-driven fences, the perf-counter clear Linux adds to the table switch.
+
 ### P4 — Stock macOS Metal/WindowServer endpoint
 
 Host-verified plug-in contract (IOGPU/IOAccelerator discovery incl. the `AppleParavirtGPU` platform-device precedent, `_MTLDevice` vs `IOGPUMetalDevice` integration modes, Tier-1 feature gating, `AIRNT*` compiler-plug-in path, headless `MTLCopyAllDevices` milestone chain): [2026-12-19-metal-plugin-contract.md](../../research/2026-12-19-metal-plugin-contract.md).

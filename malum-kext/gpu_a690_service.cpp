@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: MIT
+#include "gpu_a690_service.hpp"
+
+#include <new> /* placement new only */
+
+namespace ravyn::a690svc {
+
+namespace {
+
+constexpr uint32_t kPollUs = 50;
+
+/* client id = generation << 16 | slot + 1; vm id for fault decoding = the same */
+constexpr uint32_t make_id(uint32_t slot, uint16_t gen) noexcept { return uint32_t(gen) << 16 | (slot + 1); }
+
+int vm_err(int rc) noexcept {
+    switch (rc) {
+    case a690vm::kOk: return kOk;
+    case a690vm::kNoEnt: return kNoEnt;
+    case a690vm::kNoMem: return kNoMem;
+    case a690vm::kBusy: return kBusy;
+    case a690vm::kNoSpc: return kNoSpc;
+    case a690vm::kTimeout: return kTimeout;
+    default: return kInval;
+    }
+}
+
+int queue_err(int rc) noexcept {
+    switch (rc) {
+    case a690queue::kOk: return kOk;
+    case a690queue::kNoEnt: return kNoEnt;
+    case a690queue::kIo: return kIo;
+    case a690queue::kAgain: return kAgain;
+    case a690queue::kTimeout: return kTimeout;
+    default: return kInval;
+    }
+}
+
+} // namespace
+
+Service::Client *Service::find(uint32_t client) noexcept {
+    const uint32_t idx = (client & 0xffffu) - 1, gen = client >> 16;
+    if ((client & 0xffffu) == 0 || idx >= kMaxClients || gen == 0) return nullptr;
+    Client &c = clients_[idx];
+    return c.live && c.gen == gen ? &c : nullptr;
+}
+
+void Service::destroy(Client &c) noexcept {
+    if (c.vm) {
+        c.vm->destroy();
+        c.vm->~Vm();
+        obj_.free(obj_.ctx, c.vm, sizeof(a690vm::Vm));
+    }
+    const uint16_t gen = c.gen;
+    c = Client{};
+    c.gen = gen;
+}
+
+int Service::open(uint32_t &client) noexcept {
+    reap();
+    uint32_t idx = kMaxClients;
+    for (uint32_t i = 0; i < kMaxClients; ++i)
+        if (!clients_[i].live && !clients_[i].zombie) {
+            idx = i;
+            break;
+        }
+    if (idx == kMaxClients) return kNoSpc;
+    void *mem = obj_.alloc(obj_.ctx, sizeof(a690vm::Vm));
+    if (!mem) return kNoMem;
+    auto *vm = new (mem) a690vm::Vm();
+    if (vm->init(smmu_, mem_, 0) != a690vm::kOk) {
+        vm->~Vm();
+        obj_.free(obj_.ctx, mem, sizeof(a690vm::Vm));
+        return kNoMem;
+    }
+    Client &c = clients_[idx];
+    const uint16_t gen = static_cast<uint16_t>(c.gen + 1 == 0x10000 ? 1 : c.gen + 1);
+    c = Client{vm, 0, gen, true, false, false};
+    client = make_id(idx, gen);
+    return kOk;
+}
+
+int Service::close(uint32_t client) noexcept {
+    Client *c = find(client);
+    if (!c) return kNoEnt;
+    uint32_t seqno = 0;
+    const int rc = q_.retire_vm(*c->vm, seqno);
+    c->live = false;
+    c->zombie = true;
+    /* without the switch on the ring the table may stay current until the GPU is reset */
+    c->retiring = rc == a690queue::kOk;
+    c->retire_seqno = seqno;
+    if (rc != a690queue::kOk) return queue_err(rc);
+    reap();
+    return kOk;
+}
+
+int Service::get_param(uint32_t client, uint32_t param, uint64_t &value) noexcept {
+    if (!find(client)) return kNoEnt;
+    switch (param) {
+    case kParamGpuId: value = kGpuId; return kOk;
+    case kParamGmemSize: value = kGmemSize; return kOk;
+    case kParamChipId: value = kChipId; return kOk;
+    case kParamGmemBase: value = kGmemBase; return kOk;
+    case kParamPriorities: value = 1; return kOk;
+    case kParamFaults: value = faults_; return kOk;
+    case kParamVaStart: value = a690vm::kVaBase; return kOk;
+    case kParamVaSize: value = a690vm::kVaSize; return kOk;
+    default: return kInval;
+    }
+}
+
+int Service::gem_new(uint32_t client, uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept {
+    Client *c = find(client);
+    if (!c) return kNoEnt;
+    if ((flags & ~(kMsmBoGpuReadOnly | kMsmBoCacheMask)) != 0) return kInval;
+    uint32_t vflags = (flags & kMsmBoGpuReadOnly) ? a690vm::kBoGpuReadOnly : 0;
+    switch (flags & kMsmBoCacheMask) {
+    case 0:
+    case kMsmBoWc:
+    case kMsmBoUncached: vflags |= a690vm::kBoCpuWc; break;
+    case kMsmBoCached: vflags |= a690vm::kBoCpuCached; break;
+    default: return kInval; /* two modes, or CACHED_COHERENT (no evidence for a coherent CPU path here) */
+    }
+    c->vm->reap(q_.completed());
+    return vm_err(c->vm->bo_new(size, vflags, handle, iova));
+}
+
+int Service::gem_info(uint32_t client, uint32_t handle, a690vm::BoInfo &out) noexcept {
+    Client *c = find(client);
+    if (!c) return kNoEnt;
+    return vm_err(c->vm->bo_info(handle, out));
+}
+
+int Service::gem_close(uint32_t client, uint32_t handle) noexcept {
+    Client *c = find(client);
+    if (!c) return kNoEnt;
+    return vm_err(c->vm->bo_close(handle, q_.completed()));
+}
+
+int Service::submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &fence) noexcept {
+    Client *c = find(client);
+    if (!c) return kNoEnt;
+    reap();
+    return queue_err(q_.submit(*c->vm, client, req, fence));
+}
+
+int Service::wait(uint32_t client, uint32_t fence, uint32_t timeout_us) noexcept {
+    if (!find(client)) return kNoEnt;
+    const int rc = q_.wait(fence, timeout_us, kPollUs);
+    reap();
+    return queue_err(rc);
+}
+
+void Service::hang() noexcept {
+    ++faults_;
+    q_.fail();
+}
+
+void Service::reap() noexcept {
+    const uint32_t done = q_.completed();
+    for (Client &c : clients_) {
+        if (c.live) {
+            c.vm->reap(done);
+        } else if (c.zombie && c.retiring && gpu_ring::fence_passed(done, c.retire_seqno)) {
+            destroy(c);
+        }
+    }
+}
+
+uint32_t Service::clients() const noexcept {
+    uint32_t n = 0;
+    for (const Client &c : clients_) n += c.live;
+    return n;
+}
+
+uint32_t Service::zombies() const noexcept {
+    uint32_t n = 0;
+    for (const Client &c : clients_) n += c.zombie;
+    return n;
+}
+
+void Service::shutdown() noexcept {
+    for (Client &c : clients_)
+        if (c.live || c.zombie) destroy(c);
+}
+
+} // namespace ravyn::a690svc

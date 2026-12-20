@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: MIT
+#pragma once
+/* P3, the A690 kernel service core behind the user client: clients (one address space each), the msm-style
+ * parameters Turnip needs at start, buffers, submissions and fence waits. The shape follows the msm UAPI subset
+ * Turnip's msm backend uses (GET_PARAM, GEM_NEW, GEM_INFO, GEM_CLOSE, GEM_SUBMIT, WAIT_FENCE; parameter and
+ * buffer-flag numbers are msm's, include/uapi/drm/msm_drm.h), so a user-space shim can map one onto the other.
+ * KPI-free: address-space objects come from ObjEnv (each is ~12 KB, too big for the kext's static data), the
+ * rest through the Vm and Queue environments; tests/gpu_a690_service_driver.cpp drives it against fakes.
+ *
+ * Not thread-safe: the user client serialises every call (one lock around the service).
+ *
+ * Client close: the GPU is switched off the client's table first (Queue::retire_vm); its address space is
+ * destroyed once that switch completed, so a closed client whose switch is still pending stays a zombie that
+ * every later call tries to reap. After hang() every submission fails with kIo; zombies then wait for the GPU
+ * reset (not part of this module). */
+
+#include <stddef.h>
+#include <stdint.h>
+
+#include "gpu_a690_queue.hpp"
+#include "gpu_a690_vm.hpp"
+
+namespace ravyn::a690svc {
+
+enum : int {
+    kOk = 0, kNoEnt = -2, kIo = -5, kNoMem = -12, kBusy = -16, kInval = -22, kNoSpc = -28, kAgain = -35,
+    kTimeout = -60,
+};
+
+/* msm parameter numbers this service answers */
+enum : uint32_t {
+    kParamGpuId = 0x01, kParamGmemSize = 0x02, kParamChipId = 0x03, kParamGmemBase = 0x06,
+    kParamPriorities = 0x07, kParamFaults = 0x09, kParamVaStart = 0x0e, kParamVaSize = 0x0f,
+};
+/* A690 (Linux a6xx_catalog.c: revn 690, chip id 0x06090000, SZ_4M GMEM; GMEM base 0 for ADRENO_6XX_GEN3+) */
+inline constexpr uint64_t kGpuId = 690, kChipId = 0x06090000, kGmemSize = 4ull << 20, kGmemBase = 0;
+
+/* msm buffer flags this service accepts (MSM_BO_*) */
+enum : uint32_t {
+    kMsmBoGpuReadOnly = 0x00000002, kMsmBoCached = 0x00010000, kMsmBoWc = 0x00020000,
+    kMsmBoUncached = 0x00040000, kMsmBoCacheMask = 0x000f0000,
+};
+
+inline constexpr uint32_t kMaxClients = 32;
+
+struct ObjEnv {
+    void *ctx;
+    /* Zeroed storage for one a690vm::Vm, or nullptr. */
+    void *(*alloc)(void *ctx, size_t bytes);
+    void (*free)(void *ctx, void *p, size_t bytes);
+};
+
+class Service {
+public:
+    Service(a690queue::Queue &queue, const gpu_smmu::Env &smmu, const a690vm::MemEnv &mem,
+            const ObjEnv &obj) noexcept
+        : q_(queue), smmu_(smmu), mem_(mem), obj_(obj) {}
+
+    /* kNoSpc without a client slot, kNoMem without storage or a root table. */
+    int open(uint32_t &client) noexcept;
+    /* kNoEnt for an unknown client; kAgain / kIo when the table switch could not be queued (the client is
+     * gone either way and becomes a zombie). */
+    int close(uint32_t client) noexcept;
+
+    int get_param(uint32_t client, uint32_t param, uint64_t &value) noexcept;
+    /* `flags`: msm MSM_BO_* (GPU_READONLY and one cache mode; none: write-combined). */
+    int gem_new(uint32_t client, uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept;
+    int gem_info(uint32_t client, uint32_t handle, a690vm::BoInfo &out) noexcept;
+    int gem_close(uint32_t client, uint32_t handle) noexcept;
+    int submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &fence) noexcept;
+    int wait(uint32_t client, uint32_t fence, uint32_t timeout_us) noexcept;
+
+    /* The caller decided the GPU hung: counts a fault and stops the queue. */
+    void hang() noexcept;
+    /* Frees closed buffers and zombie clients whose fences passed. */
+    void reap() noexcept;
+
+    uint32_t clients() const noexcept;
+    uint32_t zombies() const noexcept;
+    /* Destroys every client and zombie: only with the GPU stopped. */
+    void shutdown() noexcept;
+
+private:
+    struct Client {
+        a690vm::Vm *vm;
+        uint32_t retire_seqno;
+        uint16_t gen;
+        bool live, zombie, retiring; /* retiring: the switch off its table is on the ring */
+    };
+    Client *find(uint32_t client) noexcept;
+    void destroy(Client &c) noexcept;
+
+    a690queue::Queue &q_;
+    gpu_smmu::Env smmu_;
+    a690vm::MemEnv mem_;
+    ObjEnv obj_;
+    Client clients_[kMaxClients]{};
+    uint32_t faults_ = 0;
+};
+
+} // namespace ravyn::a690svc
