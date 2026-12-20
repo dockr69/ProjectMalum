@@ -1,6 +1,6 @@
 # Übergabe / Handoff — Malum Q8B / Adreno 690 (Stand 2026-12-19)
 
-> **Zweck:** Kontext-Übergabe für Claude / einen AI-Agenten, um die Malum-Q8B-Arbeit fortzusetzen.
+> **Zweck:** Kontext-Übergabe für eine Folge-Session, um die Malum-Q8B-Arbeit fortzusetzen.
 > **Momentaufnahme, keine aktive Anleitung.** Aktive Specs/Pläne/ADRs liegen unter `docs/superpowers/`,
 > datierte Recherche-Momentaufnahmen unter `docs/research/`. Engineering-Regeln: `AGENTS.md`.
 > **Sprache:** Deutsch. **Evidenz-Trennung strikt einhalten** (siehe §6).

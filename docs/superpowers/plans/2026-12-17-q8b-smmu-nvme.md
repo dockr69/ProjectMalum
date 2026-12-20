@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - `AGENTS.md` applies: no fake success, bounded waits, validated input, files under 1000 lines, update existing docs (no parallel READMEs), no unverified hardware claims, and keep host, emulator and board evidence apart.
-- Commits carry the user's git identity and never mention Claude or Anthropic (no trailers). Push only on request; the push target is the `fork` remote (`dockr69/ProjectMalum`).
+- Commits carry the user's git identity and carry no AI-tool attribution (no trailers). Push only on request; the push target is the `fork` remote (`dockr69/ProjectMalum`).
 - The Pi 5 and generic-QEMU EL2 stubs stay byte-identical. The Pi kext build must still compile with an unchanged `SOURCES` list and entry symbol `ravyn_pi5_before_find_bsd_root`.
 - PCIe: never read config space of functions UEFI did not enumerate. Config reads of a powered-off TC9563 port raise an SError (DTS v4 notes). Discovery goes only through `EFI_PCI_IO_PROTOCOL` handles.
 - Board facts (firmware DTB): `apps_smmu` is `qcom,sc8280xp-smmu-500` at `0x15000000` (size `0x100000`). The USB stream IDs are `0x800` (`usb@a400000`, multiport), `0x820` (`usb@a600000`) and `0x860` (`usb@a800000`), all with mask 0. The PCIe SMMU is `arm,smmu-v3` at `0x14f80000` with status `"reserved"`. The PCIe nodes have no `iommu-map` but are `dma-coherent`, and their MSIs go to the ITS at `0x17a40000`.

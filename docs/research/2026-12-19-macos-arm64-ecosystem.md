@@ -4,7 +4,7 @@
 **Malum-Branch:** `q8b-port` (Basis-Commit `2877567`, plus unversionierte Q8B-Userland-WIP)  
 **Ziel:** Ein einziges Handoff-Dokument für Folge-Sessions zu Pectin, UniXNU, Snapintosh, PureDarwin, HakiOS, Q8B-Linux-Ökosystem und Pi-5-Fundstellen.
 
-> **Hinweis für Folge-Sessions (Claude):** Diese Datei ist eine Momentaufnahme der Recherche. Vor Änderungen den aktuellen Branch-Stand und [`AGENTS.md`](../../AGENTS.md) prüfen. Keine Hardware-Erfolge behaupten, die nicht auf einem Q8B bzw. Pi 5 belegt sind. Keine externen Dateien blind übernehmen — Hardware-Bindung, Laufzeitvalidierung, Sicherheitsgrenzen und Lizenz/Provenienz beachten. Projekt-READMEs/Statusangaben sind als Projektangaben gekennzeichnet, nicht als unabhängig verifiziert.
+> **Hinweis für Folge-Sessions:** Diese Datei ist eine Momentaufnahme der Recherche. Vor Änderungen den aktuellen Branch-Stand und [`AGENTS.md`](../../AGENTS.md) prüfen. Keine Hardware-Erfolge behaupten, die nicht auf einem Q8B bzw. Pi 5 belegt sind. Keine externen Dateien blind übernehmen — Hardware-Bindung, Laufzeitvalidierung, Sicherheitsgrenzen und Lizenz/Provenienz beachten. Projekt-READMEs/Statusangaben sind als Projektangaben gekennzeichnet, nicht als unabhängig verifiziert.
 
 **Methode:** Read-only-Analyse; keine Änderungen an Malum-Code. Repos wurden temporär shallow geklont und Quellcode, Docs, Tests und Lizenzen geprüft. Einige Hosttests wurden im Rahmen der Recherche ausgeführt (Ergebnisse in Abschnitt 14); es gab **keine** Q8B-Hardwareverifikation. Pectin wurde auf Commit `3c57ff219238cadf153f8fd35af6b37692048cc3` geprüft.
 
