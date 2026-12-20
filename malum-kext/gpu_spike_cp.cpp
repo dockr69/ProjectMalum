@@ -21,8 +21,10 @@ void wr64(const Env &e, uint32_t word, uint64_t v) {
 }
 uint32_t rd(const Env &e, uint32_t word) { return e.rd(e.ctx, Win::Gpu, word * 4); }
 
+} // namespace
+
 /* What the CP says about itself when a wait runs out (GX is on: these reads are safe). */
-void report(const State &s, uint32_t step) {
+void cp_report(const State &s, uint32_t step) noexcept {
     const Env &e = s.e;
     e.log("[Q8B-GPU] step %u CP_RB_RPTR=0x%08x\n", step, rd(e, CP_RB_RPTR));
     e.log("[Q8B-GPU] step %u RBBM_STATUS=0x%08x\n", step, rd(e, RBBM_STATUS));
@@ -32,7 +34,7 @@ void report(const State &s, uint32_t step) {
 }
 
 /* The write pointer to the CP, then a bounded wait until its read pointer (memptrs) catches up. */
-bool kick_and_drain(State &s) {
+bool cp_kick(State &s) noexcept {
     const Env &e = s.e;
     e.barrier(e.ctx);
     e.wr(e.ctx, Win::Gpu, CP_RB_WPTR * 4, s.ring.wptr());
@@ -44,7 +46,7 @@ bool kick_and_drain(State &s) {
     }
 }
 
-bool map_buffer(State &s, uint32_t size, uint64_t iova, uint32_t perm, Alloc &a, const char *what) {
+bool map_new(State &s, uint32_t size, uint64_t iova, uint32_t perm, Alloc &a, const char *what) noexcept {
     if (!alloc(s, size, a)) {
         s.e.log(what, 0, uint32_t(kNoMem));
         return false;
@@ -57,8 +59,6 @@ bool map_buffer(State &s, uint32_t size, uint64_t iova, uint32_t perm, Alloc &a,
     return true;
 }
 
-} // namespace
-
 int step_cp(State &s) noexcept {
     const Env &e = s.e;
     a690::RegWrite w[a690::kHwInitWrites];
@@ -68,9 +68,9 @@ int step_cp(State &s) noexcept {
         e.wr(e.ctx, w[i].win == a690::Win::Gmu ? Win::Gmu : Win::Gpu, a690::byte_offset(w[i]), w[i].value);
 
     Alloc ring{}, memptrs{};
-    if (!map_buffer(s, gpu_ring::kRingBytes, kRingIova, gpu_smmu::kPermPriv | gpu_smmu::kPermReadOnly, ring,
+    if (!map_new(s, gpu_ring::kRingBytes, kRingIova, gpu_smmu::kPermPriv | gpu_smmu::kPermReadOnly, ring,
                     "[Q8B-GPU] step 6 failed: ring buffer (stage %u, err %d)\n") ||
-        !map_buffer(s, 0x1000, kMemptrsIova, gpu_smmu::kPermPriv, memptrs,
+        !map_new(s, 0x1000, kMemptrsIova, gpu_smmu::kPermPriv, memptrs,
                     "[Q8B-GPU] step 6 failed: memptrs page (stage %u, err %d)\n"))
         return kNoMem;
     s.memptrs = reinterpret_cast<volatile uint32_t *>(memptrs.cpu);
@@ -85,10 +85,10 @@ int step_cp(State &s) noexcept {
     e.wr(e.ctx, Win::Gpu, CP_SQE_CNTL * 4, 1);
 
     if (gpu_ring::emit_me_init(s.ring) != gpu_ring::kOk) return kInval;
-    if (!kick_and_drain(s)) {
+    if (!cp_kick(s)) {
         e.log("[Q8B-GPU] step 6 failed: CP did not consume ME_INIT within 1 s (wptr %u, rptr %u)\n", s.ring.wptr(),
               s.memptrs[gpu_ring::kMemptrsRptr / 4]);
-        report(s, 6);
+        cp_report(s, 6);
         return kTimeout;
     }
     e.log("[Q8B-GPU] step 6 CP running: ME_INIT consumed (rptr %u), RBBM_STATUS=0x%08x\n", s.ring.wptr(),
@@ -107,7 +107,7 @@ int step_trust(State &s) noexcept {
 int step_submit(State &s) noexcept {
     const Env &e = s.e;
     Alloc bo{};
-    if (!map_buffer(s, 0x1000, kSentinelIova, gpu_smmu::kPermPriv, bo,
+    if (!map_new(s, 0x1000, kSentinelIova, gpu_smmu::kPermPriv, bo,
                     "[Q8B-GPU] step 8 failed: sentinel buffer (stage %u, err %d)\n"))
         return kNoMem;
     s.sentinel = reinterpret_cast<volatile uint32_t *>(bo.cpu);
@@ -123,27 +123,32 @@ int step_submit(State &s) noexcept {
         e.log("[Q8B-GPU] step 8 failed: submission does not fit the ring (err %d)\n", uint32_t(rc), 0);
         return kIo;
     }
-    if (!kick_and_drain(s)) {
+    if (!cp_kick(s)) {
         e.log("[Q8B-GPU] step 8 failed: CP did not consume the submission within 1 s (wptr %u, rptr %u)\n",
               s.ring.wptr(), s.memptrs[gpu_ring::kMemptrsRptr / 4]);
-        report(s, 8);
+        cp_report(s, 8);
         return kTimeout;
     }
     e.log("[Q8B-GPU] step 8 submission consumed (wptr %u)\n", s.ring.wptr(), 0);
     return kOk;
 }
 
+bool wait_fence(State &s, uint32_t seqno) noexcept {
+    const gmu::Budget b = gmu::kGpuIdleBudget;
+    for (uint32_t t = 0; !gpu_ring::fence_passed(s.memptrs[0], seqno); t += b.poll_us) {
+        if (t >= b.total_us) return false;
+        s.e.delay_us(s.e.ctx, b.poll_us);
+    }
+    return true;
+}
+
 int step_readback(State &s) noexcept {
     const Env &e = s.e;
-    const gmu::Budget b = gmu::kGpuIdleBudget;
-    for (uint32_t t = 0; !gpu_ring::fence_passed(s.memptrs[0], 1); t += b.poll_us) {
-        if (t >= b.total_us) {
-            e.log("[Q8B-GPU] step 9 failed: fence 1 not written within 1 s (memptrs 0x%08x, sentinel 0x%08x)\n",
-                  s.memptrs[0], s.sentinel[0]);
-            report(s, 9);
-            return kTimeout;
-        }
-        e.delay_us(e.ctx, b.poll_us);
+    if (!wait_fence(s, 1)) {
+        e.log("[Q8B-GPU] step 9 failed: fence 1 not written within 1 s (memptrs 0x%08x, sentinel 0x%08x)\n",
+              s.memptrs[0], s.sentinel[0]);
+        cp_report(s, 9);
+        return kTimeout;
     }
     const uint32_t v = s.sentinel[0];
     if (v != kSentinel) {

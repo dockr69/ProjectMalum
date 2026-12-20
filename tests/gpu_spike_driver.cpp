@@ -3,6 +3,7 @@
 #include "gpu_gmu_boot.hpp"
 #include "gpu_smmu.hpp"
 #include "gpu_spike.hpp"
+#include "gpu_iota_cs.inc"
 #include "gpu_spike_state.hpp"
 
 #include <cstdarg>
@@ -40,6 +41,8 @@ struct Fake {
     bool gx_powers = true;  /* the GMU firmware powers GX on the OOB request */
     bool cp_runs = true;    /* the CP consumes the ring once CP_SQE_CNTL = 1 */
     bool cp_writes = true;  /* CP_MEM_WRITE lands (false: only the fence does) */
+    bool cs_runs = true;    /* CP_EXEC_CS runs the expected shader (false: the dispatch is dropped) */
+    uint32_t cs_dispatches = 0;
     uint32_t cp_rptr = 0, wptr_kicks = 0, trust_after_kick = 0;
     uint32_t itcm0 = 0xddccbbaau; /* the first ITCM word the CM3 expects (test image; real image: its own) */
     std::map<uint64_t, std::pair<uint8_t *, uint32_t>> dma; /* phys -> (cpu, size) */
@@ -85,6 +88,46 @@ uint8_t *translate(int bank, int ttbr, uint64_t iova) {
 
 uint64_t reg64(Win w, uint32_t word) { return uint64_t(reg(w, (word + 1) * 4)) << 32 | reg(w, word * 4); }
 
+bool unpriv_readable(uint64_t iova) {
+    const uint32_t off = kCbBase + 0x28;
+    const uint64_t t = (uint64_t(reg(Win::Smmu, off + 4)) << 32 | reg(Win::Smmu, off)) & gpu_smmu::kDescAddr;
+    const gpu_smmu::Env le{nullptr, nullptr, nullptr, table_va, nullptr, nullptr};
+    return (gpu_smmu::lookup(le, gpu_smmu::Root{t}, iova) & 0x40u) != 0;
+}
+
+uint32_t gpu_word(uint64_t iova) {
+    const uint8_t *p = translate(0, 1, iova);
+    return p ? *reinterpret_cast<const uint32_t *>(p) : 0u;
+}
+
+/* CP_EXEC_CS as cs_iota would run it: only when the shader, its descriptor and the IB came through the GPU's
+ * tables with the page rights the hardware needs. A model of the plumbing, not of the shader cores. */
+void exec_cs() {
+    ++g.cs_dispatches;
+    const uint64_t code = reg64(Win::Gpu, 0xa9b4), desc = reg64(Win::Gpu, 0xa9f2);
+    if (!g.cs_runs || !unpriv_readable(code) || !unpriv_readable(desc)) return;
+    for (uint32_t i = 0; i < ravyn::gpu_iota::kProgram.code_dwords; ++i)
+        if (gpu_word(code + 4 * i) != ravyn::gpu_iota::kCode[i]) return;
+    const uint64_t base = (uint64_t(gpu_word(desc + 20)) << 32 | gpu_word(desc + 16)) + ((gpu_word(desc + 8) >> 16) & 0x3f) * 4;
+    const uint32_t width = gpu_word(desc + 4) & 0x7fff, global = reg(Win::Gpu, 0xb991 * 4);
+    for (uint32_t i = 0; i < global && i < width; ++i)
+        if (uint8_t *p = translate(0, 1, base + 4 * i)) *reinterpret_cast<uint32_t *>(p) = i * 3 + 7;
+}
+
+/* An IB: register writes land in the GPU window, CP_EXEC_CS dispatches; the IB must be readable unprivileged. */
+void run_ib(uint64_t iova, uint32_t dwords) {
+    if (!unpriv_readable(iova)) return;
+    for (uint32_t i = 0; i < dwords;) {
+        const uint32_t h = gpu_word(iova + 4 * i), type = h >> 28;
+        const uint32_t count = type == 7 ? h & 0x3fffu : h & 0x7fu;
+        if (type == 4)
+            for (uint32_t k = 0; k < count; ++k) reg(Win::Gpu, (((h >> 8) & 0x3ffffu) + k) * 4) = gpu_word(iova + 4 * (i + 1 + k));
+        else if (type == 7 && ((h >> 16) & 0x7fu) == 0x33)
+            exec_cs();
+        i += 1 + count;
+    }
+}
+
 /* The CP: reads the ring through the GPU bank's kernel half, runs CP_MEM_WRITE and CACHE_FLUSH_TS, writes its
  * read pointer back. Every other packet is skipped by its count. */
 void cp_runs_ring(uint32_t wptr) {
@@ -113,6 +156,7 @@ void cp_runs_ring(uint32_t wptr) {
         if (type == 7 && op == 0x3d && count == 3 && g.cp_writes)
             store(uint64_t(word(i + 2)) << 32 | word(i + 1), word(i + 3));
         if (type == 7 && op == 0x46 && count == 4) store(uint64_t(word(i + 3)) << 32 | word(i + 2), word(i + 4));
+        if (type == 7 && op == 0x3f && count == 3) run_ib(uint64_t(word(i + 2)) << 32 | word(i + 1), word(i + 3));
         i = (i + 1 + count) % 8192;
     }
     g.cp_rptr = wptr;
@@ -296,6 +340,26 @@ bool full_spike_reads_back_the_sentinel() {
     return true;
 }
 
+bool compute_shader_runs() {
+    const Env e = env();
+    const Outcome o = run(e, fw(), Request{10, true});
+    CHECK(o.reached == 10 && o.err == kOk && g.cs_dispatches == 1);
+    CHECK(logged("A690 ran an ir3 compute shader: 64 results"));
+    const uint8_t *out = translate(0, 1, kCsOutIova);
+    CHECK(out && reinterpret_cast<const uint32_t *>(out)[63] == 63 * 3 + 7);
+    CHECK(!unpriv_readable(kRingIova) && unpriv_readable(kCsIbIova)); /* ring privileged, IB not */
+    return true;
+}
+
+bool dropped_dispatch_is_caught() {
+    const Env e = env();
+    g.cs_runs = false;
+    const Outcome o = run(e, fw(), Request{10, true});
+    CHECK(o.reached == 9 && o.err == kIo && g.cs_dispatches == 1);
+    CHECK(logged("out[0] = 0xdeadbeef after the fence"));
+    return true;
+}
+
 bool cp_hang_is_reported() {
     const Env e = env();
     g.cp_runs = false;
@@ -419,6 +483,8 @@ const Scenario kScenarios[] = {
     {"step2_timeout_is_named", step2_timeout_is_named},
     {"full_spike_reads_back_the_sentinel", full_spike_reads_back_the_sentinel},
     {"cp_hang_is_reported", cp_hang_is_reported},
+    {"compute_shader_runs", compute_shader_runs},
+    {"dropped_dispatch_is_caught", dropped_dispatch_is_caught},
     {"fence_without_value_fails", fence_without_value_fails},
     {"step3_smmu_banks_and_streams", step3_smmu_banks_and_streams},
     {"step3_no_free_stream_match", step3_no_free_stream_match},
@@ -453,8 +519,8 @@ bool real_firmware(const char *sqe_path, const char *gmu_path) {
         if (b[i].dest == ravyn::gmu::Dest::Itcm && b[i].va == 0)
             g.itcm0 = uint32_t(gmu_img[b[i].payload]) | uint32_t(gmu_img[b[i].payload + 1]) << 8 |
                       uint32_t(gmu_img[b[i].payload + 2]) << 16 | uint32_t(gmu_img[b[i].payload + 3]) << 24;
-    const Outcome o = run(e, f, Request{9, true});
-    CHECK(o.reached == 9 && o.err == kOk);
+    const Outcome o = run(e, f, Request{10, true});
+    CHECK(o.reached == 10 && o.err == kOk);
     for (size_t i = 0; i < n; ++i) { /* every loadable block where the GMU will look for it */
         const ravyn::gmu::Block &blk = b[i];
         if (blk.dest == ravyn::gmu::Dest::Memory) {

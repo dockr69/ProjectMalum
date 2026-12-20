@@ -3,6 +3,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -150,8 +151,9 @@ class TestGpucc(unittest.TestCase):
 class TestGpuSpike(unittest.TestCase):
     """P2 spike orchestration (gpu_spike): gates, firmware checks, step order, bounded failures."""
 
-    SOURCES = ("gpu_spike.cpp", "gpu_spike_mem.cpp", "gpu_spike_gmu.cpp", "gpu_spike_cp.cpp", "gpu_gpucc.cpp",
-               "gpu_gmu.cpp", "gpu_gmu_boot.cpp", "gpu_smmu.cpp", "gpu_ring.cpp", "gpu_a690_init.cpp")
+    SOURCES = ("gpu_spike.cpp", "gpu_spike_mem.cpp", "gpu_spike_gmu.cpp", "gpu_spike_cp.cpp", "gpu_spike_cs.cpp",
+               "gpu_a690_cs.cpp", "gpu_gpucc.cpp", "gpu_gmu.cpp", "gpu_gmu_boot.cpp", "gpu_smmu.cpp", "gpu_ring.cpp",
+               "gpu_a690_init.cpp")
 
     def test_scenarios(self) -> None:
         cxx = shutil.which("clang++") or shutil.which("g++")
@@ -165,14 +167,14 @@ class TestGpuSpike(unittest.TestCase):
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("FAIL", r.stdout)
-        self.assertEqual(r.stdout.count("PASS "), 17, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 19, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
         if not cxx:
             self.skipTest("no clang++")
         subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
-                        "-Werror", "-fsyntax-only", "-I", KEXT, *(KEXT / s for s in self.SOURCES[:4])], check=True)
+                        "-Werror", "-fsyntax-only", "-I", KEXT, *(KEXT / s for s in self.SOURCES[:6])], check=True)
 
     @unittest.skipUnless(os.environ.get("Q8B_GPU_FW"), "set Q8B_GPU_FW to a directory with a660_sqe.fw, a660_gmu.bin")
     def test_real_firmware(self) -> None:
@@ -191,3 +193,49 @@ class TestGpuSpike(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+MESA_SRC = Path(os.environ.get("MESA_SRC", Path.home() / "Downloads" / "mesa-pin"))
+MESA_XML = ("adreno_common", "adreno_pm4", "a6xx_enums", "a7xx_enums", "a8xx_enums", "a6xx", "a6xx_descriptors")
+
+
+class TestA690Cs(unittest.TestCase):
+    """The compute dispatch IB (gpu_a690_cs) and the generated cs_iota include."""
+
+    def build(self, tmp: Path, src: str, *extra: str) -> Path:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        exe = tmp / Path(src).stem
+        subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", *extra,
+                        "-I", KEXT, TESTS / src, KEXT / "gpu_a690_cs.cpp", "-o", exe], check=True)
+        return exe
+
+    def test_inputs_and_bounds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            r = subprocess.run([self.build(Path(tmp), "gpu_a690_cs_driver.cpp")], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PASS gpu_a690_cs", r.stdout)
+
+    @unittest.skipUnless((MESA_SRC / "src/freedreno/registers/gen_header.py").is_file(), "set MESA_SRC to Mesa")
+    def test_words_match_mesa(self) -> None:
+        """Every register, field, opcode and descriptor word against Mesa's generated a6xx headers."""
+        regs = MESA_SRC / "src/freedreno/registers"
+        with tempfile.TemporaryDirectory() as tmp:
+            for x in MESA_XML:
+                out = subprocess.run([sys.executable, regs / "gen_header.py", "--rnn", regs, "--xml",
+                                      regs / "adreno" / f"{x}.xml", "c-defines"], check=True, capture_output=True)
+                (Path(tmp) / f"{x}.xml.h").write_bytes(out.stdout)
+            r = subprocess.run([self.build(Path(tmp), "gpu_a690_cs_ref.cpp", "-Wno-unused-function", "-I", tmp)],
+                               capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 4, r.stdout)
+
+    @unittest.skipUnless(os.environ.get("AIR2IR3_BIN"), "set AIR2IR3_BIN to a built air2ir3")
+    def test_iota_include_is_current(self) -> None:
+        fixture = TESTS.parent / "malum-air2v3d/tests/air/cs_iota.ll"
+        with tempfile.TemporaryDirectory() as tmp:
+            subprocess.run([os.environ["AIR2IR3_BIN"], fixture, "--entry", "cs_iota", "--out-dir", tmp], check=True,
+                           capture_output=True)
+            out = Path(tmp) / "gpu_iota_cs.inc"
+            subprocess.run([sys.executable, KEXT / "gen_gpu_cs.py", Path(tmp) / "cs_iota.cs.json", "--namespace",
+                            "gpu_iota", "--source", "malum-air2v3d/tests/air/cs_iota.ll", "-o", out], check=True)
+            self.assertEqual(out.read_text(), (KEXT / "gpu_iota_cs.inc").read_text())

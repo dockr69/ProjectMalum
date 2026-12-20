@@ -124,8 +124,8 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
   2500Base-T aktiv — aber **kein** Frame beim Treiber. Ursache: beim Pull-Modell startet der Output-Thread der
   Familie gestoppt; **c91e341** ruft `startOutputThread` in `enable()` / `stopOutputThread` in `disable()`. Danach
   [qemu]: erste Stack-Frames auf beiden Ports (IPv6), `en0` löst `en1`s Adresse per ARP über das Crossover auf
-  (Anfrage + Antwort durch den Stack), `netstat` Ipkts 105/119 (Logs `userland-ethtest{,2}.log`). Rest: Opkts
-  bleibt 0 (der Treiber führt keine Sendestatistik).
+  (Anfrage + Antwort durch den Stack), `netstat` Ipkts 105/119 (Logs `userland-ethtest{,2}.log`). Opkts seit
+  5947940 gezählt.
 - **USB-Minors (efc595c, 60e221a):** M1 ZLP nach Wire-MPS, M2 ep0-IN-ZLP bei Länge < wLength (verkettetes
   ControlData-TRB-Paar), M3 ep0-Stall nicht gelatcht, M4 Bounce-Puffer wächst (Endpoint vorher per EndTransfer
   stillgelegt), M5 EndTransfer vor Reaktivierung, M6 Control-OUT > Puffer → Stall, M8 Tests Bulk-ZLP-Paar und
@@ -139,7 +139,9 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
   Textur+UBO, Vertex, Compute-SAXPY über SSBOs, 1D-Array-LUT) prüfen die ir3-Instruktionen. Compute brauchte
   `nir_lower_compute_system_values` (sonst Abbruch bei `load_global_invocation_id`).
 - **Ethernet Opkts:** der Port meldet gesendete Pakete/Bytes/Fehler pro Ausgabe-Durchlauf
-  (`ifnet_stat_increment_out`); host-getestet, QEMU-Lauf zur Bestätigung steht aus.
+  (`ifnet_stat_increment_out`). [qemu] 2026-12-20 (`userland-ethtest3.log`, Stand b66441a): `en0` Opkts 101 /
+  `en1` Ipkts 99, `en1` Opkts 91 / `en0` Ipkts 91, Oerrs 0; im selben Lauf keine `[Q8B-GPU]`-Zeile (Spike ohne
+  Boot-Arg stumm).
 - **GPU P1 (013c7c6 … 9301572), alles `[host]`, noch nicht im Kext verlinkt:** aus PDDRMmsm @ 6c726b7 (MIT-Option,
   Hinweis erhalten) portiert und unter ASan/UBSan + freestanding getestet, mutationsgeprüft (`tests/test_q8b_gpu.py`):
   `gpu_a690_init` (hw_init 148 Writes + CP-Protect), `gpu_smmu` (Tabellen, map/unmap, Bank-Setup; fail-closed bei
@@ -264,9 +266,10 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    nicht). Danach Bundles laut `LIESMICH.txt`; zuletzt USB-NCM mit dem Mac über ein USB-C-Messgerät.
 
 **Ohne Board:**
-1. **Ethernet:** Opkts-Zählung (5947940) im nächsten QEMU-Lauf bestätigen; sonst unter QEMU durch (Board offen).
+1. **Ethernet:** unter QEMU durch (Opkts bestätigt 2026-12-20); Board offen.
 2. **NVMe-Userland:** `mobileactivation`-Abstürze ansehen (vermutlich fehlende Geräteidentität, nicht blockierend).
-3. **GPU** (Priorität 5): P2-Spike Schritte 0–9 gebaut und host-getestet (`gpu_spike*.cpp` mit Fake-GMU/-CP,
+3. **GPU** (Priorität 5): P2-Spike Schritte 0–10 gebaut und host-getestet (10 = ir3-Compute-Shader cs_iota per IB,
+   Dispatch-Wörter gegen Mesas a6xx-Header geprüft) (`gpu_spike*.cpp` mit Fake-GMU/-CP,
    `gpu_a690_spike.cpp`); am Board schrittweise mit `malum_gpu_spike=N` (+ `malum_gpu_cooled=1` ab Schritt 2).
    Ohne Board offen: Bundle mit `--gpu-fw` (a660_sqe.fw, a660_gmu.bin aus linux-firmware) bauen; danach P3.
 4. **Vor Dienstag (Board kommt 2026-12-22):** Board-Bundles neu bauen (Ethernet-Fixes c91e341/5947940 fehlen

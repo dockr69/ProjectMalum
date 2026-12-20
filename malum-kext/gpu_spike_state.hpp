@@ -27,6 +27,12 @@ inline constexpr uint64_t kRingIova = gpu_smmu::kVaHalf + 0x10100000ull;
 inline constexpr uint64_t kMemptrsIova = gpu_smmu::kVaHalf + 0x10200000ull;
 inline constexpr uint64_t kSentinelIova = gpu_smmu::kVaHalf + 0x10300000ull;
 inline constexpr uint32_t kSentinel = 0x600d0690u, kCpuInit = 0xdeadbeefu;
+/* Step 10: shader, UAV descriptors and IB read-only, the UAV read-write, all unprivileged (SP and IB fetches
+ * are not APRIV accesses) */
+inline constexpr uint64_t kCsCodeIova = gpu_smmu::kVaHalf + 0x10400000ull;
+inline constexpr uint64_t kCsDescIova = gpu_smmu::kVaHalf + 0x10500000ull;
+inline constexpr uint64_t kCsIbIova = gpu_smmu::kVaHalf + 0x10600000ull;
+inline constexpr uint64_t kCsOutIova = gpu_smmu::kVaHalf + 0x10700000ull;
 
 struct Alloc {
     uint64_t phys;
@@ -77,5 +83,13 @@ int step_cp(State &s) noexcept;      /* 6 */
 int step_trust(State &s) noexcept;   /* 7 */
 int step_submit(State &s) noexcept;  /* 8 */
 int step_readback(State &s) noexcept; /* 9 */
+int step_compute(State &s) noexcept;  /* 10 */
+
+/* Shared by steps 6-10 (gpu_spike_cp.cpp): a fresh buffer mapped in the GPU bank's kernel half (logs `what`
+ * with the failing stage and error), the write pointer to the CP with a bounded drain, the CP status dump. */
+bool map_new(State &s, uint32_t size, uint64_t iova, uint32_t perm, Alloc &a, const char *what) noexcept;
+bool cp_kick(State &s) noexcept;
+void cp_report(const State &s, uint32_t step) noexcept;
+bool wait_fence(State &s, uint32_t seqno) noexcept;
 
 } // namespace ravyn::gpu_spike

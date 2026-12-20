@@ -134,6 +134,14 @@ run through steps 0-9 against the fakes (`Q8B_GPU_FW=<dir>`, test skipped withou
 Page permissions follow upstream: ring and memptrs privileged (`CP_APRIV_CNTL = 0x6e`: RBFETCH, RBPRIVLEVEL,
 RBRPWB, CDREAD, CDWRITE), the SQE image read-only but unprivileged (its instruction fetch is not an APRIV
 access; `adreno_fw_create_bo` sets no `MSM_BO_MAP_PRIV`). The fake CP refuses to start otherwise.
+Step 10 (added 2026-12-20, beyond the original list): a real ir3 compute shader. `cs_iota`
+(`malum-air2v3d/tests/air/cs_iota.ll`, `out[i] = i*3+7`) is compiled by air2ir3 and committed as
+`malum-kext/gpu_iota_cs.inc` (`gen_gpu_cs.py`; a test regenerates it when `AIR2IR3_BIN` is set). `gpu_a690_cs`
+builds the dispatch IB after Mesa's computerator (A6XX with LPAC, FD690 magic registers, driver params and
+immediates, one R32_UINT buffer UAV, `CP_EXEC_CS`); `tests/gpu_a690_cs_ref.cpp` compares every word against
+Mesa's generated a6xx headers (`MESA_SRC`), which caught `SP_CS_CONST_CONFIG.CONSTLEN` being in units of four
+vec4. Shader, descriptors and IB are mapped read-only and unprivileged, the output read-write. The fake CP only
+models the plumbing (IB, register writes, descriptor, page rights); the shader cores need the board.
 
 Spike order (each step logs `[Q8B-GPU] step N ...` and returns cleanly on failure):
 0. Thermal gate: run only if the stub/boot log shows the fan path (G1a) or the bundle sets a clock limit; otherwise log `[Q8B-GPU] skipped: no cooling evidence` and return.
