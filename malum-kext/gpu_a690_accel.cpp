@@ -6,6 +6,7 @@
 #include "gpu_a690_service.hpp"
 #include "gpu_a690_uc.hpp"
 #include "malum_platform.hpp"
+#include "q8b_thermal_kext.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::gpu_a690_accel {
@@ -263,9 +264,13 @@ IOReturn uc_clientMemoryForType(void *self, uint32_t type, IOOptionBits *options
     return IOReturn(a690uc::to_ioreturn(rc));
 }
 
+inline constexpr uint32_t kThermalDelayMs = 8;
+
 IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
                            IOExternalMethodDispatch *, OSObject *, void *) noexcept {
     if (!args || args->structureInputDescriptor) return kIOReturnBadArgument; /* submits fit inline */
+    /* GPU zones hot (thermal guard): each submission waits first, lock not held, so the GPU gets idle time */
+    if (selector == a690uc::kSubmit && q8b_thermal_kext::gpu_hot()) kpi_IOSleep(kThermalDelayMs);
     uint32_t spun = 0;
     a690uc::Call c{selector,        args->scalarInput,         args->scalarInputCount,
                    args->scalarOutput, args->scalarOutputCount, args->structureInput,

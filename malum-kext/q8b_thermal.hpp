@@ -49,6 +49,8 @@ inline constexpr int kCritMin = 400, kCritMax = 1050; /* a boot-arg may lower th
 inline constexpr int kWarn = 950;
 inline constexpr int kWarnHyst = 50;
 inline constexpr int kPlausibleMin = -400, kPlausibleMax = 1500; /* outside: a broken read, never a shutdown */
+/* GPU zones gpuss-0..7 = tsens2 and tsens3 sensors 1-4 (sc8280xp.dtsi); Linux's passive trip is 85 C. */
+inline constexpr int kGpuHot = 850, kGpuCool = 800;
 inline constexpr uint32_t kCritPolls = 2;
 inline constexpr uint32_t kReportEvery = 60; /* polls between "hottest sensor" lines */
 
@@ -79,6 +81,8 @@ public:
     /* One poll; PowerOff once the hottest sensor stayed at or above the limit for kCritPolls polls. */
     Action poll() noexcept;
     int hottest() const noexcept { return hot_; }
+    /* GPU zones at 85 C or more, until they are under 80 C again */
+    bool gpu_hot() const noexcept { return gpu_hot_; }
     uint32_t watched() const noexcept { return watched_; }
 
 private:
@@ -86,7 +90,7 @@ private:
     uint32_t mask_[kNumBlocks]{};
     uint32_t watched_ = 0, over_ = 0, polls_ = 0, bad_ = 0;
     int crit_ = kCritDefault, hot_ = 0;
-    bool warned_ = false;
+    bool warned_ = false, gpu_hot_ = false;
 };
 
 /* EPSS state of one domain, decoded. */

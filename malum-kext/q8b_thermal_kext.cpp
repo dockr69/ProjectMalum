@@ -1,6 +1,7 @@
 /* Q8B thermal guard in the kernel: maps the tsens and EPSS windows, logs the CPU clock state once, then polls the
  * temperatures every second on a thread of its own. At the critical limit it asks PSCI for SYSTEM_OFF (the EL2
  * stub passes 0x84000008 on to the firmware) and retries every poll if that returns.
+ * While the GPU zones are hot (85 C, off under 80 C) gpu_hot() is true and the GPU service delays each submission.
  * Boot-args: malum_thermal=0 turns it off; malum_thermal_crit=<C> lowers the limit (40..105, to test the path).
  */
 #include "q8b_thermal.hpp"
@@ -19,6 +20,7 @@ struct Maps {
 Maps g_maps;
 Guard g_guard;
 bool g_started = false;
+bool g_gpu_hot = false; /* written by the guard's thread, read by the GPU service */
 
 uint32_t rd(void *, Win w, uint32_t index, uint32_t off) {
     const MmioRegion *r = nullptr;
@@ -43,7 +45,9 @@ uint64_t psci_system_off() noexcept {
 
 void run(void *) noexcept {
     for (;;) {
-        if (g_guard.poll() == Action::PowerOff) {
+        const Action a = g_guard.poll();
+        __atomic_store_n(&g_gpu_hot, g_guard.gpu_hot(), __ATOMIC_RELAXED);
+        if (a == Action::PowerOff) {
             const uint64_t rc = psci_system_off();
             klog("[Q8B-THERMAL] PSCI SYSTEM_OFF returned 0x%llx: still running, trying again\n",
                  static_cast<unsigned long long>(rc));
@@ -53,6 +57,8 @@ void run(void *) noexcept {
 }
 
 } // namespace
+
+bool gpu_hot() noexcept { return __atomic_load_n(&g_gpu_hot, __ATOMIC_RELAXED); }
 
 bool start() noexcept {
     if (g_started) return true;

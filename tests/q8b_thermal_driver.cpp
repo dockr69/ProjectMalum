@@ -206,6 +206,27 @@ bool firmware_left_sensors_off() {
     return true;
 }
 
+bool gpu_hot_flag() {
+    reset_all_on(500);
+    Guard gd;
+    CHECK(gd.start(kBus, kCritDefault) > 0);
+    g.status[0][2] = deg(900); /* a CPU sensor: not the GPU */
+    CHECK(gd.poll() == Action::None && !gd.gpu_hot());
+    g.status[3][4] = deg(850); /* gpuss-7 = tsens3 sensor 4 */
+    CHECK(gd.poll() == Action::None && gd.gpu_hot());
+    CHECK(g_log.find("GPU at 85.0 C (tsens3 sensor 4): submissions throttled") != std::string::npos);
+    g.status[3][4] = deg(810); /* inside the hysteresis */
+    CHECK(gd.poll() == Action::None && gd.gpu_hot());
+    g.status[3][4] = deg(500);
+    g.status[2][1] = deg(799); /* gpuss-0 = tsens2 sensor 1, the hottest GPU sensor now */
+    CHECK(gd.poll() == Action::None && !gd.gpu_hot());
+    CHECK(g_log.find("GPU at 79.9 C: throttle off") != std::string::npos);
+    g.status[2][5] = deg(880); /* tsens2 sensor 5 is not a GPU zone */
+    CHECK(gd.poll() == Action::None && !gd.gpu_hot());
+    std::printf("PASS gpu_hot_flag\n");
+    return true;
+}
+
 bool epss_report() {
     reset_all_on(450);
     /* domain 1: LUT 300 MHz (alternate), 403.2, 595.2, ..., 2496 MHz, then the end marker (a repeat) */
@@ -231,7 +252,8 @@ bool epss_report() {
 int main() {
     const bool ok = decoding() && linux_read_rules() && cool_board_runs_on() && critical_twice_powers_off() &&
                     lowered_limit_from_bootarg() && implausible_reads_never_shut_down() &&
-                    warning_with_hysteresis() && firmware_left_sensors_off() && epss_report();
+                    warning_with_hysteresis() && firmware_left_sensors_off() && gpu_hot_flag() &&
+                    epss_report();
     std::printf(ok ? "q8b_thermal PASS\n" : "q8b_thermal FAIL\n");
     return ok ? 0 : 1;
 }

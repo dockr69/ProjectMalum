@@ -61,7 +61,7 @@ uint32_t Guard::start(const Bus &b, int crit_deci) noexcept {
     crit_ = crit_deci;
     watched_ = over_ = polls_ = bad_ = 0;
     hot_ = 0;
-    warned_ = false;
+    warned_ = gpu_hot_ = false;
     for (uint32_t i = 0; i < kNumBlocks; ++i) {
         const uint32_t ctrl = b.rd(b.ctx, Win::Srot, i, kSrotCtrl);
         mask_[i] = enabled_mask(ctrl, kBlocks[i].sensors);
@@ -81,8 +81,8 @@ uint32_t Guard::start(const Bus &b, int crit_deci) noexcept {
 
 Action Guard::poll() noexcept {
     if (watched_ == 0u) return Action::None;
-    int hot = kPlausibleMin - 1;
-    uint32_t hot_block = 0, hot_sensor = 0;
+    int hot = kPlausibleMin - 1, gpu = kPlausibleMin - 1;
+    uint32_t hot_block = 0, hot_sensor = 0, gpu_block = 0, gpu_sensor = 0;
     for (uint32_t i = 0; i < kNumBlocks; ++i)
         for (uint32_t s = 0; s < kBlocks[i].sensors; ++s) {
             if (((mask_[i] >> s) & 1u) == 0u) continue;
@@ -96,7 +96,18 @@ Action Guard::poll() noexcept {
                 continue;
             }
             if (t > hot) hot = t, hot_block = i, hot_sensor = s;
+            if ((i == 2 || i == 3) && s >= 1 && s <= 4 && t > gpu) gpu = t, gpu_block = i, gpu_sensor = s;
         }
+    if (gpu >= kPlausibleMin) {
+        if (!gpu_hot_ && gpu >= kGpuHot) {
+            gpu_hot_ = true;
+            b_.log("[Q8B-THERMAL] GPU at %u.%u C (tsens%u sensor %u): submissions throttled\n", whole(gpu),
+                   tenth(gpu), gpu_block, gpu_sensor);
+        } else if (gpu_hot_ && gpu < kGpuCool) {
+            gpu_hot_ = false;
+            b_.log("[Q8B-THERMAL] GPU at %u.%u C: throttle off\n", whole(gpu), tenth(gpu), 0, 0);
+        }
+    }
     if (hot < kPlausibleMin) return Action::None; /* nothing read this time */
     hot_ = hot;
     if (++polls_ % kReportEvery == 0u)

@@ -21,7 +21,7 @@ class TestQ8BThermal(unittest.TestCase):
                            check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 9, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 10, r.stdout)
         self.assertIn("q8b_thermal PASS", r.stdout)
 
     def test_regdump(self) -> None:
