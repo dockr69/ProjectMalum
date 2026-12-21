@@ -107,6 +107,50 @@ static efi_handle *pci_handles(uint64_t *count) {
     return st ? 0 : handles;
 }
 
+/* " link GenN xW" from the PCI Express capability's Link Status, nothing for a function without one. Config reads
+ * only, through EFI_PCI_IO, so only functions UEFI enumerated are touched. */
+static void out_pcie_link(efi_pci_io *io) {
+    uint32_t v = 0;
+    if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &v) || !(v & (1U << 20))) return; /* no capability list */
+    if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x34, 1, &v)) return;
+    uint32_t ptr = v & 0xfcU;
+    for (int guard = 0; ptr >= 0x40U && guard < 48; ++guard) {
+        if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, ptr, 1, &v)) return;
+        if ((v & 0xffU) == 0x10U) {
+            uint32_t ctl_sts = 0;
+            if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, ptr + 0x10U, 1, &ctl_sts)) return;
+            out(" link Gen");
+            out_dec((ctl_sts >> 16) & 0xfU);
+            out(" x");
+            out_dec((ctl_sts >> 20) & 0x3fU);
+            return;
+        }
+        ptr = (v >> 8) & 0xfcU;
+    }
+}
+
+void g10_pci_census(void) {
+    uint64_t count = 0;
+    efi_handle *handles = pci_handles(&count);
+    for (uint64_t i = 0; i < count; ++i) {
+        efi_pci_io *io;
+        uint32_t id, class_rev;
+        uint64_t seg, bus, dev, fn;
+        if (g_bs->handle_protocol(handles[i], &kPciIoGuid, (void **)&io) ||
+            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x00, 1, &id) ||
+            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x08, 1, &class_rev) || io->get_location(io, &seg, &bus, &dev, &fn))
+            continue;
+        out_pci_function("PCI", seg, bus, dev, fn, id);
+        out(" class ");
+        out_hexw(class_rev >> 8, 6);
+        out_pcie_link(io);
+        if (id == 0x792514c3U) out(" (MediaTek MT7925 Wi-Fi: not driven yet)");
+        out("\n");
+    }
+    if (handles) g_bs->free_pool(handles);
+    if (count == 0) out("[Q8B] G10 PCI: UEFI enumerated no function\n");
+}
+
 size_t g10_nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_first) {
     uint64_t count = 0;
     efi_handle *handles = pci_handles(&count);

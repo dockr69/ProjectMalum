@@ -572,6 +572,7 @@ static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
     out_dec(largest >> 20);
     out(" MiB)\n");
     dump_firmware_dtb(root);
+    g10_pci_census();
     struct mq8b_nvme nvme[MAX_NVME];
     g10_nvme_inventory(nvme, MAX_NVME, 0);
     struct mq8b_eth eth[2];
@@ -637,6 +638,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     int gic_ds = report_gic_security(ids);
     struct mq8b_bundle_header h = mq8b_header(bundle);
     uint32_t relay = gic_relay_on(h.gic_relay, gic_ds);
+    g10_pci_census();
     struct mq8b_nvme nvme[MAX_NVME];
     size_t nvme_count = g10_nvme_inventory(nvme, MAX_NVME, 1);
     struct mq8b_eth eth[2];
