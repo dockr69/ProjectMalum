@@ -297,6 +297,11 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    passiver Kühlung), GPU-Takt, Neustart/Aus/Idle, Display-Modi, Audio, WLAN/BT (M.2-Karte tauschbar; der
    vma2-Kernelcache nennt `AppleBCMWLANCore`), Video. Recherche dazu: `~/Downloads/radxa-dragon-q8b/recherche-2/`
    R1–R5 (Multi-Agent-Aufträge für opencode); Pläne folgen je nach Antwort (Liste im Roadmap-Dokument).
+6. **Wärmeschutz `[host]` (f4642ba):** `q8b_thermal*.cpp` liest die vier tsens-Controller wie Linux (nur lesen,
+   nichts programmieren), startet als Erstes im Kext, schaltet bei ≥ 105 °C an zwei Abfragen nacheinander per
+   PSCI SYSTEM_OFF ab; loggt einmal den EPSS-Zustand beider CPU-Domänen. Boot-Args `malum_thermal=0`,
+   `malum_thermal_crit=<°C>` (40–105, zum Testen des Pfads); QEMU-Profile setzen `malum_thermal=0`. Grundlage:
+   R5-Antwort (`recherche-2/R5-luecken-ANTWORT.md`), Registerangaben gegen Linux-Quelltext geprüft.
 4. **Board-Dateien für Dienstag (2026-12-22) gebaut, Stand 0bdabce:** Loader + 11 Bundles (relay, relay-8cpu,
    kext-ncm, userland, gpu-step1/9/10/11/12, gpu-accel) + `a690_probe` in `~/Downloads/radxa-dragon-q8b/bundles`
    (LIESMICH Schritt 11 für den Accelerator); alte Dateien in `alt-1884f2e/`. gpu-accel danach mit `turnip/`
