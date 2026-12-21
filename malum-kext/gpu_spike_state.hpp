@@ -63,6 +63,7 @@ struct State {
     /* true from the start of a recovery until it succeeded: the GPU is stopped, CX may be off and the bank
      * geometry is being rebuilt, so the handoff calls stay off the SMMU */
     bool smmu_down = false;
+    bool gx_collapsed = false; /* force_off collapsed and clamped GX: step_power releases it */
     /* SMMU */
     uint32_t page = 0, cb_base = 0, num_smr = 0;
     gpu_smmu::Env smmu{};

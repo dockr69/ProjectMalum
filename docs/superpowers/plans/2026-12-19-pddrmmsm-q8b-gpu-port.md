@@ -245,6 +245,14 @@ and write range max (top of the TTBR1 half; PDDRMmsm's values sat at the top of 
 kernel-half address). After review: each reset's lost fence range is kept (up to 8, oldest merged), and the
 spike's handoff stays off the SMMU from the start of a recovery until it succeeded (flush skipped, CPU table
 switch refused); no new clients after a failed reset.
+After research R1 (answered 2026-12-21, recherche-2/R1-gpu-reset-ANTWORT.md, checked against Linux v7.4-rc7):
+the order matched Linux except two points, both changed and host-tested (`recovery_after_hang` checks the order,
+`recovery_gx_stuck_on` the GX that does not drop): the core reset line `RBBM_SW_RESET_CMD` is released after its
+100 us, and GX is collapsed (GDSCR 0x100c bit 0, PWR_ON gone within 500 us) and clamped (0x1508 bit 0) before CX,
+as Linux's gxpd put; the re-run releases the clamp and the collapse vote once CX is up (a6xx_gmu_resume's gxpd
+get). R1.3: the GPU SMMU loses all state with CX, which the re-run's step 3 rewrites. R1.6: the Q8B "GPU stays
+dead" report (2026-10-02) fails at GMU firmware init and OOB, so a failed reset staying final is the right policy.
+Left as refinements: TCS4-9 in the RPMh check, the RSC bit-16 timeout, a CX collapse confirmation.
 Open, in order: board evidence (LIESMICH steps 9-12) for bring-up, service, Turnip and the reset; draws and
 dispatches through Turnip on the board (research R2: UBWC parameters, MSM_PARAM_TIMESTAMP, protected magic
 registers, deqp subset); interrupt-driven fences and fault interrupts (R3); GPU perf votes and GPU thermal instead

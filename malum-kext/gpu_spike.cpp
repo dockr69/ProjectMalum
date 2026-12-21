@@ -9,7 +9,7 @@ namespace ravyn::gpu_spike {
 namespace {
 
 constexpr size_t kMaxGmuBlocks = 64;
-constexpr uint32_t kGxGdscr = 0x100c, kPwrOn = 1u << 31;
+constexpr uint32_t kGxGdscr = 0x100c, kGxClampIo = 0x1508, kPwrOn = 1u << 31;
 
 /* gpu_gpucc reaches the two clock controllers through its own Mmio; route it through the spike's windows. */
 struct ClockCtx {
@@ -52,6 +52,11 @@ int step_power(State &s) noexcept {
         e.log("[Q8B-GPU] step 2 failed: CX GDSC no PWR_ON within 10 ms (status 0x%08x)\n",
               e.rd(e.ctx, Win::Gpucc, gpucc::kCxGdscStatus), 0);
         return kTimeout;
+    }
+    if (s.gx_collapsed) { /* a6xx_gmu_resume's gxpd get, after CX: clamp released, then the collapse vote */
+        e.wr(e.ctx, Win::Gpucc, kGxClampIo, e.rd(e.ctx, Win::Gpucc, kGxClampIo) & ~1u);
+        e.wr(e.ctx, Win::Gpucc, kGxGdscr, e.rd(e.ctx, Win::Gpucc, kGxGdscr) & ~1u);
+        s.gx_collapsed = false;
     }
     /* Roots first (the GMU core 200 MHz as upstream; the hub at 200 MHz, the one rate gpu_gpucc programs) */
     constexpr uint32_t kRateBranches[] = {gpucc::GPUCC_CX_GMU, gpucc::GPUCC_HUB_CX_INT};

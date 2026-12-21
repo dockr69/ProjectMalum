@@ -9,8 +9,9 @@
  * SPTPRAC), and Linux's GEMNoC workaround is for a7xx/a621/7c3 only: those branches are not taken.
  *
  * Malum's choices: HFI stop is the re-run's hfi_table_init on zeroed memory; GPU-window accesses (SQE halt, bus
- * halt, core reset) only with GX on (a GPU register access with GX off can take the bus down); the GX domain is
- * left to the RSC and the CX collapse (Linux's gxpd put has no Malum counterpart). Not board-verified: a Q8B
+ * halt, core reset) only with GX on (a GPU register access with GX off can take the bus down). After research R1
+ * (2026-12-21): the core reset line is released after its 100 us, and GX is collapsed and clamped before CX, as
+ * Linux's gxpd put does. Not board-verified: a Q8B
  * user reported the GPU staying dead after a hang on Linux (docs/research/2026-12-19-gpu-hang-recovery-research.md
  * 5.1), so the caller must treat a failing re-run as final. */
 
@@ -35,7 +36,8 @@ constexpr uint32_t kKeepalive = gmu_off(0x1f8c3), kAoHostIntrMask = gmu_off(0x23
                    kRsccControlReq = gmu_off(0x23b07);
 /* RSCC window (dword offsets) */
 constexpr uint32_t kTcsStatus[] = {0x0346, 0x03ee, 0x0496, 0x053e}, kRscStatus0Drv0 = 0x0004;
-constexpr uint32_t kGxGdscr = 0x100c, kPwrOn = 1u << 31;
+constexpr uint32_t kGxGdscr = 0x100c, kGxClampIo = 0x1508, kPwrOn = 1u << 31, kSwCollapse = 1u << 0;
+constexpr uint32_t kGdscOffUs = 500; /* gdsc.c TIMEOUT_US */
 constexpr uint32_t kCxCollapseUs = 1000000; /* Linux: 1 s for the CX domain to collapse */
 
 /* gpu_gpucc reaches the clock controllers through its own Mmio (as in gpu_spike.cpp's step 2) */
@@ -91,6 +93,7 @@ void force_off(State &s) noexcept {
         e.wr(e.ctx, Win::Gpu, RBBM_SW_RESET_CMD * 4, 1);
         (void)e.rd(e.ctx, Win::Gpu, RBBM_SW_RESET_CMD * 4);
         e.delay_us(e.ctx, 101);
+        e.wr(e.ctx, Win::Gpu, RBBM_SW_RESET_CMD * 4, 0); /* released (R1.4): the line is not left asserted */
     }
     /* a6xx_rpmh_stop */
     e.wr(e.ctx, Win::Gmu, kRsccControlReq, 1);
@@ -98,6 +101,20 @@ void force_off(State &s) noexcept {
         e.log("[Q8B-GPU] recovery: the GPU RSC did not power off (0x%08x)\n",
               e.rd(e.ctx, Win::Rscc, kRscStatus0Drv0 * 4), 0);
     e.wr(e.ctx, Win::Gmu, kRsccControlReq, 0);
+
+    /* GX before CX (R1.2; gdsc.c: "GX be powered down before the CX"; a6xx_gmu_stop's gxpd put): gx_gdsc is
+     * CLAMP_IO, so gdsc_disable collapses it, waits for PWR_ON to drop (500 us), then clamps its outputs. A GX that
+     * does not drop is not clamped; the CX collapse below takes it down. step_power undoes this on the re-run. */
+    const uint32_t gxr = e.rd(e.ctx, Win::Gpucc, kGxGdscr);
+    if (gxr & kPwrOn) {
+        e.wr(e.ctx, Win::Gpucc, kGxGdscr, gxr | kSwCollapse);
+        s.gx_collapsed = true;
+        if (poll(e, Win::Gpucc, kGxGdscr, kPwrOn, 0, 10, kGdscOffUs))
+            e.wr(e.ctx, Win::Gpucc, kGxClampIo, e.rd(e.ctx, Win::Gpucc, kGxClampIo) | 1u);
+        else
+            e.log("[Q8B-GPU] recovery: GX GDSC did not collapse (0x%08x), going on\n",
+                  e.rd(e.ctx, Win::Gpucc, kGxGdscr), 0);
+    }
 
     /* the GMU's and the SMMU's clocks off, in the reverse order step 2 enabled them, then the CX collapse */
     ClockCtx cc{&e};

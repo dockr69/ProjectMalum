@@ -44,6 +44,7 @@ struct Fake {
     bool cx_powers = true;  /* the CX GDSC reports PWR_ON once COLLAPSE is clear */
     bool cm3_boots = true;  /* FW_INIT_RESULT = 0x100 after the reset is released (with the ITCM loaded) */
     bool gx_powers = true;  /* the GMU firmware powers GX on the OOB request */
+    bool gx_sticks = false; /* GX ignores its SW_COLLAPSE (something else still holds it) */
     bool cp_runs = true;    /* the CP consumes the ring once CP_SQE_CNTL = 1 */
     bool cp_writes = true;  /* CP_MEM_WRITE lands (false: only the fence does) */
     bool cs_runs = true;    /* CP_EXEC_CS runs the expected shader (false: the dispatch is dropped) */
@@ -306,7 +307,8 @@ void wr(void *, Win w, uint32_t off, uint32_t v) {
     uint32_t &r = reg(w, off);
     r = v;
     if (w == Win::Gpucc && (off == 0x1120 || off == 0x117c)) r &= ~1u;     /* RCG update done at once */
-    if ((w == Win::Gcc || w == Win::Gpucc) && (v & 1u) && off != 0x106c && off != 0x1120 && off != 0x117c)
+    if ((w == Win::Gcc || w == Win::Gpucc) && (v & 1u) && off != 0x106c && off != 0x1120 && off != 0x117c &&
+        off != 0x100c)
         r &= ~0x80000000u; /* branch running */
     if (w == Win::Gpucc && off == 0x106c && !(v & 1u) && g.cx_powers) {
         reg(Win::Gpucc, 0x1540) |= 0x80000000u;
@@ -321,6 +323,12 @@ void wr(void *, Win w, uint32_t off, uint32_t v) {
         if (w == Win::Gpucc && off == b && !(v & 1u)) r |= 0x80000000u; /* branch stopped */
     for (uint32_t b : {0x71010u, 0x71020u, 0x7115cu})
         if (w == Win::Gcc && off == b && !(v & 1u)) r |= 0x80000000u;
+    if (w == Win::Gpucc && off == 0x100c && (v & 1u) && (reg(Win::Gpucc, 0x1540) & 0x80000000u) &&
+        !g.gx_sticks) { /* GX SW_COLLAPSE with CX up: GX powers off (gdsc.c gdsc_toggle_logic(GDSC_OFF)) */
+        r &= ~0x80000000u;
+        g.events.emplace_back("gx_collapse");
+    }
+    if (w == Win::Gpucc && off == 0x1508) g.events.emplace_back((v & 1u) ? "gx_clamp" : "gx_unclamp");
     if (w == Win::Gpu && off == 0x0808 * 4 && v == 3) g.events.emplace_back("sqe_halt");
     if (w == Win::Gpu && off == 0x0016 * 4) reg(Win::Gpu, 0x0017 * 4) = v & 1u; /* RBBM_GBIF_HALT_ACK */
     if (w == Win::Gpu && off == 0x3c45 * 4) {
@@ -331,6 +339,8 @@ void wr(void *, Win w, uint32_t off, uint32_t v) {
         g.cp_rptr = 0;
         g.events.emplace_back("sw_reset");
     }
+    if (w == Win::Gpu && off == 0x0043 * 4 && v == 0 && !g.events.empty() && g.events.back() == "sw_reset")
+        g.events.emplace_back("sw_reset_clear");
     if (w == Win::Gpu && off == 0x0807 * 4) cp_runs_ring(v);
     if (w == Win::Gpu && off == 0xf400 * 4 && v == 0) g.trust_after_kick = g.wptr_kicks;
     if (w != Win::Gmu) return;
@@ -791,10 +801,14 @@ bool recovery_after_hang() {
     CHECK(g.dma.size() == dmas && smrs == 4 && valid_smrs() == 4); /* the same memory, the same stream matches */
     CHECK(reg(Win::Smmu, 0x800 + 4) == (0x80000000u | 0x7u));    /* the firmware's left alone */
     CHECK(*g_h.fence == keep && bank0_ttbr0() == g_h.user_table);
-    const char *order[] = {"sqe_halt", "cm3_reset", "gbif_halt", "sw_reset", "rsc_off", "cx_collapse", "cx_on"};
-    for (size_t i = 0; i < 7; ++i)
+    /* R1: the reset line released after its 100 us, GX down and clamped before CX (gdsc.c: "GX be powered down
+     * before the CX"), and undone once CX is back (a6xx_gmu_resume's gxpd get) */
+    const char *order[] = {"sqe_halt",    "cm3_reset", "gbif_halt",   "sw_reset", "sw_reset_clear", "rsc_off",
+                           "gx_collapse", "gx_clamp",  "cx_collapse", "cx_on",    "gx_unclamp"};
+    for (size_t i = 0; i < sizeof order / sizeof order[0]; ++i)
         CHECK(event_at(order[i]) != SIZE_MAX && (i == 0 || event_at(order[i - 1]) < event_at(order[i])));
     CHECK(logged("[Q8B-GPU] recovery: GPU running again"));
+    CHECK((reg(Win::Gpucc, 0x1508) & 1u) == 0 && (reg(Win::Gpucc, 0x100c) & 1u) == 0); /* GX free to power */
     s.reset_done();
     CHECK(s.poll(c, fence) == svc::kIo);
     CHECK(gpu_word(dst_iova) == 0); /* the lost job never wrote */
@@ -809,6 +823,21 @@ bool recovery_after_hang() {
     CHECK(s.poll(d, next) == svc::kOk && gpu_word(dst_iova) == 0x0bad600d); /* the GPU works again */
     CHECK(s.close(c) == svc::kOk && s.close(d) == svc::kOk);
     s.shutdown();
+    return true;
+}
+
+/* GX stays on despite its collapse request: logged, bounded, and the recovery goes on to the CX collapse. */
+bool recovery_gx_stuck_on() {
+    const Env e = env();
+    g_h = Handoff{};
+    CHECK(run(e, fw(), Request{9, true}, &g_h).reached == 9 && g_h.recover);
+    g.gx_sticks = true;
+    g.events.clear();
+    const uint32_t before = g.delay;
+    CHECK(g_h.recover(g_h.ctx, 7) == kOk);
+    CHECK(logged("[Q8B-GPU] recovery: GX GDSC did not collapse"));
+    CHECK(event_at("gx_clamp") == SIZE_MAX); /* no clamp on a powered GX */
+    CHECK(event_at("cx_collapse") != SIZE_MAX && g.delay - before < 3000000);
     return true;
 }
 
@@ -833,6 +862,7 @@ bool recovery_failure_is_reported() {
 const Scenario kScenarios[] = {
     {"recovery_after_hang", recovery_after_hang},
     {"recovery_failure_is_reported", recovery_failure_is_reported},
+    {"recovery_gx_stuck_on", recovery_gx_stuck_on},
     {"no_request_touches_nothing", no_request_touches_nothing},
     {"service_on_bringup", service_on_bringup},
     {"step_out_of_range", step_out_of_range},
