@@ -48,8 +48,14 @@ constexpr uint32_t dep_cmd_reg(uint32_t phys) {
     return 0xc80cu + 0x10u * phys;
 }
 
+uint32_t g_dsts_reads_halted = 0; /* DSTS reads that saw HALTED, the wait connect(false) must do */
 uint32_t core_rd(uint32_t off) noexcept {
     if (off == GEVNTCOUNT) return g_evt_pending;
+    if (off == DSTS) { /* the controller halts once RUN_STOP is clear: DSTS.DEVCTRLHLT (bit 22) */
+        const uint32_t v = (g_core[DSTS] & ~(1u << 22)) | ((g_core[DCTL] & kRunStop) ? 0u : (1u << 22));
+        if (v & (1u << 22)) ++g_dsts_reads_halted;
+        return v;
+    }
     return g_core[off];
 }
 void core_wr(uint32_t off, uint32_t v) noexcept {
@@ -188,6 +194,19 @@ bool reset_returns_ep0_to_setup() {
     const auto ep0 = cmds(0);
     CHECK(ep0.size() > starts && ep0.back().first == 6u);
     CHECK((g_core[DCFG] & (0x7fu << 3)) == 0u);
+    return true;
+}
+
+/* Before power goes away (shutdown_q8b) the gadget leaves the bus: RUN_STOP clear, then the wait for
+ * DSTS.DEVCTRLHLT, as Linux's dwc3_gadget_run_stop(false). */
+bool disconnect_halts_the_controller() {
+    CHECK(dwc3::dev_init(env()));
+    dwc3::dev_backend().connect(true);
+    CHECK(g_core[DCTL] & kRunStop);
+    g_dsts_reads_halted = 0;
+    dwc3::dev_backend().connect(false);
+    CHECK(!(g_core[DCTL] & kRunStop));
+    CHECK(g_dsts_reads_halted >= 1u);
     return true;
 }
 
@@ -392,6 +411,7 @@ const Case kCases[] = {
     {"soft_reset_timeout_is_bounded", soft_reset_timeout_is_bounded},
     {"full_speed_uses_mps_64", full_speed_uses_mps_64},
     {"reset_returns_ep0_to_setup", reset_returns_ep0_to_setup},
+    {"disconnect_halts_the_controller", disconnect_halts_the_controller},
     {"disconnect_ends_transfers", disconnect_ends_transfers},
     {"control_in_transfer", control_in_transfer},
     {"control_in_zlp", control_in_zlp},

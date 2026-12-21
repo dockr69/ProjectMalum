@@ -52,6 +52,7 @@ Ep *g_ep = nullptr; /* 32 endpoints (direction, number) on the heap: kheap.hpp *
 uint32_t g_speed = abi::kSpeedHigh;
 uint32_t g_ctrl_out_len = 0u;
 bool g_on_bus = false;
+bool g_quiesced = false; /* shutdown_q8b: off the bus for good, goOnBus no longer reconnects */
 uint8_t g_setup[8]{};
 
 template <typename Ret, typename... Args> Ret vcall(void *obj, uint32_t slot, Args... args) noexcept {
@@ -173,6 +174,7 @@ IOReturn h_soft_disconnect(void *, int) noexcept {
     return kIOReturnSuccess;
 }
 IOReturn h_go_on_bus(void *, bool on) noexcept {
+    if (on && __atomic_load_n(&g_quiesced, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
     g_on_bus = on;
     g_hw.connect(on);
     return kIOReturnSuccess;
@@ -253,6 +255,7 @@ IOReturn h_reset_toggle(void *, int) noexcept {
 }
 IOReturn h_force_reenumeration(void *) noexcept {
     g_hw.connect(false);
+    if (__atomic_load_n(&g_quiesced, __ATOMIC_ACQUIRE)) return kIOReturnNotReady;
     g_hw.connect(true);
     return kIOReturnSuccess;
 }
@@ -523,6 +526,13 @@ bool register_classes() noexcept {
                                 [](const OSMetaClass *) noexcept -> OSObject * { return nullptr; });
     mod_load_end(mod);
     return ok;
+}
+
+void quiesce() noexcept {
+    if (__atomic_exchange_n(&g_quiesced, true, __ATOMIC_ACQ_REL) || !g_self || !g_hw.connect) return;
+    g_on_bus = false;
+    g_hw.connect(false); /* RUN_STOP clear, then the wait for DSTS.DEVCTRLHLT: no more gadget DMA */
+    klog("[Q8B-USB] gadget off the bus (controller halted)\n");
 }
 
 bool start(const UsbHw &hw) noexcept {

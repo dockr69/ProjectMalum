@@ -99,6 +99,10 @@ class TestDwc3Dev(unittest.TestCase):
     def test_reset_returns_ep0_to_setup(self):
         self.run_case("reset_returns_ep0_to_setup")
 
+    def test_disconnect_halts_the_controller(self):
+        """Leaving the bus (also before power-off) clears RUN_STOP and waits for DSTS.DEVCTRLHLT."""
+        self.run_case("disconnect_halts_the_controller")
+
     def test_disconnect_ends_transfers(self):
         self.run_case("disconnect_ends_transfers")
 

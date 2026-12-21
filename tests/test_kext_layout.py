@@ -245,9 +245,8 @@ class TestQ8bRwHeadroom(unittest.TestCase):
 
     MIN_FREE = 8 * 1024
 
-    def test_q8b_suite_leaves_rw_headroom(self):
+    def build(self, *extra: str) -> str:
         import os
-        import re
         import shutil
         import subprocess
         import sys
@@ -258,11 +257,23 @@ class TestQ8bRwHeadroom(unittest.TestCase):
             self.skipTest("needs clang++, ld.lld, llvm-objcopy and llvm-nm")
         with tempfile.TemporaryDirectory() as td:
             r = subprocess.run([sys.executable, str(BUILD_SCRIPT), "--target", "q8b", "--synthetic-kpi",
-                                "--compile-only", "--build-dir", td], capture_output=True, text=True, env=env)
+                                "--compile-only", "--build-dir", td, *extra], capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
-        m = re.search(r"RW\(data\+bss\)=\d+B/\d+B \(\d+B init, \+(\d+)B free\)", r.stdout + r.stderr)
-        self.assertIsNotNone(m, r.stdout[-2000:])
+        return r.stdout + r.stderr
+
+    def test_q8b_suite_leaves_rw_headroom(self):
+        import re
+        out = self.build()
+        m = re.search(r"RW\(data\+bss\)=\d+B/\d+B \(\d+B init, \+(\d+)B free\)", out)
+        self.assertIsNotNone(m, out[-2000:])
         self.assertGreaterEqual(int(m.group(1)), self.MIN_FREE)
+
+    def test_q8b_qemu_variants_build(self):
+        """The QEMU-only backends (Ethernet crossover, USB loopback) compile with -Werror too: a field added
+        to a shared hardware table must reach them as well."""
+        for flag in ("--eth-crossover", "--usb-loopback"):
+            with self.subTest(flag=flag):
+                self.build(flag)
 
 
 if __name__ == "__main__":

@@ -14,4 +14,7 @@ bool register_classes() noexcept;
  * False when the family or the class is missing; everything later is logged with [Q8B-USB]. */
 bool start(const UsbHw &hw) noexcept;
 
+/* Before power goes away (shutdown_q8b): off the bus and the controller halted; later goOnBus calls fail. */
+void quiesce() noexcept;
+
 } // namespace ravyn::usbdev_q8b

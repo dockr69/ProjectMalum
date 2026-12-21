@@ -5,12 +5,13 @@
  * filesystems synced) and calls the service's callPlatformFunction() with the action name and the type. Only that
  * vtable slot is overridden on a plain IOService; every other call is forwarded.
  *
- * Order: Ethernet and the USB host first (quick; xHCI's halt is bounded at 16 ms), the NVMe last (its notification
- * can take seconds). The DWC3 gadget has no stop path yet: its DMA runs on until PSCI. */
+ * Order: Ethernet, the USB gadget and the USB host first (quick; xHCI's halt is bounded at 16 ms), the NVMe last
+ * (its notification can take seconds). */
 
 #include "shutdown_q8b.hpp"
 #include "eth_q8b.hpp"
 #include "nvme_core.hpp"
+#include "usbdev_q8b.hpp"
 #include "quiesce_policy.hpp"
 #include "vma2_kpi.hpp"
 #include "xhci_rp1.hpp"
@@ -55,6 +56,7 @@ void quiesce_all(const char *why) noexcept {
     const uint64_t t0 = now_usec();
     klog("[Q8B-QUIESCE] %s: stopping DMA masters before PSCI\n", why);
     eth_q8b::quiesce();
+    usbdev_q8b::quiesce();
     xhci::quiesce();
     const bool nvme_ok = nvme_core::shutdown_notify(0u);
     klog("[Q8B-QUIESCE] done in %u ms (nvme=%s)\n", static_cast<uint32_t>((now_usec() - t0) / 1000ULL),

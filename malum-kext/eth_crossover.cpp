@@ -94,7 +94,7 @@ bool backend(eth::EthHw &out) noexcept {
         if (!q.buf) return false;
     }
     klog("[Q8B-ETH] crossover test backend (QEMU): eMAC0 <-> eMAC1\n");
-    out = eth::EthHw{nullptr, 2, present, read_mac, init, link, tx_room, tx, reclaim, rx, filter};
+    out = eth::EthHw{nullptr, 2, present, read_mac, init, link, tx_room, tx, reclaim, rx, filter, nullptr}; /* no DMA */
     return true;
 }
 
