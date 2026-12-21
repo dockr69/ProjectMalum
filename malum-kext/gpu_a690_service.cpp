@@ -154,6 +154,7 @@ int Service::submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &
 int Service::poll(uint32_t client, uint32_t fence) noexcept {
     if (!find(client)) return kNoEnt;
     if (!gpu_ring::fence_passed(q_.last(), fence)) return kInval;
+    if (lost(fence)) return kIo;
     if (!gpu_ring::fence_passed(q_.completed(), fence)) return q_.dead() ? kIo : kAgain;
     reap();
     return kOk;
@@ -161,9 +162,31 @@ int Service::poll(uint32_t client, uint32_t fence) noexcept {
 
 int Service::wait(uint32_t client, uint32_t fence, uint32_t timeout_us) noexcept {
     if (!find(client)) return kNoEnt;
+    if (lost(fence)) return kIo;
     const int rc = q_.wait(fence, timeout_us, kPollUs);
     reap();
     return queue_err(rc);
+}
+
+bool Service::lost(uint32_t fence) const noexcept {
+    return reset_ && !gpu_ring::fence_passed(lost_from_, fence) && gpu_ring::fence_passed(lost_to_, fence);
+}
+
+bool Service::may_reset() const noexcept { return q_.dead() && may_revive(); }
+
+uint32_t Service::reset_begin() noexcept {
+    reset_ = true;
+    lost_from_ = q_.completed();
+    lost_to_ = q_.last();
+    return lost_to_;
+}
+
+void Service::reset_done() noexcept {
+    q_.restart();
+    watching_ = false;
+    for (Client &c : clients_)
+        if (c.zombie && c.retiring) c.retire_seqno = q_.last(); /* the reset took the GPU off every table */
+    reap();
 }
 
 void Service::hang() noexcept {

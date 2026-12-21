@@ -228,7 +228,22 @@ allocate/map/remap, empty submit, fence, and a vkCmdFillBuffer command buffer wh
 through libdrm_malum on the real service/queue/ring code and the fake
 CP (`build_turnip_macos.sh --fake`); `tests/libdrm_malum_driver.cpp` covers descriptors and return conventions.
 Board check: `turnip_smoke` next to the two dylibs (all three in the gpu-accel bundle's TrustCache); on the
-board the fill is read back (16384 words). Open: draws and dispatches through Turnip on the board, GPU reset/recovery, interrupt-driven fences, board evidence for the CP-side switch
+board the fill is read back (16384 words).
+GPU reset (host-tested, 2026-12-21): after a declared hang the glue runs the reset under the lock: Service
+`reset_begin` (everything after the reached fence is lost: poll/wait report kIo for good, the fault count tells
+Turnip its device is lost), the spike's `recover` (`gpu_spike_recover.cpp`: Linux's a6xx_recover/
+a6xx_gmu_force_off order for an A690 — SQE halt, GMU keepalive/interrupts off, RPMh TCS idle, AHB fence,
+CM3_SYSRESET, GBIF halt, RBBM_SW_RESET_CMD, RSC off, clocks off, CX GDSC collapse with 1 s — then steps 2-9
+again on the same DMA memory and the same stream-match registers, the fence word left at the last issued
+fence), then `reset_done` (Queue::restart: empty table current, zombies go). At most kMaxRevives resets per
+window; a failed reset is final (reboot). With the CP switch the SCM aperture is asked again. Host evidence:
+spike scenarios `recovery_after_hang` (a job that never finishes, the reset, the lost fence kIo, the culprit
+banned, a new client's IB runs) and `recovery_failure_is_reported` (the GMU does not come back), service
+scenario `reset_after_hang`, gpucc `branch_disable`/`gdsc_off`; 16 mutations caught. Not board-verified: a Q8B
+Linux user reported the GPU staying dead after a hang. hw_init now writes Linux's UCHE trap/write-through base
+and write range max (top of the TTBR1 half; PDDRMmsm's values sat at the top of the TTBR0 half, below every
+kernel-half address). Open: draws and dispatches through Turnip on the board, interrupt-driven fences, board
+evidence for the reset and for the CP-side switch
 (`malum_gpu_cp_switch=1`; the perf-counter clear Linux adds is in the ring sequence since 2026-12-20).
 
 ### P4 — Stock macOS Metal/WindowServer endpoint

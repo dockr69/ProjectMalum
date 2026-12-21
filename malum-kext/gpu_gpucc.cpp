@@ -49,6 +49,14 @@ int enable(const Mmio &m, const Clock &c) noexcept {
     return poll(m, c.block, c.reg, kCbcrOff, 0, 2000) ? kOk : kTimeout;
 }
 
+int disable(const Mmio &m, const Clock &c) noexcept {
+    if (c.rcg) return kOk;
+    const uint32_t v = m.rd(m.ctx, c.block, c.reg);
+    if (v & kCbcrOff) return kOk; /* already stopped */
+    m.wr(m.ctx, c.block, c.reg, v & ~kCbcrEn);
+    return poll(m, c.block, c.reg, kCbcrOff, kCbcrOff, 2000) ? kOk : kTimeout;
+}
+
 int set_rate(const Mmio &m, const Clock &c, uint32_t rate) noexcept {
     if (c.root == 0 || rate != kRate200M) return kInval;
     const Clock *r = find(Block::Gpucc, c.root);
@@ -77,6 +85,13 @@ int cx_gdsc_on(const Mmio &m) noexcept {
     if ((v & kGdscPwrOn) != 0 && (v & kGdscCollapse) == 0) return kOk;
     m.wr(m.ctx, Block::Gpucc, kCxGdscr, v & ~kGdscCollapse);
     return poll(m, Block::Gpucc, kCxGdscStatus, kGdscPwrOn, kGdscPwrOn, 10000) ? kOk : kTimeout;
+}
+
+int cx_gdsc_off(const Mmio &m, uint32_t total_us) noexcept {
+    const uint32_t v = m.rd(m.ctx, Block::Gpucc, kCxGdscr);
+    if ((v & kGdscCollapse) != 0 && (m.rd(m.ctx, Block::Gpucc, kCxGdscStatus) & kGdscPwrOn) == 0) return kOk;
+    m.wr(m.ctx, Block::Gpucc, kCxGdscr, v | kGdscCollapse);
+    return poll(m, Block::Gpucc, kCxGdscStatus, kGdscPwrOn, 0, total_us) ? kOk : kTimeout;
 }
 
 } // namespace ravyn::gpucc

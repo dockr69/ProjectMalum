@@ -86,6 +86,33 @@ int step_power(State &s) noexcept {
     return kOk;
 }
 
+using Step = int (*)(State &);
+constexpr Step kSteps[] = {nullptr,  step_g11,   step_power,  step_smmu,     step_gmu,
+                           step_sqe, step_cp,    step_trust,  step_submit,   step_readback,
+                           step_compute, step_saxpy, step_draw};
+State g_state; /* ~6 KiB of tables: static, not on the kernel stack; the handoff's ctx */
+
+int handoff_recover(void *ctx, uint32_t fence) noexcept {
+    State &s = *static_cast<State *>(ctx);
+    const Env &e = s.e;
+    force_off(s);
+    reset_for_replay(s);
+    e.log("[Q8B-GPU] recovery: steps 2-%u again on the same memory (%u allocations)\n", 9, s.replay);
+    for (uint32_t step = 2; step <= 9; ++step) {
+        const int rc = kSteps[step](s);
+        if (rc != kOk) {
+            if (step >= 4) smmu_report(s, step);
+            e.log("[Q8B-GPU] recovery failed at step %u (err %d): the GPU stays stopped, reboot to use it\n", step,
+                  uint32_t(rc));
+            return rc;
+        }
+    }
+    s.memptrs[0] = fence; /* the GPU is idle (step 9 read its fence back): the queue continues from here */
+    e.barrier(e.ctx);
+    e.log("[Q8B-GPU] recovery: GPU running again, fence %u\n", fence, 0);
+    return kOk;
+}
+
 } // namespace
 
 bool parse_fw_place(const uint8_t raw[32], FwPlace &out) noexcept {
@@ -138,11 +165,7 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req, Handoff *out) 
     }
     e.log("[Q8B-GPU] step 0 ok: SQE %u bytes, GMU %u bytes\n", uint32_t(fw.sqe_len), uint32_t(fw.gmu_len));
 
-    using Step = int (*)(State &);
-    constexpr Step kSteps[] = {nullptr,  step_g11,   step_power,  step_smmu,     step_gmu,
-                               step_sqe, step_cp,    step_trust,  step_submit,   step_readback,
-                               step_compute, step_saxpy, step_draw};
-    static State state; /* ~6 KiB of tables: static, not on the kernel stack */
+    State &state = g_state;
     reset(state, e, fw);
     constexpr uint32_t kBuilt = sizeof(kSteps) / sizeof(kSteps[0]) - 1;
     uint32_t reached = 0;
@@ -162,7 +185,8 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req, Handoff *out) 
          * which a client's IB could reach (only the SQE stays unprivileged-readable, read-only firmware) */
         if (s == 9 && req.last_step == 9 && out)
             *out = Handoff{&state.ring, state.memptrs, kMemptrsIova, kMemptrsIova + gpu_ring::kMemptrsSmmuInfo,
-                           state.gpu_user.phys, &state, handoff_flush, handoff_set_ttbr0, handoff_kick};
+                           state.gpu_user.phys, &state, handoff_flush, handoff_set_ttbr0, handoff_kick,
+                           handoff_recover};
     }
     return Outcome{reached, last < req.last_step ? kSkipped : kOk};
 }

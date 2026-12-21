@@ -152,7 +152,32 @@ uint64_t q_now(void *) noexcept { return now_usec(); }
 void q_delay(void *, uint32_t us) noexcept { kpi_IODelay(us); }
 int q_set_ttbr0(void *, uint64_t table) noexcept { return g_h.set_ttbr0(g_h.ctx, table); }
 
-/* With the lock held: lets the service's watchdog look at fence progress, and logs a hang it declared. */
+bool g_cp_switch;    /* the CP switches tables (the SCM aperture was granted) */
+bool g_reset_failed; /* a GPU reset did not bring the GPU back: it stays stopped until a reboot */
+bool scm_gpu_aperture() noexcept;
+
+/* With the lock held, after a declared hang: the GPU reset (a690svc reset_begin/reset_done around the spike's
+ * recover). Everything outstanding is lost (kIo), the fault count tells Turnip its device is lost. The reset
+ * holds the lock for its whole (bounded) run: every client call waits, which a stopped GPU makes them do anyway.
+ * A reset that fails is final; one more within the revive window is refused (Service::may_reset). */
+void try_reset() noexcept {
+    if (g_reset_failed || !g_h.recover || !g_svc->may_reset()) return;
+    const uint32_t keep = g_svc->reset_begin();
+    klog("[Q8B-GPU] GPU reset: work after fence %u is lost\n", g_queue->completed());
+    int rc = g_h.recover(g_h.ctx, keep);
+    /* Linux asks TrustZone for the aperture on every hw_init; the CP switch needs it again after a CX collapse */
+    if (rc == 0 && g_cp_switch && !scm_gpu_aperture()) rc = -5;
+    if (rc != 0) {
+        g_reset_failed = true;
+        klog("[Q8B-GPU] GPU reset failed (err %d): submissions stay stopped until a reboot\n", rc);
+        return;
+    }
+    g_svc->reset_done();
+    klog("[Q8B-GPU] GPU reset done: submissions resumed from fence %u\n", keep + 1u);
+}
+
+/* With the lock held: lets the service's watchdog look at fence progress, logs a hang it declared, and resets
+ * the GPU after one. */
 void tick() noexcept {
     const bool was_dead = g_queue->dead();
     g_svc->watchdog(now_usec());
@@ -164,6 +189,7 @@ void tick() noexcept {
         klog("[Q8B-GPU] no fence progress for %u ms with work queued: GPU declared hung, submissions stopped\n",
              a690svc::kHangUs / 1000u);
     if (was_dead && !g_queue->dead()) klog("[Q8B-GPU] the hung job finished after all: submissions resumed\n");
+    if (g_queue->dead()) try_reset();
 }
 
 /* WAIT's sleep with the lock dropped: spins for the first 2 ms (short jobs), then sleeps 1 ms at a time. */
@@ -350,6 +376,7 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     int want_cp = 0;
     (void)kpi_PE_parse_boot_argn("malum_gpu_cp_switch", &want_cp, sizeof(want_cp));
     const bool cp_switch = want_cp == 1 && scm_gpu_aperture();
+    g_cp_switch = cp_switch;
     klog("[Q8B-GPU] client table switches by the %s\n", cp_switch ? "CP on the ring" : "CPU with the GPU idle");
     if (!build_service(cp_switch)) {
         klog("[Q8B-GPU] accelerator: out of memory\n");

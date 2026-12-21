@@ -25,6 +25,13 @@ int g_countdown; /* of the operation in flight */
 uint32_t g_delay;
 
 uint32_t &reg(Block b, uint32_t off) { return g_regs[{int(b), off}]; }
+struct BranchReg {
+    Block b;
+    uint32_t off;
+};
+constexpr BranchReg kBranchRegs[] = {{Block::Gcc, 0x71010}, {Block::Gcc, 0x71020}, {Block::Gcc, 0x7115c},
+                                     {Block::Gpucc, 0x1078}, {Block::Gpucc, 0x1098}, {Block::Gpucc, 0x1178},
+                                     {Block::Gpucc, 0x1204}, {Block::Gpucc, 0x5000}};
 
 uint32_t rd(void *, Block b, uint32_t off) {
     uint32_t &v = reg(b, off);
@@ -35,6 +42,9 @@ uint32_t rd(void *, Block b, uint32_t off) {
             if ((val & 1u) && (val & 0x80000000u) && k.second != 0x106c) val &= ~0x80000000u; /* CBCR on */
         }
         if ((reg(Block::Gpucc, 0x106c) & 1u) == 0) reg(Block::Gpucc, 0x1540) |= 0x80000000u;
+        else reg(Block::Gpucc, 0x1540) &= ~0x80000000u; /* collapse requested: the domain goes off */
+        for (auto [blk, off] : kBranchRegs) /* CBCR with EN clear: the branch stops */
+            if (!(reg(blk, off) & 1u)) reg(blk, off) |= 0x80000000u;
     }
     return v;
 }
@@ -124,6 +134,38 @@ bool gdsc() {
     return true;
 }
 
+bool branch_disable() {
+    const Clock &gmu = *find(Block::Gpucc, GPUCC_CX_GMU);
+    Mmio m = mmio(3);
+    reg(Block::Gpucc, 0x1098) = 0x1u; /* running */
+    CHECK(disable(m, gmu) == kOk && g_writes.size() == 1 && g_writes[0] == "c 01098=0");
+    CHECK(reg(Block::Gpucc, 0x1098) & 0x80000000u);
+    m = mmio(3);
+    reg(Block::Gpucc, 0x1098) = 0x80000000u; /* already off: nothing written */
+    CHECK(disable(m, gmu) == kOk && g_writes.empty());
+    CHECK(disable(m, *find(Block::Gpucc, GPUCC_GMU_CLK_SRC)) == kOk && g_writes.empty()); /* roots: nothing */
+    m = mmio(-1);
+    reg(Block::Gcc, 0x71010) = 0x1u; /* never stops: bounded */
+    CHECK(disable(m, *find(Block::Gcc, GCC_GPU_MEMNOC_GFX)) == kTimeout && g_delay == 2000);
+    return true;
+}
+
+bool gdsc_off() {
+    Mmio m = mmio(4);
+    reg(Block::Gpucc, kCxGdscr) = 0x80000000u; /* on */
+    reg(Block::Gpucc, kCxGdscStatus) = 0x80000000u;
+    CHECK(cx_gdsc_off(m, 1000000) == kOk && g_writes.size() == 1 && g_writes[0] == "c 0106c=80000001");
+    CHECK(!(reg(Block::Gpucc, kCxGdscStatus) & 0x80000000u));
+    m = mmio(4);
+    reg(Block::Gpucc, kCxGdscr) = 0x1u; /* collapse requested and the status off: nothing to do */
+    CHECK(cx_gdsc_off(m, 1000000) == kOk && g_writes.empty());
+    m = mmio(-1);
+    reg(Block::Gpucc, kCxGdscr) = 0x80000000u; /* something else keeps it on (a vote): bounded */
+    reg(Block::Gpucc, kCxGdscStatus) = 0x80000000u;
+    CHECK(cx_gdsc_off(m, 50000) == kTimeout && g_writes.size() == 1 && g_delay == 50000);
+    return true;
+}
+
 struct Case {
     const char *name;
     bool (*fn)();
@@ -131,6 +173,7 @@ struct Case {
 const Case kCases[] = {
     {"table", table}, {"branch_enable", branch_enable}, {"branch_timeout_bounded", branch_timeout_bounded},
     {"rates", rates}, {"rate_timeout", rate_timeout},   {"gdsc", gdsc},
+    {"branch_disable", branch_disable}, {"gdsc_off", gdsc_off},
 };
 
 } // namespace

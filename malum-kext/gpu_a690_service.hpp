@@ -13,7 +13,9 @@
  * destroyed once that switch completed, so a closed client whose switch is still pending stays a zombie that
  * every later call tries to reap; when the switch itself could not be queued (kAgain: ring full, or a CPU
  * switch found the GPU busy) every later call retries it. After hang() every submission fails with kIo; zombies
- * then wait for the GPU reset (not part of this module). */
+ * then wait for the GPU reset, which the glue runs between reset_begin() and reset_done() (the hardware side is
+ * gpu_spike's recover). Policy as Linux's recover_worker minus the replay: the reset kills all outstanding work,
+ * its fences report kIo for good, and the fault counter (MSM_PARAM_FAULTS) tells Turnip its device is lost. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -94,6 +96,15 @@ public:
      * reach the last submission, the queue re-arms (bounded, see kMaxRevives). A GPU that never finishes needs
      * the reset (open). */
     void watchdog(uint64_t now_us) noexcept;
+    /* True while a declared hang stopped the queue and a GPU reset is allowed: as for re-arming, at most
+     * kMaxRevives hangs within kReviveWindowUs (a client cannot keep the GPU resetting). */
+    bool may_reset() const noexcept;
+    /* Before the hardware reset: everything issued after the fence the GPU reached is lost (poll/wait: kIo,
+     * also after the reset). Returns the fence word the reset must leave behind (the last issued). */
+    uint32_t reset_begin() noexcept;
+    /* After the hardware reset (ring restarted empty, fence word at reset_begin()'s value, TTBR0 at the empty
+     * table): the queue takes submissions again; closed clients' tables go. */
+    void reset_done() noexcept;
     /* Frees closed buffers and zombie clients whose fences passed. */
     void reap() noexcept;
 
@@ -117,6 +128,7 @@ private:
     };
     Client *find(uint32_t client) noexcept;
     bool may_revive() const noexcept;
+    bool lost(uint32_t fence) const noexcept; /* issued before the last reset and not completed by then */
     int retire(a690vm::Vm &vm, uint32_t &seqno) noexcept; /* retire_vm, recording the seqno as no client's */
     void destroy(Client &c) noexcept;
 
@@ -134,6 +146,8 @@ private:
     uint32_t seen_fence_ = 0; /* the watchdog's last observed fence and when it moved (or work began) */
     uint64_t seen_us_ = 0;
     bool watching_ = false;
+    bool reset_ = false;            /* a reset ran: lost_from_ < fence <= lost_to_ are lost */
+    uint32_t lost_from_ = 0, lost_to_ = 0;
 };
 
 } // namespace ravyn::a690svc

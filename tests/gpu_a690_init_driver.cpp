@@ -30,6 +30,17 @@ int main() {
     CHECK(w[1].word == 0x0016 && w[1].value == 0);
     CHECK(w[n - 1].word == 0x0038 && w[n - 1].value == 0);
 
+    /* UCHE trap at the top of the kernel (TTBR1, bit 48) half, as Linux a6xx_hw_init writes it for every non-a7xx
+     * A6xx (adreno_gpu->uche_trap_base = 0x1fffffffff000, also Turnip's default without MSM_PARAM_UCHE_TRAP_BASE):
+     * a trap at the top of the user half would cut UCHE off from the whole kernel half. 64-bit pairs lo, hi. */
+    auto wr64 = [&](uint32_t word) {
+        const RegWrite *lo = find(w, n, Win::Gpu, word), *hi = find(w, n, Win::Gpu, word + 1);
+        return lo && hi ? uint64_t(hi->value) << 32 | lo->value : 0;
+    };
+    CHECK(wr64(0x0e09) == 0x0001fffffffff000ull); /* UCHE_TRAP_BASE */
+    CHECK(wr64(0x0e07) == 0x0001fffffffff000ull); /* UCHE_WRITE_THRU_BASE */
+    CHECK(wr64(0x0e05) == 0x0001ffffffffffc0ull); /* UCHE_WRITE_RANGE_MAX = trap base + 0xfc0 */
+
     /* The zap-less SECVID_TRUST_CNTL fallback is a separate, gated decision, never part of hw_init. */
     CHECK(!find(w, n, Win::Gpu, kRbbmSecvidTrustCntl));
 
@@ -73,7 +84,7 @@ int main() {
 
     /* 64-bit registers: low then high word. */
     const RegWrite *max = find(w, n, Win::Gpu, 0x0e05);
-    CHECK(max && max->value == 0xffffffc0u && max[1].word == 0x0e06 && max[1].value == 0x0000ffffu);
+    CHECK(max && max->value == 0xffffffc0u && max[1].word == 0x0e06 && max[1].value == 0x0001ffffu);
 
     /* Spot values the audit confirmed against upstream: prim_fifo_threshold, CP_CHICKEN_DBG, APRIV. */
     CHECK(find(w, n, Win::Gpu, 0x9e00)->value == 0x00800200u);

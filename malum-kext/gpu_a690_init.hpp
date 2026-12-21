@@ -6,7 +6,9 @@
  * commit 6c726b7b339d3bf6b71544f23198d8774e521647, src/Kernel/Extensions/PDDRMmsm/.
  * Copyright (c) 2026 The PureDarwin Project, SPDX-License-Identifier: MPL-2.0 OR BSD-2-Clause OR MIT (used under MIT).
  * Values cross-checked against upstream Linux in docs/research/2026-12-19-pddrmmsm-a690-audit.md; no Linux
- * table is copied. X13s-observed values; not Q8B board-verified. */
+ * table is copied. X13s-observed values; not Q8B board-verified. One deviation from the source: the UCHE trap
+ * base, write-through base and write range max take Linux's values (top of the TTBR1 half, which Malum's GPU
+ * address layout shares with Linux), not PDDRMmsm's top-of-the-TTBR0-half ones. */
 
 #include <stddef.h>
 #include <stdint.h>

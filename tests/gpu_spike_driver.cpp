@@ -59,6 +59,7 @@ struct Fake {
     } pending[4] = {};
     uint32_t npending = 0;      /* drawn pixels waiting in the color CCU */
     uint32_t cp_rptr = 0, wptr_kicks = 0, trust_after_kick = 0;
+    std::vector<std::string> events; /* the recovery's milestones in the order the hardware saw them */
     uint32_t itcm0 = 0xddccbbaau; /* the first ITCM word the CM3 expects (test image; real image: its own) */
     std::map<uint64_t, std::pair<uint8_t *, uint32_t>> dma; /* phys -> (cpu, size) */
     uint64_t next_phys = 0x880f00000ull;
@@ -306,11 +307,41 @@ void wr(void *, Win w, uint32_t off, uint32_t v) {
     if (w == Win::Gpucc && (off == 0x1120 || off == 0x117c)) r &= ~1u;     /* RCG update done at once */
     if ((w == Win::Gcc || w == Win::Gpucc) && (v & 1u) && off != 0x106c && off != 0x1120 && off != 0x117c)
         r &= ~0x80000000u; /* branch running */
-    if (w == Win::Gpucc && off == 0x106c && !(v & 1u) && g.cx_powers) reg(Win::Gpucc, 0x1540) |= 0x80000000u;
+    if (w == Win::Gpucc && off == 0x106c && !(v & 1u) && g.cx_powers) {
+        reg(Win::Gpucc, 0x1540) |= 0x80000000u;
+        if (!g.events.empty()) g.events.emplace_back("cx_on");
+    }
+    if (w == Win::Gpucc && off == 0x106c && (v & 1u)) { /* CX collapses, GX with it */
+        reg(Win::Gpucc, 0x1540) &= ~0x80000000u;
+        reg(Win::Gpucc, 0x100c) &= ~0x80000000u;
+        g.events.emplace_back("cx_collapse");
+    }
+    for (uint32_t b : {0x1078u, 0x1098u, 0x1178u, 0x1204u, 0x5000u})
+        if (w == Win::Gpucc && off == b && !(v & 1u)) r |= 0x80000000u; /* branch stopped */
+    for (uint32_t b : {0x71010u, 0x71020u, 0x7115cu})
+        if (w == Win::Gcc && off == b && !(v & 1u)) r |= 0x80000000u;
+    if (w == Win::Gpu && off == 0x0808 * 4 && v == 3) g.events.emplace_back("sqe_halt");
+    if (w == Win::Gpu && off == 0x0016 * 4) reg(Win::Gpu, 0x0017 * 4) = v & 1u; /* RBBM_GBIF_HALT_ACK */
+    if (w == Win::Gpu && off == 0x3c45 * 4) {
+        reg(Win::Gpu, 0x3c46 * 4) = v; /* GBIF_HALT_ACK */
+        if (v == 2) g.events.emplace_back("gbif_halt");
+    }
+    if (w == Win::Gpu && off == 0x0043 * 4 && v == 1) { /* RBBM_SW_RESET_CMD: the CP starts over */
+        g.cp_rptr = 0;
+        g.events.emplace_back("sw_reset");
+    }
     if (w == Win::Gpu && off == 0x0807 * 4) cp_runs_ring(v);
     if (w == Win::Gpu && off == 0xf400 * 4 && v == 0) g.trust_after_kick = g.wptr_kicks;
     if (w != Win::Gmu) return;
     if (off == gmu_off(0x23b07) && (v & 2u)) reg(Win::Gmu, gmu_off(0x23b08)) |= 2u; /* RSCC ack */
+    if (off == gmu_off(0x23b07) && v == 1) { /* RSCC power-off request: the RSC reports the GPU off */
+        reg(Win::Rscc, 0x0004 * 4) |= 1u << 16;
+        g.events.emplace_back("rsc_off");
+    }
+    if (off == gmu_off(0x1f800) && v == 1 && reg(Win::Gmu, gmu_off(0x1f81c)) == 0x100) {
+        reg(Win::Gmu, gmu_off(0x1f81c)) = 0; /* the CM3 halts */
+        g.events.emplace_back("cm3_reset");
+    }
     if (off == gmu_off(0x1f800) && v == 0 && g.cm3_boots && reg(Win::Gmu, 0x3000) == g.itcm0)
         reg(Win::Gmu, gmu_off(0x1f81c)) = 0x100; /* CM3 up, and only with the ITCM loaded */
     if (off == gmu_off(0x1f986) && v == 1) reg(Win::Gmu, gmu_off(0x1f980)) |= 1u;
@@ -336,6 +367,7 @@ Env env() {
     reg(Win::Smmu, 0x20) = 0x10;            /* IDR0: 16 stream-match registers */
     reg(Win::Smmu, 0x24) = 3u << 28 | 8u;   /* IDR1: 4 KiB pages, 16 global pages, 8 context banks */
     reg(Win::Smmu, 0x0) = 0x1;              /* sCR0: client ports bypass (as reset) */
+    for (uint32_t tcs : {0x346u, 0x3eeu, 0x496u, 0x53eu}) reg(Win::Rscc, tcs * 4) = 1; /* no RPMh vote pending */
     /* after UEFI: CX collapsed, every branch off, roots at the crystal */
     reg(Win::Gpucc, 0x106c) = 0x1;
     reg(Win::Gpucc, 0x100c) = 0x1;
@@ -707,7 +739,94 @@ bool service_on_bringup() {
     return true;
 }
 
+uint32_t valid_smrs() {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < 16; ++i) n += (reg(Win::Smmu, 0x800 + 4 * i) >> 31) & 1u;
+    return n;
+}
+
+size_t event_at(const char *name) {
+    for (size_t i = 0; i < g.events.size(); ++i)
+        if (g.events[i] == name) return i;
+    return SIZE_MAX;
+}
+
+/* A job that never finishes, the service's reset, the spike's recovery on the same memory: the lost fence
+ * reports kIo, the next job runs. */
+bool recovery_after_hang() {
+    const Env e = env();
+    reg(Win::Smmu, 0x800 + 4) = 0x80000000u | 0x7u; /* a firmware stream match at SMR 1: ours are 0, 2 and 3 */
+    g_h = Handoff{};
+    CHECK(run(e, fw(), Request{9, true}, &g_h).reached == 9 && g_h.recover);
+    namespace aq = ravyn::a690queue;
+    namespace svc = ravyn::a690svc;
+    namespace ring = ravyn::gpu_ring;
+    const gpu_smmu::Env smmu{nullptr, svc_alloc_table, svc_free_table, table_va, svc_flush, barrier};
+    aq::Queue q(*g_h.ring, g_h.fence, g_h.fence_iova, g_h.info_iova, g_h.user_table,
+                aq::Env{nullptr, svc_kick, svc_now, svc_delay, svc_set_ttbr0});
+    svc::Service s(q, smmu, ravyn::a690vm::MemEnv{nullptr, svc_mem_alloc, svc_mem_free, svc_mem_phys},
+                   svc::ObjEnv{nullptr, svc_obj_alloc, svc_obj_free});
+    uint32_t c = 0, ib = 0, dst = 0, fence = 0;
+    uint64_t ib_iova = 0, dst_iova = 0;
+    CHECK(s.open(c) == svc::kOk && s.gem_new(c, 0x1000, svc::kMsmBoGpuReadOnly, ib, ib_iova) == svc::kOk);
+    CHECK(s.gem_new(c, 0x1000, 0, dst, dst_iova) == svc::kOk);
+    ravyn::a690vm::BoInfo bi{};
+    CHECK(s.gem_info(c, ib, bi) == svc::kOk);
+    auto *words = reinterpret_cast<uint32_t *>(table_va(nullptr, bi.cookie));
+    const uint32_t prog[] = {ring::pkt7(ring::CP_MEM_WRITE, 3), uint32_t(dst_iova), uint32_t(dst_iova >> 32),
+                             0x600dcafe};
+    std::memcpy(words, prog, sizeof prog);
+    const aq::IbRef r{ib, 4, 0};
+    g.cp_runs = false; /* the CP stops: the job never finishes */
+    CHECK(s.submit(c, aq::SubmitReq{&r, 1, &dst, 1}, fence) == svc::kOk && s.poll(c, fence) == svc::kAgain);
+    s.hang();
+    CHECK(s.may_reset());
+    const size_t dmas = g.dma.size();
+    const uint32_t smrs = valid_smrs();
+    g.cp_runs = true;
+    g.events.clear();
+    const uint32_t keep = s.reset_begin();
+    CHECK(keep == fence && g_h.recover(g_h.ctx, keep) == kOk);
+    CHECK(g.dma.size() == dmas && smrs == 4 && valid_smrs() == 4); /* the same memory, the same stream matches */
+    CHECK(reg(Win::Smmu, 0x800 + 4) == (0x80000000u | 0x7u));    /* the firmware's left alone */
+    CHECK(*g_h.fence == keep && bank0_ttbr0() == g_h.user_table);
+    const char *order[] = {"sqe_halt", "cm3_reset", "gbif_halt", "sw_reset", "rsc_off", "cx_collapse", "cx_on"};
+    for (size_t i = 0; i < 7; ++i)
+        CHECK(event_at(order[i]) != SIZE_MAX && (i == 0 || event_at(order[i - 1]) < event_at(order[i])));
+    CHECK(logged("[Q8B-GPU] recovery: GPU running again"));
+    s.reset_done();
+    CHECK(s.poll(c, fence) == svc::kIo);
+    CHECK(gpu_word(dst_iova) == 0); /* the lost job never wrote */
+    uint32_t next = 0, d = 0, ib2 = 0, dst2 = 0;
+    CHECK(s.submit(c, aq::SubmitReq{&r, 1, &dst, 1}, next) == svc::kIo); /* the culprit stays out */
+    CHECK(s.open(d) == svc::kOk && s.gem_new(d, 0x1000, svc::kMsmBoGpuReadOnly, ib2, ib_iova) == svc::kOk);
+    CHECK(s.gem_new(d, 0x1000, 0, dst2, dst_iova) == svc::kOk && s.gem_info(d, ib2, bi) == svc::kOk);
+    const uint32_t prog2[] = {prog[0], uint32_t(dst_iova), uint32_t(dst_iova >> 32), 0x0bad600d};
+    std::memcpy(table_va(nullptr, bi.cookie), prog2, sizeof prog2);
+    const aq::IbRef r2{ib2, 4, 0};
+    CHECK(s.submit(d, aq::SubmitReq{&r2, 1, &dst2, 1}, next) == svc::kOk && next == fence + 1);
+    CHECK(s.poll(d, next) == svc::kOk && gpu_word(dst_iova) == 0x0bad600d); /* the GPU works again */
+    CHECK(s.close(c) == svc::kOk && s.close(d) == svc::kOk);
+    s.shutdown();
+    return true;
+}
+
+/* The GMU does not come back (the Q8B "GPU stays dead after a hang" report): the recovery says so, bounded. */
+bool recovery_failure_is_reported() {
+    const Env e = env();
+    g_h = Handoff{};
+    CHECK(run(e, fw(), Request{9, true}, &g_h).reached == 9 && g_h.recover);
+    g.cm3_boots = false;
+    const uint32_t before = g.delay;
+    CHECK(g_h.recover(g_h.ctx, 7) == kTimeout);
+    CHECK(logged("step 4 failed: CM3_FW_INIT_RESULT") && logged("[Q8B-GPU] recovery failed"));
+    CHECK(g.delay - before < 3000000); /* every wait bounded */
+    return true;
+}
+
 const Scenario kScenarios[] = {
+    {"recovery_after_hang", recovery_after_hang},
+    {"recovery_failure_is_reported", recovery_failure_is_reported},
     {"no_request_touches_nothing", no_request_touches_nothing},
     {"service_on_bringup", service_on_bringup},
     {"step_out_of_range", step_out_of_range},

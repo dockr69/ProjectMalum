@@ -100,9 +100,12 @@ size_t hw_init_sequence(RegWrite *out, size_t cap) noexcept {
     s.gpu(RBBM_CLOCK_CNTL, 0x8aa8aa82);
     s.gpu(RBBM_GBIF_CLIENT_QOS_CNTL, 3);
     s.gpu(RBBM_PERFCTR_GPU_BUSY_MASKED, 0xffffffff);
-    s.gpu64(UCHE_WRITE_RANGE_MAX, 0x0000ffffffffffc0ull);
-    s.gpu64(UCHE_TRAP_BASE, 0x0000fffffffff000ull);
-    s.gpu64(UCHE_WRITE_THRU_BASE, 0x0000fffffffff000ull);
+    /* Linux's values (a6xx_hw_init, non-a7xx: uche_trap_base 0x1fffffffff000, range max + 0xfc0; 6.8 wrote the
+     * same constants): the top of the kernel half. PDDRMmsm's 0x0000fffffffff000 put the trap at the top of the
+     * user half, below every kernel-half (bit 48) address. */
+    s.gpu64(UCHE_WRITE_RANGE_MAX, 0x0001ffffffffffc0ull);
+    s.gpu64(UCHE_TRAP_BASE, 0x0001fffffffff000ull);
+    s.gpu64(UCHE_WRITE_THRU_BASE, 0x0001fffffffff000ull);
     s.gpu(UCHE_FILTER_CNTL, 0x00000804);
     s.gpu(UCHE_CACHE_WAYS, 0x00000004);
     s.gpu(CP_ROQ_THRESHOLDS_2, 0x02000140);

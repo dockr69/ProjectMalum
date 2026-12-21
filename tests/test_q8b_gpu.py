@@ -10,7 +10,7 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 KEXT = TESTS.parent / "malum-kext"
-FNV_PIN = "0xe0dfdee4"  # recomputed from PDDRMmsm pd_msm_a6xx.c @ 6c726b7 (a6xx_hw_init)
+FNV_PIN = "0x1f4850fd"  # PDDRMmsm pd_msm_a6xx.c @ 6c726b7 (a6xx_hw_init), UCHE trap/range at Linux values
 
 
 class TestA690Init(unittest.TestCase):
@@ -129,7 +129,7 @@ class TestA690Service(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 10, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 11, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
@@ -245,7 +245,7 @@ class TestGpucc(unittest.TestCase):
                             "-I", KEXT, TESTS / "gpu_gpucc_driver.cpp", KEXT / "gpu_gpucc.cpp", "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 8, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
@@ -260,7 +260,7 @@ class TestGpuSpike(unittest.TestCase):
     """P2 spike orchestration (gpu_spike): gates, firmware checks, step order, bounded failures."""
 
     SOURCES = ("gpu_spike.cpp", "gpu_spike_mem.cpp", "gpu_spike_gmu.cpp", "gpu_spike_cp.cpp", "gpu_spike_cs.cpp",
-               "gpu_a690_cs.cpp", "gpu_spike_draw.cpp", "gpu_a690_draw.cpp", "gpu_gpucc.cpp", "gpu_gmu.cpp",
+               "gpu_spike_recover.cpp", "gpu_a690_cs.cpp", "gpu_spike_draw.cpp", "gpu_a690_draw.cpp", "gpu_gpucc.cpp", "gpu_gmu.cpp",
                "gpu_gmu_boot.cpp", "gpu_smmu.cpp", "gpu_ring.cpp",
                "gpu_a690_init.cpp", "gpu_a690_service.cpp", "gpu_a690_queue.cpp", "gpu_a690_vm.cpp")
 
@@ -276,14 +276,14 @@ class TestGpuSpike(unittest.TestCase):
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("FAIL", r.stdout)
-        self.assertEqual(r.stdout.count("PASS "), 25, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 27, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
         if not cxx:
             self.skipTest("no clang++")
         subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
-                        "-Werror", "-fsyntax-only", "-I", KEXT, *(KEXT / s for s in self.SOURCES[:8])], check=True)
+                        "-Werror", "-fsyntax-only", "-I", KEXT, *(KEXT / s for s in self.SOURCES[:9])], check=True)
 
     @unittest.skipUnless(os.environ.get("Q8B_GPU_FW"), "set Q8B_GPU_FW to a directory with a660_sqe.fw, a660_gmu.bin")
     def test_real_firmware(self) -> None:

@@ -16,7 +16,7 @@
  *
  * Recovery policy: a wait that times out reports kTimeout and changes nothing; the caller (the service)
  * decides that the GPU hung, calls fail(), and every later submission is refused with kIo until the GPU is
- * reset and a new Queue is made. A client's table may still be the GPU's TTBR0 after its last submission:
+ * reset and restart() is called. A client's table may still be the GPU's TTBR0 after its last submission:
  * retire_vm() switches the GPU to the empty table first, and the client's Vm is destroyed only once that
  * sequence number has passed. */
 
@@ -83,6 +83,13 @@ public:
         if (gpu_ring::fence_passed(*fence_, last_)) dead_ = false;
     }
     bool dead() const noexcept { return dead_; }
+    /* After the GPU reset: the CP restarted on the same ring (Ring::reset, read pointer 0) with the fence word
+     * left at the value to continue from and TTBR0 at the empty table. Takes submissions again. */
+    void restart() noexcept {
+        last_ = *fence_;
+        current_ = empty_;
+        dead_ = false;
+    }
 
 private:
     int emit(const gpu_ring::Ib *ibs, uint32_t nib, uint64_t table, uint32_t vm_id, uint32_t &seqno) noexcept;

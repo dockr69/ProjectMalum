@@ -56,9 +56,22 @@ int handoff_set_ttbr0(void *ctx, uint64_t table) noexcept {
     return smmu_flush(ctx, kBankGpu);
 }
 
+void reset_for_replay(State &s) noexcept {
+    s.replay = s.nallocs;
+    s.ngmu = s.hfi_seq = 0;
+    s.nallocs = 0;
+    s.page = s.cb_base = s.num_smr = 0;
+    s.smmu = gpu_smmu::Env{};
+    s.gpu_user = s.gpu_kernel = s.gmu_root = gpu_smmu::Root{};
+    s.sqe_iova = 0;
+    s.ring = gpu_ring::Ring(nullptr, nullptr);
+    s.memptrs = s.sentinel = nullptr;
+}
+
 void reset(State &s, const Env &e, const Firmware &fw) noexcept {
     s.e = e;
     s.fw = fw;
+    s.replay = s.nsmr = 0;
     s.nallocs = s.ngmu = s.hfi_seq = 0;
     s.page = s.cb_base = s.num_smr = 0;
     s.smmu = gpu_smmu::Env{};
@@ -71,6 +84,16 @@ void reset(State &s, const Env &e, const Firmware &fw) noexcept {
 bool alloc(State &s, uint32_t size, Alloc &out) noexcept {
     if (s.nallocs >= kMaxAllocs || size == 0) return false;
     size = (size + kPage - 1) & ~(kPage - 1);
+    if (s.nallocs < s.replay) {
+        /* the re-run asks in the same order for the same sizes; anything else is a bug, not a new allocation */
+        const Alloc &a = s.allocs[s.nallocs];
+        if (a.size != size) return false;
+        volatile uint64_t *z = reinterpret_cast<volatile uint64_t *>(a.cpu); /* device memory: plain stores */
+        for (uint32_t i = 0; i < size / 8; ++i) z[i] = 0;
+        ++s.nallocs;
+        out = a;
+        return true;
+    }
     uint64_t phys = 0;
     uint8_t *cpu = nullptr;
     if (!s.e.dma_alloc(s.e.ctx, size, &phys, &cpu) || !cpu || (phys & (kPage - 1))) return false;
@@ -136,9 +159,12 @@ int step_smmu(State &s) noexcept {
     };
     constexpr Match kMatches[] = {{0x0, kBankGpu}, {0x1, kBankGpu}, {0x5, kBankGmu}};
     uint32_t next = 0;
-    for (const Match &m : kMatches) {
-        while (next < s.num_smr && (e.rd(e.ctx, Win::Smmu, kSmmuSmr + 4 * next) & kSmrValid)) ++next;
-        if (next == s.num_smr) {
+    const bool again = s.nsmr == 3; /* a recovery: our own matches, whether CX lost them or not */
+    for (uint32_t i = 0; i < 3; ++i) {
+        const Match &m = kMatches[i];
+        if (again) next = s.smr[i];
+        while (!again && next < s.num_smr && (e.rd(e.ctx, Win::Smmu, kSmmuSmr + 4 * next) & kSmrValid)) ++next;
+        if (next >= s.num_smr) {
             e.log("[Q8B-GPU] step 3 failed: no free stream-match register for SID 0x%x (%u in use)\n", m.sid,
                   s.num_smr);
             return kInval;
@@ -146,8 +172,9 @@ int step_smmu(State &s) noexcept {
         e.wr(e.ctx, Win::Smmu, kSmmuS2cr + 4 * next, uint32_t(m.bank)); /* translate through the bank */
         e.wr(e.ctx, Win::Smmu, kSmmuSmr + 4 * next, kSmrValid | kSidMask << 16 | m.sid);
         e.log("[Q8B-GPU] step 3 SID 0x%x -> SMR %u\n", m.sid, next);
-        ++next;
+        s.smr[i] = next++;
     }
+    s.nsmr = 3;
     if (cr0 & kCr0ClientPd) e.wr(e.ctx, Win::Smmu, kSmmuCr0, cr0 & ~kCr0ClientPd);
     constexpr int kBanks[] = {kBankGpu, kBankGmu};
     for (int bank : kBanks)

@@ -69,6 +69,12 @@ struct Handoff {
     int (*flush)(void *ctx, int bank);
     int (*set_ttbr0)(void *ctx, uint64_t table);
     void (*kick)(void *ctx, uint32_t wptr);
+    /* The GPU reset after a declared hang (gpu_spike_recover.cpp): stops the GPU as Linux's a6xx_recover does on
+     * an A690 (SQE halt, GMU forced off, bus halt, core reset, RSC off, clocks off, CX collapse), then steps 2-9
+     * again on the same memory, stream matches and kernel tables, and leaves `fence` in the fence word with
+     * TTBR0 at the empty table and an empty ring. kOk, or the failing step's error: the GPU is then stopped and
+     * stays so (a reboot brings it back). Every wait is bounded. */
+    int (*recover)(void *ctx, uint32_t fence);
 };
 
 /* `out`, when given, is filled only by a run with req.last_step == 9 that passed it: later steps leave

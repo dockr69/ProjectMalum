@@ -229,6 +229,61 @@ bool watchdog_declares_hang() {
     return true;
 }
 
+/* The GPU reset after a declared hang: what was outstanding is lost for good (kIo, also after the reset), the
+ * queue takes work again from the next fence on, the culprit stays out, zombies go. */
+bool reset_after_hang() {
+    Fixture f;
+    uint32_t c = 0, h = 0, e = 0, he = 0;
+    uint64_t iova = 0;
+    CHECK(f.svc->open(c) == kOk && f.svc->gem_new(c, kPage, 0, h, iova) == kOk);
+    CHECK(f.svc->open(e) == kOk && f.svc->gem_new(e, kPage, 0, he, iova) == kOk);
+    const aq::IbRef r{h, 4, 0}, re{he, 4, 0};
+    uint32_t done = 0, f1 = 0, f2 = 0, f3 = 0;
+    CHECK(f.svc->submit(e, aq::SubmitReq{&re, 1, nullptr, 0}, done) == kOk && f.svc->poll(e, done) == kOk);
+    CHECK(!f.svc->may_reset()); /* nothing hung */
+    g_hung = true;
+    CHECK(f.svc->submit(c, aq::SubmitReq{&r, 1, nullptr, 0}, f1) == kOk);
+    CHECK(f.svc->submit(e, aq::SubmitReq{&re, 1, nullptr, 0}, f2) == kOk);
+    f.svc->hang();
+    CHECK(f.svc->may_reset() && f.svc->culprit() == c);
+    CHECK(f.svc->close(c) == kOk && f.svc->zombies() == 1); /* its last job is lost: it waits for the reset */
+    const uint32_t keep = f.svc->reset_begin();
+    CHECK(keep == f2);
+    /* the hardware reset: CP stopped and restarted on an empty ring, the fence word left at `keep` */
+    g_hung = false;
+    std::memset(g_ring, 0, sizeof g_ring);
+    f.ring.reset();
+    g_memptrs[gpu_ring::kMemptrsRptr / 4] = g_wptr = 0;
+    g_memptrs[0] = keep;
+    g_table = kEmpty;
+    f.svc->reset_done();
+    CHECK(!f.q->dead() && !f.svc->may_reset());
+    CHECK(f.svc->poll(e, f1) == kIo && f.svc->poll(e, f2) == kIo && f.svc->wait(e, f2, 100) == kIo);
+    CHECK(f.svc->poll(e, done) == kOk); /* finished before the hang: still good */
+    CHECK(f.svc->zombies() == 0);
+    CHECK(f.svc->submit(e, aq::SubmitReq{&re, 1, nullptr, 0}, f3) == kOk && f3 == f2 + 1);
+    CHECK(g_table != kEmpty); /* the reset left the empty table current: e's is switched in again */
+    CHECK(f.svc->poll(e, f3) == kOk && f.svc->wait(e, f3, 100) == kOk);
+    uint64_t v = 0;
+    CHECK(f.svc->get_param(e, kParamFaults, v) == kOk && v == 1); /* Turnip: device lost */
+    /* at most kMaxRevives hangs per window get a reset (the first one above included), as re-arming */
+    for (uint32_t i = 1; i < kMaxRevives; ++i) {
+        f.svc->hang();
+        CHECK(f.svc->may_reset());
+        g_memptrs[0] = f.svc->reset_begin();
+        f.svc->reset_done();
+    }
+    g_hung = true; /* this time with a job outstanding, so the queue cannot re-arm by itself */
+    CHECK(f.svc->submit(e, aq::SubmitReq{&re, 1, nullptr, 0}, f3) == kOk);
+    f.svc->hang();
+    CHECK(!f.svc->may_reset() && f.q->dead());
+    f.svc->watchdog(g_now + kReviveWindowUs + 1); /* the window passed: another reset may run */
+    CHECK(f.svc->may_reset());
+    f.svc->shutdown();
+    std::printf("PASS reset_after_hang\n");
+    return true;
+}
+
 bool retire_retried_until_idle() {
     Fixture f;
     f.cpu_mode();
@@ -273,7 +328,7 @@ bool runs_out_cleanly() {
 int main() {
     const bool ok = params() && buffer_flags() && submit_wait_and_isolation() && close_is_deferred() &&
                     client_close_retires() && hang_stops_and_counts() && runs_out_cleanly() &&
-                    retire_retried_until_idle() && watchdog_declares_hang();
+                    retire_retried_until_idle() && watchdog_declares_hang() && reset_after_hang();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_service\n");
     return 0;

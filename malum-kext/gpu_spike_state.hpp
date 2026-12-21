@@ -58,6 +58,8 @@ struct State {
     Firmware fw{};
     Alloc allocs[kMaxAllocs];
     uint32_t nallocs = 0;
+    uint32_t replay = 0; /* a recovery's re-run: alloc() hands out allocs[0..replay) again, zeroed, in order */
+    uint32_t smr[3] = {}, nsmr = 0; /* the stream-match registers step 3 took (a re-run takes the same) */
     /* SMMU */
     uint32_t page = 0, cb_base = 0, num_smr = 0;
     gpu_smmu::Env smmu{};
@@ -75,6 +77,9 @@ struct State {
 
 /* Fresh state for one run, field by field (no large temporary on the kernel stack). */
 void reset(State &s, const Env &e, const Firmware &fw) noexcept;
+/* For a recovery's re-run of steps 2-9: keeps Env, firmware, the allocations and the stream matches; every other
+ * field as reset(). */
+void reset_for_replay(State &s) noexcept;
 /* Zeroed, 4 KiB-aligned, physically contiguous; false when the allocator fails or the table is full. */
 bool alloc(State &s, uint32_t size, Alloc &out) noexcept;
 /* CPU view of a DMA physical address (page tables), nullptr when not ours. */
@@ -104,6 +109,9 @@ void smmu_report(const State &s, uint32_t step) noexcept;
 int handoff_flush(void *ctx, int bank) noexcept;
 int handoff_set_ttbr0(void *ctx, uint64_t table) noexcept;
 void handoff_kick(void *ctx, uint32_t wptr) noexcept;
+/* The recovery's stop (gpu_spike_recover.cpp): everything before the re-run of steps 2-9. Logs what did not
+ * settle and goes on, as upstream does; only GPU-window accesses need GX on and are skipped without it. */
+void force_off(State &s) noexcept;
 bool map_new(State &s, uint32_t size, uint64_t iova, uint32_t perm, Alloc &a, const char *what) noexcept;
 bool cp_kick(State &s) noexcept;
 void cp_report(const State &s, uint32_t step) noexcept;

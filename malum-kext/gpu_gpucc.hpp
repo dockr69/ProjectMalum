@@ -45,6 +45,9 @@ inline constexpr uint32_t kHubCfg200M = 0x505, kGmuCfg200M = 0x602;
 
 /* Branch on (CBCR bit 0, then CLK_OFF bit 31 clear within 2 ms); roots need nothing. */
 int enable(const Mmio &m, const Clock &c) noexcept;
+/* Branch off (CBCR bit 0 clear, then CLK_OFF within 2 ms); kOk at once when it is off already; roots: kOk.
+ * Malum's, for the recovery (Linux: clk_bulk_disable_unprepare in a6xx_gmu_stop, the SMMU's runtime suspend). */
+int disable(const Mmio &m, const Clock &c) noexcept;
 /* Sets a branch's root to `rate` (only 200 MHz): GPLL0 vote, CFG, update, bounded wait. */
 int set_rate(const Mmio &m, const Clock &c, uint32_t rate) noexcept;
 /* 200 MHz, the 19.2 MHz crystal (CFG 0, the handoff state), or 0 when unknown / no root. */
@@ -53,5 +56,9 @@ uint32_t get_rate(const Mmio &m, const Clock &c) noexcept;
 inline constexpr uint32_t kCxGdscr = 0x106c, kCxGdscStatus = 0x1540;
 /* CX GDSC on: clear COLLAPSE, wait up to 10 ms for PWR_ON in the status word; kOk at once when already on. */
 int cx_gdsc_on(const Mmio &m) noexcept;
+/* CX GDSC collapse: set COLLAPSE, wait up to `total_us` for PWR_ON to clear in the status word; kOk at once when
+ * it is collapse-requested and off already. The GDSC is votable (the GMU votes too), so kTimeout is possible
+ * and the caller decides (Linux's recovery logs "cx gdsc didn't collapse" after 1 s and goes on). */
+int cx_gdsc_off(const Mmio &m, uint32_t total_us) noexcept;
 
 } // namespace ravyn::gpucc
