@@ -25,6 +25,7 @@ import os
 import re
 import select
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -88,7 +89,32 @@ class SerialScript:
         return out
 
 
-def run_interactive(cmd: list[str], script: SerialScript, timeout: int, live_log: Path) -> str:
+class HidKick:
+    """For --usb-host: once both HID devices are published, presses a key and moves the mouse through the QEMU
+    monitor (UNIX socket), so the interrupt-IN path delivers reports; done once both report."""
+
+    def __init__(self, monitor: Path) -> None:
+        self.monitor = monitor
+        self.buf = ""
+        self.kicked = False
+        self.done = False
+
+    def feed(self, text: str) -> None:
+        self.buf += text
+        if not self.kicked and self.buf.count("[RAVYN-USB] Published native IOHIDDevice") >= 2:
+            self.kicked = True
+            time.sleep(1.0)  # the interrupt-IN transfers are armed right after publishing
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as mon:
+                mon.connect(str(self.monitor))
+                for cmd in ("sendkey a", "mouse_move 20 10", "sendkey b", "mouse_move -5 5"):
+                    mon.sendall(cmd.encode() + b"\n")
+                    time.sleep(0.3)
+        if self.buf.count("first HID report") >= 2:
+            self.done = True
+
+
+def run_interactive(cmd: list[str], script: SerialScript, timeout: int, live_log: Path,
+                    kick: HidKick | None = None) -> str:
     """Runs QEMU with the serial console on a pipe: the output goes to live_log as it arrives (long userland
     boots), script answers prompts, and the run ends at script.done or after timeout seconds."""
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -96,7 +122,7 @@ def run_interactive(cmd: list[str], script: SerialScript, timeout: int, live_log
     log = []
     deadline = time.monotonic() + timeout
     with live_log.open("w") as live:
-        while not script.done and time.monotonic() < deadline and proc.poll() is None:
+        while not script.done and not (kick and kick.done) and time.monotonic() < deadline and proc.poll() is None:
             ready, _, _ = select.select([proc.stdout], [], [], 1.0)
             data = proc.stdout.read() if ready else b""
             if not data:
@@ -105,6 +131,8 @@ def run_interactive(cmd: list[str], script: SerialScript, timeout: int, live_log
             log.append(text)
             live.write(text)
             live.flush()
+            if kick:
+                kick.feed(text)
             for line in script.feed(text):
                 time.sleep(0.5)  # let the shell finish drawing its prompt
                 proc.stdin.write(line.encode())
@@ -173,6 +201,7 @@ def usb_host_checks(log: str) -> list[tuple[bool, str]]:
         (re.search(r"\[RAVYN-USB\] xHCI0 ONLINE!", log) is not None, "xHCI controller running"),
         (len(re.findall(r"VID:PID=0627:0001 class=0", log)) >= 2, "keyboard and mouse enumerated"),
         (log.count("[RAVYN-USB] Published native IOHIDDevice") >= 2, "both published as IOHIDDevices"),
+        (log.count("first HID report") >= 2, "key press and mouse move arrived as HID reports"),
         ("panic(cpu" not in log, "no kernel panic"),
     ]
 
@@ -307,9 +336,12 @@ def main() -> int:
                     + (("-monitor", f"unix:{args.monitor},server,nowait") if args.monitor else ()),
                     machine=(",iommu=smmuv3" if args.smmuv3 else "") + (",highmem-ecam=on" if args.usb_host else ""),
                     ramfb=not args.no_gop)
-        if args.send or args.until or args.live_log:
+        kick = HidKick(work / "mon.sock") if args.usb_host else None
+        if kick:
+            qemu["extra"] += ("-monitor", f"unix:{kick.monitor},server,nowait")
+        if args.send or args.until or args.live_log or kick:
             log = run_interactive(qemu_smoke.qemu_command(esp, work, **qemu), SerialScript(args.send, args.until),
-                                  args.timeout, args.live_log or work / "live.log")
+                                  args.timeout, args.live_log or work / "live.log", kick)
         else:
             log, _ = qemu_smoke.run_qemu(esp, work, expect_exit=False, **qemu)
         (work / "xnu-serial.log").write_text(log)
