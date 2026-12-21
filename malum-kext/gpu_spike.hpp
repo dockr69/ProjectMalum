@@ -13,6 +13,7 @@
  *                                                          10 an ir3 compute shader (cs_iota) through an IB
  *                                                          11 cs_saxpy: float FMA, two UAVs, a constant buffer
  *                                                          12 a sysmem draw: a RECTLIST into a 32x32 RGBA8 target
+ * After step 9, with irq_probe: the interrupt line probe (gpu_spike_irq.cpp), read-only on the GIC.
  * Nothing claims a step it did not run. */
 
 #include <stddef.h>
@@ -22,7 +23,7 @@
 
 namespace ravyn::gpu_spike {
 
-enum class Win : uint8_t { Gcc, Gpucc, Gpu, Gmu, Rscc, Pdc, Smmu };
+enum class Win : uint8_t { Gcc, Gpucc, Gpu, Gmu, Rscc, Pdc, Smmu, Gicd };
 
 enum : int { kOk = 0, kSkipped = 1, kIo = -5, kNoMem = -12, kInval = -22, kNotBuilt = -38, kTimeout = -60 };
 
@@ -50,6 +51,7 @@ struct Firmware {
 struct Request {
     uint32_t last_step; /* malum_gpu_spike=N; 0 = do nothing */
     bool cooled;        /* malum_gpu_cooled=1: fan or heatsink confirmed; without it only steps 0-1 run */
+    bool irq_probe = false; /* malum_gpu_irqprobe=1: after step 9, which GIC line the fence IRQ raises */
 };
 
 struct Outcome {

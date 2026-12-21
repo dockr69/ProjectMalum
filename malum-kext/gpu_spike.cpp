@@ -195,6 +195,12 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req, Handoff *out) 
                            state.gpu_user.phys, &state, handoff_flush, handoff_set_ttbr0, handoff_kick,
                            handoff_recover};
     }
+    if (req.irq_probe && reached >= 9) {
+        if (out)
+            e.log("[Q8B-GPU] irq probe skipped: the GPU goes to the accelerator (its fences are the service's)\n", 0, 0);
+        else
+            (void)probe_irq_line(state);
+    }
     return Outcome{reached, last < req.last_step ? kSkipped : kOk};
 }
 

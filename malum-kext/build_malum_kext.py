@@ -57,7 +57,7 @@ SOURCES_Q8B = ["kext_runtime.cpp", "nvme_core.cpp", "nvme_q8b.cpp", "iomfb_pi5.c
                "tc956x_mac.cpp", "qep8121_phy.cpp", "eth_port.cpp", "eth_tc956x.cpp", "eth_q8b.cpp",
                "gpu_gpucc.cpp", "gpu_gmu.cpp", "gpu_gmu_boot.cpp", "gpu_smmu.cpp", "gpu_spike.cpp",
                "gpu_spike_mem.cpp", "gpu_spike_gmu.cpp", "gpu_ring.cpp", "gpu_a690_init.cpp", "gpu_spike_cp.cpp",
-               "gpu_a690_cs.cpp", "gpu_spike_cs.cpp", "gpu_a690_draw.cpp", "gpu_spike_draw.cpp", "gpu_spike_recover.cpp",
+               "gpu_a690_cs.cpp", "gpu_spike_cs.cpp", "gpu_a690_draw.cpp", "gpu_spike_draw.cpp", "gpu_spike_recover.cpp", "gpu_spike_irq.cpp",
                "gpu_a690_vm.cpp", "gpu_a690_queue.cpp", "gpu_a690_service.cpp", "gpu_a690_uc.cpp",
                "gpu_a690_accel.cpp", "gpu_a690_spike.cpp", "q8b_thermal.cpp", "q8b_thermal_kext.cpp",
                "q8b_regdump.cpp", "q8b_disp_probe.cpp",

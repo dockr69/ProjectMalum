@@ -60,6 +60,8 @@ struct Fake {
     } pending[4] = {};
     uint32_t npending = 0;      /* drawn pixels waiting in the color CCU */
     uint32_t cp_rptr = 0, wptr_kicks = 0, trust_after_kick = 0;
+    uint32_t gpu_intid = 332;  /* where the RBBM interrupt reaches the GIC (sc8280xp.dtsi: SPI 300) */
+    uint32_t gicd_writes = 0, irq_mask_sets = 0;
     std::vector<std::string> events; /* the recovery's milestones in the order the hardware saw them */
     uint32_t itcm0 = 0xddccbbaau; /* the first ITCM word the CM3 expects (test image; real image: its own) */
     std::map<uint64_t, std::pair<uint8_t *, uint32_t>> dma; /* phys -> (cpu, size) */
@@ -270,7 +272,10 @@ void cp_runs_ring(uint32_t wptr) {
         const uint32_t count = type == 7 ? h & 0x3fffu : h & 0x7fu, op = (h >> 16) & 0x7fu;
         if (type == 7 && op == 0x3d && count == 3 && g.cp_writes)
             store(uint64_t(word(i + 2)) << 32 | word(i + 1), word(i + 3));
-        if (type == 7 && op == 0x46 && count == 4) store(uint64_t(word(i + 3)) << 32 | word(i + 2), word(i + 4));
+        if (type == 7 && op == 0x46 && count == 4) {
+            store(uint64_t(word(i + 3)) << 32 | word(i + 2), word(i + 4));
+            if (word(i + 1) & 0x80000000u) reg(Win::Gpu, 0x0201 * 4) |= 1u << 20; /* RBBM_INT_0_STATUS */
+        }
         if (type == 7 && op == 0x3f && count == 3) run_ib(uint64_t(word(i + 2)) << 32 | word(i + 1), word(i + 3));
         i = (i + 1 + count) % 8192;
     }
@@ -297,6 +302,10 @@ void gmu_answers_hfi() {
 uint32_t rd(void *, Win w, uint32_t off) {
     ++g.reads;
     if (w != Win::Gcc && w != Win::Gpucc) ++g.gpu_accesses;
+    /* GICD_ISPENDR: a level-sensitive line is pending while the RBBM drives it, enabled or not */
+    if (w == Win::Gicd && off == 0x200 + g.gpu_intid / 32 * 4 &&
+        (reg(Win::Gpu, 0x0201 * 4) & reg(Win::Gpu, 0x0038 * 4) & (1u << 20)))
+        return reg(w, off) | 1u << (g.gpu_intid % 32);
     return reg(w, off);
 }
 
@@ -330,6 +339,9 @@ void wr(void *, Win w, uint32_t off, uint32_t v) {
     }
     if (w == Win::Gpucc && off == 0x1508) g.events.emplace_back((v & 1u) ? "gx_clamp" : "gx_unclamp");
     if (w == Win::Gpu && off == 0x0808 * 4 && v == 3) g.events.emplace_back("sqe_halt");
+    if (w == Win::Gicd) ++g.gicd_writes;
+    if (w == Win::Gpu && off == 0x0037 * 4) reg(Win::Gpu, 0x0201 * 4) &= ~v; /* RBBM_INT_CLEAR_CMD */
+    if (w == Win::Gpu && off == 0x0038 * 4 && v) ++g.irq_mask_sets;
     if (w == Win::Gpu && off == 0x0016 * 4) reg(Win::Gpu, 0x0017 * 4) = v & 1u; /* RBBM_GBIF_HALT_ACK */
     if (w == Win::Gpu && off == 0x3c45 * 4) {
         reg(Win::Gpu, 0x3c46 * 4) = v; /* GBIF_HALT_ACK */
@@ -378,6 +390,8 @@ Env env() {
     reg(Win::Smmu, 0x20) = 0x10;            /* IDR0: 16 stream-match registers */
     reg(Win::Smmu, 0x24) = 3u << 28 | 8u;   /* IDR1: 4 KiB pages, 16 global pages, 8 context banks */
     reg(Win::Smmu, 0x0) = 0x1;              /* sCR0: client ports bypass (as reset) */
+    reg(Win::Gicd, 0x0004) = 0x1f;          /* GICD_TYPER: ITLinesNumber 31, INTIDs up to 1023 */
+    reg(Win::Gicd, 0x0000) = 0x50;          /* GICD_CTLR: ARE_NS, Group 1 NS enabled */
     for (uint32_t tcs : {0x346u, 0x3eeu, 0x496u, 0x53eu}) reg(Win::Rscc, tcs * 4) = 1; /* no RPMh vote pending */
     /* after UEFI: CX collapsed, every branch off, roots at the crystal */
     reg(Win::Gpucc, 0x106c) = 0x1;
@@ -859,7 +873,64 @@ bool recovery_failure_is_reported() {
     return true;
 }
 
+/* Research R3, read-only on the GIC: the fence's IRQ makes INTID 332 pending while RBBM_INT_0_MASK lets
+ * CACHE_FLUSH_TS through; nothing at the GIC is written, the mask is 0 again afterwards. */
+bool irq_probe_finds_the_line() {
+    const Env e = env();
+    Request r{9, true};
+    r.irq_probe = true;
+    CHECK(run(e, fw(), r).reached == 9);
+    CHECK(logged("irq probe: INTID 332 pending after the fence"));
+    CHECK(logged("irq probe: newly pending INTID 332"));
+    CHECK(logged("irq probe: after the clear INTID 332 pending 0"));
+    CHECK(reg(Win::Gpu, 0x0038 * 4) == 0 && g.irq_mask_sets == 1 && g.gicd_writes == 0);
+    return true;
+}
+
+/* Wired elsewhere than the Linux DT says: the ISPENDR scan names the line that went pending. */
+bool irq_probe_names_another_line() {
+    const Env e = env();
+    g.gpu_intid = 333;
+    Request r{11, true};
+    r.irq_probe = true;
+    CHECK(run(e, fw(), r).reached == 11);
+    CHECK(logged("irq probe: INTID 332 not pending after the fence"));
+    CHECK(logged("irq probe: newly pending INTID 333"));
+    CHECK(reg(Win::Gpu, 0x0038 * 4) == 0 && g.gicd_writes == 0);
+    return true;
+}
+
+/* Firmware left INTID 332 enabled: raising it would hand XNU an interrupt nobody handles. Nothing is raised. */
+bool irq_probe_skips_an_enabled_line() {
+    const Env e = env();
+    reg(Win::Gicd, 0x100 + 332 / 32 * 4) = 1u << (332 % 32);
+    Request r{9, true};
+    r.irq_probe = true;
+    CHECK(run(e, fw(), r).reached == 9);
+    CHECK(logged("is enabled at the GIC"));
+    CHECK(g.irq_mask_sets == 0 && g.gicd_writes == 0);
+    return true;
+}
+
+/* Off without the boot-arg, and never on a GPU handed to the accelerator (its fence sequence is the service's). */
+bool irq_probe_gated() {
+    Env e = env();
+    CHECK(run(e, fw(), Request{9, true}).reached == 9);
+    CHECK(!logged("irq probe") && g.irq_mask_sets == 0);
+    e = env();
+    Handoff h{};
+    Request r{9, true};
+    r.irq_probe = true;
+    CHECK(run(e, fw(), r, &h).reached == 9 && h.ring);
+    CHECK(logged("irq probe skipped") && g.irq_mask_sets == 0);
+    return true;
+}
+
 const Scenario kScenarios[] = {
+    {"irq_probe_finds_the_line", irq_probe_finds_the_line},
+    {"irq_probe_names_another_line", irq_probe_names_another_line},
+    {"irq_probe_skips_an_enabled_line", irq_probe_skips_an_enabled_line},
+    {"irq_probe_gated", irq_probe_gated},
     {"recovery_after_hang", recovery_after_hang},
     {"recovery_failure_is_reported", recovery_failure_is_reported},
     {"recovery_gx_stuck_on", recovery_gx_stuck_on},

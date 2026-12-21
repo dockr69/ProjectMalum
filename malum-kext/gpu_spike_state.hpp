@@ -120,5 +120,6 @@ bool map_new(State &s, uint32_t size, uint64_t iova, uint32_t perm, Alloc &a, co
 bool cp_kick(State &s) noexcept;
 void cp_report(const State &s, uint32_t step) noexcept;
 bool wait_fence(State &s, uint32_t seqno) noexcept;
+int probe_irq_line(State &s) noexcept; /* after step 9: gpu_spike_irq.cpp */
 
 } // namespace ravyn::gpu_spike
