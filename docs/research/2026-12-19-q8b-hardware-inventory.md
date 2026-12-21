@@ -85,6 +85,8 @@ gelistete Power-Tree-Seite ("Power Tree(delete)") fehlt im PDF.
 - **I-PEX-Connector** mit `CSIIX4` -> SoC MIPI CSI 4-Lane (Kamera-Pfad) **[sch p49]**, **[sch p3]**.
 - **M.2 E-Key 2230** fuer WiFi 6E / BT 5.3: PCIe x1 + BT-HCI-UART (`BT_HCI_UART_*`), `COEX1..3`,
   PCM (`AP_PCM_IN/OUT`), `CLKREQ0/1`, `M2_WAKE`, `BT_M2_EN` **[sch p39]**, **[docs]**.
+  Fitted card: MediaTek MT7925 (owner). The DT `wlan-connector` also routes the slot's USB 2.0 to port 2 of
+  hub@3 (usb1a86,8091) on `usb@a400000` and its UART to a GENI serial port **[dts]**.
 - On-Board-Bausteine in den PCIe-Blättern: `PI6CBF18501ZLAIEX` (Clock-Buffer/Mux), `SY8892E`,
   `JW7107S` (Lastschalter), `QPS615_CORE` **[sch p46]**.
 
