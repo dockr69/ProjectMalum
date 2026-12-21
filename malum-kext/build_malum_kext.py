@@ -61,6 +61,7 @@ SOURCES_Q8B = ["kext_runtime.cpp", "nvme_core.cpp", "nvme_q8b.cpp", "iomfb_pi5.c
                "gpu_a690_vm.cpp", "gpu_a690_queue.cpp", "gpu_a690_service.cpp", "gpu_a690_uc.cpp",
                "gpu_a690_accel.cpp", "gpu_a690_spike.cpp", "q8b_thermal.cpp", "q8b_thermal_kext.cpp",
                "q8b_regdump.cpp", "q8b_disp_probe.cpp",
+               "q8b_usb_host.cpp", "usb_host_q8b.cpp", "xhci_rp1.cpp", "usb_storage_rp1.cpp",
                "malum_q8b_entry.cpp"]
 TARGET_SOURCES = {"pi5": SOURCES, "q8b": SOURCES_Q8B}
 ENTRY_SYMBOL = {"pi5": "ravyn_pi5_before_find_bsd_root", "q8b": "malum_q8b_before_find_bsd_root"}
@@ -92,6 +93,8 @@ def main() -> None:
                     help="board driver set: pi5 (default) or q8b")
     ap.add_argument("--usb-loopback", action="store_true",
                     help="q8b test build: the USB gadget runs on a scripted host (usb_loopback.cpp) under QEMU")
+    ap.add_argument("--xhci-qemu", action="store_true",
+                    help="q8b test build: the USB host runs on QEMU's qemu-xhci (high ECAM) instead of the board's DWC3")
     ap.add_argument("--eth-crossover", action="store_true",
                     help="q8b test build: MalumQ8BEthernet runs on two crossed test ports (eth_crossover.cpp) under QEMU")
     ap.add_argument("--apple-usb", action="store_true",
@@ -155,6 +158,10 @@ def main() -> None:
         f"-I{build}",
     ]
     sources = list(TARGET_SOURCES[args.target])
+    if args.target == "q8b":
+        cflags.append("-DMALUM_Q8B=1")  # shared Pi 5 drivers (xhci_rp1.cpp) in their Q8B form
+    if args.xhci_qemu:
+        cflags.append("-DMALUM_XHCI_QEMU=1")
     if args.usb_loopback:
         cflags.append("-DMALUM_USB_LOOPBACK=1")
         sources.insert(-1, "usb_loopback.cpp")

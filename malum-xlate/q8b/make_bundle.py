@@ -50,7 +50,8 @@ def trustcache_blob(paths: list[Path], extra_bins: list[Path] = ()) -> bytes:
     return trustcache.merged_blob(modules, [h for b in extra_bins for h in trustcache.macho_cdhashes(b.read_bytes())])
 
 
-def inject_q8b_kext(kernel: bytes, kc_ref: Path, usb_loopback: bool = False, eth_crossover: bool = False) -> bytes:
+def inject_q8b_kext(kernel: bytes, kc_ref: Path, usb_loopback: bool = False, eth_crossover: bool = False,
+                    xhci_qemu: bool = False) -> bytes:
     """The kernel with the q8b kext linked into FairPlayIOKit's dead RX/RW space and bsd_init's
     IOFindBSDRoot call hooked (build_malum_kext.py --target q8b). kc_ref supplies the KPI addresses."""
     with tempfile.TemporaryDirectory(prefix="malum-q8b-kext-") as tmp:
@@ -59,7 +60,8 @@ def inject_q8b_kext(kernel: bytes, kc_ref: Path, usb_loopback: bool = False, eth
         subprocess.run([sys.executable, str(KEXT_BUILD), "--target", "q8b", "--kc-ref", str(kc_ref),
                         "--kc-in", str(kc_in), "--kc-out", str(kc_out), "--build-dir", str(Path(tmp) / "build"),
                         *(["--usb-loopback"] if usb_loopback else []),
-                        *(["--eth-crossover"] if eth_crossover else [])],
+                        *(["--eth-crossover"] if eth_crossover else []),
+                        *(["--xhci-qemu"] if xhci_qemu else [])],
                        check=True)
         return kc_out.read_bytes()
 

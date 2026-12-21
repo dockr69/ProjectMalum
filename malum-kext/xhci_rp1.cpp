@@ -14,7 +14,9 @@
  */
 
 #include "xhci_rp1.hpp"
+#ifndef MALUM_Q8B
 #include "eth_rp1_macb.hpp"
+#endif
 #include "malum_platform.hpp"
 #include "usb_protocol.hpp"
 #include "usb_storage_rp1.hpp"
@@ -24,7 +26,9 @@ namespace ravyn::xhci {
 
 namespace {
 
+#ifndef MALUM_Q8B
 inline constexpr uint64_t kRp1DmaHiMask   = 0x1000000000ULL; /* RC_BAR4 64 GiB @ 0x10_0000_0000 */
+#endif
 inline constexpr uint32_t kNumControllers = 2u;
 inline constexpr uint32_t kMaxSlotsPerHc  = 16u;
 inline constexpr uint32_t kMaxHidDevs = 16u;
@@ -207,9 +211,17 @@ struct UsbDriverState {
 
 UsbDriverState *g_usb = nullptr;
 
+#ifdef MALUM_Q8B
+/* Q8B: the controller's stream bypasses apps_smmu (usb_host_q8b checks and sets that first): DMA = physical. */
+inline uint64_t to_rp1_dma(uint64_t host_pa) noexcept {
+    return host_pa;
+}
+uint32_t g_map_size = 0x10000u;
+#else
 inline uint64_t to_rp1_dma(uint64_t host_pa) noexcept {
     return host_pa | kRp1DmaHiMask;
 }
+#endif
 
 /* Pages handed back by free_dma_page. They stay allocated and mapped: the uncached alias comes from ml_io_map,
  * which has no exported unmap, and releasing a page while that mapping exists panics in pmap_recycle_page. */
@@ -1450,7 +1462,11 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
     hc.idx = idx;
     hc.lock = kpi_IOLockAlloc();
     if (!hc.lock) return false;
+#ifdef MALUM_Q8B
+    if (!hc.mmio.map(phys, g_map_size)) return false;
+#else
     if (!hc.mmio.map(phys, 0x10000u)) return false;
+#endif
 
     const uint32_t cap0 = hc.mmio.rd32(kCapLength);
     const uint32_t caplen = cap0 & 0xFFu;
@@ -1462,7 +1478,12 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
     }
 
     /* Configure Synopsys DWC3 global registers (rp1.dtsi: host mode + axi-pipe-limit=8) */
+#ifdef MALUM_Q8B
+    /* a bare xHCI (QEMU's qemu-xhci BAR in the test build) has no DWC3 global registers behind it */
+    const uint32_t snpsid = g_map_size > kDwc3Gsnpsid + 4u ? hc.mmio.rd32(kDwc3Gsnpsid) : 0u;
+#else
     const uint32_t snpsid = hc.mmio.rd32(kDwc3Gsnpsid);
+#endif
     if ((snpsid >> 16) == 0x5533u || (snpsid >> 16) == 0x3331u) {
         uint32_t gctl = hc.mmio.rd32(kDwc3Gctl);
         gctl = (gctl & ~(3u << 12)) | (1u << 12); /* PRTCAPDIR = Host */
@@ -1565,6 +1586,21 @@ bool init_controller(XhciController &hc, uint8_t idx, uint64_t phys) noexcept {
 
 }  // namespace
 
+#ifdef MALUM_Q8B
+bool register_usb_at(uint64_t phys, uint32_t size) noexcept {
+    if (g_usb) return true;
+    g_usb = static_cast<UsbDriverState *>(kpi_IOMallocData(sizeof(UsbDriverState)));
+    if (!g_usb) return false;
+    mem_zero(g_usb, sizeof(UsbDriverState));
+    g_map_size = size;
+    if (!init_controller(g_usb->hc[0], 0u, phys)) {
+        klog("[RAVYN-USB] xHCI @ 0x%llx did not come up -> no USB host\n", static_cast<unsigned long long>(phys));
+        return false;
+    }
+    kpi_IOCreateThread(xhci_worker_thread, nullptr);
+    return true;
+}
+#else
 bool register_usb() noexcept {
     if (g_usb) return true;
     g_usb = static_cast<UsbDriverState *>(kpi_IOMallocData(sizeof(UsbDriverState)));
@@ -1582,5 +1618,6 @@ bool register_usb() noexcept {
     kpi_IOCreateThread(xhci_worker_thread, nullptr);
     return true;
 }
+#endif
 
 }  // namespace ravyn::xhci

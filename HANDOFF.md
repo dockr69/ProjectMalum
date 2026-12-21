@@ -306,6 +306,13 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    Display-Probe (`malum_disp_probe=1`, nur mit GOP): roh geloggte DP2-/MDP-/INTF_6-Register für die
    Modeset-Planung. Board-Dateien 2026-12-21 abends: alle Kext-Bundles auf f4642ba, gpu-accel auf b9a0797,
    neu `thermal-test` (Grenze 40 °C) und `disp-probe` (a69504b); vorige in `alt-4793ad8/`.
+7. **USB-Host (Tastatur, Maus, Hubs, USB-Speicher):** fehlte bisher ganz (die Roadmap führte USB fälschlich als
+   gebaut). Jetzt läuft der Pi5-xHCI-Treiber `xhci_rp1.cpp` in seiner Q8B-Form (`#ifdef MALUM_Q8B`: DMA = physisch,
+   ein Controller, DWC3-Globals nur wenn im Fenster; der Pi5-Build bleibt byte-identisch, geprüft per ELF-Vergleich)
+   auf dem Multiport-DWC3 `usb@a400000` (USB-A-Buchsen). Vorprüfung `q8b_usb_host.cpp`: usb30_mp-GDSC und drei
+   Takte an (sonst nicht anfassen), Stream 0x800 per S2CR auf Bypass um apps_smmu (gleiche Regel wie der Stub
+   fürs Gadget). Am Board nur mit `malum_usb_host=1`. QEMU-Beweis: `qemu_xnu.py --usb-host` (qemu-xhci + usb-kbd +
+   usb-mouse, `highmem-ecam=on`, Testbuild `--xhci-qemu` findet den Controller über die ECAM).
 4. **Board-Dateien für Dienstag (2026-12-22) gebaut, Stand 0bdabce:** Loader + 11 Bundles (relay, relay-8cpu,
    kext-ncm, userland, gpu-step1/9/10/11/12, gpu-accel) + `a690_probe` in `~/Downloads/radxa-dragon-q8b/bundles`
    (LIESMICH Schritt 11 für den Accelerator); alte Dateien in `alt-1884f2e/`. gpu-accel danach mit `turnip/`

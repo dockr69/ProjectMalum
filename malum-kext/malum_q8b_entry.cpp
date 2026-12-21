@@ -13,6 +13,7 @@
 #include "nvme_q8b.hpp"
 #include "q8b_disp_probe.hpp"
 #include "q8b_thermal_kext.hpp"
+#include "usb_host_q8b.hpp"
 #include "usb_q8b.hpp"
 #include "usbdev_q8b.hpp"
 #include "vma2_kpi.hpp"
@@ -54,11 +55,14 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
 #else
             const bool usb = ravyn::usb_q8b::start_gadget(); /* silent without /chosen/malum-usb */
 #endif
+            /* USB host on the multiport DWC3 (USB-A ports): board only with malum_usb_host=1 for now */
+            const bool usb_host = ravyn::usb_host_q8b::start();
             /* Board-only GPU spike after display, NVMe, Ethernet and USB; silent without malum_gpu_spike=N */
             (void)ravyn::gpu_a690_spike::run_if_requested();
             ravyn::klog(
-                "[MALUM-Q8B] bring-up complete (thermal=%u display=%u nvme=%u usb=%u eth=%u) -> entering IOFindBSDRoot\n",
-                thermal ? 1u : 0u, display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u, eth ? 1u : 0u);
+                "[MALUM-Q8B] bring-up complete (thermal=%u display=%u nvme=%u usb=%u usb_host=%u eth=%u) -> entering "
+                "IOFindBSDRoot\n",
+                thermal ? 1u : 0u, display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u, usb_host ? 1u : 0u, eth ? 1u : 0u);
         }
     }
     return kpi_IOFindBSDRoot(rootName, rootNameSize, rootDev, flags);

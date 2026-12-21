@@ -15,7 +15,8 @@ builds a stub that sets GBPA.ABORT instead (negative control: NVMe admin command
 --kext the kext also drives QEMU's ramfb, which edk2 offers as the GOP, as the macOS display; --no-gop
 leaves ramfb out, and the kext must then register no display. --usb-loopback builds the kext with a scripted
 USB host (usb_loopback.cpp) behind its IOUSBDeviceController: Apple's device stack and NCM function must come
-up and attach a network interface (no USB hardware is involved).
+up and attach a network interface (no USB hardware is involved). --usb-host builds the kext's USB host for QEMU:
+it drives a qemu-xhci with a keyboard and a mouse and must publish both as IOHIDDevices.
 """
 from __future__ import annotations
 
@@ -160,6 +161,22 @@ def usb_checks(log: str) -> list[tuple[bool, str]]:
     ]
 
 
+QEMU_USB_HOST_DEVICES = ("-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0",
+                         "-device", "usb-mouse,bus=xhci.0")
+
+
+def usb_host_checks(log: str) -> list[tuple[bool, str]]:
+    """(passed, description) for the USB host test build (--usb-host): the kext's xHCI driver on QEMU's
+    qemu-xhci enumerates the keyboard and the mouse and publishes both as IOHIDDevices for Apple's HID stack."""
+    return [
+        ("[Q8B-USBH] test build: qemu-xhci at" in log, "qemu-xhci found on the ECAM"),
+        (re.search(r"\[RAVYN-USB\] xHCI0 ONLINE!", log) is not None, "xHCI controller running"),
+        (len(re.findall(r"VID:PID=0627:0001 class=0", log)) >= 2, "keyboard and mouse enumerated"),
+        (log.count("[RAVYN-USB] Published native IOHIDDevice") >= 2, "both published as IOHIDDevices"),
+        ("panic(cpu" not in log, "no kernel panic"),
+    ]
+
+
 def eth_checks(log: str) -> list[tuple[bool, str]]:
     """(passed, description) for MalumQ8BEthernet on the crossover test backend (--eth-crossover): both
     controllers attached and one frame each way through the port logic into the family's input path."""
@@ -225,6 +242,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="kext test build whose USB gadget runs on a scripted host (implies --kext)")
     ap.add_argument("--eth-crossover", action="store_true",
                     help="kext test build whose Ethernet runs on two crossed test ports (implies --kext)")
+    ap.add_argument("--usb-host", action="store_true",
+                    help="kext test build whose USB host runs on a qemu-xhci with a keyboard and a mouse (implies --kext)")
     ap.add_argument("--no-gop", action="store_true", help="no ramfb, so UEFI has no GOP framebuffer")
     ap.add_argument("--smmuv3", action="store_true", help="PCIe behind QEMU's SMMUv3; the stub bypasses it")
     ap.add_argument("--smmu-abort-test", action="store_true",
@@ -239,7 +258,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
     args = ap.parse_args(argv)
     args.gic_relay = args.gic_relay or args.ds0
-    args.kext = args.kext or args.usb_loopback or args.eth_crossover
+    args.kext = args.kext or args.usb_loopback or args.eth_crossover or args.usb_host
     if args.smmu_abort_test and not (args.smmuv3 and args.kext and args.nvme):
         ap.error("--smmu-abort-test needs --smmuv3 --kext --nvme")
     return args
@@ -253,7 +272,7 @@ def bundle_kwargs(args: argparse.Namespace) -> dict:
                 cpus=args.cpus, gic_relay="force" if args.gic_relay else None,
                 pcie_smmu=f"bypass:{QEMU_SMMUV3:#x}" if args.smmuv3 else None,
                 kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel, args.usb_loopback,
-                                                            args.eth_crossover))
+                                                            args.eth_crossover, args.usb_host))
                 if args.kext else None,
                 root_dev=args.root_dev, extra_args=args.extra_args)
 
@@ -284,8 +303,10 @@ def main() -> int:
         # edk2 passes its DTB, which gate G8 reads, only without ACPI: --gic-relay sees DS = 1, --ds0 nothing
         qemu = dict(cpu=args.cpu, acpi=not args.gic_relay or args.ds0, mem=f"{qemu_ram_gib(args.min_phys)}G",
                     smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus,
-                    extra=nvme_args(args.nvme) + (("-monitor", f"unix:{args.monitor},server,nowait") if args.monitor else ()),
-                    machine=",iommu=smmuv3" if args.smmuv3 else "", ramfb=not args.no_gop)
+                    extra=nvme_args(args.nvme) + (QEMU_USB_HOST_DEVICES if args.usb_host else ())
+                    + (("-monitor", f"unix:{args.monitor},server,nowait") if args.monitor else ()),
+                    machine=(",iommu=smmuv3" if args.smmuv3 else "") + (",highmem-ecam=on" if args.usb_host else ""),
+                    ramfb=not args.no_gop)
         if args.send or args.until or args.live_log:
             log = run_interactive(qemu_smoke.qemu_command(esp, work, **qemu), SerialScript(args.send, args.until),
                                   args.timeout, args.live_log or work / "live.log")
@@ -313,6 +334,7 @@ def main() -> int:
         checks += display_checks(log, not args.no_gop) if args.kext else []
         checks += usb_checks(log) if args.usb_loopback else []
         checks += eth_checks(log) if args.eth_crossover else []
+        checks += usb_host_checks(log) if args.usb_host else []
         for passed, what in checks:
             print(f"[xnu] {'PASS' if passed else 'FAIL'}: {what}")
             ok = ok and passed
