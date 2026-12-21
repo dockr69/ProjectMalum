@@ -7,6 +7,9 @@
 
 /* NVMe controllers (class 01/08/02): prints each, stores up to `cap` usable ones. With enable_first the first
  * usable one gets memory decode and bus mastering; one that refuses is reported and not stored. */
+/* Every function UEFI enumerated: "[Q8B] G10 PCI SSSS:BB:DD.F VVVV:DDDD class CCCCCC [link GenN xW]". Read-only;
+ * for slots Malum does not drive yet (the MT7925 Wi-Fi card in the E-key slot, research R6). */
+void g10_pci_census(void);
 size_t g10_nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_first);
 
 /* TC956x Ethernet functions 0 and 1 (1179:0220): fills eth[fn] and returns a bit per usable function

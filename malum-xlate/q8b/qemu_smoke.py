@@ -136,6 +136,10 @@ def probe_run(esp: Path, work: Path, c: Checks) -> None:
                       r"size=0x0*[1-9a-f][0-9a-f]* xlat=0x0+\r?\n", out) is not None,
             "probe: G10 lists the QEMU NVMe controller with its BAR0")
     c.check("[Q8B] G10 no TC956x Ethernet enumerated by UEFI" in out, "probe: G10 finds no TC956x on QEMU virt")
+    c.check(re.search(r"\[Q8B\] G10 PCI [0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7] 1b36:0010 class 010802", out)
+            is not None, "probe: the G10 census lists every function UEFI enumerated (QEMU NVMe 1b36:0010)")
+    c.check(re.search(r"\[Q8B\] G10 PCI [0-9a-f]{4}:00:00\.0 1b36:0008 class 060000", out) is not None,
+            "probe: the G10 census lists the host bridge too (1b36:0008)")
     # virt without iommu= has no SMMU; on the board G9 reads MMIO, so probe.txt must hold G8 before it
     c.check("[Q8B] G9 not checked: no SMMU in the firmware DTB" in out, "probe: G9 finds no SMMU on QEMU virt")
     saved = (esp / "malum" / "probe.txt").read_text("utf-8", "replace") if (esp / "malum" / "probe.txt").is_file() else ""
