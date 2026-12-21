@@ -12,7 +12,15 @@
  */
 
 #include "sdhci_bcm2712.hpp"
+#include "board_info.hpp"
+#include "boot_device.hpp"
 #include "led_bcm2712.hpp"
+#include "partition_map.hpp"
+#include "sd_cid.hpp"
+#include "sd_reader_info.hpp"
+#include "sd_retune.hpp"
+#include "storage_props.hpp"
+#include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::sdhci {
@@ -54,13 +62,33 @@ inline constexpr uint32_t kCfgCqCapability   = kCfgBase + 0x04Cu;
 inline constexpr uint32_t kCfgMax50MhzMode   = kCfgBase + 0x1ACu;
 
 /* BCM2712 Always-On GPIO (gio_aon @ 0x107d517c00)
- * bcm2712-rpi-5-b.dts:
+ * bcm2712-rpi-5-b.dts (&sdio1):
  *   pin 3: sd_io_1v8_reg (0 = 3.3V, 1 = 1.8V)
- *   pin 4: sd_vcc_reg    (0 = OFF,  1 = 3.3V ON) */
+ *   pin 4: sd_vcc_reg    (0 = OFF,  1 = 3.3V ON)
+ *   pin 5: cd-gpios = <&gio_aon 5 GPIO_ACTIVE_LOW> (0 = present, 1 = absent) */
 inline constexpr uint32_t kGioData  = 0x04u;
 inline constexpr uint32_t kGioIoDir = 0x08u;
 inline constexpr uint32_t kPinIo1v8 = (1u << 3);
 inline constexpr uint32_t kPinVccEn = (1u << 4);
+inline constexpr uint32_t kPinCdetN = (1u << 5);
+
+/* BCM2712 AON pin controller (pinctrl_aon @ 0x107d510700, 0x20 bytes). The Pi 5 DT gives sdio1
+ * pinctrl-0 = <&emmc_aon_cd_pins>: aon_gpio5, function "sd_card_g", bias-pull-up. SD_CDET_N is an
+ * open switch to GND, so without that pull-up an empty slot floats low and reads "inserted".
+ * Register field positions (hardware facts, from the pin tables in Linux pinctrl-bcm2712.c; no
+ * code taken): mux = 4-bit field at word 3 bit 20; pull = 2-bit field (2 = up):
+ *   C0/C1: pull word 7 bit 0,  sd_card_g = fsel 6      D0: pull word 5 bit 28, sd_card_g = fsel 4
+ * From Pectin (configure_cd_pin), with Malum's board::is_bcm2712_d0(). */
+inline constexpr uint64_t kPinctrlAonPhys = 0x107d510700ULL;
+inline constexpr uint32_t kAon5MuxWord = 3u;
+inline constexpr uint32_t kAon5MuxShift = 20u;
+inline constexpr uint32_t kPullUp = 2u;
+struct AonCdLayout {
+    const char *name;
+    uint32_t pull_word, pull_shift, fsel_sd_card_g;
+};
+inline constexpr AonCdLayout kAonCdC0 = {"C0", 7u, 0u, 6u};
+inline constexpr AonCdLayout kAonCdD0 = {"D0", 5u, 28u, 4u};
 
 /* SDHCI Host Control 2 (16-bit @ 0x3E) bits */
 inline constexpr uint16_t kHc2UhsMask   = 0x0007u;
@@ -93,12 +121,16 @@ struct PhysSeg {
     uint32_t len;
 };
 
-/* Object layout: 0x200 bytes total (base IOBlockStorageDevice <= 0x100 bytes). */
+/* Object layout: 0x200 bytes total (base IOBlockStorageDevice <= 0x100 bytes).
+ * Each published card instance carries a generation at kCardGenOffset so callbacks on a
+ * terminated IOBlockStorageDevice never touch a newly inserted card (from Pectin). */
 inline constexpr uint32_t kInstanceSize = 0x200u;
+inline constexpr uint32_t kCardGenOffset = 0x1F0u;
 
 struct Controller {
     MmioRegion mmio;
     MmioRegion gio_aon;
+    MmioRegion pinctrl_aon;
     IOLock *lock;
 
     /* Physically-backed DMA descriptor ring + 512 KiB data buffer */
@@ -122,13 +154,63 @@ struct Controller {
     bool has_cmd23;
     bool read_only;
     bool online;
+    bool removable;
+    bool card_present;
+    bool card_changed;
+    bool is_root_card;
+    bool publish_deferred;
+    bool hw_ready;     /* MMIO + DMA set up; the slot can be (re)initialized */
+    bool cd_pulled_up; /* SD_CDET_N pull-up applied: the CD pin can be trusted */
+    bool ejected;      /* software eject: slot powered off until the card is pulled */
+    bool monitor_started;
+    uint32_t next_gen;
+    uint32_t active_gen; /* generation of the published instance, 0 = none */
+    IOService *svc;
     const char *mode_name;
+    sd::CardIdentity ident;
+    uint32_t cid[4]; /* raw CMD2 response, for the Card Reader serial and date */
+    uint8_t scr[8];  /* ACMD51 SCR, valid when has_scr */
+    bool has_scr;
+
+    /* Bus error recovery (sd_retune.hpp). speed_mode stays None during card init so the init
+     * ladder keeps its own fallback; it is set once the final mode is chosen. */
+    retune::Mode speed_mode;
+    retune::Policy retune;
+    bool retune_enabled;
+    uint8_t g1_mask;   /* CMD6 group 1 support bits */
+    uint8_t cur_lim;   /* CMD6 group 4 current limit chosen at init */
+    uint32_t last_err; /* error status of the last failed transfer attempt */
+    uint32_t retunes_total;
+    uint32_t step_downs_total;
 };
 
 Controller g_ctl{};
 CustomMetaClass g_meta{};
 uint64_t *g_vptr = nullptr;
-void *g_instance = nullptr;
+void update_reader_card(bool present) noexcept; /* Card Reader nodes, below */
+
+inline uint32_t *instance_gen_ref(void *self) noexcept {
+    return reinterpret_cast<uint32_t *>(static_cast<uint8_t *>(self) + kCardGenOffset);
+}
+
+inline bool is_active_instance(const void *self) noexcept {
+    if (!self) return false;
+    const uint32_t gen = __atomic_load_n(
+        reinterpret_cast<const uint32_t *>(static_cast<const uint8_t *>(self) + kCardGenOffset),
+        __ATOMIC_ACQUIRE);
+    return gen != 0u && gen == __atomic_load_n(&g_ctl.active_gen, __ATOMIC_ACQUIRE);
+}
+
+/* Single-sample SD_CDET_N (active low), trusted only with the pull-up applied and pin 5 an input. */
+inline bool cd_pin_trusted() noexcept {
+    return g_ctl.gio_aon.valid() && g_ctl.cd_pulled_up && (g_ctl.gio_aon.rd32(kGioIoDir) & kPinCdetN) != 0u;
+}
+inline bool card_physically_present() noexcept {
+    return cd_pin_trusted() && sd::cd_pin_present(g_ctl.gio_aon.rd32(kGioData));
+}
+inline bool card_physically_absent() noexcept {
+    return cd_pin_trusted() && !sd::cd_pin_present(g_ctl.gio_aon.rd32(kGioData));
+}
 
 /* =========================================================================
  * Low-level BCM2712 GPIO / PHY / Clock / Command Helpers
@@ -523,6 +605,7 @@ bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
             const uint32_t aerr = g_ctl.mmio.rd32(kRegAdmaErr);
             const uint32_t cerr = g_ctl.mmio.rd32(kRegAutoCmdErr) & 0xFFFFu;
             g_ctl.mmio.wr32(kRegIntStatus, st);
+            g_ctl.last_err = st;
             klog("[RAVYN-SDHCI] ADMA2 err st=0x%08x admaErr=0x%x acmdErr=0x%x lba=%llu cnt=%u\n",
                  st, aerr, cerr, static_cast<unsigned long long>(lba), count);
             return false;
@@ -538,7 +621,10 @@ bool transfer_adma2_once(uint64_t lba, uint32_t count, bool is_read) noexcept {
             udelay(1u);
         }
     }
-    if (!xfer_ok) return false;
+    if (!xfer_ok) {
+        g_ctl.last_err = retune::kErrDataTimeout; /* no completion: treat like a data timeout */
+        return false;
+    }
 
     if (is_read) {
         cpu_cache_clean_inv(g_ctl.bounce, total_bytes);
@@ -579,6 +665,7 @@ bool transfer_pio_once(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
             const uint32_t aerr = g_ctl.mmio.rd32(kRegAdmaErr);
             const uint32_t cerr = g_ctl.mmio.rd32(kRegAutoCmdErr) & 0xFFFFu;
             g_ctl.mmio.wr32(kRegIntStatus, st);
+            g_ctl.last_err = st;
             klog("[RAVYN-SDHCI] ADMA2 err st=0x%08x admaErr=0x%x acmdErr=0x%x lba=%llu cnt=%u\n",
                  st, aerr, cerr, static_cast<unsigned long long>(lba), count);
             return false;
@@ -591,7 +678,10 @@ bool transfer_pio_once(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
         if (i < 512u) __asm__ volatile("yield");
         else udelay(1u);
     }
-    if (!cmd_ok) return false;
+    if (!cmd_ok) {
+        g_ctl.last_err = retune::kErrCmdTimeout;
+        return false;
+    }
 
     auto *data_port = reinterpret_cast<volatile uint32_t *>(g_ctl.mmio.raw() + kRegDataPort);
     const uint32_t ready_bit = is_read ? 0x20u : 0x10u;
@@ -602,6 +692,7 @@ bool transfer_pio_once(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
             const uint32_t st = g_ctl.mmio.rd32(kRegIntStatus);
             if ((st & 0x8000u) != 0u) {
                 g_ctl.mmio.wr32(kRegIntStatus, st);
+                g_ctl.last_err = st;
                 return false;
             }
             if ((st & ready_bit) != 0u) {
@@ -612,7 +703,10 @@ bool transfer_pio_once(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
             if (i < 2048u) __asm__ volatile("yield");
             else udelay(1u);
         }
-        if (!blk_ready) return false;
+        if (!blk_ready) {
+            g_ctl.last_err = retune::kErrDataTimeout;
+            return false;
+        }
 
         auto *words = reinterpret_cast<uint32_t *>(buf + static_cast<size_t>(b) * 512u);
         if (is_read) {
@@ -630,6 +724,7 @@ bool transfer_pio_once(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
             const uint32_t aerr = g_ctl.mmio.rd32(kRegAdmaErr);
             const uint32_t cerr = g_ctl.mmio.rd32(kRegAutoCmdErr) & 0xFFFFu;
             g_ctl.mmio.wr32(kRegIntStatus, st);
+            g_ctl.last_err = st;
             klog("[RAVYN-SDHCI] ADMA2 err st=0x%08x admaErr=0x%x acmdErr=0x%x lba=%llu cnt=%u\n",
                  st, aerr, cerr, static_cast<unsigned long long>(lba), count);
             return false;
@@ -642,19 +737,134 @@ bool transfer_pio_once(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf)
         if (i < 512u) __asm__ volatile("yield");
         else udelay(1u);
     }
-    if (!xfer_ok) return false;
+    if (!xfer_ok) {
+        g_ctl.last_err = retune::kErrDataTimeout;
+        return false;
+    }
 
     if (!is_read) wait_inhibit(0x02u, 1000u);
     return true;
 }
 
+/* =========================================================================
+ * Bus error recovery: re-tune, then step the bus speed down (sd_retune.hpp)
+ * ========================================================================= */
+const char *mode_label(retune::Mode m) noexcept {
+    switch (m) {
+    case retune::Mode::Sdr104:
+        return "UHS-SDR104";
+    case retune::Mode::Sdr50:
+        return "UHS-SDR50";
+    case retune::Mode::Ddr50:
+        return "UHS-DDR50";
+    case retune::Mode::Hs:
+        return g_ctl.uhs_1v8 ? "UHS-SDR25" : "HS-50";
+    default:
+        return "DS-25";
+    }
+}
+
+void publish_bus_state() noexcept {
+    if (!g_ctl.svc) return;
+    kpi_IORegistryEntry_setPropStr(g_ctl.svc, "BusMode", g_ctl.mode_name);
+    kpi_IORegistryEntry_setPropU64(g_ctl.svc, "BusRetunes", g_ctl.retunes_total, 32u);
+    kpi_IORegistryEntry_setPropU64(g_ctl.svc, "BusSpeedStepDowns", g_ctl.step_downs_total, 32u);
+}
+
+/* Re-run CMD19 tuning at the current speed. Clearing Sampling Clock Select first resets the
+ * tuning circuit (SDHCI 3.00 Host Control 2), so the search starts fresh rather than from the
+ * phase that just failed. The card stays in transfer state; CMD19 is legal there. */
+bool retune_bus() noexcept {
+    const uint16_t hc2 = g_ctl.mmio.rd16(kRegHostCtl2_16);
+    g_ctl.mmio.wr16(kRegHostCtl2_16, static_cast<uint16_t>(hc2 & ~kHc2TunedClk));
+    uint32_t loops = 0u;
+    const bool tuned = execute_tuning(&loops);
+    ++g_ctl.retunes_total;
+    klog("[RAVYN-SDHCI] re-tune #%u at %s after err=0x%08x: %s (loops=%u)\n", g_ctl.retunes_total,
+         g_ctl.mode_name, g_ctl.last_err, tuned ? "locked" : "FAILED", loops);
+    return tuned;
+}
+
+/* Switch the selected card and the host to one slower mode. The clock drops to 25 MHz first so
+ * the CMD6 status read is not itself hit by the errors we are escaping. */
+bool apply_speed_mode(retune::Mode m) noexcept {
+    uint32_t access = 1u; /* CMD6 group 1 function: 1 HS/SDR25, 2 SDR50, 4 DDR50 */
+    uint32_t hz = 50000000u;
+    uint16_t uhs = g_ctl.uhs_1v8 ? kHc2UhsSdr25 : uint16_t{0u};
+    if (m == retune::Mode::Sdr50) {
+        access = 2u;
+        hz = 100000000u;
+        uhs = kHc2UhsSdr50;
+    } else if (m == retune::Mode::Ddr50) {
+        access = 4u;
+        uhs = kHc2UhsDdr50;
+    } else if (m != retune::Mode::Hs) {
+        return false;
+    }
+    set_clock(25000000u);
+    if (!switch_cmd6_mode(access, m == retune::Mode::Hs ? 0u : g_ctl.cur_lim)) return false;
+    const uint16_t hc2 = g_ctl.mmio.rd16(kRegHostCtl2_16) & ~(kHc2UhsMask | kHc2TunedClk);
+    g_ctl.mmio.wr16(kRegHostCtl2_16, static_cast<uint16_t>(hc2 | uhs));
+    if (!set_clock(hz)) return false;
+    if (retune::is_tuned(m) && !execute_tuning(nullptr)) return false;
+    g_ctl.speed_mode = m;
+    g_ctl.mode_name = mode_label(m);
+    g_ctl.active_mhz = hz / 1000000u;
+    return true;
+}
+
+void step_down_bus() noexcept {
+    const char *from = g_ctl.mode_name;
+    for (auto m = retune::next_lower(g_ctl.speed_mode, g_ctl.g1_mask); m != retune::Mode::None;
+         m = retune::next_lower(m, g_ctl.g1_mask)) {
+        if (apply_speed_mode(m)) {
+            ++g_ctl.step_downs_total;
+            klog("[RAVYN-SDHCI] bus speed step-down %s -> %s (%u MHz) after repeated errors\n", from,
+                 g_ctl.mode_name, g_ctl.active_mhz);
+            publish_bus_state();
+            return;
+        }
+        klog("[RAVYN-SDHCI] step-down to %s failed, trying the next one\n", mode_label(m));
+    }
+    /* Nothing switched: keep the card's current function at 25 MHz, which every mode tolerates. */
+    set_clock(25000000u);
+    g_ctl.speed_mode = retune::Mode::None;
+    g_ctl.mode_name = "DS-25";
+    g_ctl.active_mhz = 25u;
+    ++g_ctl.step_downs_total;
+    klog("[RAVYN-SDHCI] bus speed step-down %s -> 25 MHz fallback (no CMD6 switch succeeded)\n", from);
+    publish_bus_state();
+}
+
+/* Returns true when the bus changed speed, so the caller may grant extra attempts. */
+bool recover_bus(uint32_t err) noexcept {
+    auto action = g_ctl.retune.on_error(g_ctl.speed_mode, g_ctl.g1_mask, err);
+    if (action == retune::Action::Retune) {
+        action = g_ctl.retune.after_retune(retune_bus());
+        if (action == retune::Action::None) publish_bus_state();
+    }
+    if (action != retune::Action::StepDown) return false;
+    step_down_bus();
+    return true;
+}
+
 bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept {
     const bool can_adma = g_ctl.use_adma2 && (buf == g_ctl.bounce);
-    for (int attempt = 0; attempt < 3; ++attempt) {
-        if (can_adma && attempt < 2) {
-            if (transfer_adma2_once(lba, count, is_read)) return true;
+    /* Three attempts as before (the last one PIO); each speed step-down earns two more, and the
+     * ladder has at most three steps, so the loop stays bounded. */
+    uint32_t max_attempts = 3u;
+    for (uint32_t attempt = 0; attempt < max_attempts; ++attempt) {
+        g_ctl.last_err = 0u;
+        if (can_adma && attempt + 1u < max_attempts) {
+            if (transfer_adma2_once(lba, count, is_read)) {
+                g_ctl.retune.on_success();
+                return true;
+            }
         } else {
-            if (transfer_pio_once(lba, count, is_read, buf)) return true;
+            if (transfer_pio_once(lba, count, is_read, buf)) {
+                g_ctl.retune.on_success();
+                return true;
+            }
         }
         reset_lines(0x06u);
         if (count > 1u) {
@@ -662,9 +872,11 @@ bool transfer(uint64_t lba, uint32_t count, bool is_read, uint8_t *buf) noexcept
             send_cmd(12u, 0u, kResp48Busy, r);
         }
         udelay(1000u);
+        if (g_ctl.retune_enabled && recover_bus(g_ctl.last_err)) max_attempts += 2u;
     }
-    klog("[RAVYN-SDHCI] transfer failed after 3 attempts (lba=%llu cnt=%u rd=%d adma=%d)\n",
-         static_cast<unsigned long long>(lba), count, is_read ? 1 : 0, can_adma ? 1 : 0);
+    klog("[RAVYN-SDHCI] transfer failed after %u attempts (lba=%llu cnt=%u rd=%d adma=%d mode=%s)\n",
+         max_attempts, static_cast<unsigned long long>(lba), count, is_read ? 1 : 0, can_adma ? 1 : 0,
+         g_ctl.mode_name);
     return false;
 }
 
@@ -692,6 +904,12 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     g_ctl.uhs_1v8 = false;
     g_ctl.has_cmd23 = false;
     g_ctl.mode_name = "HS-50";
+    /* No bus recovery while init probes speeds; it has its own fallback. */
+    g_ctl.speed_mode = retune::Mode::None;
+    g_ctl.retune.on_success();
+    g_ctl.g1_mask = 0u;
+    g_ctl.cur_lim = 0u;
+    retune::Mode final_mode = retune::Mode::None;
 
     /* Configure BCM2712 Delay-Line PHY before card init */
     cfg_init_2712(base_mhz);
@@ -771,8 +989,13 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
         klog("[RAVYN-SDHCI] CMD2 failed\n");
         return false;
     }
-    const uint32_t cid3 = resp[3];
-    const uint32_t cid2 = resp[2];
+    const uint32_t cid_resp[4] = {resp[0], resp[1], resp[2], resp[3]};
+    const uint32_t cid3 = cid_resp[3];
+    const uint32_t cid2 = cid_resp[2];
+    g_ctl.ident = sd::decode_sdhci_cid(cid_resp, g_ctl.sdhc);
+    for (uint32_t i = 0; i < 4u; ++i)
+        g_ctl.cid[i] = cid_resp[i];
+    g_ctl.has_scr = false;
 
     if (!send_cmd(3u, 0u, kResp48, resp)) {
         klog("[RAVYN-SDHCI] CMD3 failed\n");
@@ -814,6 +1037,9 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     if (send_cmd(55u, g_ctl.rca, kResp48, resp) && read_small_pio(51u, 0u, 8u, scr)) {
         /* SCR[33] = byte 3 bit 1 -> SET_BLOCK_COUNT (CMD23) supported */
         g_ctl.has_cmd23 = ((scr[3] & 0x02u) != 0u);
+        for (uint32_t i = 0; i < 8u; ++i)
+            g_ctl.scr[i] = scr[i];
+        g_ctl.has_scr = true;
         klog("[RAVYN-SDHCI] SCR=%02x%02x%02x%02x cmd23=%d\n",
              scr[0], scr[1], scr[2], scr[3], g_ctl.has_cmd23 ? 1 : 0);
     }
@@ -839,6 +1065,8 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
         if ((g4_mask & (1u << 3)) != 0u) cur_lim = 3u;       /* 800 mA */
         else if ((g4_mask & (1u << 2)) != 0u) cur_lim = 2u;  /* 600 mA */
         else if ((g4_mask & (1u << 1)) != 0u) cur_lim = 1u;  /* 400 mA */
+        g_ctl.g1_mask = g1_mask;
+        g_ctl.cur_lim = static_cast<uint8_t>(cur_lim);
 
         /* Try UHS-I SDR104 (200 MHz!) first */
         if (!mode_set && max_mhz_arg >= 200 && ((g1_mask & (1u << 3)) != 0u) &&
@@ -852,6 +1080,7 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
                 if (tuned && verify_lba0_gpt()) {
                     target_mhz = 200u;
                     g_ctl.mode_name = "UHS-SDR104";
+                    final_mode = retune::Mode::Sdr104;
                     mode_set = true;
                     klog("[RAVYN-SDHCI] SDR104 200MHz TUNED & VERIFIED! (loops=%u HC2=0x%04x curLim=%u)\n",
                          tloops, g_ctl.mmio.rd16(kRegHostCtl2_16), cur_lim);
@@ -875,6 +1104,7 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
                 if (tuned && verify_lba0_gpt()) {
                     target_mhz = 100u;
                     g_ctl.mode_name = "UHS-SDR50";
+                    final_mode = retune::Mode::Sdr50;
                     mode_set = true;
                     klog("[RAVYN-SDHCI] SDR50 100MHz TUNED & VERIFIED! (loops=%u HC2=0x%04x)\n",
                          tloops, g_ctl.mmio.rd16(kRegHostCtl2_16));
@@ -892,6 +1122,7 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
             if (set_clock(50000000u) && verify_lba0_gpt()) {
                 target_mhz = 50u;
                 g_ctl.mode_name = "UHS-DDR50";
+                final_mode = retune::Mode::Ddr50;
                 mode_set = true;
             }
         }
@@ -907,6 +1138,7 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
                     g_ctl.mmio.wr16(kRegHostCtl2_16, hc2);
                 }
                 g_ctl.mode_name = g_ctl.uhs_1v8 ? "UHS-SDR25" : "HS-50";
+                final_mode = retune::Mode::Hs;
             } else {
                 target_mhz = 25u;
                 g_ctl.mode_name = "DS-25";
@@ -918,6 +1150,12 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
     }
 
     g_ctl.active_mhz = target_mhz;
+    /* Bus error recovery from here on. malum_sd_retune=0 keeps the earlier behaviour: three
+     * attempts with a line reset in between and no re-tune or speed change. */
+    uint32_t retune_arg = 1u;
+    kpi_PE_parse_boot_argn("malum_sd_retune", &retune_arg, sizeof(retune_arg));
+    g_ctl.retune_enabled = retune_arg != 0u;
+    g_ctl.speed_mode = final_mode;
 
     /* Default to read-only protection unless explicit ravyn_sdhci_rw=1 is passed. */
     g_ctl.read_only = true;
@@ -926,14 +1164,18 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
         g_ctl.read_only = false;
     }
 
-    /* Quick 8 MiB sequential read self-benchmark (16 x 512 KiB ADMA2 bursts!) */
+    /* Optional 8 MiB sequential read self-benchmark (16 x 512 KiB ADMA2 bursts); opt in with malum_sd_bench=1. */
     uint32_t mbps = 0u;
-    if (g_ctl.block_count >= 16384ULL) {
+    int bench_arg = 0;
+    const bool bench_present = kpi_PE_parse_boot_argn("malum_sd_bench", &bench_arg, sizeof(bench_arg));
+    if (sd::bench_enabled(bench_present, bench_arg) && g_ctl.block_count >= 16384ULL) {
         const uint64_t t0 = now_usec();
         bool bench_ok = true;
+        uint32_t failed_burst = 0u;
         for (uint32_t i = 0; i < 16u; ++i) {
             if (!transfer(static_cast<uint64_t>(i) * kMaxChunkSectors, kMaxChunkSectors, true, g_ctl.bounce)) {
                 bench_ok = false;
+                failed_burst = i;
                 break;
             }
         }
@@ -941,6 +1183,8 @@ bool init_card_pass(bool allow_uhs_1v8) noexcept {
         if (bench_ok && dt > 0ULL) {
             /* 8 MiB = 8,388,608 bytes; MB/s = (8388608 / dt_us) */
             mbps = static_cast<uint32_t>((8ULL * 1000000ULL) / dt);
+        } else if (!bench_ok) {
+            klog("[RAVYN-SDHCI] 8 MiB boot benchmark failed at burst %u/16\n", failed_burst);
         }
     }
 
@@ -965,6 +1209,40 @@ bool init_card() noexcept {
     return init_card_pass(false);
 }
 
+/* Cut the slot's clock and rails (eject, removal, failed hot-plug init). */
+void power_off_slot_locked() noexcept {
+    if (!g_ctl.mmio.valid()) return;
+    (void)set_clock(0u);
+    g_ctl.mmio.wr32(kRegHostCtl1, 0u);
+    g_ctl.mmio.wr16(kRegHostCtl2_16, 0u);
+    gio_set_sd_rails(false, false);
+}
+
+/* Route aon_gpio5 to sd_card_g with its pull-up, as the Pi 5 DT asks (emmc_aon_cd_pins). Without
+ * it an empty slot floats low and reads "inserted". Returns true when the pull-up is in place. */
+bool configure_cd_pin() noexcept {
+    const uint32_t rev = mbox::board_revision();
+    const uint32_t type = (rev >> 4) & 0xFFu;
+    if ((rev & (1u << 23)) == 0u || type < 0x17u || type > 0x1Au) {
+        klog("[RAVYN-SDHCI] CD pinconf: board rev 0x%06x is not a Pi 5 -> AON pinctrl left as is\n", rev);
+        return false;
+    }
+    if (!g_ctl.pinctrl_aon.valid() && !g_ctl.pinctrl_aon.map(kPinctrlAonPhys, 0x20u)) return false;
+    const AonCdLayout &l = board::is_bcm2712_d0(rev) ? kAonCdD0 : kAonCdC0;
+    const uint32_t mux0 = g_ctl.pinctrl_aon.rd32(kAon5MuxWord * 4u);
+    const uint32_t pad0 = g_ctl.pinctrl_aon.rd32(l.pull_word * 4u);
+    g_ctl.pinctrl_aon.wr32(l.pull_word * 4u, (pad0 & ~(0x3u << l.pull_shift)) | (kPullUp << l.pull_shift));
+    g_ctl.pinctrl_aon.wr32(kAon5MuxWord * 4u,
+                           (mux0 & ~(0xFu << kAon5MuxShift)) | (l.fsel_sd_card_g << kAon5MuxShift));
+    const uint32_t pad = g_ctl.pinctrl_aon.rd32(l.pull_word * 4u);
+    klog("[RAVYN-SDHCI] CD pinconf: BCM2712 %s; aon_gpio5 fsel %u->%u pull %u->%u (2=up)\n", l.name,
+         (mux0 >> kAon5MuxShift) & 0xFu, (g_ctl.pinctrl_aon.rd32(kAon5MuxWord * 4u) >> kAon5MuxShift) & 0xFu,
+         (pad0 >> l.pull_shift) & 0x3u, (pad >> l.pull_shift) & 0x3u);
+    /* Charge the line through the ~50 kOhm pad pull-up before sampling. */
+    udelay(2000u);
+    return ((pad >> l.pull_shift) & 0x3u) == kPullUp;
+}
+
 /* =========================================================================
  * IOBlockStorageDevice virtual method implementations
  * ========================================================================= */
@@ -972,7 +1250,22 @@ const OSMetaClass *mc_getMetaClass(const void *) noexcept { return g_meta.as_met
 OSObject *mc_alloc(const OSMetaClass *) noexcept { return nullptr; }
 void dtor_noop(void *) noexcept {}
 
-IOReturn blk_doEjectMedia(void *) noexcept { return kIOReturnUnsupported; }
+/* Software eject of a data card: power the slot off; the hot-plug monitor unpublishes it once
+ * the card is pulled. The startup card is never ejected. */
+IOReturn blk_doEjectMedia(void *self) noexcept {
+    if (g_ctl.is_root_card) return kIOReturnUnsupported;
+    if (!g_ctl.lock) return kIOReturnOffline;
+    kpi_IOLockLock(g_ctl.lock);
+    const bool active = is_active_instance(self);
+    if (active) {
+        __atomic_store_n(&g_ctl.ejected, true, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
+        power_off_slot_locked();
+    }
+    kpi_IOLockUnlock(g_ctl.lock);
+    if (active) klog("[RAVYN-SDHCI] ejected SD card -> slot powered off (safe to remove)\n");
+    return kIOReturnSuccess;
+}
 IOReturn blk_doFormatMedia(void *, uint64_t) noexcept { return kIOReturnUnsupported; }
 
 uint32_t blk_doGetFormatCapacities(const void *, uint64_t *capacities, uint32_t max_count) noexcept {
@@ -985,16 +1278,13 @@ IOReturn blk_doSynchronizeCache(void *) noexcept { return kIOReturnSuccess; }
 IOReturn blk_doSynchronize(void *, uint64_t, uint64_t, uint32_t) noexcept { return kIOReturnSuccess; }
 
 char *blk_getVendorString(void *) noexcept {
-    static char s[] = "Broadcom";
-    return s;
+    return g_ctl.ident.vendor;
 }
 char *blk_getProductString(void *) noexcept {
-    static char s[] = "BCM2712 SDHCI UHS-I SDXC";
-    return s;
+    return g_ctl.ident.product;
 }
 char *blk_getRevisionString(void *) noexcept {
-    static char s[] = "2.0";
-    return s;
+    return g_ctl.ident.revision;
 }
 char *blk_getAdditionalInfo(void *) noexcept {
     static char s[] = "Project Malum BCM2712 SDR104 ADMA2-64";
@@ -1013,7 +1303,19 @@ IOReturn blk_reportMaxValidBlock(void *, uint64_t *out) noexcept {
     return kIOReturnSuccess;
 }
 
-IOReturn blk_reportMediaState(void *, bool *media_present, bool *changed_state) noexcept {
+IOReturn blk_reportMediaState(void *self, bool *media_present, bool *changed_state) noexcept {
+    if (!g_ctl.is_root_card) {
+        /* Hot-plug data card: each inserted card is its own instance. */
+        if (media_present)
+            *media_present = is_active_instance(self) && __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE);
+        if (changed_state) *changed_state = false;
+        return kIOReturnSuccess;
+    }
+    if (g_ctl.removable) {
+        if (media_present) *media_present = __atomic_load_n(&g_ctl.card_present, __ATOMIC_RELAXED);
+        if (changed_state) *changed_state = __atomic_exchange_n(&g_ctl.card_changed, false, __ATOMIC_RELAXED);
+        return kIOReturnSuccess;
+    }
     if (media_present) *media_present = g_ctl.online;
     if (changed_state) *changed_state = false;
     return kIOReturnSuccess;
@@ -1021,7 +1323,7 @@ IOReturn blk_reportMediaState(void *, bool *media_present, bool *changed_state) 
 
 IOReturn blk_reportEjectability(void *, bool *out) noexcept {
     if (!out) return kIOReturnBadArgument;
-    *out = false;
+    *out = g_ctl.removable;
     return kIOReturnSuccess;
 }
 
@@ -1039,8 +1341,30 @@ IOReturn blk_reportPollRequirements(void *, bool *poll_req, bool *poll_exp) noex
 
 IOReturn blk_reportRemovability(void *, bool *out) noexcept {
     if (!out) return kIOReturnBadArgument;
-    *out = false;
+    *out = g_ctl.removable;
     return kIOReturnSuccess;
+}
+
+void card_detect_poll(void *) noexcept {
+    sd::CardDetectDebounce cd{};
+    cd.sample(__atomic_load_n(&g_ctl.card_present, __ATOMIC_RELAXED));
+    for (;;) {
+        kpi_IOSleep(250u);
+        if (!g_ctl.gio_aon.valid()) continue;
+        const bool present = sd::cd_pin_present(g_ctl.gio_aon.rd32(kGioData));
+        const auto tr = cd.sample(present);
+        if (tr == sd::CardDetectDebounce::Transition::Removed) {
+            __atomic_store_n(&g_ctl.card_present, false, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ctl.card_changed, true, __ATOMIC_RELAXED);
+            if (g_ctl.svc) kpi_IORegistryEntry_setPropBool(g_ctl.svc, "CardPresent", false);
+            klog("[RAVYN-SDHCI] card removed (gio_aon[5]=1)\n");
+        } else if (tr == sd::CardDetectDebounce::Transition::Inserted) {
+            __atomic_store_n(&g_ctl.card_present, true, __ATOMIC_RELAXED);
+            __atomic_store_n(&g_ctl.card_changed, true, __ATOMIC_RELAXED);
+            if (g_ctl.svc) kpi_IORegistryEntry_setPropBool(g_ctl.svc, "CardPresent", true);
+            klog("[RAVYN-SDHCI] card inserted (gio_aon[5]=0; hot re-init disabled)\n");
+        }
+    }
 }
 
 IOReturn blk_reportWriteProtection(void *, bool *out) noexcept {
@@ -1057,7 +1381,7 @@ IOReturn blk_getWriteCacheState(void *, bool *out) noexcept {
 
 IOReturn blk_setWriteCacheState(void *, bool) noexcept { return kIOReturnUnsupported; }
 
-IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block, uint64_t count,
+IOReturn blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t block, uint64_t count,
                               IOStorageAttributes *, IOStorageCompletion *completion) noexcept {
     if (!buffer || !completion || !completion->action || !g_ctl.lock || count == 0u ||
         block >= g_ctl.block_count || count > g_ctl.block_count - block) {
@@ -1079,7 +1403,7 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
              s_io_logs, dir, static_cast<unsigned long long>(block),
              static_cast<unsigned long long>(count));
     }
-    if (!g_ctl.online) {
+    if (!g_ctl.online || !is_active_instance(self)) {
         kpi_IOLockUnlock(g_ctl.lock);
         return kIOReturnOffline;
     }
@@ -1225,11 +1549,312 @@ bool setup_dma_buffers() noexcept {
     return (g_ctl.bounce != nullptr);
 }
 
-}  // namespace
+bool ensure_meta() noexcept {
+    if (g_vptr) return true;
+    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    const bool ok =
+        g_meta.init("RavynPi5SDHCI", &kpi_gMetaClass_IOBlockStorageDevice, kInstanceSize, mc_alloc);
+    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    if (!ok) {
+        klog("[RAVYN-SDHCI] failed to initialize OSMetaClass\n");
+        return false;
+    }
+    uint64_t *vptr = clone_vtable(kpi_vtable_IOBlockStorageDevice, kpi::kVtableSlotsIOBlockStorageDevice);
+    if (!vptr) return false;
+    set_vslot(vptr, kpi::kSlotDtorD1, dtor_noop);
+    set_vslot(vptr, kpi::kSlotDtorD0, dtor_noop);
+    set_vslot(vptr, kpi::kSlotGetMetaClass, mc_getMetaClass);
+    set_vslot(vptr, kpi::kSlotBlkDoEjectMedia, blk_doEjectMedia);
+    set_vslot(vptr, kpi::kSlotBlkDoFormatMedia, blk_doFormatMedia);
+    set_vslot(vptr, kpi::kSlotBlkDoGetFormatCapacities, blk_doGetFormatCapacities);
+    set_vslot(vptr, kpi::kSlotBlkDoLockUnlockMedia, blk_doLockUnlockMedia);
+    set_vslot(vptr, kpi::kSlotBlkDoSynchronizeCache, blk_doSynchronizeCache);
+    set_vslot(vptr, kpi::kSlotBlkGetVendorString, blk_getVendorString);
+    set_vslot(vptr, kpi::kSlotBlkGetProductString, blk_getProductString);
+    set_vslot(vptr, kpi::kSlotBlkGetRevisionString, blk_getRevisionString);
+    set_vslot(vptr, kpi::kSlotBlkGetAdditionalInfo, blk_getAdditionalInfo);
+    set_vslot(vptr, kpi::kSlotBlkReportBlockSize, blk_reportBlockSize);
+    set_vslot(vptr, kpi::kSlotBlkReportEjectability, blk_reportEjectability);
+    set_vslot(vptr, kpi::kSlotBlkReportLockability, blk_reportLockability);
+    set_vslot(vptr, kpi::kSlotBlkReportMaxValidBlock, blk_reportMaxValidBlock);
+    set_vslot(vptr, kpi::kSlotBlkReportMediaState, blk_reportMediaState);
+    set_vslot(vptr, kpi::kSlotBlkReportPollRequirements, blk_reportPollRequirements);
+    set_vslot(vptr, kpi::kSlotBlkReportRemovability, blk_reportRemovability);
+    set_vslot(vptr, kpi::kSlotBlkReportWriteProtection, blk_reportWriteProtection);
+    set_vslot(vptr, kpi::kSlotBlkGetWriteCacheState, blk_getWriteCacheState);
+    set_vslot(vptr, kpi::kSlotBlkSetWriteCacheState, blk_setWriteCacheState);
+    set_vslot(vptr, kpi::kSlotBlkDoAsyncReadWrite, blk_doAsyncReadWrite);
+    set_vslot(vptr, kpi::kSlotBlkDoSynchronize, blk_doSynchronize);
+    g_vptr = vptr;
+    return true;
+}
 
-bool register_service() noexcept {
-    if (g_ctl.online) return true;
+/* Publish a fresh IOBlockStorageDevice for the card now in the slot. `register_now` = false keeps
+ * it attached and started but unregistered until root_device_resolved() (non-startup card at boot). */
+bool publish_block_device(bool register_now) noexcept {
+    if (!ensure_meta()) return false;
+    if (__atomic_load_n(&g_ctl.svc, __ATOMIC_ACQUIRE) != nullptr) return true;
 
+    void *obj = kpi_IOMallocData(kInstanceSize);
+    if (!obj) {
+        klog("[RAVYN-SDHCI] failed to allocate IOBlockStorageDevice instance\n");
+        return false;
+    }
+    mem_zero(obj, kInstanceSize);
+    kpi_IOBlockStorageDevice_ctor(obj, g_meta.as_meta());
+    install_vptr(obj, g_vptr);
+    kpi_OSMetaClass_instanceConstructed(g_meta.as_meta());
+    if (!kpi_IOBlockStorageDevice_init(obj, nullptr)) {
+        klog("[RAVYN-SDHCI] IOBlockStorageDevice::init failed\n");
+        return false; /* constructed object: never freed (as before) */
+    }
+    const uint32_t gen = ++g_ctl.next_gen;
+    __atomic_store_n(instance_gen_ref(obj), gen, __ATOMIC_RELEASE);
+
+    int rem_arg = 0;
+    g_ctl.removable =
+        (kpi_PE_parse_boot_argn("malum_sd_removable", &rem_arg, sizeof(rem_arg)) && rem_arg == 1) ||
+        !g_ctl.is_root_card;
+    g_ctl.card_present =
+        g_ctl.gio_aon.valid() ? sd::cd_pin_present(g_ctl.gio_aon.rd32(kGioData)) : g_ctl.online;
+    g_ctl.card_changed = false;
+
+    auto *svc = static_cast<IOService *>(obj);
+    kpi_IORegistryEntry_setName(svc, "RavynPi5SDHCI", nullptr);
+    kpi_IORegistryEntry_setPropStr(svc, "IOClass", "RavynPi5SDHCI");
+    kpi_IORegistryEntry_setPropBool(svc, "CardPresent", g_ctl.card_present);
+    if (g_ctl.mode_name) kpi_IORegistryEntry_setPropStr(svc, "BusMode", g_ctl.mode_name);
+    kpi_IORegistryEntry_setPropU64(svc, "IOMaximumByteCountRead", kDmaBufBytes, 64u);
+    kpi_IORegistryEntry_setPropU64(svc, "IOMaximumByteCountWrite", kDmaBufBytes, 64u);
+    kpi_IORegistryEntry_setPropU64(svc, "IOMaximumBlockCountRead", kMaxChunkSectors, 64u);
+    kpi_IORegistryEntry_setPropU64(svc, "IOMaximumBlockCountWrite", kMaxChunkSectors, 64u);
+    storage_props::publish(svc,
+                           {nullptr, blk_getProductString(svc), blk_getRevisionString(svc), nullptr,
+                            "Solid State", "Secure Digital", g_ctl.is_root_card ? "Internal" : "External"});
+
+    IOService *resources = kpi_IOService_getResourceService();
+    if (!resources || !kpi_IOService_attach(svc, resources)) {
+        klog("[RAVYN-SDHCI] attach to IOResources failed\n");
+        return false;
+    }
+    kpi_IOLockLock(g_ctl.lock);
+    __atomic_store_n(&g_ctl.svc, svc, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ctl.active_gen, gen, __ATOMIC_RELEASE);
+    kpi_IOLockUnlock(g_ctl.lock);
+    kpi_IOService_start(svc, resources);
+    if (!register_now) {
+        g_ctl.publish_deferred = true;
+        klog("[RAVYN-SDHCI] card is not the startup disk -> deferring registration until after root\n");
+        update_reader_card(true);
+        return true;
+    }
+    kpi_IOService_registerService(svc, 0u);
+    klog("[RAVYN-SDHCI] Registered IOBlockStorageDevice gen=%u '%s' (%llu MiB, %s, ro=%d, removable=%d)\n",
+         gen, g_ctl.ident.product, static_cast<unsigned long long>(g_ctl.capacity_bytes >> 20),
+         g_ctl.is_root_card ? "internal" : "external", g_ctl.read_only ? 1 : 0, g_ctl.removable ? 1 : 0);
+    update_reader_card(true);
+    return true;
+}
+
+/* Take the card's device out of service and power the slot off. In-flight I/O holds the lock,
+ * so it finishes before the rails drop; later callbacks on the old instance see a stale gen. */
+void unpublish_block_device(const char *reason) noexcept {
+    kpi_IOLockLock(g_ctl.lock);
+    __atomic_store_n(&g_ctl.online, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ctl.ejected, false, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_ctl.active_gen, 0u, __ATOMIC_RELEASE);
+    IOService *old = __atomic_exchange_n(&g_ctl.svc, static_cast<IOService *>(nullptr), __ATOMIC_ACQ_REL);
+    if (old) __atomic_store_n(instance_gen_ref(old), 0u, __ATOMIC_RELEASE);
+    power_off_slot_locked();
+    g_ctl.block_count = 0ULL;
+    g_ctl.capacity_bytes = 0ULL;
+    g_ctl.rca = 0u;
+    g_ctl.publish_deferred = false;
+    kpi_IOLockUnlock(g_ctl.lock);
+    if (old) kpi_IOService_terminate(old, 0u);
+    update_reader_card(false);
+    klog("[RAVYN-SDHCI] SD slot unpublished (%s) -> powered off\n", reason ? reason : "removed");
+}
+
+/* Hot-plug monitor, started after IOFindBSDRoot when the startup disk is not on the SD card.
+ * Polls SD_CDET_N every 250 ms; an insertion must hold for 150 ms + 5 samples 5 ms apart, a
+ * removal for 3 samples 10 ms apart (push-push spring bounce). From Pectin. */
+void hotplug_monitor_thread(void *) noexcept {
+    bool card_in =
+        __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_ctl.ejected, __ATOMIC_ACQUIRE);
+    bool failed_insert = false;
+    klog("[RAVYN-SDHCI] hot-plug monitor started (SD_CDET_N, 250 ms poll, initial=%s)\n",
+         card_in ? "inserted" : "empty");
+    const auto stable = [](bool want_present, uint32_t samples, uint32_t gap_ms) noexcept {
+        for (uint32_t s = 0u; s < samples; ++s) {
+            if (want_present ? !card_physically_present() : !card_physically_absent()) return false;
+            if (s + 1u < samples) kpi_IOSleep(gap_ms);
+        }
+        return true;
+    };
+    for (;;) {
+        kpi_IOSleep(250u);
+        const bool present = card_physically_present();
+        if (!card_in && !failed_insert && present) {
+            kpi_IOSleep(150u);
+            if (!stable(true, 5u, 5u)) continue;
+            klog("[RAVYN-SDHCI] hot-plug: SD card inserted -> initializing\n");
+            bool ok = false;
+            for (uint32_t attempt = 0u; attempt < 2u && !ok; ++attempt) {
+                if (attempt) kpi_IOSleep(300u);
+                if (!card_physically_present()) break;
+                kpi_IOLockLock(g_ctl.lock);
+                g_ctl.is_root_card = false;
+                __atomic_store_n(&g_ctl.ejected, false, __ATOMIC_RELEASE);
+                ok = init_card();
+                if (!ok) power_off_slot_locked();
+                __atomic_store_n(&g_ctl.online, ok, __ATOMIC_RELEASE);
+                kpi_IOLockUnlock(g_ctl.lock);
+            }
+            if (ok && publish_block_device(true)) {
+                card_in = true;
+                failed_insert = false;
+            } else {
+                if (ok) unpublish_block_device("publish failed");
+                klog("[RAVYN-SDHCI] hot-plug: card init failed -> waiting for removal\n");
+                failed_insert = true;
+            }
+            continue;
+        }
+        if ((card_in || failed_insert) && !present) {
+            if (!stable(false, 3u, 10u)) continue;
+            const bool had_card = card_in;
+            card_in = false;
+            failed_insert = false;
+            if (had_card) {
+                unpublish_block_device("card removed");
+            } else {
+                klog("[RAVYN-SDHCI] hot-plug: unreadable card removed -> slot ready\n");
+            }
+        }
+    }
+}
+
+/* System Information > Card Reader, opt-in with malum_sd_sysinfo=1. SPCardReaderReporter lists
+ * the reader when IOServiceMatching("AppleSDXC") finds a controller, and reads the card from the
+ * child AppleSDXCSlot's "Card Present" and "Card Characteristics". So publish a registered
+ * RavynPi5SDXC (AppleSDXC subclass on an IOService vtable; no kext matches IOProviderClass AppleSDXC)
+ * with a RavynPi5SDXCSlot child that is never registered, so AppleSDXCBlockStorageDevice cannot
+ * match it. The block device keeps its IOResources parent. From Pectin (3c57ff2). */
+CustomMetaClass g_sdxc_meta{}, g_slot_meta{};
+IOService *g_sdxc_slot = nullptr;
+bool g_reader_tried = false;
+
+const OSMetaClass *sdxc_getMetaClass(const void *) noexcept {
+    return g_sdxc_meta.as_meta();
+}
+const OSMetaClass *slot_getMetaClass(const void *) noexcept {
+    return g_slot_meta.as_meta();
+}
+
+void dict_set_num(OSObject *d, const char *key, uint64_t val, uint32_t bits) noexcept {
+    if (OSObject *n = kpi_OSNumber_withNumber(val, bits)) {
+        kpi_OSDictionary_setObject(d, key, n);
+        kpi_OSObject_release(n);
+    }
+}
+
+/* SPCardReaderController reads vendor-id/device-id/revision-id as 64-bit NSData. */
+void set_u64_data(IOService *svc, const char *key, uint64_t val) noexcept {
+    if (OSData *d = kpi_OSData_withBytes(&val, sizeof(val))) {
+        kpi_IORegistryEntry_setPropObj(svc, key, reinterpret_cast<OSObject *>(d));
+        kpi_OSObject_release(reinterpret_cast<OSObject *>(d));
+    }
+}
+
+IOService *new_reader_node(CustomMetaClass &meta, const OSMetaClass *(*get_meta)(const void *),
+                           const char *name) noexcept {
+    uint64_t *vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
+    void *obj = kpi_IOMallocData(kInstanceSize);
+    if (!vptr || !obj) return nullptr;
+    set_vslot(vptr, kpi::kSlotDtorD1, dtor_noop);
+    set_vslot(vptr, kpi::kSlotDtorD0, dtor_noop);
+    set_vslot(vptr, kpi::kSlotGetMetaClass, get_meta);
+    mem_zero(obj, kInstanceSize);
+    auto *svc = static_cast<IOService *>(obj);
+    kpi_IOService_ctor(svc, meta.as_meta());
+    install_vptr(svc, vptr);
+    kpi_OSMetaClass_instanceConstructed(meta.as_meta());
+    if (!kpi_IOService_init(svc, nullptr)) return nullptr;
+    kpi_IORegistryEntry_setName(svc, name, nullptr);
+    return svc;
+}
+
+/* Call without g_ctl.lock held: allocates OSDictionary/OSString/OSNumber objects. */
+void update_reader_card(bool present) noexcept {
+    IOService *slot = __atomic_load_n(&g_sdxc_slot, __ATOMIC_ACQUIRE);
+    if (!slot) return;
+    OSObject *cc = kpi_OSDictionary_withCapacity(10u);
+    if (cc && present) {
+        uint32_t cid[4];
+        for (uint32_t i = 0; i < 4u; ++i)
+            cid[i] = g_ctl.cid[i];
+        char date[8];
+        sd::cid_date(cid, date);
+        storage_props::dict_set_str(cc, "Card Type", sd::card_type(g_ctl.capacity_bytes, g_ctl.sdhc));
+        storage_props::dict_set_str(cc, "Product Name", g_ctl.ident.pnm);
+        if (const uint16_t app = sd::cid_application_id(cid)) dict_set_num(cc, "Application ID", app, 16u);
+        dict_set_num(cc, "Manufacturer ID", g_ctl.ident.mid, 64u);
+        storage_props::dict_set_str(cc, "Manufacturing Date", date);
+        if (g_ctl.ident.valid)
+            storage_props::dict_set_str(cc, "Product Revision Level", g_ctl.ident.revision);
+        if (g_ctl.has_scr)
+            storage_props::dict_set_str(cc, "Specification Version", sd::spec_version(g_ctl.scr));
+        dict_set_num(cc, "Serial Number", sd::cid_serial(cid), 32u);
+    }
+    if (cc) {
+        kpi_IORegistryEntry_setPropObj(slot, "Card Characteristics", cc);
+        kpi_OSObject_release(cc);
+    }
+    kpi_IORegistryEntry_setPropBool(slot, "Card Present", present);
+}
+
+void ensure_reader_nodes() noexcept {
+    if (g_reader_tried) return;
+    g_reader_tried = true;
+    int on = 0;
+    if (!kpi_PE_parse_boot_argn("malum_sd_sysinfo", &on, sizeof(on)) || on != 1) return;
+    const int krc = kpi_OSKextLoadKextWithIdentifier("com.apple.driver.AppleSDXC");
+    if (krc != 0 || !*reinterpret_cast<const volatile uint64_t *>(&kpi_gMetaClass_AppleSDXC) ||
+        !*reinterpret_cast<const volatile uint64_t *>(&kpi_gMetaClass_AppleSDXCSlot)) {
+        klog("[RAVYN-SDHCI] AppleSDXC load rc=0x%x -> no Card Reader nodes\n", krc);
+        return;
+    }
+    void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
+    const bool ok =
+        g_sdxc_meta.init("RavynPi5SDXC", &kpi_gMetaClass_AppleSDXC, kInstanceSize, mc_alloc) &&
+        g_slot_meta.init("RavynPi5SDXCSlot", &kpi_gMetaClass_AppleSDXCSlot, kInstanceSize, mc_alloc);
+    if (mod) kpi_OSMetaClass_postModLoad(mod);
+    IOService *resources = kpi_IOService_getResourceService();
+    IOService *ctrl = ok ? new_reader_node(g_sdxc_meta, sdxc_getMetaClass, "AppleSDXC") : nullptr;
+    IOService *slot = ctrl ? new_reader_node(g_slot_meta, slot_getMetaClass, "AppleSDXCSlot") : nullptr;
+    if (!resources || !slot) {
+        klog("[RAVYN-SDHCI] Card Reader nodes: setup failed\n");
+        return;
+    }
+    kpi_IORegistryEntry_setPropStr(ctrl, "IOClass", "RavynPi5SDXC");
+    storage_props::publish(ctrl, {nullptr, nullptr, nullptr, nullptr, nullptr, "Secure Digital", "Internal"});
+    set_u64_data(ctrl, "vendor-id", 0x14e4ULL); /* Broadcom */
+    set_u64_data(ctrl, "device-id", 0x2712ULL); /* BCM2712 */
+    set_u64_data(ctrl, "revision-id", mbox::board_revision() & 0xFu);
+    if (!kpi_IOService_attach(ctrl, resources)) return;
+    kpi_IOService_start(ctrl, resources);
+    kpi_IORegistryEntry_setPropStr(slot, "IOClass", "RavynPi5SDXCSlot");
+    kpi_IORegistryEntry_setPropBool(slot, "Card Present", false);
+    if (!kpi_IOService_attach(slot, ctrl)) return;
+    kpi_IOService_start(slot, ctrl);
+    __atomic_store_n(&g_sdxc_slot, slot, __ATOMIC_RELEASE);
+    kpi_IOService_registerService(ctrl, 0u);
+    klog("[RAVYN-SDHCI] Card Reader nodes published (AppleSDXC 0x14e4:0x2712)\n");
+}
+
+bool setup_hardware() noexcept {
+    if (g_ctl.hw_ready) return true;
     g_ctl.lock = kpi_IOLockAlloc();
     if (!g_ctl.lock || !setup_dma_buffers()) {
         klog("[RAVYN-SDHCI] failed to allocate lock/DMA buffers\n");
@@ -1243,8 +1868,24 @@ bool register_service() noexcept {
     if (!g_ctl.gio_aon.map(kGioAonPhys, 0x1000u)) {
         klog("[RAVYN-SDHCI] warning: failed to map gio_aon @ 0x%llx (1.8V UHS disabled)\n",
              static_cast<unsigned long long>(kGioAonPhys));
+    } else {
+        g_ctl.cd_pulled_up = configure_cd_pin();
     }
-    if (!init_card()) return false;
+    g_ctl.hw_ready = true;
+    return true;
+}
+
+} // namespace
+
+bool register_service() noexcept {
+    if (g_ctl.online) return true;
+    if (!setup_hardware()) return false;
+
+    kpi_IOLockLock(g_ctl.lock);
+    const bool ok = init_card();
+    if (!ok) power_off_slot_locked();
+    kpi_IOLockUnlock(g_ctl.lock);
+    if (!ok) return false; /* empty slot: root_device_resolved() may still start hot-plug */
     g_ctl.online = true;
 
     int repair_arg = 0;
@@ -1252,81 +1893,57 @@ bool register_service() noexcept {
         repair_primary_gpt_from_backup();
     }
 
-    if (transfer(0ULL, 6u, true, g_ctl.bounce)) {
+    storage::gpt::Partitions disk{};
+    if (transfer(0ULL, 34u, true, g_ctl.bounce)) {
         const uint16_t mbr_sig = *reinterpret_cast<const uint16_t *>(g_ctl.bounce + 510);
         const uint64_t gpt_sig = *reinterpret_cast<const uint64_t *>(g_ctl.bounce + 512);
-        klog("[RAVYN-SDHCI] LBA0 MBR=0x%04x LBA1 GPT=0x%016llx\n",
-             mbr_sig, static_cast<unsigned long long>(gpt_sig));
+        klog("[RAVYN-SDHCI] LBA0 MBR=0x%04x LBA1 GPT=0x%016llx\n", mbr_sig,
+             static_cast<unsigned long long>(gpt_sig));
+        disk = storage::gpt::prefix(g_ctl.bounce, 34u, bootdev::entry_is_recorded_root);
     }
 
-    void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
-    if (!g_meta.init("RavynPi5SDHCI", &kpi_gMetaClass_IOBlockStorageDevice, kInstanceSize, mc_alloc)) {
-        mod_load_end(mod);
-        klog("[RAVYN-SDHCI] failed to initialize OSMetaClass\n");
-        return false;
+    const bool publish_now =
+        bootdev::publish_before_root(bootdev::Transport::Sd, disk.hasApfs, disk.hasRoot, "microSD");
+    g_ctl.is_root_card = publish_now;
+    if (!publish_block_device(publish_now)) return false;
+    /* The startup card keeps the old opt-in (malum_sd_removable=1) presence-only poll. */
+    if (g_ctl.is_root_card && g_ctl.removable && g_ctl.gio_aon.valid()) {
+        if (!kpi_IOCreateThread(card_detect_poll, nullptr)) {
+            klog("[RAVYN-SDHCI] warning: card-detect poll thread creation failed\n");
+        }
     }
-    mod_load_end(mod);
-    g_vptr = clone_vtable(kpi_vtable_IOBlockStorageDevice, kpi::kVtableSlotsIOBlockStorageDevice);
-    g_instance = kpi_IOMallocData(kInstanceSize);
-    if (!g_vptr || !g_instance) {
-        klog("[RAVYN-SDHCI] failed to allocate vtable/instance\n");
-        return false;
-    }
-    mem_zero(g_instance, kInstanceSize);
-
-    set_vslot(g_vptr, kpi::kSlotDtorD1, dtor_noop);
-    set_vslot(g_vptr, kpi::kSlotDtorD0, dtor_noop);
-    set_vslot(g_vptr, kpi::kSlotGetMetaClass, mc_getMetaClass);
-    set_vslot(g_vptr, kpi::kSlotBlkDoEjectMedia, blk_doEjectMedia);
-    set_vslot(g_vptr, kpi::kSlotBlkDoFormatMedia, blk_doFormatMedia);
-    set_vslot(g_vptr, kpi::kSlotBlkDoGetFormatCapacities, blk_doGetFormatCapacities);
-    set_vslot(g_vptr, kpi::kSlotBlkDoLockUnlockMedia, blk_doLockUnlockMedia);
-    set_vslot(g_vptr, kpi::kSlotBlkDoSynchronizeCache, blk_doSynchronizeCache);
-    set_vslot(g_vptr, kpi::kSlotBlkGetVendorString, blk_getVendorString);
-    set_vslot(g_vptr, kpi::kSlotBlkGetProductString, blk_getProductString);
-    set_vslot(g_vptr, kpi::kSlotBlkGetRevisionString, blk_getRevisionString);
-    set_vslot(g_vptr, kpi::kSlotBlkGetAdditionalInfo, blk_getAdditionalInfo);
-    set_vslot(g_vptr, kpi::kSlotBlkReportBlockSize, blk_reportBlockSize);
-    set_vslot(g_vptr, kpi::kSlotBlkReportEjectability, blk_reportEjectability);
-    set_vslot(g_vptr, kpi::kSlotBlkReportLockability, blk_reportLockability);
-    set_vslot(g_vptr, kpi::kSlotBlkReportMaxValidBlock, blk_reportMaxValidBlock);
-    set_vslot(g_vptr, kpi::kSlotBlkReportMediaState, blk_reportMediaState);
-    set_vslot(g_vptr, kpi::kSlotBlkReportPollRequirements, blk_reportPollRequirements);
-    set_vslot(g_vptr, kpi::kSlotBlkReportRemovability, blk_reportRemovability);
-    set_vslot(g_vptr, kpi::kSlotBlkReportWriteProtection, blk_reportWriteProtection);
-    set_vslot(g_vptr, kpi::kSlotBlkGetWriteCacheState, blk_getWriteCacheState);
-    set_vslot(g_vptr, kpi::kSlotBlkSetWriteCacheState, blk_setWriteCacheState);
-    set_vslot(g_vptr, kpi::kSlotBlkDoAsyncReadWrite, blk_doAsyncReadWrite);
-    set_vslot(g_vptr, kpi::kSlotBlkDoSynchronize, blk_doSynchronize);
-
-    kpi_IOBlockStorageDevice_ctor(g_instance, g_meta.as_meta());
-    install_vptr(g_instance, g_vptr);
-    kpi_OSMetaClass_instanceConstructed(g_meta.as_meta());
-
-    if (!kpi_IOBlockStorageDevice_init(g_instance, nullptr)) {
-        klog("[RAVYN-SDHCI] IOBlockStorageDevice::init failed\n");
-        return false;
-    }
-
-    auto *svc = static_cast<IOService *>(g_instance);
-    kpi_IORegistryEntry_setName(svc, "RavynPi5SDHCI", nullptr);
-    kpi_IORegistryEntry_setPropStr(svc, "IOClass", "RavynPi5SDHCI");
-    kpi_IORegistryEntry_setPropU64(svc, "IOMaximumByteCountRead", kDmaBufBytes, 64u);
-    kpi_IORegistryEntry_setPropU64(svc, "IOMaximumByteCountWrite", kDmaBufBytes, 64u);
-    kpi_IORegistryEntry_setPropU64(svc, "IOMaximumBlockCountRead", kMaxChunkSectors, 64u);
-    kpi_IORegistryEntry_setPropU64(svc, "IOMaximumBlockCountWrite", kMaxChunkSectors, 64u);
-
-    IOService *resources = kpi_IOService_getResourceService();
-    if (!resources || !kpi_IOService_attach(svc, resources)) {
-        klog("[RAVYN-SDHCI] attach to IOResources failed\n");
-        return false;
-    }
-    kpi_IOService_start(svc, resources);
-    kpi_IOService_registerService(svc, 0u);
-    klog("[RAVYN-SDHCI] Registered IOBlockStorageDevice -> publishing disk0/APFS!\n");
     return true;
 }
 
-bool is_online() noexcept { return g_ctl.online; }
+void root_device_resolved() noexcept {
+    if (g_ctl.hw_ready) {
+        ensure_reader_nodes();
+        update_reader_card(__atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE));
+    }
+    if (g_ctl.online && g_ctl.publish_deferred && g_ctl.svc) {
+        g_ctl.publish_deferred = false;
+        klog("[RAVYN-SDHCI] root device resolved -> registering deferred microSD now\n");
+        kpi_IOService_registerService(g_ctl.svc, 0u);
+    }
+
+    /* Hot-plug only when the startup disk is elsewhere: pulling the root card cannot be survived. */
+    int hp = 1;
+    kpi_PE_parse_boot_argn("malum_sd_hotplug", &hp, sizeof(hp));
+    if (!hp || !g_ctl.hw_ready || g_ctl.is_root_card) return;
+    if (!g_ctl.cd_pulled_up || !g_ctl.gio_aon.valid()) {
+        klog("[RAVYN-SDHCI] hot-plug monitor disabled (card-detect pull-up %s)\n",
+             g_ctl.cd_pulled_up ? "on" : "not applied");
+        return;
+    }
+    if (!__atomic_exchange_n(&g_ctl.monitor_started, true, __ATOMIC_ACQ_REL)) {
+        if (!kpi_IOCreateThread(hotplug_monitor_thread, nullptr)) {
+            klog("[RAVYN-SDHCI] warning: hot-plug monitor thread creation failed\n");
+        }
+    }
+}
+
+bool is_online() noexcept {
+    return __atomic_load_n(&g_ctl.online, __ATOMIC_ACQUIRE);
+}
 
 }  // namespace ravyn::sdhci

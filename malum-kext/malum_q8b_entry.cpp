@@ -14,6 +14,7 @@
 #include "q8b_disp_probe.hpp"
 #include "q8b_thermal_kext.hpp"
 #include "usb_host_q8b.hpp"
+#include "usb_storage_rp1.hpp"
 #include "usb_q8b.hpp"
 #include "usbdev_q8b.hpp"
 #include "vma2_kpi.hpp"
@@ -65,5 +66,7 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
                 thermal ? 1u : 0u, display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u, usb_host ? 1u : 0u, eth ? 1u : 0u);
         }
     }
-    return kpi_IOFindBSDRoot(rootName, rootNameSize, rootDev, flags);
+    const int status = kpi_IOFindBSDRoot(rootName, rootNameSize, rootDev, flags);
+    ravyn::usb_stor::root_device_resolved(); /* deferred USB disks may publish now (boot_device_q8b.cpp) */
+    return status;
 }

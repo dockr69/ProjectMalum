@@ -306,6 +306,14 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    Display-Probe (`malum_disp_probe=1`, nur mit GOP): roh geloggte DP2-/MDP-/INTF_6-Register für die
    Modeset-Planung. Board-Dateien 2026-12-21 abends: alle Kext-Bundles auf f4642ba, gpu-accel auf b9a0797,
    neu `thermal-test` (Grenze 40 °C) und `disp-probe` (a69504b); vorige in `alt-4793ad8/`.
+8. **Upstream-Merge (Branch `q8b-upstream`, 2026-12-21):** 317 Commits aus Cam396/main (Rosetta 2, Cache-Fixes in
+   malum-xlate, nativer WLAN-Menü-Treiber über IO80211, air2nir/mfcs/mfrp, USB/NVMe-Fixes, RO-Region des Kexts).
+   Konflikte gelöst: Pi5-Dateien = Upstream (Pi5-Objekte byte-identisch zum reinen Upstream-Build, EL2 pi5/qemu
+   ebenso); OSMetaClass-Lock jetzt über Upstreams `osmetaclass_lock.cpp` (unser `mod_load_begin/end` ruft es);
+   `iomfb_pi5` bleibt nur für Q8B; USB-Sticks warten auf dem Q8B, bis Root gewählt ist (`boot_device_q8b.cpp`).
+   Board-Bundles für Dienstag bleiben auf `q8b-port`. Offen danach: `vma2_arm64_e.img` mit dem neuen
+   `malum_xlate.py` neu erzeugen (erst dann wirken Cache-Fixes/Rosetta/FlagM), Upstream-NVMe-Verbesserungen in
+   `nvme_core.cpp` übernehmen, trap_census (Rosetta-Policy-Flags) für Q8B.
 7. **USB-Host (Tastatur, Maus, Hubs, USB-Speicher):** fehlte bisher ganz (die Roadmap führte USB fälschlich als
    gebaut). Jetzt läuft der Pi5-xHCI-Treiber `xhci_rp1.cpp` in seiner Q8B-Form (`#ifdef MALUM_Q8B`: DMA = physisch,
    ein Controller, DWC3-Globals nur wenn im Fenster; der Pi5-Build bleibt byte-identisch, geprüft per ELF-Vergleich)

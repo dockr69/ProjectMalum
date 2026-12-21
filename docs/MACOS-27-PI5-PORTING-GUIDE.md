@@ -1,5 +1,12 @@
 # Porting Apple macOS 27.2.1 (Golden Gate / Build `26B131`) to Raspberry Pi 5 & General ARM64 Devices
 
+> [!NOTE]
+> To install Malum on a drive, follow [INSTALL.md](INSTALL.md). This guide covers how the port works.
+
+> [!NOTE]
+> The 54 MHz measurements below describe earlier boots with stock firmware.
+> For the current Pi 5 kernel, build and install the [24 MHz armstub](../malum-xlate/README.md#pi-5-system-counter).
+
 > **Status: Active Work in Progress (WIP — Boot 56, `RavynV3DMetal v32`)**
 >
 > - **FULL LIVE MACOS 27.2.1 GOLDEN GATE (`26B131`) AQUA GRAPHICAL DESKTOP ON PHYSICAL 4-CORE RASPBERRY PI 5 (`BCM2712`, 8 GB, `HCR_EL2.VM = 0` — Boot 56, `RavynV3DMetal v32`):** Stock Apple **macOS 27.2.1 (`26B131`)** (`Darwin Kernel Version 27.2.0 / RELEASE_ARM64_VMAPPLE`) verified booting **LIVE ON BARE-METAL BCM2712 SILICON** all the way to the **genuine, unscrambled 16:9 Aqua desktop** (`WindowServer` 125–131 MB RSS, `Finder` 84 MB, `ControlCenter` 85 MB, `SystemUIServer` 74 MB, `MenuBarAgent` 61 MB, `Dock` 43 MB + `com.apple.dock.extra` 71 MB, `WallpaperAgent` 55–93 MB + `WallpaperImageExtension` 20 MB, `WindowManager` 36 MB, `NotificationCenter`, `loginwindow` 62 MB) with **ZERO crashes** (`/tmp/ravyn_crash.log` absent), **ZERO unimplemented Metal stubs OS-wide** (`/tmp/ravyn_stubs.log` absent), **Stage-2 virtualization OFF (`HCR_EL2.VM = 0`, ZERO microKVM)**, genuine **4K (`3840×2160`) Golden Gate sunset wallpaper** rendered natively by `WallpaperAgent` + `WallpaperImageExtension`, crisp transparent Menu Bar (` Finder File Edit View Go Window Help ... Search ControlCenter Clock`), crisp Finder volume icons with real Plane-1 anti-aliased shadows, properly positioned NotificationCenter cards below the Menu Bar, and **all 20 pixel-perfect Dock icons + Trash** inside a real frosted Liquid Glass pill blurring the live wallpaper ([`docs/assets/pi5-macos27-desktop.png`](docs/assets/pi5-macos27-desktop.png), `1,326,097` bytes lossless 16:9 `1280×720` PNG).
@@ -154,7 +161,7 @@ When booting `vma2` (`26B131`) outside Apple's Virtualization.framework, four pl
 2. **`IOPCIFamily` Ascending-Only Capability Cache Livelock (`patch 3i`, `0xfffffe000952d1b8`)**
    - `IOPCIDevice::extendedFindPCICapability` checks a cached capability array using `cap.offset > prev_offset`. Standard PCIe devices whose Vendor-Specific (`0x09`) capability chain is ordered descending in config space (such as QEMU `virtio-pci`: `0xc4 -> 0xb4 -> 0xa4 -> ...`) trigger an infinite `0xc4 <-> 0xb4` ping-pong livelock between the cache and `IOPCIBridge::extendedFindPCICapability`. Branching unconditionally to `IOPCIBridge::extendedFindPCICapability` walks the true hardware PCI capability linked list cleanly for both ascending and descending chains.
 3. **Unauthenticated APFS Root Mounting (`patch 3j`, `0xfffffe000794a3f8`, `0xfffffe0009bcc3ec`, `0xfffffe0009bd431c`)**
-   - Setting `g_csr_active_config = 0x1fff` (`CSR_ALLOW_UNAUTHENTICATED_ROOT | CSR_ALLOW_UNTRUSTED_KEXTS | ...`), returning `0` from `_is_root_hash_authentication_required`, and skipping the mandatory sealed-snapshot lookup in `_apfs_vfsop_mount` allows mounting both `macOS Base System` (`basesystem.raw`) and the full 13.6 GiB `Macintosh HD` (`141-12228-174.dmg`) without an iBoot ARV auth blob.
+   - Setting `csr_active_config = 0x1ff7` (all 13 SIP bits except `CSR_ALLOW_KERNEL_DEBUGGER` `0x8`, which hangs boot when `debug=0x14e` is active; configurable via `inject_el1_shim.py --csr-config`) and NOPing `csr_bootstrap`'s zero-store at `0xfffffe000a84a814`, plus returning `0` from `_is_root_hash_authentication_required` and skipping the mandatory sealed-snapshot lookup in `_apfs_vfsop_mount`, allows mounting both `macOS Base System` (`basesystem.raw`) and the full 13.6 GiB `Macintosh HD` (`141-12228-174.dmg`) without an iBoot ARV auth blob.
 4. **`AppleImage4` Ignition Blob Infinite Sleep (`patch 3k`, `0xfffffe000844c74c`)**
    - In `dyld`'s `Darwin Ignition Sequence 1.0.0`, PID 1 queries `sysctl("security.mac.img4.ignition_blob")` (`__darwin_trap_ignition_get_blob`). Without Apple's AVP/SEP daemon, that sysctl sleeps forever in `while (!ready) iosleep(1)`. Returning `ENOENT (2)` causes `libignition` to log `ignition blob not available` and continue directly into `launchd`.
 5. **ARMv8.6 `FEAT_ECV` Self-Synchronizing Counter (`ravyn_arm64e_el1_shim.c`)**
@@ -185,7 +192,7 @@ Verified directly against stock Apple macOS 27.2.1 `System/Library/PrivateFramew
 
 ## Milestone 9 — Clean-Room C++20 Raspberry Pi 5 (`BCM2712`) Native Driver Suite (`pi5_kext`) Verified Live on Bare-Metal Silicon
 
-We built a modular, zero-warning (`-std=c++20 -O2 -Wall -Wextra -Werror`) freestanding C++20 kernel driver suite (`malum-kext/`) that auto-resolves 50 macOS 27.2.1 KPIs and 38 IOKit vtable slots directly from `vma2_arm64.img` (`gen_vma2_kpi.py`), injects cleanly into dead `FairPlayIOKit` space (`28 KiB RX @ 0xfffffe0008d88000`, `705 B RW @ 0xfffffe000ad1e000`), and initializes right before `_IOFindBSDRoot` (no-op on QEMU/non-Pi5 unless `ravyn_pi5=1` is passed):
+We built a modular, zero-warning (`-std=c++20 -O2 -Wall -Wextra -Werror`) freestanding C++20 kernel driver suite (`malum-kext/`) that auto-resolves 50 macOS 27.2.1 KPIs and 38 IOKit vtable slots directly from `vma2_arm64.img` (`gen_vma2_kpi.py`), injects cleanly into dead `FairPlayIOKit` cipher space (`508 KiB RO @ 0xfffffe0008d00000`, `444 KiB RX @ 0xfffffe0008d88000`, `24 KiB RW @ 0xfffffe000ad1e000`, leaving `com.apple.filesystems.udf` untouched), and initializes right before `_IOFindBSDRoot` (no-op on QEMU/non-Pi5 unless `ravyn_pi5=1` is passed):
 
 - **Darwin ARM64 Variadic Trampoline (`ravyn::klog`):** Marshals ELF-compiled C++20 variadic arguments onto the stack (`[sp + 0..]`) to match Darwin ARM64 PCS `_IOLog`.
 - **VideoCore Property Mailbox (`vc_mailbox.{hpp,cpp}`):** Live BCM2712 silicon verified (`rev=0xd04170`, `temp=33.9 C`, `ARM=2700/2700 MHz`, `V3D=1000/1000 MHz`, `CORE=910/910 MHz`) plus automatic thermal protection watchdog (`82 C` step-down / `72 C` restore).

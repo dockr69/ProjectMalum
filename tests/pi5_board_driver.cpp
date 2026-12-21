@@ -2,7 +2,12 @@
 #include "board_info.hpp"
 #include "fan_control.hpp"
 #include "led_bcm2712.hpp"
+#include "link_state.hpp"
+#include "pcie_link_wait.hpp"
 #include "rtc_policy.hpp"
+#include "nvme_smart.hpp"
+#include "sd_cid.hpp"
+#include "sd_reader_info.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -32,6 +37,19 @@ static bool tag_reply() {
     CHECK(!board::has_reply(8, 8));
     CHECK(!board::has_reply(0x80000004u, 8));
     CHECK(board::has_reply(0x8000000cu, 8));
+    return true;
+}
+
+static bool reply_validation() {
+    constexpr uint32_t kTag = 0x00038002u;
+    CHECK(board::tag_reply(0x80000008u, 8u, kTag, kTag, 12u, 12u));
+    CHECK(board::tag_reply(0x8000000cu, 8u, kTag, kTag, 12u, 12u)); /* future longer format */
+    CHECK(!board::tag_reply(0x80000008u, 8u, kTag, kTag + 1u, 12u, 12u));
+    CHECK(!board::tag_reply(0x80000008u, 8u, kTag, kTag, 12u, 8u));
+    CHECK(!board::tag_reply(0x80000008u, 8u, kTag, kTag, 12u, 16u));
+    CHECK(!board::tag_reply(0x80000004u, 8u, kTag, kTag, 12u, 12u));
+    CHECK(!board::tag_reply(8u, 0u, kTag, kTag, 12u, 12u));
+    CHECK(board::tag_reply(0x80000004u, 0u, kTag, kTag, 12u, 12u)); /* success bit only */
     return true;
 }
 
@@ -146,6 +164,27 @@ static bool led_wrap() {
     return true;
 }
 
+static bool rtc_write_limiter() {
+    rtc::WriteLimiter w{};
+    const uint64_t t0 = 1000000000ULL;
+    CHECK(w.should_write(1800000000u, t0)); /* first write */
+    w.record(1800000000u, t0);
+    CHECK(!w.should_write(1800000000u, t0 + 100000u));        /* same second, 0.1 s later */
+    CHECK(!w.should_write(1800000001u, t0 + 1000000u));       /* the clock simply moved on */
+    CHECK(!w.should_write(1800000002u, t0 + 1000000u));       /* 1 s off the prediction */
+    CHECK(w.should_write(1800000003u, t0 + 1000000u));        /* 2 s step */
+    CHECK(w.should_write(1799999998u, t0 + 1000000u));        /* 3 s back */
+    CHECK(!w.should_write(1800000004u, t0 + 4999999u));       /* rounded prediction 1800000005 */
+    CHECK(w.should_write(1800000005u, t0 + 5000000u));        /* window over */
+    CHECK(w.should_write(1800000000u, t0 - 1u));              /* clock went backwards: write */
+    CHECK(w.should_write(0xFFFFFFFFu, t0 + 1u));              /* no overflow at the top */
+    w.record(0xFFFFFFFFu, t0 + 1u);
+    CHECK(!w.should_write(0xFFFFFFFFu, t0 + 2u));
+    CHECK(w.should_write(0u, t0 + 2u));
+    static_assert(rtc::kWriteDebounceUs == 5000000ULL && rtc::kWriteStepSec == 2u);
+    return true;
+}
+
 static bool rtc_reply() {
     CHECK(board::rtc_reply(0x80000004u, 0, 0));
     CHECK(board::rtc_reply(0x80000004u, 5, 0));
@@ -205,6 +244,32 @@ static bool charge_no_write() {
     return true;
 }
 
+static bool rtc_property_policy() {
+    CHECK(rtc::epoch_plausible(rtc::kFloorEpoch));
+    CHECK(rtc::epoch_plausible(rtc::kFloorEpoch + 1u));
+    CHECK(!rtc::epoch_plausible(rtc::kFloorEpoch - 1u));
+    CHECK(!rtc::epoch_plausible(0u));
+    CHECK(!rtc::epoch_plausible(1700000000u));
+
+    rtc::AlarmEnableProp prop{0u, false};
+    CHECK(!prop.wrote(false, 1u)); /* failed write leaves the property untouched */
+    CHECK(!prop.published && prop.value == 0u);
+    CHECK(prop.wrote(true, 1u));
+    CHECK(prop.published && prop.value == 1u);
+    CHECK(!prop.wrote(true, 3u)); /* only bit 0 is defined, value unchanged */
+    CHECK(prop.value == 1u);
+    CHECK(!prop.wrote(false, 0u));
+    CHECK(prop.published && prop.value == 1u);
+    CHECK(prop.wrote(true, 0u));
+    CHECK(prop.value == 0u);
+
+    rtc::AlarmEnableProp seeded{1u, true};
+    CHECK(!seeded.wrote(false, 0u) && seeded.value == 1u && seeded.published);
+    CHECK(!seeded.wrote(true, 1u));
+    CHECK(seeded.wrote(true, 0u) && seeded.value == 0u);
+    return true;
+}
+
 static bool battery_low() {
     using rtc::Battery;
     CHECK(rtc::battery_state(true, 0, 1300000, true) == Battery::Low);
@@ -223,10 +288,313 @@ static bool battery_unread() {
     return true;
 }
 
+static bool link_transitions() {
+    using link::State;
+    using link::step;
+    State st{false, 1000, true, false};
+    auto r = step(st, 0, 0);
+    CHECK(!r.changed && r.link_down && !r.fault && !r.state.up);
+    for (uint32_t hcd = 0; hcd < 8u; ++hcd) {
+        const int aux = static_cast<int>(hcd << 8);
+        r = step(r.state, 0x0024, aux);
+        CHECK(r.changed && !r.link_down && !r.fault && r.state.up);
+        if (hcd == 7u) CHECK(r.state.speed_mbps == 1000u && r.state.full_duplex);
+        if (hcd == 6u) CHECK(r.state.speed_mbps == 1000u && !r.state.full_duplex);
+        if (hcd == 5u) CHECK(r.state.speed_mbps == 100u && r.state.full_duplex);
+        if (hcd == 3u) CHECK(r.state.speed_mbps == 100u && !r.state.full_duplex);
+        if (hcd == 2u) CHECK(r.state.speed_mbps == 10u && r.state.full_duplex);
+        if (hcd == 1u) CHECK(r.state.speed_mbps == 10u && !r.state.full_duplex);
+        if (hcd == 0u || hcd == 4u) CHECK(r.state.speed_mbps == 1000u && r.state.full_duplex);
+        r = step(r.state, 0x0024, aux);
+        CHECK(!r.changed && r.state.up);
+    }
+    State half{true, 100u, false, false};
+    r = step(half, 0, 0);
+    CHECK(r.changed && r.link_down && !r.fault && !r.state.up);
+    CHECK(r.state.speed_mbps == 100u && !r.state.full_duplex);
+    r = step(r.state, 0, 0);
+    CHECK(!r.changed && !r.state.up);
+    return true;
+}
+
+static bool link_mdio_fault() {
+    using link::State;
+    using link::step;
+    State down{false, 1000u, true, false};
+    auto r = step(down, -1, -1);
+    CHECK(r.changed && r.log && !r.state.up && r.fault && r.link_down);
+    r = step(r.state, 0xFFFF, -1);
+    CHECK(!r.changed && !r.log && r.fault);
+    r = step(r.state, 0, -1);
+    CHECK(!r.changed && !r.log && !r.fault && !r.state.up);
+    r = step(r.state, -1, -1);
+    CHECK(r.changed && r.log && r.fault);
+    State up{true, 100u, false, false};
+    r = step(up, -1, -1);
+    CHECK(r.changed && r.fault && r.link_down && !r.state.up);
+    CHECK(r.state.speed_mbps == 100u && !r.state.full_duplex);
+    r = step(r.state, 0xFFFF, -1);
+    CHECK(!r.changed && !r.log && r.fault && !r.state.up);
+    r = step(r.state, 0x0024, 7 << 8);
+    CHECK(r.changed && r.log && !r.fault && !r.link_down && r.state.up);
+    CHECK(r.state.speed_mbps == 1000u && r.state.full_duplex);
+    State up_aux_bad{true, 100u, true, false};
+    r = step(up_aux_bad, 0x0024, -1);
+    CHECK(!r.changed && !r.log && r.state.up && r.state.speed_mbps == 100u && r.state.full_duplex);
+    return true;
+}
+
+
+static bool nvme_smart_decode() {
+    uint8_t raw[512]{};
+    raw[0] = 0x05u;          /* critical_warning */
+    raw[1] = 0x3Eu;          /* temperature_k = 0x013E = 318 K = 45 C */
+    raw[2] = 0x01u;
+    raw[3] = 95u;            /* avail_spare */
+    raw[4] = 10u;            /* avail_spare_thresh */
+    raw[5] = 12u;            /* pct_used */
+    /* data_units_read @ 32 */
+    raw[32] = 0x78u; raw[33] = 0x56u; raw[34] = 0x34u; raw[35] = 0x12u;
+    /* data_units_written @ 48 */
+    raw[48] = 0x01u; raw[49] = 0x02u;
+    /* power_cycles @ 112 */
+    raw[112] = 42u;
+    /* power_on_hours @ 128 */
+    raw[128] = 0xE8u; raw[129] = 0x03u; /* 1000 */
+    /* unsafe_shutdowns @ 144 */
+    raw[144] = 7u;
+    /* media_errors @ 160 */
+    raw[160] = 3u;
+
+    const auto s = ravyn::nvme::decode_smart_log(raw);
+    CHECK(s.valid);
+    CHECK(s.critical_warning == 0x05u);
+    CHECK(s.temperature_k == 318u);
+    CHECK(ravyn::nvme::temperature_c(s.temperature_k) == 45u);
+    CHECK(ravyn::nvme::temperature_c(200u) == 0u);
+    CHECK(s.avail_spare == 95u);
+    CHECK(s.avail_spare_thresh == 10u);
+    CHECK(s.pct_used == 12u);
+    CHECK(s.data_units_read == 0x12345678ULL);
+    CHECK(s.data_units_written == 0x0201ULL);
+    CHECK(s.power_cycles == 42ULL);
+    CHECK(s.power_on_hours == 1000ULL);
+    CHECK(s.unsafe_shutdowns == 7ULL);
+    CHECK(s.media_errors == 3ULL);
+    return true;
+}
+
+static bool nvme_smart_refresh() {
+    ravyn::nvme::SmartRefreshPolicy pol{};
+    CHECK(pol.should_refresh(1000u));
+    pol.mark_refreshed(1000u);
+    CHECK(!pol.should_refresh(1000u));
+    CHECK(!pol.should_refresh(60999u));
+    CHECK(pol.should_refresh(61000u));
+    /* wraparound check */
+    pol.mark_refreshed(0xFFFFF000u);
+    CHECK(!pol.should_refresh(0xFFFFF500u));
+    CHECK(pol.should_refresh(0xFFFFF000u + 60000u));
+
+    uint8_t prev = 0xFFu;
+    CHECK(!pol.warning_changed(0u, prev)); /* initial 0 does not fire */
+    CHECK(!pol.warning_changed(0u, prev));
+    CHECK(pol.warning_changed(0x02u, prev) && prev == 0u);
+    CHECK(!pol.warning_changed(0x02u, prev));
+    CHECK(pol.warning_changed(0x06u, prev) && prev == 0x02u);
+    CHECK(pol.warning_changed(0x00u, prev) && prev == 0x06u);
+
+    ravyn::nvme::SmartRefreshPolicy non_zero_init{};
+    CHECK(non_zero_init.warning_changed(0x01u, prev) && prev == 0u);
+    return true;
+}
+
+
+static bool sd_reader_info() {
+    using namespace ravyn::sd;
+    const uint8_t v101[8] = {0x00, 0x25, 0x00, 0x00}, v110[8] = {0x01, 0x25, 0x00, 0x00};
+    const uint8_t v200[8] = {0x02, 0x35, 0x00, 0x00}, v300[8] = {0x02, 0x35, 0x80, 0x00};
+    const uint8_t v4[8] = {0x02, 0x35, 0x84, 0x00}, v5[8] = {0x02, 0x35, 0x80, 0x43};
+    const uint8_t v8[8] = {0x02, 0x35, 0x81, 0x00}, v9[8] = {0x02, 0x35, 0x81, 0x40};
+    CHECK(!std::strcmp(spec_version(v101), "1.01"));
+    CHECK(!std::strcmp(spec_version(v110), "1.10"));
+    CHECK(!std::strcmp(spec_version(v200), "2.00"));
+    CHECK(!std::strcmp(spec_version(v300), "3.00"));
+    CHECK(!std::strcmp(spec_version(v4), "4.xx"));
+    CHECK(!std::strcmp(spec_version(v5), "5.xx"));
+    CHECK(!std::strcmp(spec_version(v8), "8.xx"));
+    CHECK(!std::strcmp(spec_version(v9), "9.xx"));
+    CHECK(!std::strcmp(spec_version(nullptr), ""));
+
+    CHECK(!std::strcmp(card_type(64ULL << 30, true), "SDXC"));
+    CHECK(!std::strcmp(card_type(32ULL << 30, true), "SDHC"));
+    CHECK(!std::strcmp(card_type(2ULL << 30, false), "SD"));
+
+    const uint32_t resp[4] = {0x5678A181u, 0x30121234u, 0x38453453u, 0x001b534du};
+    CHECK(cid_serial(resp) == 0x12345678u);
+    CHECK(cid_application_id(resp) == 0x534du);
+    char date[8];
+    cid_date(resp, date);
+    CHECK(!std::strcmp(date, "2024-01"));
+    const uint32_t dec[4] = {0x0000018Cu, 0u, 0u, 0x001b0000u};
+    cid_date(dec, date);
+    CHECK(!std::strcmp(date, "2024-12"));
+    CHECK(cid_application_id(dec) == 0u);
+    const uint32_t bad0[4] = {0x00000180u, 0u, 0u, 0x001b7f41u}, bad13[4] = {0x0000018Du, 0u, 0u, 0u};
+    cid_date(bad0, date);
+    CHECK(date[0] == 0);
+    cid_date(bad13, date);
+    CHECK(date[0] == 0);
+    CHECK(cid_application_id(bad0) == 0u); /* 0x7f is not printable */
+    return true;
+}
+
+static bool sd_cid_decode() {
+    /* Real Pi 5 bench Samsung card: CID=001b534d:38453453 (MID=0x1b, OID="SM", PNM="8E4S0", PRV=1.2) */
+    const uint32_t resp[4] = {0x00001801u, 0x30120000u, 0x38453453u, 0x001b534du};
+    const auto id = ravyn::sd::decode_sdhci_cid(resp, true);
+    CHECK(id.valid);
+    CHECK(id.mid == 0x1bu);
+    CHECK(std::strcmp(id.oid, "SM") == 0);
+    CHECK(std::strcmp(id.pnm, "8E4S0") == 0);
+    CHECK(id.prv_major == 1u && id.prv_minor == 2u);
+    CHECK(std::strcmp(id.vendor, "Samsung") == 0);
+    CHECK(std::strcmp(id.product, "8E4S0 SDHC/SDXC") == 0);
+    CHECK(std::strcmp(id.revision, "1.2") == 0);
+
+    /* SanDisk card with trailing spaces in PNM */
+    const uint32_t sd_resp[4] = {0u, 0x20800000u, 0x53443634u, 0x00035344u};
+    const auto sd_id = ravyn::sd::decode_sdhci_cid(sd_resp, false);
+    CHECK(sd_id.valid);
+    CHECK(std::strcmp(sd_id.vendor, "SanDisk") == 0);
+    CHECK(std::strcmp(sd_id.pnm, "SD64") == 0);
+    CHECK(std::strcmp(sd_id.product, "SD64 SD") == 0);
+    CHECK(std::strcmp(sd_id.revision, "8.0") == 0);
+
+    /* Unknown MID falls back to printable OID or hex MID, and all-zero falls back cleanly */
+    const uint32_t zero_resp[4] = {0u, 0u, 0u, 0u};
+    const auto z_id = ravyn::sd::decode_sdhci_cid(zero_resp, true);
+    CHECK(!z_id.valid);
+    CHECK(std::strcmp(z_id.vendor, "Broadcom") == 0);
+
+    CHECK(!ravyn::sd::bench_enabled(false, 0));
+    CHECK(!ravyn::sd::bench_enabled(false, 1));
+    CHECK(ravyn::sd::bench_enabled(true, 1));
+    CHECK(!ravyn::sd::bench_enabled(true, 0));
+    CHECK(ravyn::link::poll_interval_us(false) == ravyn::link::kPollIntervalNegotiatingUs);
+    CHECK(ravyn::link::poll_interval_us(true) == ravyn::link::kPollIntervalUpUs);
+    CHECK(ravyn::link::poll_interval_us(false) < ravyn::link::poll_interval_us(true));
+    CHECK(ravyn::pcie::cem_remaining_ms(10u) == 90u);
+    CHECK(ravyn::pcie::cem_remaining_ms(100u) == 0u);
+    CHECK(ravyn::pcie::cem_remaining_ms(150u) == 0u);
+    CHECK(ravyn::pcie::nvme_enabled(false, 0u));
+    CHECK(ravyn::pcie::nvme_enabled(true, 1u));
+    CHECK(!ravyn::pcie::nvme_enabled(true, 0u));
+    return true;
+}
+
+
+static bool sd_card_detect() {
+    using ravyn::sd::CardDetectDebounce;
+    using T = CardDetectDebounce::Transition;
+    /* Active-low gio_aon[5]: bit 5 clear => card present, bit 5 set => absent */
+    CHECK(ravyn::sd::cd_pin_present(0u));
+    CHECK(!ravyn::sd::cd_pin_present(1u << 5));
+    CHECK(ravyn::sd::cd_pin_present(0xFFFFFFDFu));
+
+    CardDetectDebounce cd{};
+    CHECK(cd.sample(true) == T::None);
+    CHECK(cd.initialized && cd.present);
+    /* Single-sample glitch must not flip state */
+    CHECK(cd.sample(false) == T::None);
+    CHECK(cd.present);
+    CHECK(cd.sample(true) == T::None);
+    CHECK(cd.present);
+    /* Two consecutive absent samples confirm removal */
+    CHECK(cd.sample(false) == T::None);
+    CHECK(cd.sample(false) == T::Removed);
+    CHECK(!cd.present);
+    CHECK(cd.sample(false) == T::None);
+    /* Two consecutive present samples confirm insertion */
+    CHECK(cd.sample(true) == T::None);
+    CHECK(cd.sample(true) == T::Inserted);
+    CHECK(cd.present);
+    return true;
+}
+
+static bool link_registry_props() {
+    const auto down = ravyn::link::registry_link_props(false, 1000u);
+    CHECK(down.status == 1ULL);
+    CHECK(down.speed_bps == 0ULL);
+
+    const auto up1g = ravyn::link::registry_link_props(true, 1000u);
+    CHECK(up1g.status == 3ULL);
+    CHECK(up1g.speed_bps == 1000000000ULL);
+
+    const auto up100m = ravyn::link::registry_link_props(true, 100u);
+    CHECK(up100m.status == 3ULL);
+    CHECK(up100m.speed_bps == 100000000ULL);
+
+    const auto up10m = ravyn::link::registry_link_props(true, 10u);
+    CHECK(up10m.status == 3ULL);
+    CHECK(up10m.speed_bps == 10000000ULL);
+    return true;
+}
+
+static bool gencmd_framing() {
+    uint32_t req[ravyn::board::kGencmdWords]{};
+    CHECK(!ravyn::board::build_gencmd_request(nullptr, req));
+    char too_long[ravyn::board::kGencmdMaxString + 1u];
+    std::memset(too_long, 'x', sizeof(too_long) - 1u);
+    too_long[sizeof(too_long) - 1u] = '\0';
+    CHECK(!ravyn::board::build_gencmd_request(too_long, req));
+    too_long[ravyn::board::kGencmdMaxString - 1u] = '\0';
+    CHECK(ravyn::board::build_gencmd_request(too_long, req));
+
+    CHECK(ravyn::board::build_gencmd_request("pmic_read_adc", req));
+    CHECK(req[0] == ravyn::board::kGencmdWords * 4u);
+    CHECK(req[2] == ravyn::board::kTagGetGencmdResult);
+    /* Value buffer must cover status (4 B) + string[1024] = 1028 B so the end tag sits at req[262]. */
+    CHECK(req[3] == ravyn::board::kGencmdMaxString + 4u);
+    CHECK(5u + req[3] / 4u == ravyn::board::kGencmdWords - 1u);
+    CHECK(req[5u + req[3] / 4u] == 0u);
+    CHECK(std::strcmp(reinterpret_cast<const char *>(&req[6]), "pmic_read_adc") == 0);
+
+    /* Simulate firmware reply filling bytes 0..1022 (including req[261], which was previously truncated). */
+    req[4] = 0x80000000u | ravyn::board::kGencmdValueBytes;
+    req[5] = 0u;
+    auto *str = reinterpret_cast<char *>(&req[6]);
+    std::memset(str, 'A', ravyn::board::kGencmdMaxString - 1u);
+    str[1020] = 'X';
+    str[1021] = 'Y';
+    str[1022] = 'Z';
+    str[1023] = '\0';
+
+    char out[ravyn::board::kGencmdMaxString]{};
+    uint32_t status = 99u;
+    CHECK(ravyn::board::parse_gencmd_reply(req, out, sizeof(out), &status));
+    CHECK(status == 0u);
+    CHECK(std::strlen(out) == ravyn::board::kGencmdMaxString - 1u);
+    CHECK(out[1020] == 'X' && out[1021] == 'Y' && out[1022] == 'Z');
+
+    /* Reject legacy-buggy value-buffer size (1024 instead of 1028) and short/unacked replies. */
+    uint32_t bad_size[ravyn::board::kGencmdWords];
+    std::memcpy(bad_size, req, sizeof(req));
+    bad_size[3] = ravyn::board::kGencmdMaxString;
+    CHECK(!ravyn::board::parse_gencmd_reply(bad_size, out, sizeof(out), &status));
+
+    uint32_t bad_len[ravyn::board::kGencmdWords];
+    std::memcpy(bad_len, req, sizeof(req));
+    bad_len[4] = 0x80000000u | 2u;
+    CHECK(!ravyn::board::parse_gencmd_reply(bad_len, out, sizeof(out), &status));
+    return true;
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     if (!std::strcmp(argv[1], "serial_words")) return serial_words() ? 0 : 1;
     if (!std::strcmp(argv[1], "tag_reply")) return tag_reply() ? 0 : 1;
+    if (!std::strcmp(argv[1], "reply_validation")) return reply_validation() ? 0 : 1;
     if (!std::strcmp(argv[1], "measured_reply")) return measured_reply() ? 0 : 1;
     if (!std::strcmp(argv[1], "throttle_transitions")) return throttle_transitions() ? 0 : 1;
     if (!std::strcmp(argv[1], "throttle_history")) return throttle_history() ? 0 : 1;
@@ -238,11 +606,22 @@ int main(int argc, char **argv) {
     if (!std::strcmp(argv[1], "led_pulses")) return led_pulses() ? 0 : 1;
     if (!std::strcmp(argv[1], "led_wrap")) return led_wrap() ? 0 : 1;
     if (!std::strcmp(argv[1], "rtc_reply")) return rtc_reply() ? 0 : 1;
+    if (!std::strcmp(argv[1], "rtc_write_limiter")) return rtc_write_limiter() ? 0 : 1;
     if (!std::strcmp(argv[1], "charge_opt_in")) return charge_opt_in() ? 0 : 1;
     if (!std::strcmp(argv[1], "charge_invalid")) return charge_invalid() ? 0 : 1;
     if (!std::strcmp(argv[1], "charge_clamp")) return charge_clamp() ? 0 : 1;
     if (!std::strcmp(argv[1], "charge_no_write")) return charge_no_write() ? 0 : 1;
     if (!std::strcmp(argv[1], "battery_low")) return battery_low() ? 0 : 1;
+    if (!std::strcmp(argv[1], "rtc_property_policy")) return rtc_property_policy() ? 0 : 1;
+    if (!std::strcmp(argv[1], "nvme_smart_decode")) return nvme_smart_decode() ? 0 : 1;
+    if (!std::strcmp(argv[1], "nvme_smart_refresh")) return nvme_smart_refresh() ? 0 : 1;
+    if (!std::strcmp(argv[1], "sd_cid_decode")) return sd_cid_decode() ? 0 : 1;
+    if (!std::strcmp(argv[1], "sd_reader_info")) return sd_reader_info() ? 0 : 1;
+    if (!std::strcmp(argv[1], "sd_card_detect")) return sd_card_detect() ? 0 : 1;
     if (!std::strcmp(argv[1], "battery_unread")) return battery_unread() ? 0 : 1;
+    if (!std::strcmp(argv[1], "link_transitions")) return link_transitions() ? 0 : 1;
+    if (!std::strcmp(argv[1], "link_mdio_fault")) return link_mdio_fault() ? 0 : 1;
+    if (!std::strcmp(argv[1], "link_registry_props")) return link_registry_props() ? 0 : 1;
+    if (!std::strcmp(argv[1], "gencmd_framing")) return gencmd_framing() ? 0 : 1;
     return 2;
 }

@@ -109,7 +109,7 @@ class HidKick:
                 for cmd in ("sendkey a", "mouse_move 20 10", "sendkey b", "mouse_move -5 5"):
                     mon.sendall(cmd.encode() + b"\n")
                     time.sleep(0.3)
-        if self.buf.count("first HID report") >= 2 and "Attached Mass Storage" in self.buf:
+        if self.buf.count("first HID report") >= 2 and "published after root is chosen" in self.buf:
             self.done = True
 
 
@@ -203,7 +203,9 @@ def usb_host_args(work: Path) -> tuple[str, ...]:
 def usb_host_checks(log: str) -> list[tuple[bool, str]]:
     """(passed, description) for the USB host test build (--usb-host): the kext's xHCI driver on QEMU's
     qemu-xhci enumerates the keyboard and the mouse and publishes both as IOHIDDevices for Apple's HID stack, and
-    attaches the USB stick as mass storage (32768 blocks of 512 B)."""
+    reads the USB stick (INQUIRY, capacity, GPT) and holds it back until IOFindBSDRoot has chosen root: the Q8B's root is
+    the NVMe, and this run has none, so root is never chosen and the stick is never published (boot_device_q8b.cpp).
+    The hold-back line comes only after the capacity was read."""
     return [
         ("[Q8B-USBH] test build: qemu-xhci at" in log, "qemu-xhci found on the ECAM"),
         (re.search(r"\[RAVYN-USB\] xHCI0 ONLINE!", log) is not None, "xHCI controller running"),
@@ -212,8 +214,9 @@ def usb_host_checks(log: str) -> list[tuple[bool, str]]:
         (re.search(r"\[RAVYN-USB\] Hub xHCI0 slot=\d+: \d+ downstream port\(s\), 1 device\(s\) enumerated", log)
          is not None, "the mouse enumerated behind the hub"),
         (log.count("first HID report") >= 2, "key press and mouse move arrived as HID reports"),
-        (re.search(r"\[RAVYN-USB\] Attached Mass Storage .* 32768 blks x 512B", log) is not None,
-         "USB stick attached as mass storage"),
+        ("[Q8B-BOOT] QEMU HARDDISK: published after root is chosen (root is the NVMe)" in log,
+         "the stick was read (INQUIRY, capacity) and waits for the root choice"),
+        ("Attached Mass Storage" not in log, "the stick is not published before root"),
         ("panic(cpu" not in log, "no kernel panic"),
     ]
 

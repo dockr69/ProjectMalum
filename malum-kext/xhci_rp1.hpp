@@ -14,5 +14,7 @@ bool register_usb_at(uint64_t phys, uint32_t size) noexcept;
 #else
 bool register_usb() noexcept;
 #endif
+/* Halt/restart path only: halt both controllers (RS off, wait HCH) and leave them offline. */
+void quiesce() noexcept;
 
 }  // namespace ravyn::xhci

@@ -13,9 +13,12 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "board_info.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::platform {
+
+using board::is_bcm2712_d0;
 
 using phys_addr_t = uint64_t;
 using dma_addr_t = uint64_t;
@@ -178,8 +181,18 @@ struct UncachedDmaRegion {
     size_t size_bytes = 0u;
 
     bool alloc(size_t bytes, size_t alignment = 4096u) noexcept {
+        return allocate(bytes, alignment, 16u * 1024u * 1024u);
+    }
+
+    // One 4096 x 2160 BGRA plane. Keep other DMA clients at 16 MiB.
+    bool alloc_scanout(size_t bytes, size_t alignment) noexcept {
+        return allocate(bytes, alignment, 4096u * 2160u * 4u);
+    }
+
+  private:
+    bool allocate(size_t bytes, size_t alignment, size_t limit) noexcept {
         release();
-        if (bytes == 0u || bytes > (16u * 1024u * 1024u)) return false;
+        if (bytes == 0u || bytes > limit) return false;
         const size_t aligned_sz = (bytes + 4095u) & ~static_cast<size_t>(4095u);
         auto *buf = kpi_IOBufferMemoryDescriptor_withOptions(
             kIODirectionInOut | 0x00000010u /* kIOMemoryPhysicallyContiguous */, aligned_sz, alignment);
@@ -215,6 +228,7 @@ struct UncachedDmaRegion {
         return true;
     }
 
+  public:
     void release() noexcept {
         if (desc) {
             auto *md = reinterpret_cast<IOMemoryDescriptor *>(desc);
@@ -230,6 +244,54 @@ struct UncachedDmaRegion {
     bool valid() const noexcept { return desc != nullptr && phys != 0ULL && uncached_va != 0u; }
 
     template <typename T> T *as() const noexcept { return reinterpret_cast<T *>(uncached_va); }
+};
+
+/* Contiguous memory that only a device reads and writes, such as an NVMe host memory buffer
+ * (from Pectin PR #9 by Jeff Geerling). The CPU never touches it after allocation, so it needs
+ * no uncached alias; the cached copy is zeroed and cleaned once so no dirty line can later be
+ * written back over device data. */
+struct DeviceDmaRegion {
+    IOBufferMemoryDescriptor *desc = nullptr;
+    phys_addr_t phys = 0ULL;
+    size_t size_bytes = 0u;
+
+    void release() noexcept {
+        if (desc) {
+            kpi_IOGeneralMemoryDescriptor_complete(reinterpret_cast<IOMemoryDescriptor *>(desc),
+                                                   kIODirectionInOut);
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(desc));
+        }
+        desc = nullptr;
+        phys = 0ULL;
+        size_bytes = 0u;
+    }
+
+    bool alloc(size_t bytes, size_t alignment = 4096u) noexcept {
+        release();
+        if (bytes == 0u || (bytes & 4095u) != 0u) return false;
+        auto *buf = kpi_IOBufferMemoryDescriptor_withOptions(
+            kIODirectionInOut | 0x00000010u /* kIOMemoryPhysicallyContiguous */, bytes, alignment);
+        if (!buf) return false;
+        auto *md = reinterpret_cast<IOMemoryDescriptor *>(buf);
+        if (kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess) {
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(buf));
+            return false;
+        }
+        desc = buf;
+        uint64_t seg_len = 0ULL;
+        const phys_addr_t pa = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md, 0ULL, &seg_len, 0u);
+        void *cached_va = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(buf);
+        if (pa == 0ULL || seg_len < bytes || !cached_va) {
+            release();
+            return false;
+        }
+        mem_zero(cached_va, bytes);
+        cpu_cache_clean_inv(cached_va, bytes);
+        dsb_sy();
+        phys = pa;
+        size_bytes = bytes;
+        return true;
+    }
 };
 
 } // namespace ravyn::platform

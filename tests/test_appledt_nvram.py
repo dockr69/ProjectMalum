@@ -36,6 +36,109 @@ def sample_dt() -> bytes:
 
 
 class TestDeviceTree(unittest.TestCase):
+    def test_pi5_timebase(self):
+        from malum_pack import set_pi5_timebase
+
+        cpus = [node([prop("name", f"cpu{i}\0".encode()), prop("clock-frequency", struct.pack("<Q", 2700000000)),
+                      prop("fixed-frequency", struct.pack("<Q", 54000000))]) for i in range(4)]
+        root = [prop("name", b"device-tree\0"), prop("clock-frequency", struct.pack("<I", 54000000))]
+        for count in (3, 4):
+            dt = appledt.DeviceTree(node(root, [node([prop("name", b"cpus\0")], cpus[:count])]))
+            if count == 3:
+                before = dt.serialize()
+                with self.assertRaises(ValueError):
+                    set_pi5_timebase(dt)
+                self.assertEqual(dt.serialize(), before)
+                continue
+            set_pi5_timebase(dt)
+            tree = appledt.DeviceTree(dt.serialize())
+            self.assertEqual(tree.get("/device-tree", "clock-frequency"), struct.pack("<I", 24000000))
+            for i in range(4):
+                path = f"/device-tree/cpus/cpu{i}"
+                self.assertEqual(tree.get(path, "clock-frequency"), struct.pack("<Q", 2700000000))
+                for name in ("timebase-frequency", "fixed-frequency"):
+                    self.assertEqual(tree.get(path, name), struct.pack("<Q", 24000000))
+
+    def test_v3d_device_tree(self):
+        from malum_pack import add_v3d_node
+
+        gic = node([prop("name", b"gic\0"), prop("AAPL,phandle", b"bad")])
+        bus = node([prop("name", b"arm-io\0")], [gic])
+        dt = appledt.DeviceTree(node([prop("name", b"device-tree\0")], [bus]))
+        with self.assertRaises(ValueError):
+            add_v3d_node(dt)
+        dt.set_u32("/device-tree/arm-io/gic", "AAPL,phandle", 17)
+        add_v3d_node(dt)
+        gpu = "/device-tree/arm-io/v3d"
+        tree = appledt.DeviceTree(dt.serialize())
+        self.assertEqual(tree.get(gpu, "compatible"), b"ravyn,pi5-v3d\0")
+        self.assertEqual(tree.get(gpu, "interrupt-parent"), struct.pack("<I", 17))
+        self.assertEqual(tree.get(gpu, "interrupts"), struct.pack("<4I", 282, 1, 281, 1))
+        self.assertEqual(tree.get(gpu, "reg"), struct.pack("<4Q", 0x2000000, 0x4000, 0x2008000, 0x6000))
+        with self.assertRaises(ValueError):
+            add_v3d_node(tree)
+
+    def test_drop_product_util(self):
+        from malum_pack import drop_product_util
+
+        util = node([prop("name", b"util\0"), prop("regions", bytes(84))], [node([prop("name", b"part\0")])])
+        usb = node([prop("name", b"usb-device\0")])
+        product = node([prop("name", b"product\0"), prop("product-name", b"x\0")], [usb, util])
+        dt = appledt.DeviceTree(node([prop("name", b"device-tree\0")], [product]))
+        self.assertIn("/device-tree/product/util/part", dt.nodes)
+        self.assertTrue(drop_product_util(dt))
+        tree = appledt.DeviceTree(dt.serialize())
+        self.assertEqual(tree.children["/device-tree/product"], ["/device-tree/product/usb-device"])
+        self.assertFalse(any(p.startswith("/device-tree/product/util") for p in tree.nodes))
+        self.assertEqual(tree.get("/device-tree/product", "product-name"), b"x\0")
+        self.assertFalse(drop_product_util(tree))
+
+    def test_debug_ack_timeout(self):
+        from malum_pack import set_debug_ack_timeout
+
+        timeouts = node([prop("name", b"machine-timeouts\0"), prop("debug-ack-scale", bytes(4))])
+        chosen = node([prop("name", b"chosen\0")])
+        dt = appledt.DeviceTree(node([prop("name", b"device-tree\0")], [timeouts, chosen]))
+        set_debug_ack_timeout(dt)
+        set_debug_ack_timeout(dt)  # idempotent: one node, same values
+        tree = appledt.DeviceTree(dt.serialize())
+        path = "/device-tree/chosen/machine-timeouts"
+        self.assertEqual(tree.children["/device-tree/chosen"], [path])
+        self.assertEqual(tree.get(path, "name"), b"machine-timeouts\0")
+        self.assertEqual(tree.get(path, "debug-ack"), struct.pack("<Q", 10**12))  # 1 s in picoseconds
+        self.assertEqual(tree.get(path, "debug-ack-scale"), struct.pack("<I", 1))
+        self.assertEqual(tree.get("/device-tree/machine-timeouts", "debug-ack-scale"), bytes(4))
+
+    def test_panic_region_layout(self):
+        import malum_pack as mp
+
+        self.assertEqual(mp.PANIC_SIZE, 0x100000)
+        for mem_size in (mp.MEM_SIZE, 0x1BC000000):
+            fb_pa = mp.PHYS_BASE + mem_size - mp.FB_RESERVE
+            panic_pa, managed, dram = mp.panic_region_layout(mem_size)
+            self.assertEqual(panic_pa % 0x4000, 0)
+            self.assertEqual(panic_pa + mp.PANIC_SIZE, fb_pa)  # directly below the fallback framebuffer
+            self.assertEqual(mp.PHYS_BASE + managed, panic_pa)  # VM-managed RAM ends where it starts
+            self.assertEqual(dram, mem_size - mp.FB_RESERVE)  # dram-size is unchanged by the carve-out
+            self.assertGreater(panic_pa, mp.RD_PA)
+        with self.assertRaises(ValueError):
+            mp.panic_region_layout(mp.MEM_SIZE, mp.FB_RESERVE + 0x1000)
+
+    def test_panic_region_device_tree(self):
+        import malum_pack as mp
+
+        pram = node([prop("name", b"pram\0"), prop("reg", bytes(16)), prop("device_type", b"pram\0")])
+        chosen = node([prop("name", b"chosen\0")])
+        dt = appledt.DeviceTree(node([prop("name", b"device-tree\0")], [chosen, pram]))
+        panic_pa, _, _ = mp.panic_region_layout(0x1BC000000)
+        mp.set_panic_region(dt, panic_pa)
+        tree = appledt.DeviceTree(dt.serialize())
+        self.assertEqual(tree.get("/device-tree/pram", "reg"), struct.pack("<QQ", 0x1FEA04000, 0x100000))
+        self.assertEqual(tree.get("/device-tree/chosen", "embedded-panic-log-size"), struct.pack("<I", 0x100000))
+        no_pram = appledt.DeviceTree(node([prop("name", b"device-tree\0")], [chosen]))
+        with self.assertRaises(KeyError):
+            mp.set_panic_region(no_pram, panic_pa)
+
     def test_round_trip_is_identical(self) -> None:
         blob = sample_dt()
         self.assertEqual(appledt.DeviceTree(blob).serialize(), blob)
@@ -59,6 +162,16 @@ class TestDeviceTree(unittest.TestCase):
         self.assertEqual(again.get("/device-tree/chosen", "dram-base"), struct.pack("<Q", 0x42F04000))
         self.assertEqual(again.get("/device-tree/arm-io/uart0", "reg"), b"\1\2\3")
         self.assertEqual(len(again.children["/device-tree/arm-io"]), 2)
+
+    def test_serialize_indexed_matches_serialize(self) -> None:
+        dt = appledt.DeviceTree(sample_dt())
+        dt.put("/device-tree/chosen", "firmware-fdt", bytes(16))
+        out, offs = dt.serialize_indexed()
+        self.assertEqual(out, dt.serialize())
+        off, length = offs["/device-tree/chosen/firmware-fdt"]
+        self.assertEqual(off % 4, 0)
+        self.assertEqual(length, 16)
+        self.assertEqual(out[off : off + length], bytes(16))
 
     def test_set_on_missing_node_fails(self) -> None:
         with self.assertRaises(KeyError):

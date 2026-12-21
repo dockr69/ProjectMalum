@@ -5,136 +5,27 @@
  * Hooked at sleh_synchronous ESR_EC == 0 (0xfffffe000a0a450c) so syscalls, page faults,
  * interrupts, and all normal ARMv8.2-A instructions incur literally ZERO extra instructions.
  *
- * Tier 1 (Fast Path): On the first EL0 PAC/ARMv8.3 fault in a 16 KiB code page, rewrites all
- *   1-to-1 PAC instructions in that physical page in place via XNU's phystokv direct map,
- *   flushes D/I caches, and returns 0 with PC unchanged. Every 16 KiB code page traps AT MOST
- *   ONCE and runs at 100% native Cortex-A76 speed forever!
+ * Tier 1: Rewrite compatible instructions on ordinary writable code pages.
+ *   Emulate one instruction per trap on protected or read-only pages.
  * Tier 3 (Fallback): Emulates non-1:1 instructions (LDRAA/LDRAB, LDAPUR/STLUR, etc.) in place
  *   and advances PC += 4.
  */
-#include <stdint.h>
+#include "el0_translate.h"
 
-typedef struct {
-    uint32_t flavor;
-    uint32_t count;
-    uint64_t x[29];
-    uint64_t fp;
-    uint64_t lr;
-    uint64_t sp;
-    uint64_t pc;
-    uint32_t cpsr;
-    uint32_t pad;
-    uint64_t far;
-    uint32_t esr;
-} __attribute__((packed)) arm_saved_state64_t;
+/* thread->translated bit 0 (vma2 26B131): set for Rosetta 2 (x86_64) threads; the EL0 vectors test it too. */
+#define VMA2_THREAD_TRANSLATED_OFF 0x120u
+static inline int current_thread_translated(void) {
+    uint64_t th;
+    __asm__ volatile("mrs %0, tpidr_el1" : "=r"(th));
+    return (*(const volatile uint64_t *)(th + VMA2_THREAD_TRANSLATED_OFF) & 1ULL) != 0ULL;
+}
 
 /* XNU vma2 (26B131) phystokv @ 0xfffffe000a09e740 */
 typedef uint64_t (*phystokv_fn_t)(uint64_t pa);
 #define VMA2_PHYSTOKV_VA 0xfffffe000a09e740ULL
 
-static inline uint64_t get_reg(const arm_saved_state64_t *ss, uint32_t r) {
-    if (r < 29) return ss->x[r];
-    if (r == 29) return ss->fp;
-    if (r == 30) return ss->lr;
-    return 0ULL; /* XZR */
-}
-
-static inline uint64_t get_reg_sp(const arm_saved_state64_t *ss, uint32_t r) {
-    if (r < 29) return ss->x[r];
-    if (r == 29) return ss->fp;
-    if (r == 30) return ss->lr;
-    return ss->sp;
-}
-
-static inline void set_reg(arm_saved_state64_t *ss, uint32_t r, uint64_t v) {
-    if (r < 29) ss->x[r] = v;
-    else if (r == 29) ss->fp = v;
-    else if (r == 30) ss->lr = v;
-}
-
-static inline void set_reg_sp(arm_saved_state64_t *ss, uint32_t r, uint64_t v) {
-    if (r < 29) ss->x[r] = v;
-    else if (r == 29) ss->fp = v;
-    else if (r == 30) ss->lr = v;
-    else ss->sp = v;
-}
-
-/* Read/write live EL0 128-bit SIMD register Q0..Q31 safely under -mgeneral-regs-only */
-static void read_qreg(uint32_t r, uint64_t out[2]) {
-    switch (r & 31u) {
-        case  0: __asm__ volatile("str q0,  [%0]" :: "r"(out) : "memory"); break;
-        case  1: __asm__ volatile("str q1,  [%0]" :: "r"(out) : "memory"); break;
-        case  2: __asm__ volatile("str q2,  [%0]" :: "r"(out) : "memory"); break;
-        case  3: __asm__ volatile("str q3,  [%0]" :: "r"(out) : "memory"); break;
-        case  4: __asm__ volatile("str q4,  [%0]" :: "r"(out) : "memory"); break;
-        case  5: __asm__ volatile("str q5,  [%0]" :: "r"(out) : "memory"); break;
-        case  6: __asm__ volatile("str q6,  [%0]" :: "r"(out) : "memory"); break;
-        case  7: __asm__ volatile("str q7,  [%0]" :: "r"(out) : "memory"); break;
-        case  8: __asm__ volatile("str q8,  [%0]" :: "r"(out) : "memory"); break;
-        case  9: __asm__ volatile("str q9,  [%0]" :: "r"(out) : "memory"); break;
-        case 10: __asm__ volatile("str q10, [%0]" :: "r"(out) : "memory"); break;
-        case 11: __asm__ volatile("str q11, [%0]" :: "r"(out) : "memory"); break;
-        case 12: __asm__ volatile("str q12, [%0]" :: "r"(out) : "memory"); break;
-        case 13: __asm__ volatile("str q13, [%0]" :: "r"(out) : "memory"); break;
-        case 14: __asm__ volatile("str q14, [%0]" :: "r"(out) : "memory"); break;
-        case 15: __asm__ volatile("str q15, [%0]" :: "r"(out) : "memory"); break;
-        case 16: __asm__ volatile("str q16, [%0]" :: "r"(out) : "memory"); break;
-        case 17: __asm__ volatile("str q17, [%0]" :: "r"(out) : "memory"); break;
-        case 18: __asm__ volatile("str q18, [%0]" :: "r"(out) : "memory"); break;
-        case 19: __asm__ volatile("str q19, [%0]" :: "r"(out) : "memory"); break;
-        case 20: __asm__ volatile("str q20, [%0]" :: "r"(out) : "memory"); break;
-        case 21: __asm__ volatile("str q21, [%0]" :: "r"(out) : "memory"); break;
-        case 22: __asm__ volatile("str q22, [%0]" :: "r"(out) : "memory"); break;
-        case 23: __asm__ volatile("str q23, [%0]" :: "r"(out) : "memory"); break;
-        case 24: __asm__ volatile("str q24, [%0]" :: "r"(out) : "memory"); break;
-        case 25: __asm__ volatile("str q25, [%0]" :: "r"(out) : "memory"); break;
-        case 26: __asm__ volatile("str q26, [%0]" :: "r"(out) : "memory"); break;
-        case 27: __asm__ volatile("str q27, [%0]" :: "r"(out) : "memory"); break;
-        case 28: __asm__ volatile("str q28, [%0]" :: "r"(out) : "memory"); break;
-        case 29: __asm__ volatile("str q29, [%0]" :: "r"(out) : "memory"); break;
-        case 30: __asm__ volatile("str q30, [%0]" :: "r"(out) : "memory"); break;
-        case 31: __asm__ volatile("str q31, [%0]" :: "r"(out) : "memory"); break;
-    }
-}
-
-static void write_qreg(uint32_t r, const uint64_t in[2]) {
-    switch (r & 31u) {
-        case  0: __asm__ volatile("ldr q0,  [%0]" :: "r"(in) : "memory"); break;
-        case  1: __asm__ volatile("ldr q1,  [%0]" :: "r"(in) : "memory"); break;
-        case  2: __asm__ volatile("ldr q2,  [%0]" :: "r"(in) : "memory"); break;
-        case  3: __asm__ volatile("ldr q3,  [%0]" :: "r"(in) : "memory"); break;
-        case  4: __asm__ volatile("ldr q4,  [%0]" :: "r"(in) : "memory"); break;
-        case  5: __asm__ volatile("ldr q5,  [%0]" :: "r"(in) : "memory"); break;
-        case  6: __asm__ volatile("ldr q6,  [%0]" :: "r"(in) : "memory"); break;
-        case  7: __asm__ volatile("ldr q7,  [%0]" :: "r"(in) : "memory"); break;
-        case  8: __asm__ volatile("ldr q8,  [%0]" :: "r"(in) : "memory"); break;
-        case  9: __asm__ volatile("ldr q9,  [%0]" :: "r"(in) : "memory"); break;
-        case 10: __asm__ volatile("ldr q10, [%0]" :: "r"(in) : "memory"); break;
-        case 11: __asm__ volatile("ldr q11, [%0]" :: "r"(in) : "memory"); break;
-        case 12: __asm__ volatile("ldr q12, [%0]" :: "r"(in) : "memory"); break;
-        case 13: __asm__ volatile("ldr q13, [%0]" :: "r"(in) : "memory"); break;
-        case 14: __asm__ volatile("ldr q14, [%0]" :: "r"(in) : "memory"); break;
-        case 15: __asm__ volatile("ldr q15, [%0]" :: "r"(in) : "memory"); break;
-        case 16: __asm__ volatile("ldr q16, [%0]" :: "r"(in) : "memory"); break;
-        case 17: __asm__ volatile("ldr q17, [%0]" :: "r"(in) : "memory"); break;
-        case 18: __asm__ volatile("ldr q18, [%0]" :: "r"(in) : "memory"); break;
-        case 19: __asm__ volatile("ldr q19, [%0]" :: "r"(in) : "memory"); break;
-        case 20: __asm__ volatile("ldr q20, [%0]" :: "r"(in) : "memory"); break;
-        case 21: __asm__ volatile("ldr q21, [%0]" :: "r"(in) : "memory"); break;
-        case 22: __asm__ volatile("ldr q22, [%0]" :: "r"(in) : "memory"); break;
-        case 23: __asm__ volatile("ldr q23, [%0]" :: "r"(in) : "memory"); break;
-        case 24: __asm__ volatile("ldr q24, [%0]" :: "r"(in) : "memory"); break;
-        case 25: __asm__ volatile("ldr q25, [%0]" :: "r"(in) : "memory"); break;
-        case 26: __asm__ volatile("ldr q26, [%0]" :: "r"(in) : "memory"); break;
-        case 27: __asm__ volatile("ldr q27, [%0]" :: "r"(in) : "memory"); break;
-        case 28: __asm__ volatile("ldr q28, [%0]" :: "r"(in) : "memory"); break;
-        case 29: __asm__ volatile("ldr q29, [%0]" :: "r"(in) : "memory"); break;
-        case 30: __asm__ volatile("ldr q30, [%0]" :: "r"(in) : "memory"); break;
-        case 31: __asm__ volatile("ldr q31, [%0]" :: "r"(in) : "memory"); break;
-    }
-}
-
-static inline uint64_t translate_el0_read(uint64_t va) {
+/* Raw PAR_EL1 after an EL0 read lookup of va (bit 0 set: the lookup faulted, FST in bits 6:1). */
+static inline uint64_t el0_read_par(uint64_t va) {
     uint64_t par = 1;
     __asm__ volatile(
         "at s1e0r, %1\n"
@@ -142,8 +33,16 @@ static inline uint64_t translate_el0_read(uint64_t va) {
         "mrs %0, par_el1\n"
         : "=r"(par) : "r"(va) : "memory"
     );
-    if (par & 1ULL) return 0ULL;
-    return (par & 0x0000fffffffff000ULL) | (va & 0xfffULL);
+    return par;
+}
+
+/* "[EL1-(e) UNHANDLED EL0] pc= insn= pa=" on the UART; EL2 prints the first 24. */
+static inline void shim_log_unhandled(uint64_t pc, uint64_t insn, uint64_t pa) {
+    register uint64_t r0 __asm__("x0") = 0x77770001ULL;
+    register uint64_t r1 __asm__("x1") = pc;
+    register uint64_t r2 __asm__("x2") = insn;
+    register uint64_t r3 __asm__("x3") = pa;
+    __asm__ volatile("hvc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3));
 }
 
 static inline uint64_t translate_el0_write(uint64_t va) {
@@ -162,11 +61,6 @@ static inline uint64_t call_phystokv(uint64_t pa) {
     phystokv_fn_t fn = (phystokv_fn_t)VMA2_PHYSTOKV_VA;
     return fn(pa);
 }
-
-/* Shim return codes understood by the sleh_synchronous hook trampoline. */
-#define SHIM_HANDLED 0    /* state updated; return to EL0 */
-#define SHIM_UNHANDLED 1  /* continue normal EC=0 dispatch (SIGILL) */
-#define SHIM_DATA_ABORT 2 /* ss->esr/ss->far now describe an EL0 data abort; dispatch it */
 
 /* AT S1E0R / S1E0W probe. Returns raw PAR_EL1 (bit 0 set = translation failed). */
 static inline uint64_t at_el0(uint64_t va, int write) {
@@ -263,79 +157,119 @@ static int el0_store(arm_saved_state64_t *ss, uint64_t va, uint32_t n, uint64_t 
     return 0;
 }
 
-static inline int tier1_rewrite_word(uint32_t w, uint32_t *out) {
-    /* RETAA (0xd65f0bff) / RETAB (0xd65f0fff) -> RET (0xd65f03c0) */
-    if (w == 0xd65f0bffu || w == 0xd65f0fffu) {
-        *out = 0xd65f03c0u;
-        return 1;
+/* Trap census (boot-arg malum_trapstat=1, malum-kext/trap_census.cpp).
+ *
+ * The shim has no data of its own, so the switch lives in the kext: the first two words of the kext's RW
+ * region are {magic, record function}. The magic is only there when the kext is injected (otherwise the
+ * address still holds FairPlayIOKit's data) and the pointer stays null until the kext enables the census.
+ * When it is off this costs two loads and a compare per trap, next to the thousand or so cycles the trap
+ * itself takes. The values below are mirrored in malum-kext/build_malum_kext.py (KEXT_RW_VA, KEXT_RX_VA,
+ * KEXT_RX_MAX) and malum-kext/trap_census.hpp (kAbiMagic, kFlagCorecryptoRw, Disp);
+ * tests/test_trap_census.py compares them.
+ *
+ * The third word holds policy flags the kext sets from boot-args before userland starts.
+ * TRAP_ABI_FLAG_CORECRYPTO_RW: rewrite libcorecrypto's pages too. Set only when fips_mode makes
+ * cc_fips_test skip the HMAC over corecrypto's __text (or malum_pacrw=2 says the check is gone); without
+ * it those 36 pages stay pristine and every PAC instruction in them is emulated.
+ * TRAP_ABI_FLAG_FLAGM_FAST and TRAP_ABI_FLAG_FLAGM_NOP: malum_flagm_patch bits 1 and 2. FAST is read only by
+ * flagm_fast.S in the EL0 vector; NOP makes flagm_site_rewrite() below replace dead FlagM instructions. The
+ * fourth word is then the kept-site table, TRAP_ABI_FLAGM_KEPT_SLOTS words that both of them read. */
+#define TRAP_ABI_VA 0xfffffe000ad1e000ULL
+#define TRAP_ABI_MAGIC 0x32534e4350415254ULL /* "TRAPCNS2" */
+#define TRAP_ABI_FLAG_CORECRYPTO_RW 1ULL
+#define TRAP_ABI_FLAG_FLAGM_FAST 2ULL
+#define TRAP_ABI_FLAG_FLAGM_NOP 4ULL
+#define TRAP_ABI_FLAGM_KEPT_SLOTS 16384u
+#define TRAP_KEXT_RX_VA 0xfffffe0008d88000ULL
+#define TRAP_KEXT_RX_MAX 0x6f000ULL
+
+#define CENSUS_PAGE_REWRITE 0u /* Tier 1: whole page rewritten */
+#define CENSUS_WORD_REWRITE 1u /* one word rewritten: Tier 1 on an execute-only page, or a dead FlagM */
+#define CENSUS_EMUL_TIER1 2u   /* Tier 1 instruction emulated: the page may not be written */
+#define CENSUS_EMUL_TIER3 3u   /* emulated on every execution */
+#define CENSUS_RETRY 4u        /* already rewritten by another core */
+#define CENSUS_REFETCH 5u      /* page gone at lookup; re-executed */
+#define CENSUS_DATA_ABORT 6u   /* emulated access faulted */
+#define CENSUS_UNHANDLED 7u    /* SIGILL */
+#define CENSUS_NO_READ 8u      /* instruction unreadable; SIGILL */
+
+/* What happened to one trap. insn is only meaningful once disp has left CENSUS_NO_READ / CENSUS_REFETCH. */
+struct shim_note {
+    uint32_t insn;
+    uint32_t disp;
+    uint32_t detail; /* CENSUS_PAGE_REWRITE: words replaced */
+};
+
+typedef void (*trap_census_fn_t)(uint64_t pc, uint32_t insn, uint32_t disp, uint32_t detail);
+
+static inline void census_record(uint64_t pc, const struct shim_note *note, int rc) {
+    const volatile uint64_t *abi = (const volatile uint64_t *)TRAP_ABI_VA;
+    if (abi[0] != TRAP_ABI_MAGIC) return;
+    uint64_t fn = abi[1];
+    if (fn - TRAP_KEXT_RX_VA >= TRAP_KEXT_RX_MAX) return; /* null, or not kext code */
+    uint32_t disp = note->disp;
+    if (rc == SHIM_DATA_ABORT)
+        disp = CENSUS_DATA_ABORT;
+    else if (rc != SHIM_HANDLED && disp != CENSUS_NO_READ)
+        disp = CENSUS_UNHANDLED;
+    ((trap_census_fn_t)fn)(pc, note->insn, disp, note->detail);
+}
+
+/* Policy flags from the kext, or 0 when no kext with this ABI is injected. */
+static inline uint64_t abi_flags(void) {
+    const volatile uint64_t *abi = (const volatile uint64_t *)TRAP_ABI_VA;
+    return abi[0] == TRAP_ABI_MAGIC ? abi[2] : 0ULL;
+}
+
+/* FEAT_FlagM sites (malum_flagm_patch=2, TRAP_ABI_FLAG_FLAGM_NOP).
+ *
+ * Rosetta 2 follows most flag-setting x86 instructions with a CFINV (or RMIF / SETF8 / SETF16 / AXFLAG /
+ * XAFLAG) whose result is usually overwritten before anything reads it. flagm_sites.h decides that from the
+ * code page; such a site is replaced by a NOP through the direct map, like a Tier 1 word rewrite, and never
+ * traps again. The rewrite is a property of the code, not of the process, so it is also right for the other
+ * processes that map the same page (the x86 shared cache's AOT pages are shared by every x86 process). The
+ * direct-map write leaves the page clean: if it is evicted, the original comes back from the file and the
+ * site is rewritten again on its next trap.
+ *
+ * Sites the analysis keeps are recorded by physical address in the kext's kept table, so they are analysed
+ * once; flagm_fast.S emulates them in the EL0 vector after a hit there. A stale entry (the page was reused)
+ * only means a site is emulated instead of rewritten. Pages EL0 can write (a JIT's RWX region) are never
+ * rewritten: their code can change after the analysis. FS_OPT_CALLS assumes no flag is passed across a call
+ * or return (x86-64 psABI and AAPCS64); see flagm_sites.h. */
+#include "flagm_sites.h"
+
+static inline uint32_t flagm_kept_slot(uint64_t pa) {
+    return (uint32_t)((pa >> 2) ^ (pa >> 16)) & (TRAP_ABI_FLAGM_KEPT_SLOTS - 1u);
+}
+
+/* After the FlagM instruction w at user pc (physical pa, direct-map kva) was emulated: replace it by a NOP
+ * if its flags are dead, else remember it as kept. Returns 1 if the word was rewritten. */
+static int flagm_site_rewrite(uint64_t pc, uint64_t pa, uint64_t kva, uint32_t w) {
+    const volatile uint64_t *abi = (const volatile uint64_t *)TRAP_ABI_VA;
+    volatile uint64_t *kept = (volatile uint64_t *)abi[3];
+    if (kept == 0) return 0;
+    volatile uint64_t *slot = &kept[flagm_kept_slot(pa)];
+    if (*slot == (pa | 1ULL)) return 0;
+    int ok = (at_el0(pc, 1) & 1ULL) != 0ULL; /* not writable by EL0 */
+    if (ok)
+        ok = flagm_site_nop((const volatile uint32_t *)(kva & ~0x3fffULL), 0x1000u,
+                            (uint32_t)(kva & 0x3fffULL) >> 2, FS_OPT_CALLS, 0);
+    if (ok) {
+        uint64_t par_w = 1;
+        __asm__ volatile("at s1e1w, %1\nisb\nmrs %0, par_el1\n" : "=r"(par_w) : "r"(kva) : "memory");
+        ok = (par_w & 1ULL) == 0ULL;
     }
-    /* BLRAAZ / BLRABZ -> BLR Xn */
-    if ((w & 0xfffffc1fu) == 0xd63f081fu || (w & 0xfffffc1fu) == 0xd63f0c1fu) {
-        uint32_t rn = (w >> 5) & 31u;
-        *out = 0xd63f0000u | (rn << 5);
-        return 1;
+    if (!ok) {
+        *slot = pa | 1ULL;
+        return 0;
     }
-    /* BLRAA / BLRAB -> BLR Xn */
-    if ((w & 0xfffffc00u) == 0xd73f0800u || (w & 0xfffffc00u) == 0xd73f0c00u) {
-        uint32_t rn = (w >> 5) & 31u;
-        *out = 0xd63f0000u | (rn << 5);
-        return 1;
-    }
-    /* BRAAZ / BRABZ -> BR Xn */
-    if ((w & 0xfffffc1fu) == 0xd61f081fu || (w & 0xfffffc1fu) == 0xd61f0c1fu) {
-        uint32_t rn = (w >> 5) & 31u;
-        *out = 0xd61f0000u | (rn << 5);
-        return 1;
-    }
-    /* BRAA / BRAB -> BR Xn */
-    if ((w & 0xfffffc00u) == 0xd71f0800u || (w & 0xfffffc00u) == 0xd71f0c00u) {
-        uint32_t rn = (w >> 5) & 31u;
-        *out = 0xd61f0000u | (rn << 5);
-        return 1;
-    }
-    /* PACIA/IB/DA/DB, AUTIA/IB/DA/DB, PACIZA/B/DZA/B, AUTIZA/B/DZA/B, XPACI, XPACD -> NOP */
-    if ((w & 0xffffc000u) == 0xdac10000u || (w & 0xfffff800u) == 0xdac14000u) {
-        *out = 0xd503201fu;
-        return 1;
-    }
-    /* PACGA Xd, Xn, Xm -> MOV Xd, XZR */
-    if ((w & 0xffe0fc00u) == 0x9ac03000u) {
-        uint32_t rd = w & 31u;
-        *out = 0xaa1f03e0u | rd;
-        return 1;
-    }
-    /* FEAT_ECV: MRS Xt, CNTVCTSS_EL0 (0xd53be0c0) -> CNTVCT_EL0 (0xd53be040) */
-    if ((w & 0xffffffe0u) == 0xd53be0c0u) {
-        *out = 0xd53be040u | (w & 31u);
-        return 1;
-    }
-    /* FEAT_ECV: MRS Xt, CNTPCTSS_EL0 (0xd53be0a0) -> CNTPCT_EL0 (0xd53be020) */
-    if ((w & 0xffffffe0u) == 0xd53be0a0u) {
-        *out = 0xd53be020u | (w & 31u);
-        return 1;
-    }
-    /* SB (0xd50330ff) -> ISB (0xd5033fdf) */
-    if (w == 0xd50330ffu) {
-        *out = 0xd5033fdfu;
-        return 1;
-    }
-    /* MSR DIT/SSBS/TCO, Xt (register form) and MSR DIT/TCO, #imm (ARMv8.4/8.5).
-     * Immediate forms: DIT = 0xd503405f, TCO = 0xd503409f (imm in CRm, bits 11:8).
-     * SSBS #imm is left alone: Cortex-A76 r4 implements FEAT_SSBS natively. Do NOT
-     * match op2=6 (0xd50340df), that is MSR DAIFSet, a base ARMv8.0 instruction. */
-    if ((w & 0xffffffe0u) == 0xd51b42a0u || (w & 0xffffffe0u) == 0xd51b42c0u ||
-        (w & 0xffffffe0u) == 0xd51b42e0u || (w & 0xfffff0ffu) == 0xd503405fu ||
-        (w & 0xfffff0ffu) == 0xd503409fu) {
-        *out = 0xd503201fu; /* NOP */
-        return 1;
-    }
-    if ((w & 0xffffffe0u) == 0xd53b42a0u || (w & 0xffffffe0u) == 0xd53b42c0u ||
-        (w & 0xffffffe0u) == 0xd53b42e0u) {
-        uint32_t rt = w & 31u;
-        *out = 0xaa1f03e0u | rt; /* MOV Xt, XZR */
-        return 1;
-    }
-    return 0;
+    /* Only if the word is still the one that was analysed: another core or the page's owner may have
+     * changed it since. */
+    uint32_t old = w;
+    __asm__ volatile("cas %w0, %w2, [%1]" : "+r"(old) : "r"(kva), "r"(FS_INSN_NOP) : "memory");
+    if (old != w) return 0;
+    __asm__ volatile("dc cvau, %0\ndsb ish\nic ialluis\ndsb ish\nisb" ::"r"(kva) : "memory");
+    return 1;
 }
 
 static void flush_code_page(uint64_t kva_page, uint64_t uva_page) {
@@ -350,84 +284,120 @@ static void flush_code_page(uint64_t kva_page, uint64_t uva_page) {
     (void)uva_page;
 }
 
-/*
- * Entry point placed at 0xfffffe000a864100 in __TEXT_EXEC trailing space.
- * Returns 0 if handled (sleh_synchronous returns immediately to EL0),
- * returns 1 if not handled (fall through to normal XNU SIGILL).
- */
-__attribute__((section(".text.entry")))
-int ravyn_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
-    (void)esr;
-    /* Only handle 64-bit EL0 (flavor == 0x15 / ARM_SAVED_STATE64 and CPSR.M[3:0] == 0) */
-    if (ss->flavor != 0x15u) return 1;
-    if ((ss->cpsr & 0xfu) != 0u) return 1;
-
-    uint64_t pc = ss->pc;
-    if ((pc & 3ULL) != 0ULL) return 1;
-
-    uint64_t pa = translate_el0_read(pc);
-    if (pa == 0ULL) return 1;
+/* Rewrite or emulate the instruction at pc. Returns a SHIM_* code and notes what was done for the census. */
+static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note *note) {
+    /* Look the word up as EL1. EL1 can read every page EL0 can execute (AT S1E1R ignores PAN), including
+     * execute-only ones: JavaScriptCore maps its JIT region --x, and its code is full of RETAB/PACIBSP and
+     * FRINT32Z. Whether EL0 can read the page only matters for Tier 1 rewrites and is checked there, so the
+     * steady-state JIT traps cost one lookup instead of a failed EL0 lookup plus this one. */
+    uint64_t par = 1;
+    __asm__ volatile("at s1e1r, %1\nisb\nmrs %0, par_el1\n" : "=r"(par) : "r"(pc) : "memory");
+    if (par & 1ULL) {
+        /* The fetch that trapped succeeded, so the page was mapped then. Another core can unmap it
+         * or clear its access flag (page aging under memory pressure) before this lookup. Re-execute:
+         * the fetch faults the page back in and traps here again. PAR_EL1.FST[6:1]: 0b0001xx
+         * translation, 0b0010xx access flag, 0b0011xx permission. Logged as insn=0xdead00<FST>. */
+        uint32_t fst = (uint32_t)(par >> 1) & 0x3fu;
+        shim_log_unhandled(pc, 0xdead0000u | fst, par);
+        if ((fst >> 2) == 1u || (fst >> 2) == 2u) {
+            note->disp = CENSUS_REFETCH;
+            return 0;
+        }
+        return 1;
+    }
+    uint64_t pa = (par & 0x0000fffffffff000ULL) | (pc & 0xfffULL);
 
     uint64_t kva = call_phystokv(pa);
-    if (kva == 0ULL) return 1;
+    if (kva == 0ULL) {
+        shim_log_unhandled(pc, 0xdead0100u, pa);
+        return 1;
+    }
 
     uint32_t w = *(volatile uint32_t *)kva;
     uint32_t repl = 0;
+    note->insn = w;
+
+    /* FEAT_FRINTTS / FEAT_JSCVT first (el0_translate.h): emulated on every execution, the largest
+     * steady-state trap source, and disjoint from every encoding below. */
+    note->disp = CENSUS_EMUL_TIER3;
+    if (fp_fast_emulate(ss, w) == SHIM_HANDLED) return SHIM_HANDLED;
+    const uint32_t cpsr_before = ss->cpsr;
+    if (flagm_emulate(ss, w)) { /* CFINV RMIF SETF8/16 AXFLAG XAFLAG (Rosetta 2) */
+        /* x86 PF after ucomisd: V keeps "unordered" for the patched translator (nep_emulate.h). */
+        if (w == NEP_AXFLAG && current_thread_translated()) nep_axflag_keep_unordered(ss, cpsr_before);
+        if ((abi_flags() & TRAP_ABI_FLAG_FLAGM_NOP) != 0ULL && flagm_site_rewrite(pc, pa, kva, w))
+            note->disp = CENSUS_WORD_REWRITE;
+        return SHIM_HANDLED;
+    }
+    /* Apple's AFPCR_EL0 (S3_6_C15_C2_5), which translated x86_64 code reads and writes to follow MXCSR.
+     * The A76 has no such register and its EL0 accesses arrive here as undefined instructions. Read 0
+     * and ignore writes, as the EL2 handler does for the kernel's accesses (perl died on the read). */
+    if ((w & 0xffffffe0u) == 0xd53ef2a0u || (w & 0xffffffe0u) == 0xd51ef2a0u) {
+        if (w & (1u << 21)) set_reg(ss, w & 31u, 0ULL);
+        ss->pc += 4;
+        return SHIM_HANDLED;
+    }
+    /* Scalar FP instructions a patched Rosetta translator marked (nep_emulate.h). The markers are
+     * UNALLOCATED encodings; native code that executes one still gets SIGILL. */
+    if (current_thread_translated() && nep_emulate(ss, w) == SHIM_HANDLED) return SHIM_HANDLED;
+    note->disp = CENSUS_UNHANDLED;
 
     /* === TIER 1: 1-to-1 in-place rewrite of the entire 16 KiB code page === */
     if (tier1_rewrite_word(w, &repl)) {
+        /* A permission fault on the EL0 lookup means code the thread can execute but not read: an
+         * execute-only page. Any other failure means the page went away after the EL1 lookup:
+         * re-execute, as above. */
+        int xo = 0;
+        uint64_t par0 = el0_read_par(pc);
+        if (par0 & 1ULL) {
+            if (((uint32_t)(par0 >> 3) & 0xfu) != 3u) {
+                note->disp = CENSUS_REFETCH;
+                return 0;
+            }
+            xo = 1;
+        }
+        if (xo) {
+            /* Execute-only (JIT) page: rewrite only the word that trapped. It was just executed, so it
+             * is an instruction; the rest of the page can hold literal pools that merely look like one. */
+            uint64_t par_w = 1;
+            __asm__ volatile("at s1e1w, %1\nisb\nmrs %0, par_el1\n" : "=r"(par_w) : "r"(kva) : "memory");
+            if (par_w & 1ULL) {
+                if (repl == 0xd5033fdfu) __asm__ volatile("isb" ::: "memory");
+                note->disp = CENSUS_EMUL_TIER1;
+                return tier1_emulate(ss, repl);
+            }
+            *(volatile uint32_t *)kva = repl;
+            __asm__ volatile("dc cvau, %0\ndsb ish\nic ialluis\ndsb ish\nisb" ::"r"(kva) : "memory");
+            note->disp = CENSUS_WORD_REWRITE;
+            return 0;
+        }
         /* Verify kernel direct map is writable before modifying */
         uint64_t kva_page = kva & ~0x3fffULL;
         uint64_t par_w = 1;
         __asm__ volatile("at s1e1w, %1\nisb\nmrs %0, par_el1\n" : "=r"(par_w) : "r"(kva_page) : "memory");
-        if ((par_w & 1ULL) == 0ULL) {
-            volatile uint32_t *p = (volatile uint32_t *)kva_page;
-            uint32_t cnt = 0;
-            for (uint32_t i = 0; i < 4096u; ++i) {
-                uint32_t iw = p[i];
-                uint32_t ir = 0;
-                if (tier1_rewrite_word(iw, &ir)) {
-                    p[i] = ir;
-                    cnt++;
-                }
-            }
-            flush_code_page(kva_page, pc & ~0x3fffULL);
-            /* Optional boot trace of first few translated EL0 pages (capped in EL2) */
-            register uint64_t r0 __asm__("x0") = 0x77770002ULL;
-            register uint64_t r1 __asm__("x1") = pc;
-            register uint64_t r2 __asm__("x2") = (uint64_t)w;
-            register uint64_t r3 __asm__("x3") = (uint64_t)cnt;
-            __asm__ volatile("hvc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3));
-            /* Re-execute PC directly as native ARMv8.2-A! */
-            return 0;
+        int cnt = (par_w & 1ULL) ? -1
+                                 : tier1_rewrite_page((volatile uint32_t *)kva_page,
+                                                      (abi_flags() & TRAP_ABI_FLAG_CORECRYPTO_RW) != 0ULL);
+        if (cnt < 0) {
+            if (repl == 0xd5033fdfu) __asm__ volatile("isb" ::: "memory");
+            note->disp = CENSUS_EMUL_TIER1;
+            return tier1_emulate(ss, repl);
         }
-        /* Fallback if somehow read-only in direct map: emulate single instruction */
-        if (w == 0xd65f0bffu || w == 0xd65f0fffu) {
-            ss->pc = ss->lr;
-            return 0;
-        }
-        if ((w & 0xfffffc1fu) == 0xd63f081fu || (w & 0xfffffc1fu) == 0xd63f0c1fu ||
-            (w & 0xfffffc00u) == 0xd73f0800u || (w & 0xfffffc00u) == 0xd73f0c00u) {
-            uint32_t rn = (w >> 5) & 31u;
-            uint64_t tgt = get_reg(ss, rn);
-            ss->lr = pc + 4ULL;
-            ss->pc = tgt;
-            return 0;
-        }
-        if ((w & 0xfffffc1fu) == 0xd61f081fu || (w & 0xfffffc1fu) == 0xd61f0c1fu ||
-            (w & 0xfffffc00u) == 0xd71f0800u || (w & 0xfffffc00u) == 0xd71f0c00u) {
-            uint32_t rn = (w >> 5) & 31u;
-            ss->pc = get_reg(ss, rn);
-            return 0;
-        }
-        if ((w & 0xffe0fc00u) == 0x9ac03000u) {
-            set_reg(ss, w & 31u, 0ULL);
-        }
-        ss->pc = pc + 4ULL;
+        flush_code_page(kva_page, pc & ~0x3fffULL);
+        note->disp = CENSUS_PAGE_REWRITE;
+        note->detail = (uint32_t)cnt;
+        /* Optional boot trace of first few translated EL0 pages (capped in EL2) */
+        register uint64_t r0 __asm__("x0") = 0x77770002ULL;
+        register uint64_t r1 __asm__("x1") = pc;
+        register uint64_t r2 __asm__("x2") = (uint64_t)w;
+        register uint64_t r3 __asm__("x3") = (uint64_t)cnt;
+        __asm__ volatile("hvc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3));
+        /* Re-execute PC directly as native ARMv8.2-A! */
         return 0;
     }
 
     /* === TIER 3: Non-1:1 ARMv8.3/8.4 instructions === */
+    note->disp = CENSUS_EMUL_TIER3;
 
     /* 1. LDRAA / LDRAB: 1111_1000_0M1S_iiii_iiii_iW10_nnnn_tttt
      *    mask = 0xff200400, match = 0xf8200400. Pointer authentication is not checked
@@ -453,46 +423,7 @@ int ravyn_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         return SHIM_HANDLED;
     }
 
-    /* 1b. FEAT_JSCVT: FJCVTZS Wd, Dn (0x1e7e0000 mask 0xfffffc00).
-     *    Wd = low 32 bits of the value truncated toward zero (0 for NaN/Inf/|x| >= 2^84);
-     *    NZCV = 0Z00 with Z set only when the conversion is exact and fits in int32
-     *    (no fraction, no overflow, not -0.0, not NaN/Inf). */
-    if ((w & 0xfffffc00u) == 0x1e7e0000u) {
-        uint64_t cpacr = 0;
-        __asm__ volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
-        if (((cpacr >> 20) & 3u) != 3u) {
-            __asm__ volatile("msr cpacr_el1, %0\nisb" :: "r"(cpacr | (3ULL << 20)));
-        }
-        uint32_t rd = w & 31u;
-        uint32_t rn = (w >> 5) & 31u;
-        uint64_t qv[2];
-        read_qreg(rn, qv);
-        uint64_t bits = qv[0];
-        uint32_t sign = (uint32_t)(bits >> 63);
-        int32_t exp = (int32_t)((bits >> 52) & 0x7ffu) - 1023;
-        uint64_t frac = bits & 0x000fffffffffffffULL;
-        uint32_t res = 0u;
-        uint32_t zflag = 0u;
-        if (exp == 1024 || exp >= 84) {
-            res = 0u; /* NaN/Inf, or every integer bit below 2^32 is zero */
-        } else if (exp < 0) {
-            res = 0u;
-            zflag = (bits == 0ULL) ? 1u : 0u; /* +0.0 exact; -0.0 and |x| < 1 are not */
-        } else {
-            uint64_t mant = (1ULL << 52) | frac;
-            /* Only the low 32 bits of the magnitude matter for Wd; a uint64 shift keeps them. */
-            uint64_t mag = (exp >= 52) ? (mant << (exp - 52)) : (mant >> (52 - exp));
-            int has_frac = (exp < 52) && ((mant & ((1ULL << (52 - exp)) - 1ULL)) != 0ULL);
-            res = sign ? (uint32_t)(0u - (uint32_t)mag) : (uint32_t)mag;
-            /* In int32 range iff |x| < 2^31, or x == -2^31 exactly. */
-            int in_range = (exp < 31) || (exp == 31 && sign && frac == 0ULL);
-            zflag = (!has_frac && in_range) ? 1u : 0u;
-        }
-        set_reg(ss, rd, (uint64_t)res);
-        ss->cpsr = (ss->cpsr & ~0xf0000000u) | (zflag ? 0x40000000u : 0u);
-        ss->pc = pc + 4ULL;
-        return SHIM_HANDLED;
-    }
+    /* (FEAT_JSCVT FJCVTZS and FEAT_FRINTTS are handled before Tier 1, by fp_fast_emulate.) */
 
     /* 2. FEAT_LRCPC2: LDAPUR* / STLUR* (8/16/32/64-bit, unscaled signed imm9)
      *    Encoding: ss_011001_oo_0_iiiiiiiii_00_nnnnn_ttttt, mask 0x3f200c00, match 0x19000000.
@@ -533,74 +464,8 @@ int ravyn_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         return SHIM_HANDLED;
     }
 
-    /* 3. FEAT_SHA3 (ARMv8.2-SHA3, emitted by Apple arm64e clang in SecurityAgent/apsd/etc.):
-     *    - EOR3 Vd.16B, Vn.16B, Vm.16B, Va.16B : 1100_1110_000_mmmmm_0_aaaaa_nnnnn_ddddd (mask 0xffe08000, match 0xce000000)
-     *    - BCAX Vd.16B, Vn.16B, Vm.16B, Va.16B : 1100_1110_001_mmmmm_0_aaaaa_nnnnn_ddddd (mask 0xffe08000, match 0xce200000)
-     *    - RAX1 Vd.2D,  Vn.2D,  Vm.2D          : 1100_1110_011_mmmmm_100011_nnnnn_ddddd  (mask 0xffe0fc00, match 0xce608c00)
-     *    - XAR  Vd.2D,  Vn.2D,  Vm.2D, #imm6   : 1100_1110_100_mmmmm_iiiiii_nnnnn_ddddd  (mask 0xffe00000, match 0xce800000) */
-    if ((w & 0xff000000u) == 0xce000000u) {
-        uint64_t cpacr = 0;
-        __asm__ volatile("mrs %0, cpacr_el1" : "=r"(cpacr));
-        if (((cpacr >> 20) & 3u) != 3u) {
-            __asm__ volatile("msr cpacr_el1, %0\nisb" :: "r"(cpacr | (3ULL << 20)));
-        }
-        uint32_t rd = w & 31u;
-        uint32_t rn = (w >> 5) & 31u;
-        uint32_t rm = (w >> 16) & 31u;
-        uint64_t vn[2], vm[2], va[2], vd[2];
-        if ((w & 0xffe08000u) == 0xce000000u) {
-            /* EOR3: Vd = Vn ^ Vm ^ Va */
-            uint32_t ra = (w >> 10) & 31u;
-            read_qreg(rn, vn);
-            read_qreg(rm, vm);
-            read_qreg(ra, va);
-            vd[0] = vn[0] ^ vm[0] ^ va[0];
-            vd[1] = vn[1] ^ vm[1] ^ va[1];
-            write_qreg(rd, vd);
-            ss->pc = pc + 4ULL;
-            return 0;
-        }
-        if ((w & 0xffe08000u) == 0xce200000u) {
-            /* BCAX: Vd = Vn ^ (Vm & ~Va) */
-            uint32_t ra = (w >> 10) & 31u;
-            read_qreg(rn, vn);
-            read_qreg(rm, vm);
-            read_qreg(ra, va);
-            vd[0] = vn[0] ^ (vm[0] & ~va[0]);
-            vd[1] = vn[1] ^ (vm[1] & ~va[1]);
-            write_qreg(rd, vd);
-            ss->pc = pc + 4ULL;
-            return 0;
-        }
-        if ((w & 0xffe0fc00u) == 0xce608c00u) {
-            /* RAX1: Vd[i] = Vn[i] ^ ROL64(Vm[i], 1) */
-            read_qreg(rn, vn);
-            read_qreg(rm, vm);
-            vd[0] = vn[0] ^ ((vm[0] << 1) | (vm[0] >> 63));
-            vd[1] = vn[1] ^ ((vm[1] << 1) | (vm[1] >> 63));
-            write_qreg(rd, vd);
-            ss->pc = pc + 4ULL;
-            return 0;
-        }
-        if ((w & 0xffe00000u) == 0xce800000u) {
-            /* XAR: Vd[i] = ROR64(Vn[i] ^ Vm[i], imm6) */
-            uint32_t imm6 = (w >> 10) & 63u;
-            read_qreg(rn, vn);
-            read_qreg(rm, vm);
-            uint64_t t0 = vn[0] ^ vm[0];
-            uint64_t t1 = vn[1] ^ vm[1];
-            if (imm6 == 0u) {
-                vd[0] = t0;
-                vd[1] = t1;
-            } else {
-                vd[0] = (t0 >> imm6) | (t0 << (64u - imm6));
-                vd[1] = (t1 >> imm6) | (t1 << (64u - imm6));
-            }
-            write_qreg(rd, vd);
-            ss->pc = pc + 4ULL;
-            return 0;
-        }
-    }
+    /* 3. FEAT_SHA3: EOR3 / BCAX / RAX1 / XAR on the saved NEON context (el0_translate.h). */
+    if ((w & 0xff000000u) == 0xce000000u && sha3_emulate(ss, w) == SHIM_HANDLED) return SHIM_HANDLED;
 
     /* SMP race guard: another core may have just finished Tier-1 page rewriting
      * between this core's instruction fetch (which trapped on PAC/BTI/ECV) and
@@ -611,6 +476,7 @@ int ravyn_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         (w & 0xffffffe0u) == 0xaa1f03e0u || (w & 0xffffffe0u) == 0xd53be040u ||
         (w & 0xffffffe0u) == 0xd53be020u) {
         __asm__ volatile("ic ialluis\ndsb ish\nisb" ::: "memory");
+        note->disp = CENSUS_RETRY;
         return 0;
     }
 
@@ -623,6 +489,86 @@ int ravyn_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
         __asm__ volatile("hvc #0" : "+r"(r0) : "r"(r1), "r"(r2), "r"(r3));
     }
     return 1;
+}
+
+/*
+ * x86_64 (Rosetta 2) threads all run on one CPU.
+ *
+ * Rosetta's translated code assumes the x86 memory model (TSO), which Apple cores provide in hardware and the
+ * A76 does not: on four cores a translated message-passing litmus test sees forbidden orderings. Threads that
+ * never run at the same time cannot observe each other's reordering, so every translated thread is bound to
+ * the same CPU. Translated code traps here within microseconds of starting (CFINV/RMIF follow nearly every
+ * flag-setting x86 instruction), so the first trap binds the thread; native threads only pay one load.
+ *
+ * thread_bind() binds the current thread; AST_URGENT|AST_PREEMPT makes ast_taken_user block it on the way
+ * back to EL0, and thread_select/thread_setrun then put it on the bound CPU before it runs another x86
+ * instruction. (AST_PREEMPT alone goes through csw_check, which would keep it here.)
+ * Offsets and addresses are vma2 26B131: thread_bind, thread->bound_processor, the translated flag tested by
+ * the EL0 vectors, machine.CpuDatap, cpu_data.cpu_pending_ast and the packed CPU number.
+ */
+#define VMA2_THREAD_BIND_VA 0xfffffe0009f5fa5cULL
+#define VMA2_CPU_TO_PROCESSOR_VA 0xfffffe000a09b8d8ULL
+#define VMA2_THREAD_BOUND_PROCESSOR_OFF 0x270u
+#define VMA2_THREAD_CPU_NUMBER_OFF 0x190u
+#define VMA2_THREAD_CPUDATAP_OFF 0x198u
+#define VMA2_CPU_PENDING_AST_OFF 0x4cu
+#define VMA2_AST_PREEMPT_URGENT 0x5u
+#define TRANSLATED_CPU 3 /* highest CPU present at or below this one; CPU 0 takes most interrupts */
+
+typedef uint64_t (*thread_bind_fn_t)(uint64_t processor);
+typedef uint64_t (*cpu_to_processor_fn_t)(int cpu);
+
+static void bind_translated_thread(void) {
+    uint64_t th;
+    __asm__ volatile("mrs %0, tpidr_el1" : "=r"(th));
+    if ((*(const volatile uint64_t *)(th + VMA2_THREAD_TRANSLATED_OFF) & 1ULL) == 0ULL) return;
+    if (*(const volatile uint64_t *)(th + VMA2_THREAD_BOUND_PROCESSOR_OFF) != 0ULL) return;
+
+    uint64_t proc = 0;
+    int cpu = TRANSLATED_CPU;
+    for (; cpu >= 0; cpu--) {
+        proc = ((cpu_to_processor_fn_t)VMA2_CPU_TO_PROCESSOR_VA)(cpu);
+        if (proc != 0ULL) break;
+    }
+    if (proc == 0ULL) return;
+    (void)((thread_bind_fn_t)VMA2_THREAD_BIND_VA)(proc);
+
+    uint64_t daif;
+    __asm__ volatile("mrs %0, daif\nmsr daifset, #2" : "=r"(daif)::"memory");
+    if ((int)*(const volatile uint16_t *)(th + VMA2_THREAD_CPU_NUMBER_OFF) != cpu) {
+        uint64_t cdp = *(const volatile uint64_t *)(th + VMA2_THREAD_CPUDATAP_OFF);
+        *(volatile uint32_t *)(cdp + VMA2_CPU_PENDING_AST_OFF) |= VMA2_AST_PREEMPT_URGENT;
+    }
+    __asm__ volatile("msr daif, %0" ::"r"(daif) : "memory");
+}
+
+/*
+ * Entry point placed at 0xfffffe000a864100 in __TEXT_EXEC trailing space.
+ * Returns 0 if handled (sleh_synchronous returns immediately to EL0),
+ * returns 1 if not handled (fall through to normal XNU SIGILL).
+ */
+__attribute__((section(".text.entry"))) int ravyn_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
+    (void)esr;
+    /* Only handle 64-bit EL0 (flavor == 0x15 / ARM_SAVED_STATE64 and CPSR.M[3:0] == 0) */
+    if (ss->flavor != 0x15u) return 1;
+    if ((ss->cpsr & 0xfu) != 0u) return 1;
+
+    uint64_t pc = ss->pc;
+    if ((pc & 3ULL) != 0ULL) return 1;
+
+    bind_translated_thread();
+
+    struct shim_note note = {0u, CENSUS_NO_READ, 0u};
+    int rc = shim_translate(ss, pc, &note);
+    census_record(pc, &note, rc);
+    return rc;
+}
+
+/* flagm_fast.S calls this from the EL0 vector for FJCVTZS and FRINT<32|64><Z|X>, with v holding the live Vn
+ * (see fp_fast_regs). Integer-only like the rest of the shim, so it leaves the live V registers alone. */
+uint32_t flagm_fp_regs(uint32_t w, uint64_t v[2], uint32_t fpcr);
+uint32_t flagm_fp_regs(uint32_t w, uint64_t v[2], uint32_t fpcr) {
+    return fp_fast_regs(w, v, fpcr);
 }
 
 /*

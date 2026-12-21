@@ -88,7 +88,7 @@ ranges: dict[str, list[str]] = {}
 for line in diff.splitlines():
     if line.startswith("+++ b/"):
         f = line[6:]
-        if re.match(r"^(malum-kext|malum-xlate|malum-metal|malum-air2v3d)/", f) and not re.search(
+        if re.match(r"^(malum-kext|malum-xlate|malum-metal|malum-air2v3d|malum-audio)/", f) and not re.search(
             r"(v3d_packet_v71_pack|v3d71_shaders_gen)\.h$", f
         ):
             cur_file = f
@@ -133,6 +133,7 @@ else
 fi
 
 echo "=== [5/8] Deterministic Python unit & mutation tests ==="
+python3 -m py_compile malum-bmc/firmware/*.py malum-bmc/host/*.py
 python3 -m unittest discover -s tests -v
 
 echo "=== [6/8] Freestanding AArch64 EL2 micro-hypervisor build (-Werror, zero RWX) ==="
@@ -169,7 +170,7 @@ python3 malum-kext/build_malum_kext.py \
     --compile-only \
     --synthetic-kpi \
     --build-dir "$TMP_WORK/kext"
-if [ -e "$TMP_WORK/kext/pi5_kext_rx.bin" ] || [ -e "$TMP_WORK/kext/pi5_kext_rw.bin" ] || [ -e "$TMP_WORK/kext/pi5_kext.elf" ]; then
+if [ -e "$TMP_WORK/kext/pi5_kext_ro.bin" ] || [ -e "$TMP_WORK/kext/pi5_kext_rx.bin" ] || [ -e "$TMP_WORK/kext/pi5_kext_rw.bin" ] || [ -e "$TMP_WORK/kext/pi5_kext.elf" ]; then
     echo "ERROR: synthetic KPI build emitted deployable binary artifact!" >&2
     exit 1
 fi

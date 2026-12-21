@@ -161,9 +161,11 @@ bool publish_media(void *self) noexcept {
             const uint32_t type = kIfmEther | m.subtype | (m.mbps ? (m.full ? kIfmFdx : kIfmHdx) : 0u);
             g_media[i] = kpi_IONetworkMedium_medium(type, uint64_t(m.mbps) * 1000000u, 0u, i, nullptr);
         }
-        ok = ok && g_media[i] && kpi_IONetworkMedium_addMedium(dict, g_media[i]);
+        ok = ok && g_media[i] &&
+             kpi_IONetworkMedium_addMedium(reinterpret_cast<ravyn::OSDictionary *>(dict),
+                                           static_cast<const ravyn::IONetworkMedium *>(g_media[i]));
     }
-    ok = ok && kpi_IONetworkController_publishMediumDictionary(self, dict);
+    ok = ok && kpi_IONetworkController_publishMediumDictionary(self, reinterpret_cast<ravyn::OSDictionary *>(dict));
     release(dict);
     return ok;
 }

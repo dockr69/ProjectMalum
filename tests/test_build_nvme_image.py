@@ -9,12 +9,153 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "malum-xlate"))
 
 import build_nvme_image as bni  # noqa: E402
 
 KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestKey jeff@macmini"
+
+
+class TestValidateNtpServer(unittest.TestCase):
+    def test_valid_servers(self) -> None:
+        for host in ("time.apple.com", "pool.ntp.org", "0.us.pool.ntp.org", "192.168.1.1"):
+            self.assertTrue(bni.validate_ntp_server(host), host)
+
+    def test_invalid_servers(self) -> None:
+        for host in ("", "-bad.host", "bad.host-", ".leading", "trailing.", "a..b", "time.apple.com;id", "a b"):
+            self.assertFalse(bni.validate_ntp_server(host), host)
+
+
+class TestProvisionDataHost(unittest.TestCase):
+    """Non-root unit tests for provision_data (mocking os.chown so they run in Linux CI)."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def disabled(self) -> dict:
+        return plistlib.loads((self.data / "private/var/db/com.apple.xpc.launchd/disabled.plist").read_bytes())
+
+    def test_ntp_server_configures_timed_and_netsetup(self) -> None:
+        with mock.patch("os.chown"):
+            bni.provision_data(self.data, None, None, "malum", "America/Chicago", "time.apple.com")
+        self.assertEqual(
+            self.disabled(),
+            {**bni.DISABLED_SERVICES, **dict.fromkeys(bni.IDLE_DAEMONS, True), "com.apple.timed": False},
+        )
+        netsetup = plistlib.loads((self.data / "Library/LaunchDaemons/local.malum.netsetup.plist").read_bytes())
+        self.assertEqual(
+            netsetup["ProgramArguments"],
+            [
+                "/bin/sh",
+                "-c",
+                "/usr/sbin/networksetup -detectnewhardware; /usr/sbin/scutil --set ComputerName malum; "
+                "/usr/sbin/scutil --set LocalHostName malum; /usr/sbin/scutil --set HostName malum; "
+                "/usr/sbin/systemsetup -settimezone America/Chicago; "
+                "/usr/sbin/systemsetup -setnetworktimeserver time.apple.com; "
+                "/usr/sbin/systemsetup -setusingnetworktime on",
+            ],
+        )
+
+    def test_no_ntp_omits_timed_override_and_ntp_commands(self) -> None:
+        with mock.patch("os.chown"):
+            bni.provision_data(self.data, None, None, ntp_server=None)
+        self.assertNotIn("com.apple.timed", self.disabled())
+        netsetup = plistlib.loads((self.data / "Library/LaunchDaemons/local.malum.netsetup.plist").read_bytes())
+        self.assertEqual(netsetup["ProgramArguments"], ["/bin/sh", "-c", "/usr/sbin/networksetup -detectnewhardware"])
+
+    def test_graphics_keeps_window_server_and_sshd_without_root_key(self) -> None:
+        with mock.patch("os.chown"):
+            bni.provision_data(self.data, None, None, ntp_server=None, enable_sshd=True, graphics=True)
+        disabled = self.disabled()
+        self.assertNotIn("com.apple.WindowServer", disabled)
+        self.assertNotIn("com.apple.DumpPanic", disabled)
+        self.assertFalse(disabled["com.openssh.sshd"])
+        self.assertTrue(disabled["com.apple.mobileactivationd"])
+        self.assertFalse((self.data / "private/var/root/.ssh").exists())
+        self.assertEqual((self.data / "private/etc/ssh/sshd_config.d/000-malum.conf").read_text(), "UsePAM no\n")
+
+    def test_coreauth_is_opt_in(self) -> None:
+        user = self.data / "private/var/db/com.apple.xpc.launchd/disabled.501.plist"
+        with mock.patch("os.chown"):
+            bni.provision_data(self.data, None, None, ntp_server=None)
+        self.assertTrue(set(bni.COREAUTH_DAEMONS).isdisjoint(self.disabled()))
+        self.assertTrue(set(bni.COREAUTH_AGENTS).isdisjoint(plistlib.loads(user.read_bytes())))
+        self.assertFalse(bni.build_parser().parse_args([]).disable_coreauth)
+        with mock.patch("os.chown"):
+            bni.provision_data(self.data, None, None, ntp_server=None, disable_coreauth=True)
+        self.assertEqual({k: self.disabled()[k] for k in bni.COREAUTH_DAEMONS},
+                         {"com.apple.CoreAuthentication.daemon": True})
+        self.assertEqual({k: plistlib.loads(user.read_bytes())[k] for k in bni.COREAUTH_AGENTS},
+                         {"com.apple.CoreAuthentication.agent": True})
+        # The measured labels from PR #33 that launchd can disable are in the lists.
+        self.assertLessEqual({"com.apple.imagent", "com.apple.accessibility.axassetsd", "com.apple.rapportd"},
+                             set(bni.IDLE_AGENTS))
+        self.assertTrue(set(bni.COREAUTH_DAEMONS + bni.COREAUTH_AGENTS).isdisjoint(bni.IDLE_DAEMONS + bni.IDLE_AGENTS))
+
+
+class TestBootCommand(unittest.TestCase):
+    GUID = "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
+
+    def test_renders_the_repository_template(self) -> None:
+        line = bni.boot_command(bni.CMDLINE_TEMPLATE.read_text(), self.GUID)
+        self.assertEqual(line, f"root=PARTUUID={self.GUID.upper()}\n")
+
+    def test_rejects_bad_templates_and_guids(self) -> None:
+        for template in ("root=/dev/disk0s2", "a root=PARTUUID={root_uuid}\nb", "root=PARTUUID={root_uuid} root=x",
+                         "root=PARTUUID={root_uuid} {root_uuid}"):
+            with self.assertRaises(ValueError, msg=template):
+                bni.boot_command(template, self.GUID)
+        with self.assertRaises(ValueError):
+            bni.boot_command("root=PARTUUID={root_uuid}", "not-a-guid")
+
+    def test_parser_defaults_keep_the_old_cli(self) -> None:
+        args = bni.build_parser().parse_args([])
+        self.assertEqual((args.size, args.out, args.boot_dir, args.account), ("48g", Path("build/work/malum-nvme.img"),
+                                                                              None, None))
+        self.assertFalse(args.no_xart_role)
+        self.assertFalse(args.require_group)
+
+
+# The attach and partition cases are from Sven Guenther's PR #33 (github.com/Cam396/ProjectMalum/pull/33,
+# 1860236), where they tested his parse_hdiutil_attach_disk and validate_partition_for_container.
+class TestAttachedImage(unittest.TestCase):
+    @staticmethod
+    def disk_list(*contents: str) -> dict:
+        parts = [{"DeviceIdentifier": f"disk6s{i}", "Content": c} for i, c in enumerate(contents, 1)]
+        return {"AllDisksAndPartitions": [{"DeviceIdentifier": "disk6", "Partitions": parts}]}
+
+    def test_whole_disk_skips_the_synthesized_apfs_container(self) -> None:
+        # hdiutil can list the container disk macOS synthesizes before the image's own GPT disk.
+        entities = [
+            {"dev-entry": "/dev/disk10", "content-hint": bni.APFS_CONTAINER_HINT},
+            {"dev-entry": "/dev/disk10s1", "content-hint": "41504653-0000-11AA-AA11-00306543ECAC"},
+            {"dev-entry": "/dev/disk6", "content-hint": "GUID_partition_scheme"},
+            {"dev-entry": "/dev/disk6s1", "content-hint": "Microsoft Basic Data"},
+        ]
+        self.assertEqual(bni.whole_disk(entities), "/dev/disk6")
+        self.assertEqual(bni.whole_disk([{"dev-entry": "/dev/disk8", "content-hint": ""}]), "/dev/disk8")
+
+    def test_apfs_partition_must_be_the_only_apfs_partition(self) -> None:
+        with mock.patch.object(bni, "plist", return_value=self.disk_list("EFI", "Apple_APFS")):
+            self.assertEqual(bni.apfs_partition("/dev/disk6"), "/dev/disk6s2")
+        for contents in (("EFI", "Microsoft Basic Data"), ("Apple_APFS", "Apple_APFS")):
+            with mock.patch.object(bni, "plist", return_value=self.disk_list(*contents)):
+                with self.assertRaises(SystemExit, msg=str(contents)):
+                    bni.apfs_partition("/dev/disk6")
+
+    def test_isc_partition_by_name_or_type(self) -> None:
+        for isc in ("Apple_APFS_ISC", bni.ISC_TYPE):
+            with mock.patch.object(bni, "plist", return_value=self.disk_list("EFI", "Apple_APFS", isc)):
+                self.assertEqual(bni.isc_partition("/dev/disk6"), "/dev/disk6s3")
+        with mock.patch.object(bni, "plist", return_value=self.disk_list("EFI", "Apple_APFS", "Microsoft Basic Data")):
+            with self.assertRaises(SystemExit):
+                bni.isc_partition("/dev/disk6")
 
 
 @unittest.skipUnless(os.geteuid() == 0, "chowns to root")
@@ -26,13 +167,17 @@ class TestProvisionData(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def disabled(self) -> dict:
-        return plistlib.loads((self.data / "private/var/db/com.apple.xpc.launchd/disabled.plist").read_bytes())
+    def disabled(self, name: str = "disabled.plist") -> dict:
+        return plistlib.loads((self.data / "private/var/db/com.apple.xpc.launchd" / name).read_bytes())
 
     def test_ssh_and_static_ip(self) -> None:
         bni.provision_data(self.data, KEY, ipaddress.IPv4Interface("10.0.2.250/24"), "malum", "America/Chicago")
         self.assertEqual(self.disabled(), {"com.apple.WindowServer": True, "com.apple.DumpPanic": True,
-                                           "com.openssh.sshd": False})
+                                           **dict.fromkeys(bni.IDLE_DAEMONS, True), "com.openssh.sshd": False})
+        self.assertEqual(self.disabled("disabled.501.plist"), dict.fromkeys(bni.IDLE_AGENTS, True))
+        # No SEP, so these can't work on the Pi: mobileactivationd aborts on launch, intelligenceplatformd is jetsammed
+        self.assertTrue(self.disabled()["com.apple.mobileactivationd"])
+        self.assertTrue(self.disabled("disabled.501.plist")["com.apple.intelligenceplatformd"])
         keys = self.data / "private/var/root/.ssh/authorized_keys"
         self.assertEqual(keys.read_text(), KEY + "\n")
         self.assertEqual(keys.stat().st_mode & 0o777, 0o600)
@@ -54,7 +199,7 @@ class TestProvisionData(unittest.TestCase):
         path.write_bytes(plistlib.dumps({"com.apple.ftpd": True}))
         bni.provision_data(self.data, None, None)
         self.assertEqual(self.disabled(), {"com.apple.ftpd": True, "com.apple.WindowServer": True,
-                                           "com.apple.DumpPanic": True})
+                                           "com.apple.DumpPanic": True, **dict.fromkeys(bni.IDLE_DAEMONS, True)})
         self.assertFalse((self.data / "private/var/root/.ssh").exists())
         self.assertEqual([f.name for f in (self.data / "Library/LaunchDaemons").iterdir()],
                          ["local.malum.netsetup.plist"])

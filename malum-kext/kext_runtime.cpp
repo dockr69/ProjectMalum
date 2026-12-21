@@ -1,4 +1,5 @@
-/* Runtime pieces every Malum kext target links (build_malum_kext.py SOURCES and SOURCES_Q8B): the libc
+/* Runtime pieces the Q8B kext links (build_malum_kext.py SOURCES_Q8B; the Pi 5 keeps its own copy in
+ * malum_pi5_entry.cpp, as upstream has it): the libc
  * calls clang emits on its own, and the variadic trampoline behind ravyn::klog. */
 
 #include "vma2_kpi.hpp"
