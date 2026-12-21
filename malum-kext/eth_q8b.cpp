@@ -8,6 +8,7 @@
 
 #include "eth_q8b.hpp"
 #include "eth_port.hpp"
+#include "kheap.hpp"
 #ifdef MALUM_ETH_CROSSOVER
 #include "eth_crossover.hpp"
 #endif
@@ -44,7 +45,9 @@ struct PortState {
 CustomMetaClass g_meta{};
 uint64_t *g_vptr = nullptr;
 eth::EthHw g_hw{};
-eth::Port g_port[2];
+eth::Port *g_port = nullptr; /* both ports on the heap: kheap.hpp */
+uint32_t g_live = 0u;        /* ports with a controller (bit per port) */
+bool g_quiesced = false;     /* shutdown_q8b: polling stops, the ports are stopped */
 PortState g_ps[2]{};
 void *g_media[kMediaCount]{};
 bool g_started = false;
@@ -327,11 +330,12 @@ void run(void *) noexcept {
             if (create_controller(p)) live |= 1u << p;
         }
     klog("[Q8B-ETH] controllers up: mask 0x%x of 0x%x brought up\n", live, up);
+    __atomic_store_n(&g_live, live, __ATOMIC_RELEASE);
     if (!live) return;
 #ifdef MALUM_ETH_CROSSOVER
     if (live == 3u) (void)eth_crossover::self_test(g_hw, g_port);
 #endif
-    for (;;) {
+    while (!__atomic_load_n(&g_quiesced, __ATOMIC_ACQUIRE)) {
         for (uint32_t p = 0; p < 2; ++p)
             if ((live >> p) & 1u) g_port[p].poll();
         kpi_IOSleep(1u);
@@ -349,8 +353,24 @@ bool register_classes() noexcept {
     return ok;
 }
 
+void quiesce() noexcept {
+    if (__atomic_exchange_n(&g_quiesced, true, __ATOMIC_ACQ_REL)) return;
+    const uint32_t live = __atomic_load_n(&g_live, __ATOMIC_ACQUIRE);
+    for (uint32_t p = 0; p < 2; ++p)
+        if ((live >> p) & 1u && g_hw.stop) {
+            f_lock(nullptr, p);
+            g_hw.stop(g_hw.ctx, p);
+            f_unlock(nullptr, p);
+            klog("[Q8B-ETH] eMAC%u stopped (DMA and MAC off)\n", p);
+        }
+}
+
 bool start(const eth::EthHw &hw) noexcept {
     if (g_started) return true;
+    if (!g_port && !(g_port = kheap::array<eth::Port>(2))) {
+        klog("[Q8B-ETH] no heap for the port state: Ethernet stays off\n");
+        return false;
+    }
     g_started = true;
     g_hw = hw;
     return kpi_IOCreateThread(run, nullptr) != nullptr;

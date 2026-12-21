@@ -238,5 +238,32 @@ class TestKextLayout(unittest.TestCase):
         self.assertEqual(kc_brk[udf_data_lo:udf_data_hi], orig[udf_data_lo:udf_data_hi])
 
 
+
+class TestQ8bRwHeadroom(unittest.TestCase):
+    """The RW slot is a fixed 24 KiB shared by every driver's globals: big per-driver state goes on the heap
+    (malum-kext/kheap.hpp), so the Q8B suite keeps room for the drivers still to come (Wi-Fi)."""
+
+    MIN_FREE = 8 * 1024
+
+    def test_q8b_suite_leaves_rw_headroom(self):
+        import os
+        import re
+        import shutil
+        import subprocess
+        import sys
+        import tempfile
+        env = dict(os.environ)
+        env["PATH"] = env.get("PATH", "") + ":/opt/homebrew/opt/llvm/bin"
+        if not all(shutil.which(t, path=env["PATH"]) for t in ("clang++", "ld.lld", "llvm-objcopy", "llvm-nm")):
+            self.skipTest("needs clang++, ld.lld, llvm-objcopy and llvm-nm")
+        with tempfile.TemporaryDirectory() as td:
+            r = subprocess.run([sys.executable, str(BUILD_SCRIPT), "--target", "q8b", "--synthetic-kpi",
+                                "--compile-only", "--build-dir", td], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stdout[-2000:] + r.stderr[-2000:])
+        m = re.search(r"RW\(data\+bss\)=\d+B/\d+B \(\d+B init, \+(\d+)B free\)", r.stdout + r.stderr)
+        self.assertIsNotNone(m, r.stdout[-2000:])
+        self.assertGreaterEqual(int(m.group(1)), self.MIN_FREE)
+
+
 if __name__ == "__main__":
     unittest.main()

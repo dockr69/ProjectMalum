@@ -31,6 +31,9 @@ public:
     /* The hash filter is not used: any multicast address or allmulti passes all multicast (a superset; the
      * stack filters the rest). */
     void set_filter(bool promisc, bool allmulti, uint32_t mc_count) noexcept;
+    /* Before power goes away: TX DMA, transmitter, receiver, RX DMA off, in that order. A port init() never
+     * started is not touched; a second call does nothing. */
+    void stop() noexcept;
     /* dev < 0: clause 22; else clause 45 MMD dev. -1 on a timeout. */
     int mdio_read(uint32_t phy, int dev, uint32_t reg) noexcept;
     bool mdio_write(uint32_t phy, int dev, uint32_t reg, uint16_t v) noexcept;
@@ -56,7 +59,7 @@ private:
     Env e_{};
     uint32_t port_ = 0, base_ = 0, speed_ = 0;
     uint32_t tx_head_ = 0, tx_tail_ = 0, rx_head_ = 0, rx_dropped_ = 0;
-    bool xpcs_2500_ = false, rx_skip_ = false;
+    bool xpcs_2500_ = false, rx_skip_ = false, running_ = false;
 };
 
 } // namespace ravyn::tc956x

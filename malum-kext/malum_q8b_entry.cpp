@@ -11,6 +11,7 @@
 #include "eth_crossover.hpp"
 #endif
 #include "nvme_q8b.hpp"
+#include "shutdown_q8b.hpp"
 #include "q8b_disp_probe.hpp"
 #include "q8b_thermal_kext.hpp"
 #include "usb_host_q8b.hpp"
@@ -58,6 +59,8 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
 #endif
             /* USB host on the multiport DWC3 (USB-A ports): board only with malum_usb_host=1 for now */
             const bool usb_host = ravyn::usb_host_q8b::start();
+            /* NVMe write cache and xHCI DMA stopped before PSCI off/reset (halt/restart action) */
+            (void)ravyn::shutdown_q8b::register_quiesce();
             /* Board-only GPU spike after display, NVMe, Ethernet and USB; silent without malum_gpu_spike=N */
             (void)ravyn::gpu_a690_spike::run_if_requested();
             ravyn::klog(

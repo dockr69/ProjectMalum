@@ -29,6 +29,7 @@ struct EthHw {
     uint32_t (*rx)(void *, uint32_t port, void (*deliver)(void *, const uint8_t *, uint32_t), void *arg,
                    uint32_t budget);
     void (*filter)(void *, uint32_t port, bool promisc, bool allmulti, uint32_t mc_count);
+    void (*stop)(void *, uint32_t port); /* optional: DMA and MAC off before power goes away */
 };
 
 /* The family side of one port; `pkt` is an opaque output packet (an mbuf in the kext). */

@@ -78,6 +78,13 @@ bool register_block_classes(const BlockNames &names) noexcept;
 bool read_block(uint64_t lba, uint8_t *out, uint32_t out_bytes) noexcept;
 
 bool is_online() noexcept;
+
+/* Before power goes away (halt, restart, the thermal guard's power-off): takes the controller offline under its
+ * lock (block I/O runs synchronously under that lock, so nothing is in flight once it is held; later requests
+ * fail fast), then the normal shutdown notification CC.SHN = 01b and a wait for CSTS.SHST = 10b, so a volatile
+ * write cache reaches the flash. The limit is RTD3E clamped to 1-10 s (5 s unreported, quiesce_policy.hpp),
+ * capped at `max_ms` when non-zero. True only for a confirmed shutdown. */
+bool shutdown_notify(uint32_t max_ms) noexcept;
 void query_info(ControllerInfo &out) noexcept;
 bool trim_range(uint64_t start_lba, uint32_t block_count) noexcept;
 

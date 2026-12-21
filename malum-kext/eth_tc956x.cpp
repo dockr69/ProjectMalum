@@ -151,6 +151,7 @@ uint32_t rx(void *, uint32_t port, void (*deliver)(void *, const uint8_t *, uint
 void filter(void *, uint32_t port, bool promisc, bool allmulti, uint32_t mc) noexcept {
     g_mac[port].set_filter(promisc, allmulti, mc);
 }
+void stop(void *, uint32_t port) noexcept { g_mac[port].stop(); }
 
 } // namespace
 
@@ -166,7 +167,7 @@ bool backend(eth::EthHw &out) noexcept {
             klog("[Q8B-ETH] function %u BAR0 0x%llx size 0x%llx BAR4 0x%llx size 0x%llx\n", f, g_fn[f].bar0,
                  g_fn[f].bar0_size, g_fn[f].bar4, g_fn[f].bar4_size);
     }
-    out = eth::EthHw{nullptr, 2, present, read_mac, init, link, tx_room, tx, reclaim, rx, filter};
+    out = eth::EthHw{nullptr, 2, present, read_mac, init, link, tx_room, tx, reclaim, rx, filter, stop};
     return true;
 }
 

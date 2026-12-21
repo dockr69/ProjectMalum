@@ -32,6 +32,10 @@ class TestTc956x(unittest.TestCase):
         """Function 0 clocks and resets as Linux tc956x_pci leaves them; other bits survive."""
         self.scenario("common_bits")
 
+    def test_stop_halts_dma_and_mac(self) -> None:
+        """Before power-off: TX DMA, transmitter, receiver, RX DMA stopped in that order."""
+        self.scenario("stop_halts_dma_and_mac")
+
     def test_common_order(self) -> None:
         """MSIGEN off around the TAMAP; PHY resets held >= 11 ms and released >= 70 ms before return."""
         self.scenario("common_order")

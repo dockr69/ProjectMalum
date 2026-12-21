@@ -6,6 +6,7 @@
  */
 #include "q8b_thermal.hpp"
 #include "q8b_thermal_kext.hpp"
+#include "shutdown_q8b.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::q8b_thermal_kext {
@@ -48,6 +49,7 @@ void run(void *) noexcept {
         const Action a = g_guard.poll();
         __atomic_store_n(&g_gpu_hot, g_guard.gpu_hot(), __ATOMIC_RELAXED);
         if (a == Action::PowerOff) {
+            shutdown_q8b::quiesce_all("thermal power-off"); /* once: the NVMe write cache to flash first */
             const uint64_t rc = psci_system_off();
             klog("[Q8B-THERMAL] PSCI SYSTEM_OFF returned 0x%llx: still running, trying again\n",
                  static_cast<unsigned long long>(rc));

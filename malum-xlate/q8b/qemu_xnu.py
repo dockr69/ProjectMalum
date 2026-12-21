@@ -297,6 +297,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--until", help="end the run once this appears after the last --send step")
     ap.add_argument("--live-log", type=Path, help="write the serial log here as it arrives (long userland boots)")
     ap.add_argument("--monitor", type=Path, help="QEMU monitor on this UNIX socket (debugging: info registers)")
+    ap.add_argument("--quiesce-test", action="store_true",
+                    help="boot-arg malum_quiesce=2: the halt/restart quiesce runs once after bring-up (NVMe CC.SHN)")
     ap.add_argument("--timeout", type=int, default=90)
     ap.add_argument("--llvm-bin", type=Path)
     ap.add_argument("--keep", type=Path, help="copy the work directory (serial log, ESP without bundle) here")
@@ -305,7 +307,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     args.kext = args.kext or args.usb_loopback or args.eth_crossover or args.usb_host
     if args.smmu_abort_test and not (args.smmuv3 and args.kext and args.nvme):
         ap.error("--smmu-abort-test needs --smmuv3 --kext --nvme")
+    if args.quiesce_test:
+        if not (args.kext and args.nvme):
+            ap.error("--quiesce-test needs --kext --nvme")
+        args.extra_args = f"{args.extra_args} malum_quiesce=2".strip()
     return args
+
+
+def quiesce_checks(log: str) -> list[tuple[bool, str]]:
+    """--quiesce-test: the halt/restart action is published and, run once by malum_quiesce=2, sends QEMU's NVMe
+    the shutdown notification (CC.SHN) and sees CSTS.SHST report it complete; block I/O is refused afterwards."""
+    return [
+        ("[Q8B-QUIESCE] halt/restart action registered" in log, "halt/restart action published"),
+        (re.search(r"\[Q8B-NVME\] shutdown notification complete in \d+ ms", log) is not None,
+         "NVMe confirmed the shutdown notification (CSTS.SHST = 10b)"),
+        ("(nvme=shut down)" in log, "quiesce finished with the NVMe shut down"),
+    ]
 
 
 def bundle_kwargs(args: argparse.Namespace) -> dict:
@@ -382,6 +399,7 @@ def main() -> int:
         checks += usb_checks(log) if args.usb_loopback else []
         checks += eth_checks(log) if args.eth_crossover else []
         checks += usb_host_checks(log) if args.usb_host else []
+        checks += quiesce_checks(log) if args.quiesce_test else []
         for passed, what in checks:
             print(f"[xnu] {'PASS' if passed else 'FAIL'}: {what}")
             ok = ok and passed

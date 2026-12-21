@@ -3,6 +3,7 @@
 #include "gpu_a690_accel.hpp"
 #include "gpu_spike.hpp"
 #include "gpu_spike_state.hpp"
+#include "kheap.hpp"
 #include "malum_platform.hpp"
 #include "q8b_devtree.hpp"
 #include "vma2_kpi.hpp"
@@ -57,7 +58,7 @@ void wr(void *ctx, Win w, uint32_t off, uint32_t v) {
 void delay(void *, uint32_t us) { kpi_IODelay(us); }
 
 /* Never released: the spike leaves its memory to the GPU it started (no teardown yet, plan step 9). */
-platform::UncachedDmaRegion g_dma[gpu_spike::kMaxAllocs];
+platform::UncachedDmaRegion *g_dma = nullptr; /* kMaxAllocs regions on the heap: kheap.hpp */
 uint32_t g_ndma;
 
 bool dma_alloc(void *, uint32_t size, uint64_t *phys, uint8_t **cpu) {
@@ -98,6 +99,10 @@ bool run_if_requested() noexcept {
     if (!fw.sqe || !fw.gmu) {
         klog("[Q8B-GPU] firmware pages not in the static mapping (SQE 0x%llx, GMU 0x%llx): nothing run\n",
              static_cast<unsigned long long>(place.sqe_pa), static_cast<unsigned long long>(place.gmu_pa));
+        return true;
+    }
+    if (!g_dma && !(g_dma = kheap::array<platform::UncachedDmaRegion>(gpu_spike::kMaxAllocs))) {
+        klog("[Q8B-GPU] no heap for the DMA table: nothing run\n");
         return true;
     }
     for (const Window &w : kWindows) {

@@ -12,6 +12,7 @@
 #include "usb_epq.hpp"
 #include "usb_mac.hpp"
 #include "usbdev_abi.hpp"
+#include "kheap.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::usbdev_q8b {
@@ -47,7 +48,7 @@ CustomMetaClass g_meta{};
 uint64_t *g_vptr = nullptr;
 void *g_self = nullptr;
 UsbHw g_hw{};
-Ep g_ep[32]{};
+Ep *g_ep = nullptr; /* 32 endpoints (direction, number) on the heap: kheap.hpp */
 uint32_t g_speed = abi::kSpeedHigh;
 uint32_t g_ctrl_out_len = 0u;
 bool g_on_bus = false;
@@ -526,6 +527,7 @@ bool register_classes() noexcept {
 
 bool start(const UsbHw &hw) noexcept {
     if (g_self) return true;
+    if (!g_ep && !(g_ep = kheap::array<Ep>(32))) return false;
     if (!load_family() || !register_classes()) return false;
     g_hw = hw;
     g_vptr = clone_vtable(kpi_vtable_IOUSBDeviceController, kpi::kVtableSlotsIOUSBDeviceController);

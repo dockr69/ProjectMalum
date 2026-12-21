@@ -216,7 +216,17 @@ bool Mac::init(const Env &e, uint32_t port, const uint8_t mac[6]) noexcept {
     wr(TX_CONFIG, rd(TX_CONFIG) | kTe);
     wr(CH_RX_CONTROL, rd(CH_RX_CONTROL) | kSt);
     wr(RX_CONFIG, rd(RX_CONFIG) | kRe);
+    running_ = true;
     return true;
+}
+
+void Mac::stop() noexcept {
+    if (!running_) return;
+    running_ = false;
+    wr(CH_TX_CONTROL, rd(CH_TX_CONTROL) & ~kSt);
+    wr(TX_CONFIG, rd(TX_CONFIG) & ~kTe);
+    wr(RX_CONFIG, rd(RX_CONFIG) & ~kRe);
+    wr(CH_RX_CONTROL, rd(CH_RX_CONTROL) & ~kSt);
 }
 
 int Mac::tx(const uint8_t *frame, uint32_t len) noexcept {

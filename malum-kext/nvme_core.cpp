@@ -5,6 +5,7 @@
  */
 
 #include "nvme_core.hpp"
+#include "quiesce_policy.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::nvme_core {
@@ -111,6 +112,7 @@ struct NvmeDriver {
     uint64_t trim_ops;
     uint64_t io_errors;
     uint32_t resets;
+    uint32_t rtd3e_us; /* Identify Controller RTD3E: worst-case shutdown latency, 0 = not reported */
 };
 
 NvmeDriver *g_nvme = nullptr;
@@ -349,6 +351,7 @@ bool nvme_identify_and_smart(NvmeDriver &d) noexcept {
     const uint8_t mdts = ctrl[77u];
     d.info.hmpre_pages = read_le32(ctrl + 272u);
     d.info.hmmin_pages = read_le32(ctrl + 276u);
+    d.rtd3e_us = read_le32(ctrl + quiesce::kNvmeIdRtd3eOffset);
     const uint16_t oncs = read_le16(ctrl + 520u);
     const uint8_t vwc = ctrl[525u];
     d.info.supports_trim = (oncs & (1u << 2)) != 0u;
@@ -626,6 +629,32 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
 
 bool is_online() noexcept {
     return g_nvme != nullptr && g_nvme->online;
+}
+
+bool shutdown_notify(uint32_t max_ms) noexcept {
+    if (!g_nvme) return false;
+    NvmeDriver &d = *g_nvme;
+    platform::ScopedIoLock guard(d.lock);
+    if (!d.online) return false;
+    d.online = false;
+    d.info.online = false;
+    const uint32_t csts = d.bar0.rd32(kRegCsts);
+    if (csts == 0xFFFFFFFFu || (csts & 1u) == 0u) {
+        klog("%s shutdown: controller not ready (CSTS=0x%08x), no notification\n", d.tag, csts);
+        return false;
+    }
+    uint32_t limit_ms = quiesce::nvme_shutdown_timeout_ms(d.rtd3e_us);
+    if (max_ms != 0u && limit_ms > max_ms) limit_ms = max_ms;
+    const uint64_t t0 = now_usec();
+    d.bar0.wr32(kRegCc, quiesce::nvme_cc_with_shutdown(d.bar0.rd32(kRegCc)));
+    platform::dsb_sy();
+    const bool done = platform::wait_us_until(uint64_t(limit_ms) * 1000ULL, 1000u, [&]() noexcept {
+        return quiesce::nvme_shutdown_complete(d.bar0.rd32(kRegCsts));
+    });
+    klog("%s shutdown notification %s in %u ms (CSTS=0x%08x RTD3E=%u us limit=%u ms)\n", d.tag,
+         done ? "complete" : "TIMED OUT", static_cast<uint32_t>((now_usec() - t0) / 1000ULL), d.bar0.rd32(kRegCsts),
+         d.rtd3e_us, limit_ms);
+    return done;
 }
 
 void query_info(ControllerInfo &out) noexcept {

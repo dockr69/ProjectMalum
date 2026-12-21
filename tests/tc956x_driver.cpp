@@ -645,7 +645,28 @@ struct Scenario {
     const char *name;
     bool (*fn)();
 };
+/* Before power goes away (shutdown_q8b): TX DMA stops before the transmitter, the receiver before RX DMA (the
+ * XGMAC order Linux's dwxgmac2 stop paths use), and every enable bit ends clear. */
+bool stop_halts_dma_and_mac() {
+    Mac m;
+    CHECK(up(m, 1));
+    constexpr uint32_t CH_TX_CONTROL = 0x3104, CH_RX_CONTROL = 0x3108;
+    CHECK((mreg(1, CH_TX_CONTROL) & 1u) && (mreg(1, CH_RX_CONTROL) & 1u));
+    const size_t from = g_log.size();
+    m.stop();
+    CHECK(!(mreg(1, TX_CONFIG) & 1u) && !(mreg(1, RX_CONFIG) & 1u));
+    CHECK(!(mreg(1, CH_TX_CONTROL) & 1u) && !(mreg(1, CH_RX_CONTROL) & 1u));
+    const int st = find_write(4, kMacBase[1] + CH_TX_CONTROL, from), te = find_write(4, kMacBase[1] + TX_CONFIG, from);
+    const int re = find_write(4, kMacBase[1] + RX_CONFIG, from), sr = find_write(4, kMacBase[1] + CH_RX_CONTROL, from);
+    CHECK(st >= 0 && te > st && re > te && sr > re);
+    m.stop(); /* twice is harmless */
+    Mac never;
+    never.stop(); /* a port that never came up: no access */
+    return true;
+}
+
 const Scenario kScenarios[] = {
+    {"stop_halts_dma_and_mac", stop_halts_dma_and_mac},
     {"common_bits", common_bits},       {"common_order", common_order},
     {"tamap_contents", tamap_contents}, {"firmware_tamap_reported", firmware_tamap_reported},
     {"msigen_masked", msigen_masked},   {"dead_function_is_refused", dead_function_is_refused},
