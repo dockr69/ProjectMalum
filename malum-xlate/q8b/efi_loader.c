@@ -38,7 +38,7 @@ static const efi_guid kDtbTableGuid = {
 static struct mq8b_region g_regions[MAX_REGIONS];
 
 struct cpu_ids {
-    uint64_t current_el, midr, mpidr, mmfr0, isar1, isar2, cntfrq;
+    uint64_t current_el, midr, mpidr, mmfr0, isar0, isar1, isar2, pfr0, pfr1, cntfrq;
 };
 
 static void read_cpu_ids(struct cpu_ids *c) {
@@ -46,7 +46,10 @@ static void read_cpu_ids(struct cpu_ids *c) {
     __asm__ volatile("mrs %0, midr_el1" : "=r"(c->midr));
     __asm__ volatile("mrs %0, mpidr_el1" : "=r"(c->mpidr));
     __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(c->mmfr0));
+    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(c->isar0));
     __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(c->isar1));
+    __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(c->pfr0));
+    __asm__ volatile("mrs %0, id_aa64pfr1_el1" : "=r"(c->pfr1));
     __asm__ volatile("mrs %0, S3_0_C0_C6_2" : "=r"(c->isar2)); /* ID_AA64ISAR2_EL1 */
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(c->cntfrq));
     c->current_el = (c->current_el >> 2) & 3;
@@ -76,6 +79,23 @@ static void report_cpu_gates(const struct cpu_ids *c) {
     out_kv("[Q8B] G3 ID_AA64ISAR1_EL1=", c->isar1);
     out_kv(" ISAR2=", c->isar2);
     out((apa | api | gpa | gpi | apa3) ? " FEAT_PAuth present (review EL0 PAC path)\n" : " no FEAT_PAuth\n");
+    /* What the x86-64 translator (Rosetta 2) needs and malum-xlate emulates on cores without it (the Pi 5's A76):
+     * FlagM/FlagM2 = ISAR0.TS [55:52], FRINTTS = ISAR1.FRINTTS [35:32], FJCVTZS = ISAR1.JSCVT [15:12],
+     * RCpc = ISAR1.LRCPC [23:20]; LSE atomics = ISAR0.Atomic [23:20]. Report only: nothing depends on it yet. */
+    out_kv("[Q8B] CPU features ISAR0=", c->isar0);
+    out_kv(" PFR0=", c->pfr0);
+    out_kv(" PFR1=", c->pfr1);
+    out(" FlagM=");
+    out_dec((c->isar0 >> 52) & 0xf);
+    out(" FRINTTS=");
+    out_dec((c->isar1 >> 32) & 0xf);
+    out(" JSCVT=");
+    out_dec((c->isar1 >> 12) & 0xf);
+    out(" LRCPC=");
+    out_dec((c->isar1 >> 20) & 0xf);
+    out(" LSE=");
+    out_dec((c->isar0 >> 20) & 0xf);
+    out("\n");
     out("[Q8B] G4 CNTFRQ_EL0=");
     out_dec(c->cntfrq);
     out(" Hz\n");

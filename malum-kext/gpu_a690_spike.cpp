@@ -24,9 +24,9 @@ struct Window {
 constexpr Window kWindows[] = {
     {Win::Gcc, 0x00100000, 0x1f0000},  {Win::Gpucc, 0x03d90000, 0x9000}, {Win::Gpu, 0x03d00000, 0x40000},
     {Win::Gmu, 0x03d6a000, 0x34000},   {Win::Rscc, 0x03de0000, 0x10000}, {Win::Pdc, 0x0b290000, 0x10000},
-    {Win::Smmu, 0x03da0000, 0x20000},
+    {Win::Smmu, 0x03da0000, 0x20000},  {Win::Gicd, 0x17a00000, 0x10000}, /* GIC distributor: irq probe, read-only */
 };
-constexpr uint32_t kWins = 7;
+constexpr uint32_t kWins = 8;
 
 struct Ctx {
     MmioRegion region[kWins];
@@ -77,10 +77,11 @@ void log(const char *fmt, uint32_t a, uint32_t b) { klog(fmt, a, b); }
 } // namespace
 
 bool run_if_requested() noexcept {
-    int steps = 0, cooled = 0, accel = 0;
+    int steps = 0, cooled = 0, accel = 0, irq_probe = 0;
     if (!kpi_PE_parse_boot_argn("malum_gpu_spike", &steps, sizeof(steps)) || steps <= 0) return false;
     (void)kpi_PE_parse_boot_argn("malum_gpu_cooled", &cooled, sizeof(cooled));
     (void)kpi_PE_parse_boot_argn("malum_gpu_accel", &accel, sizeof(accel));
+    (void)kpi_PE_parse_boot_argn("malum_gpu_irqprobe", &irq_probe, sizeof(irq_probe));
 
     uint8_t raw[32];
     gpu_spike::FwPlace place{};
@@ -111,7 +112,8 @@ bool run_if_requested() noexcept {
     const gpu_spike::Env env{&g_ctx, rd, wr, delay, log, dma_alloc, barrier};
     gpu_spike::Handoff h{};
     const gpu_spike::Outcome o =
-        gpu_spike::run(env, fw, gpu_spike::Request{uint32_t(steps), cooled == 1}, accel == 1 ? &h : nullptr);
+        gpu_spike::run(env, fw, gpu_spike::Request{uint32_t(steps), cooled == 1, irq_probe == 1},
+                       accel == 1 ? &h : nullptr);
     klog("[Q8B-GPU] spike ended after step %u (err %d)\n", o.reached, o.err);
     if (accel == 1 && !h.ring) klog("[Q8B-GPU] malum_gpu_accel=1 needs malum_gpu_spike=9 reaching step 9\n");
     if (h.ring) (void)gpu_a690_accel::start(h);
