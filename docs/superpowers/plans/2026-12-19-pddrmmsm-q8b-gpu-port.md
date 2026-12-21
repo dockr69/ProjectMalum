@@ -242,8 +242,14 @@ banned, a new client's IB runs) and `recovery_failure_is_reported` (the GMU does
 scenario `reset_after_hang`, gpucc `branch_disable`/`gdsc_off`; 16 mutations caught. Not board-verified: a Q8B
 Linux user reported the GPU staying dead after a hang. hw_init now writes Linux's UCHE trap/write-through base
 and write range max (top of the TTBR1 half; PDDRMmsm's values sat at the top of the TTBR0 half, below every
-kernel-half address). Open: draws and dispatches through Turnip on the board, interrupt-driven fences, board
-evidence for the reset and for the CP-side switch
+kernel-half address). After review: each reset's lost fence range is kept (up to 8, oldest merged), and the
+spike's handoff stays off the SMMU from the start of a recovery until it succeeded (flush skipped, CPU table
+switch refused); no new clients after a failed reset.
+Open, in order: board evidence (LIESMICH steps 9-12) for bring-up, service, Turnip and the reset; draws and
+dispatches through Turnip on the board (research R2: UBWC parameters, MSM_PARAM_TIMESTAMP, protected magic
+registers, deqp subset); interrupt-driven fences and fault interrupts (R3); GPU perf votes and GPU thermal instead
+of the fixed level 8 (roadmap area 11, R5.4); P4 gets a plan of its own after R4. Roadmap:
+[2026-12-21-q8b-roadmap.md](2026-12-21-q8b-roadmap.md). Also open: board evidence for the CP-side switch
 (`malum_gpu_cp_switch=1`; the perf-counter clear Linux adds is in the ring sequence since 2026-12-20).
 
 ### P4 — Stock macOS Metal/WindowServer endpoint

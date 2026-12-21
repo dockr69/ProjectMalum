@@ -287,12 +287,22 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    `libdrm_malum.c`, IOKit-Backend) + Mesa-Patch `malum-vk/turnip/0001-*.patch`, Build
    `malum-vk/turnip/build_turnip_macos.sh [--fake]`; der echte Turnip läuft auf dem Host gegen den echten
    Dienst-Code auf dem Fake-CP durch (Instanz, „Turnip Adreno (TM) 690“, Gerät, Speicher, leerer Submit, Fence).
-   Board-Test: LIESMICH Schritt 12 (`turnip_smoke`). Danach: echte Command-Buffer (Draw/Dispatch),
-   Reset/Recovery, IRQ-Fences, SCM-Aperture (CP-seitiger Tabellenwechsel). Details im Plan, „P3 progress“.
+   Board-Test: LIESMICH Schritt 12 (`turnip_smoke`). **GPU-Reset nach Hang `[host]`** (cf86760, 4793ad8):
+   Linux-Force-Off-Reihenfolge, dann Schritte 2–9 auf demselben Speicher; verlorene Fences bleiben kIo; ein
+   gescheiterter Reset ist endgültig. hw_init: UCHE-Trap auf Linux-Wert. Danach: echte Command-Buffer
+   (Draw/Dispatch, Recherche R2), IRQ-Fences (R3), GPU-Takt/-Temperatur, SCM-Aperture am Board. Details im
+   Plan, „P3 progress“.
+5. **Scope-Audit 2026-12-21:** `docs/superpowers/plans/2026-12-21-q8b-roadmap.md` listet alle Bereiche bis „alles
+   läuft“ mit Stand, Lücke und Priorität. Neu und ungeplant waren: Wärmeschutz/CPU-Takt (Priorität 1 wegen
+   passiver Kühlung), GPU-Takt, Neustart/Aus/Idle, Display-Modi, Audio, WLAN/BT (M.2-Karte tauschbar; der
+   vma2-Kernelcache nennt `AppleBCMWLANCore`), Video. Recherche dazu: `~/Downloads/radxa-dragon-q8b/recherche-2/`
+   R1–R5 (Multi-Agent-Aufträge für opencode); Pläne folgen je nach Antwort (Liste im Roadmap-Dokument).
 4. **Board-Dateien für Dienstag (2026-12-22) gebaut, Stand 0bdabce:** Loader + 11 Bundles (relay, relay-8cpu,
    kext-ncm, userland, gpu-step1/9/10/11/12, gpu-accel) + `a690_probe` in `~/Downloads/radxa-dragon-q8b/bundles`
    (LIESMICH Schritt 11 für den Accelerator); alte Dateien in `alt-1884f2e/`. gpu-accel danach mit `turnip/`
    (Turnip, libdrm, turnip_smoke) in der TrustCache neu gebaut (LIESMICH Schritt 12), vorherige in `alt-0bdabce/`. QEMU-Smoke (Loader+Stub) grün.
+   2026-12-21: gpu-step1/9–12 auf cf86760 (UCHE-Trap), gpu-accel auf 4793ad8 (GPU-Reset) neu; Loader unverändert;
+   vorige in `alt-a76d660/`.
    (`gpu_a690_spike`, Boot-Arg-gated) auf den P1-Modulen, inkl. Lesen von `/chosen/malum-gpu-fw`.
 
 ## 8. Offene Fragen / Blocker

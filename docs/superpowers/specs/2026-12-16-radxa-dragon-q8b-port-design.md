@@ -369,3 +369,19 @@ that touch this spec:
 
 No goal or non-goal changes. The UFS non-goal (2026-12-17) is unaffected: the Radxa UFS module exists as
 an accessory, but NVMe remains the boot and root disk.
+
+## Addendum 2026-12-21: scope audit
+
+The stages above cover boot, base peripherals, display and graphics. A scope audit found areas no stage or plan
+covered: thermal safety and CPU frequency, GPU frequency, reboot/power-off/idle, audio, Wi-Fi/Bluetooth and video
+decode. They are listed, with state, gap and priority, in
+[2026-12-21-q8b-roadmap.md](../plans/2026-12-21-q8b-roadmap.md). Two consequences for this design:
+
+- **Stage 4 (new): power and thermal.** tsens readout and a critical-temperature path, a safe fixed CPU level
+  (EPSS), GPU perf votes, restart and halt through PSCI. Thermal is priority 1 because the board runs passively
+  cooled; until it exists the stage 2 rule above (ADSP preloaded or a BIOS frequency limit) stays in force.
+- **Stage 5 (new): wireless, audio, media.** Wi-Fi first as a hardware choice: the M.2 E-key module is swappable,
+  and the vma2 kernelcache's strings name `AppleBCMWLANCore`/`AppleBCMWLANCoreV3` and `IO80211Family` (whether
+  those kexts are present and loadable is open). Audio starts with the cheapest path (USB audio class or DP audio),
+  not with the ADSP-bound WCD9385 jack.
+
