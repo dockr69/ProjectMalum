@@ -30,7 +30,6 @@ struct Conn {
     int maps = 0, unmaps = 0;
     uint32_t calls[8] = {};
 };
-Conn *g_conn;
 
 uint32_t sleep_cb(void *, uint32_t us) {
     delay_us(nullptr, us); /* runs the CP, as time passing on the board would */
@@ -72,7 +71,6 @@ struct Env {
     Env() {
         conn.svc = f.svc.get();
         f.svc->open(conn.client);
-        g_conn = &conn;
         dev = malum_msm_create(&kOps, &conn);
     }
     ~Env() {
