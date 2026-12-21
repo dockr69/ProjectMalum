@@ -11,6 +11,7 @@
 #include "eth_crossover.hpp"
 #endif
 #include "nvme_q8b.hpp"
+#include "q8b_disp_probe.hpp"
 #include "q8b_thermal_kext.hpp"
 #include "usb_q8b.hpp"
 #include "usbdev_q8b.hpp"
@@ -37,6 +38,7 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             ravyn::klog("[MALUM-Q8B] OSMetaClasses registered (ok=%u)\n", classes ? 1u : 0u);
             ravyn::klog("[MALUM-Q8B] Stage 3a: GOP framebuffer display...\n");
             const bool display = ravyn::display_q8b::register_display();
+            ravyn::q8b_disp_probe::run_if_requested(display); /* silent without malum_disp_probe=1 */
             ravyn::klog("[MALUM-Q8B] Stage 2: NVMe on the BAR0 UEFI enumerated...\n");
             const bool nvme = ravyn::nvme_q8b::register_nvme();
             /* Ethernet after NVMe: the port addresses derive from the NVMe serial; bring-up runs on its own thread */
