@@ -109,7 +109,7 @@ class HidKick:
                 for cmd in ("sendkey a", "mouse_move 20 10", "sendkey b", "mouse_move -5 5"):
                     mon.sendall(cmd.encode() + b"\n")
                     time.sleep(0.3)
-        if self.buf.count("first HID report") >= 2:
+        if self.buf.count("first HID report") >= 2 and "Attached Mass Storage" in self.buf:
             self.done = True
 
 
@@ -189,19 +189,27 @@ def usb_checks(log: str) -> list[tuple[bool, str]]:
     ]
 
 
-QEMU_USB_HOST_DEVICES = ("-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0",
-                         "-device", "usb-mouse,bus=xhci.0")
+def usb_host_args(work: Path) -> tuple[str, ...]:
+    """qemu-xhci with a keyboard, a mouse and a 16 MiB USB stick (a blank raw image in the work directory)."""
+    stick = work / "usb-stick.img"
+    with stick.open("wb") as f:
+        f.truncate(16 << 20)
+    return ("-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-mouse,bus=xhci.0",
+            "-drive", f"if=none,id=stick,format=raw,file={stick}", "-device", "usb-storage,bus=xhci.0,drive=stick")
 
 
 def usb_host_checks(log: str) -> list[tuple[bool, str]]:
     """(passed, description) for the USB host test build (--usb-host): the kext's xHCI driver on QEMU's
-    qemu-xhci enumerates the keyboard and the mouse and publishes both as IOHIDDevices for Apple's HID stack."""
+    qemu-xhci enumerates the keyboard and the mouse and publishes both as IOHIDDevices for Apple's HID stack, and
+    attaches the USB stick as mass storage (32768 blocks of 512 B)."""
     return [
         ("[Q8B-USBH] test build: qemu-xhci at" in log, "qemu-xhci found on the ECAM"),
         (re.search(r"\[RAVYN-USB\] xHCI0 ONLINE!", log) is not None, "xHCI controller running"),
         (len(re.findall(r"VID:PID=0627:0001 class=0", log)) >= 2, "keyboard and mouse enumerated"),
         (log.count("[RAVYN-USB] Published native IOHIDDevice") >= 2, "both published as IOHIDDevices"),
         (log.count("first HID report") >= 2, "key press and mouse move arrived as HID reports"),
+        (re.search(r"\[RAVYN-USB\] Attached Mass Storage .* 32768 blks x 512B", log) is not None,
+         "USB stick attached as mass storage"),
         ("panic(cpu" not in log, "no kernel panic"),
     ]
 
@@ -332,7 +340,7 @@ def main() -> int:
         # edk2 passes its DTB, which gate G8 reads, only without ACPI: --gic-relay sees DS = 1, --ds0 nothing
         qemu = dict(cpu=args.cpu, acpi=not args.gic_relay or args.ds0, mem=f"{qemu_ram_gib(args.min_phys)}G",
                     smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus,
-                    extra=nvme_args(args.nvme) + (QEMU_USB_HOST_DEVICES if args.usb_host else ())
+                    extra=nvme_args(args.nvme) + (usb_host_args(work) if args.usb_host else ())
                     + (("-monitor", f"unix:{args.monitor},server,nowait") if args.monitor else ()),
                     machine=(",iommu=smmuv3" if args.smmuv3 else "") + (",highmem-ecam=on" if args.usb_host else ""),
                     ramfb=not args.no_gop)
