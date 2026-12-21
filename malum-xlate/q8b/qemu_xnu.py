@@ -190,11 +190,13 @@ def usb_checks(log: str) -> list[tuple[bool, str]]:
 
 
 def usb_host_args(work: Path) -> tuple[str, ...]:
-    """qemu-xhci with a keyboard, a mouse and a 16 MiB USB stick (a blank raw image in the work directory)."""
+    """qemu-xhci with a keyboard, a hub with the mouse behind it (the board's USB-A ports sit behind a hub) and a
+    16 MiB USB stick (a blank raw image in the work directory)."""
     stick = work / "usb-stick.img"
     with stick.open("wb") as f:
         f.truncate(16 << 20)
-    return ("-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0", "-device", "usb-mouse,bus=xhci.0",
+    return ("-device", "qemu-xhci,id=xhci", "-device", "usb-kbd,bus=xhci.0,port=1",
+            "-device", "usb-hub,bus=xhci.0,port=2", "-device", "usb-mouse,bus=xhci.0,port=2.1",
             "-drive", f"if=none,id=stick,format=raw,file={stick}", "-device", "usb-storage,bus=xhci.0,drive=stick")
 
 
@@ -207,6 +209,8 @@ def usb_host_checks(log: str) -> list[tuple[bool, str]]:
         (re.search(r"\[RAVYN-USB\] xHCI0 ONLINE!", log) is not None, "xHCI controller running"),
         (len(re.findall(r"VID:PID=0627:0001 class=0", log)) >= 2, "keyboard and mouse enumerated"),
         (log.count("[RAVYN-USB] Published native IOHIDDevice") >= 2, "both published as IOHIDDevices"),
+        (re.search(r"\[RAVYN-USB\] Hub xHCI0 slot=\d+: \d+ downstream port\(s\), 1 device\(s\) enumerated", log)
+         is not None, "the mouse enumerated behind the hub"),
         (log.count("first HID report") >= 2, "key press and mouse move arrived as HID reports"),
         (re.search(r"\[RAVYN-USB\] Attached Mass Storage .* 32768 blks x 512B", log) is not None,
          "USB stick attached as mass storage"),
