@@ -302,6 +302,10 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    PSCI SYSTEM_OFF ab; loggt einmal den EPSS-Zustand beider CPU-Domänen. Boot-Args `malum_thermal=0`,
    `malum_thermal_crit=<°C>` (40–105, zum Testen des Pfads); QEMU-Profile setzen `malum_thermal=0`. Grundlage:
    R5-Antwort (`recherche-2/R5-luecken-ANTWORT.md`), Registerangaben gegen Linux-Quelltext geprüft.
+   b9a0797: GPU-Drosselung (gpuss-Sensoren ≥ 85 °C, aus unter 80 °C: jeder SUBMIT wartet 8 ms). a69504b:
+   Display-Probe (`malum_disp_probe=1`, nur mit GOP): roh geloggte DP2-/MDP-/INTF_6-Register für die
+   Modeset-Planung. Board-Dateien 2026-12-21 abends: alle Kext-Bundles auf f4642ba, gpu-accel auf b9a0797,
+   neu `thermal-test` (Grenze 40 °C) und `disp-probe` (a69504b); vorige in `alt-4793ad8/`.
 4. **Board-Dateien für Dienstag (2026-12-22) gebaut, Stand 0bdabce:** Loader + 11 Bundles (relay, relay-8cpu,
    kext-ncm, userland, gpu-step1/9/10/11/12, gpu-accel) + `a690_probe` in `~/Downloads/radxa-dragon-q8b/bundles`
    (LIESMICH Schritt 11 für den Accelerator); alte Dateien in `alt-1884f2e/`. gpu-accel danach mit `turnip/`
