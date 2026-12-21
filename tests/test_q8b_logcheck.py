@@ -86,6 +86,14 @@ class TestSections(unittest.TestCase):
         s = self.section(text, "GPU")
         self.assertEqual(s.status, "ok")
 
+    def test_gpu_irq_probe_lines_are_kept(self) -> None:
+        text = ("[Q8B-GPU] step 9 GPU wrote 0x600d0690 over the CPU's 0xdeadbeef: A690 executed PM4\n"
+                "[Q8B-GPU] irq probe: newly pending INTID 333\n"
+                "[Q8B-GPU] irq probe: INTID 332 not pending after the fence (1 other lines newly pending)\n")
+        s = self.section(text, "GPU")
+        self.assertEqual(s.status, "ok")
+        self.assertTrue(any("newly pending INTID 333" in line for line in s.evidence))
+
     def test_ethernet(self) -> None:
         ok = ("[Q8B-ETH] TC956x revision 0x3, firmware TAMAP0 src 0x0:0 trsl 0x0:0\n"
               "[Q8B-ETH] eMAC0 link up 1000 Mb/s\n")

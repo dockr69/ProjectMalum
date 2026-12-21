@@ -90,10 +90,11 @@ AREAS = (
          bad=_rx(r"(?i)failed")),
     Area("GPU", re.compile(r"^\[Q8B-GPU\]"),
          ok=_rx(r"step 9 GPU wrote 0x600d0690", r"step 1[0-2] A690 .* match", r"step 12 A690 drew .* 1024 pixels green",
-                r"MalumA690Accelerator registered", r"GPU reset done", r"step 1 G11 .* \(on\)"),
+                r"MalumA690Accelerator registered", r"GPU reset done", r"step 1 G11 .* \(on\)",
+                r"irq probe: INTID \d+ pending after the fence"),
          bad=_rx(r"step \d+ failed", r"recovery failed", r"GPU reset failed", r"did not collapse", r"not acked",
                  r"(?i)watchdog|hang", r"accelerator: class setup failed", r"needs malum_gpu_spike=9"),
-         keep=_rx(r"step \d+", r"FSR=", r"recovery", r"registered", r"G11")),
+         keep=_rx(r"step \d+", r"FSR=", r"recovery", r"registered", r"G11", r"irq probe")),
 )
 
 
