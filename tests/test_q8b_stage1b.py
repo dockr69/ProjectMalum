@@ -460,7 +460,7 @@ class TestEmulateDs0Patch(unittest.TestCase):
 class TestMakeBundleKext(unittest.TestCase):
     """make_bundle --kext: the q8b kext goes into the kernel before the Q8B patches, and boot-args enable it."""
 
-    def run_make_bundle(self, kext) -> tuple[list[str], dict]:
+    def run_make_bundle(self, kext, profile: str = "qemu") -> tuple[list[str], dict]:
         import make_bundle as mb
         calls: list[str] = []
         captured: dict = {}
@@ -477,7 +477,7 @@ class TestMakeBundleKext(unittest.TestCase):
                 mock.patch.object(mb.q8b_kernel, "patch_console_relay", patch("relay")), \
                 mock.patch.object(mb.qb, "build", lambda **kw: captured.update(kw) or b""):
             mb.make_bundle(el2_elf=b"", el2_bin=b"", kernel=b"\0" * 16, stock_dt=b"", trustcache=b"",
-                           profile="qemu", console="relay", kext=kext_step if kext else None)
+                           profile=profile, console="relay", kext=kext_step if kext else None)
         return calls, captured
 
     def test_cmdline_has_malum_q8b_with_kext(self) -> None:
@@ -486,6 +486,13 @@ class TestMakeBundleKext(unittest.TestCase):
         self.assertTrue(all(c.endswith(":4b455854") for c in calls[1:]))  # patches run on its output
         self.assertIn(" malum_q8b=1", captured["cmdline"])
         self.assertEqual(captured["kernel"][:4], b"KEXT")
+
+    def test_thermal_guard_only_on_the_board(self) -> None:
+        # QEMU has no tsens at the SC8280XP addresses: the kext's thermal guard is off there, on by default on the board
+        _, captured = self.run_make_bundle(kext=True)
+        self.assertIn(" malum_thermal=0", captured["cmdline"])
+        _, captured = self.run_make_bundle(kext=True, profile="q8b")
+        self.assertNotIn("malum_thermal", captured["cmdline"])
 
     def test_pcie_smmu_default_per_profile(self) -> None:
         import make_bundle as mb

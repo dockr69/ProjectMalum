@@ -11,6 +11,7 @@
 #include "eth_crossover.hpp"
 #endif
 #include "nvme_q8b.hpp"
+#include "q8b_thermal_kext.hpp"
 #include "usb_q8b.hpp"
 #include "usbdev_q8b.hpp"
 #include "vma2_kpi.hpp"
@@ -26,6 +27,8 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
         int is_q8b = 0;
         if (kpi_PE_parse_boot_argn("malum_q8b", &is_q8b, sizeof(is_q8b)) && is_q8b == 1) {
             ravyn::klog("[MALUM-Q8B] SC8280XP driver suite starting\n");
+            /* The thermal guard first: the board may run passively cooled, and nothing else in the suite watches heat */
+            const bool thermal = ravyn::q8b_thermal_kext::start();
             /* Every OSMetaClass first, so a failure shows before any stage has registered a service */
             const bool classes = ravyn::nvme_q8b::register_classes() &&
                                  ravyn::display_q8b::register_classes() &&
@@ -52,8 +55,8 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             /* Board-only GPU spike after display, NVMe, Ethernet and USB; silent without malum_gpu_spike=N */
             (void)ravyn::gpu_a690_spike::run_if_requested();
             ravyn::klog(
-                "[MALUM-Q8B] bring-up complete (display=%u nvme=%u usb=%u eth=%u) -> entering IOFindBSDRoot\n",
-                display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u, eth ? 1u : 0u);
+                "[MALUM-Q8B] bring-up complete (thermal=%u display=%u nvme=%u usb=%u eth=%u) -> entering IOFindBSDRoot\n",
+                thermal ? 1u : 0u, display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u, eth ? 1u : 0u);
         }
     }
     return kpi_IOFindBSDRoot(rootName, rootNameSize, rootDev, flags);

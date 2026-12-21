@@ -76,7 +76,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
     gic_relay: off, auto or force (default per profile); the redistributor region comes from the profile.
     pcie_smmu: none, leave:<base> or bypass:<base> (default per profile: bypass on the board).
     kext: builds the q8b kext into the untouched kernel (inject_q8b_kext) before the Q8B patches; the boot-arg
-    malum_q8b=1 then enables it.
+    malum_q8b=1 then enables it (QEMU profiles add malum_thermal=0: no tsens there).
     usb_gadget: none (default), usb0 or usb1: the controller the kext runs as a USB gadget (/chosen/malum-usb,
     and the loader's apps_smmu check of its stream).
     root_dev: "" (XNU waits for a root device), "system" (the APFS System-role volume, /chosen/root-matching) or
@@ -90,6 +90,8 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
     img = bytearray(kext(kernel) if kext else kernel)
     if kext:
         cmdline = f"{cmdline} malum_q8b=1"
+        if profile != "q8b":
+            cmdline = f"{cmdline} malum_thermal=0"  # no tsens behind the SC8280XP addresses under QEMU
     if root_dev and root_dev != "system":
         cmdline = f"{cmdline} rd={root_dev}"
     if extra_args:
