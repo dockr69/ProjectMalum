@@ -95,6 +95,7 @@ State g_state; /* ~6 KiB of tables: static, not on the kernel stack; the handoff
 int handoff_recover(void *ctx, uint32_t fence) noexcept {
     State &s = *static_cast<State *>(ctx);
     const Env &e = s.e;
+    s.smmu_down = true;
     force_off(s);
     reset_for_replay(s);
     e.log("[Q8B-GPU] recovery: steps 2-%u again on the same memory (%u allocations)\n", 9, s.replay);
@@ -109,6 +110,7 @@ int handoff_recover(void *ctx, uint32_t fence) noexcept {
     }
     s.memptrs[0] = fence; /* the GPU is idle (step 9 read its fence back): the queue continues from here */
     e.barrier(e.ctx);
+    s.smmu_down = false;
     e.log("[Q8B-GPU] recovery: GPU running again, fence %u\n", fence, 0);
     return kOk;
 }

@@ -169,16 +169,24 @@ int Service::wait(uint32_t client, uint32_t fence, uint32_t timeout_us) noexcept
 }
 
 bool Service::lost(uint32_t fence) const noexcept {
-    return reset_ && !gpu_ring::fence_passed(lost_from_, fence) && gpu_ring::fence_passed(lost_to_, fence);
+    for (uint32_t i = 0; i < nlost_; ++i)
+        if (!gpu_ring::fence_passed(lost_[i].from, fence) && gpu_ring::fence_passed(lost_[i].to, fence)) return true;
+    return false;
 }
 
 bool Service::may_reset() const noexcept { return q_.dead() && may_revive(); }
 
 uint32_t Service::reset_begin() noexcept {
-    reset_ = true;
-    lost_from_ = q_.completed();
-    lost_to_ = q_.last();
-    return lost_to_;
+    const Lost l{q_.completed(), q_.last()};
+    if (l.from != l.to) {
+        if (nlost_ == kLostRanges) {
+            lost_[0].to = lost_[1].to; /* merge the two oldest */
+            for (uint32_t i = 1; i + 1 < nlost_; ++i) lost_[i] = lost_[i + 1];
+            --nlost_;
+        }
+        lost_[nlost_++] = l;
+    }
+    return l.to;
 }
 
 void Service::reset_done() noexcept {

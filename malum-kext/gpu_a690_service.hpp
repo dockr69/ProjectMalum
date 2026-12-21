@@ -53,6 +53,8 @@ inline constexpr uint32_t kHangUs = 5u * 1000u * 1000u;
  * minute, and cannot stop the GPU for good either (the glue also refuses the culprit's task). */
 inline constexpr uint32_t kMaxRevives = 3;
 inline constexpr uint64_t kReviveWindowUs = 60ull * 1000u * 1000u;
+/* Fence ranges lost to resets that poll/wait keep reporting as kIo (merged when there are more). */
+inline constexpr uint32_t kLostRanges = 8;
 /* Owners of outstanding submissions by seqno: more than the ring can hold (8192 words, >= 15 a submission). */
 inline constexpr uint32_t kOwnerSlots = 1024;
 
@@ -100,7 +102,7 @@ public:
      * kMaxRevives hangs within kReviveWindowUs (a client cannot keep the GPU resetting). */
     bool may_reset() const noexcept;
     /* Before the hardware reset: everything issued after the fence the GPU reached is lost (poll/wait: kIo,
-     * also after the reset). Returns the fence word the reset must leave behind (the last issued). */
+     * also after this and later resets). Returns the fence word the reset must leave behind (the last issued). */
     uint32_t reset_begin() noexcept;
     /* After the hardware reset (ring restarted empty, fence word at reset_begin()'s value, TTBR0 at the empty
      * table): the queue takes submissions again; closed clients' tables go. */
@@ -146,8 +148,13 @@ private:
     uint32_t seen_fence_ = 0; /* the watchdog's last observed fence and when it moved (or work began) */
     uint64_t seen_us_ = 0;
     bool watching_ = false;
-    bool reset_ = false;            /* a reset ran: lost_from_ < fence <= lost_to_ are lost */
-    uint32_t lost_from_ = 0, lost_to_ = 0;
+    /* the fences each reset lost (from < fence <= to), oldest first; when full, the two oldest merge, which can
+     * only turn a good fence between them into a reported loss, never a lost one into success */
+    struct Lost {
+        uint32_t from, to;
+    };
+    Lost lost_[kLostRanges]{};
+    uint32_t nlost_ = 0;
 };
 
 } // namespace ravyn::a690svc

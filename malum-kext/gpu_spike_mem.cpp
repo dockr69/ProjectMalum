@@ -44,9 +44,14 @@ void write_bank(const State &s, int bank, uint64_t ttbr0, uint64_t ttbr1) {
 
 } // namespace
 
-int handoff_flush(void *ctx, int bank) noexcept { return smmu_flush(ctx, bank); }
+/* Without a live SMMU the flush is skipped and succeeds: the stopped GPU caches no translation, and a client
+ * freeing memory must still be able to finish. A table switch fails. */
+int handoff_flush(void *ctx, int bank) noexcept {
+    return static_cast<State *>(ctx)->smmu_down ? gpu_smmu::kOk : smmu_flush(ctx, bank);
+}
 
 int handoff_set_ttbr0(void *ctx, uint64_t table) noexcept {
+    if (static_cast<State *>(ctx)->smmu_down) return kIo;
     const State &s = *static_cast<State *>(ctx);
     if (table == 0 || (table & ~gpu_smmu::kDescAddr) != 0) return gpu_smmu::kInval;
     const uint32_t cb = s.cb_base + uint32_t(kBankGpu) * s.page;
@@ -72,6 +77,7 @@ void reset(State &s, const Env &e, const Firmware &fw) noexcept {
     s.e = e;
     s.fw = fw;
     s.replay = s.nsmr = 0;
+    s.smmu_down = false;
     s.nallocs = s.ngmu = s.hfi_seq = 0;
     s.page = s.cb_base = s.num_smr = 0;
     s.smmu = gpu_smmu::Env{};

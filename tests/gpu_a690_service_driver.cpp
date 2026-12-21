@@ -247,16 +247,19 @@ bool reset_after_hang() {
     f.svc->hang();
     CHECK(f.svc->may_reset() && f.svc->culprit() == c);
     CHECK(f.svc->close(c) == kOk && f.svc->zombies() == 1); /* its last job is lost: it waits for the reset */
-    const uint32_t keep = f.svc->reset_begin();
-    CHECK(keep == f2);
-    /* the hardware reset: CP stopped and restarted on an empty ring, the fence word left at `keep` */
-    g_hung = false;
-    std::memset(g_ring, 0, sizeof g_ring);
-    f.ring.reset();
-    g_memptrs[gpu_ring::kMemptrsRptr / 4] = g_wptr = 0;
-    g_memptrs[0] = keep;
-    g_table = kEmpty;
-    f.svc->reset_done();
+    /* the hardware reset: CP stopped and restarted on an empty ring, the fence word left at reset_begin()'s */
+    auto reset = [&] {
+        const uint32_t keep = f.svc->reset_begin();
+        g_hung = false;
+        std::memset(g_ring, 0, sizeof g_ring);
+        f.ring.reset();
+        g_memptrs[gpu_ring::kMemptrsRptr / 4] = g_wptr = 0;
+        g_memptrs[0] = keep;
+        g_table = kEmpty;
+        f.svc->reset_done();
+        return keep;
+    };
+    CHECK(reset() == f2);
     CHECK(!f.q->dead() && !f.svc->may_reset());
     CHECK(f.svc->poll(e, f1) == kIo && f.svc->poll(e, f2) == kIo && f.svc->wait(e, f2, 100) == kIo);
     CHECK(f.svc->poll(e, done) == kOk); /* finished before the hang: still good */
@@ -268,11 +271,16 @@ bool reset_after_hang() {
     CHECK(f.svc->get_param(e, kParamFaults, v) == kOk && v == 1); /* Turnip: device lost */
     /* at most kMaxRevives hangs per window get a reset (the first one above included), as re-arming */
     for (uint32_t i = 1; i < kMaxRevives; ++i) {
+        uint32_t x = 0, hx = 0, fl = 0; /* each reset loses one job, of a client of its own (the culprit) */
+        CHECK(f.svc->open(x) == kOk && f.svc->gem_new(x, kPage, 0, hx, iova) == kOk);
+        const aq::IbRef rx{hx, 4, 0};
+        g_hung = true;
+        CHECK(f.svc->submit(x, aq::SubmitReq{&rx, 1, nullptr, 0}, fl) == kOk);
         f.svc->hang();
-        CHECK(f.svc->may_reset());
-        g_memptrs[0] = f.svc->reset_begin();
-        f.svc->reset_done();
+        CHECK(f.svc->may_reset() && f.svc->culprit() == x && reset() == fl);
+        CHECK(f.svc->poll(e, fl) == kIo);
     }
+    CHECK(f.svc->poll(e, f1) == kIo && f.svc->poll(e, f2) == kIo); /* lost in the first reset: still lost */
     g_hung = true; /* this time with a job outstanding, so the queue cannot re-arm by itself */
     CHECK(f.svc->submit(e, aq::SubmitReq{&re, 1, nullptr, 0}, f3) == kOk);
     f.svc->hang();

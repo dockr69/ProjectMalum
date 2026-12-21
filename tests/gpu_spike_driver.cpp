@@ -40,7 +40,7 @@ constexpr uint32_t kCbBase = 0x10000, kSmmuPage = 0x1000;
 struct Fake {
     std::map<std::pair<int, uint32_t>, uint32_t> regs;
     std::vector<std::string> logs;
-    uint32_t reads = 0, writes = 0, gpu_accesses = 0, delay = 0, hfi_msgs = 0;
+    uint32_t reads = 0, writes = 0, gpu_accesses = 0, delay = 0, hfi_msgs = 0, smmu_writes = 0;
     bool cx_powers = true;  /* the CX GDSC reports PWR_ON once COLLAPSE is clear */
     bool cm3_boots = true;  /* FW_INIT_RESULT = 0x100 after the reset is released (with the ITCM loaded) */
     bool gx_powers = true;  /* the GMU firmware powers GX on the OOB request */
@@ -302,6 +302,7 @@ uint32_t rd(void *, Win w, uint32_t off) {
 void wr(void *, Win w, uint32_t off, uint32_t v) {
     ++g.writes;
     if (w != Win::Gcc && w != Win::Gpucc) ++g.gpu_accesses;
+    if (w == Win::Smmu) ++g.smmu_writes;
     uint32_t &r = reg(w, off);
     r = v;
     if (w == Win::Gpucc && (off == 0x1120 || off == 0x117c)) r &= ~1u;     /* RCG update done at once */
@@ -821,6 +822,11 @@ bool recovery_failure_is_reported() {
     CHECK(g_h.recover(g_h.ctx, 7) == kTimeout);
     CHECK(logged("step 4 failed: CM3_FW_INIT_RESULT") && logged("[Q8B-GPU] recovery failed"));
     CHECK(g.delay - before < 3000000); /* every wait bounded */
+    /* the GPU is stopped and CX may be off: no SMMU access any more (a TLB flush when a client frees memory,
+     * a CPU table switch) */
+    const uint32_t smmu_writes = g.smmu_writes;
+    CHECK(g_h.flush(g_h.ctx, 0) == 0 && g_h.set_ttbr0(g_h.ctx, g_h.user_table) != 0);
+    CHECK(g.smmu_writes == smmu_writes);
     return true;
 }
 

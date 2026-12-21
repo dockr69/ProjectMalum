@@ -60,6 +60,9 @@ struct State {
     uint32_t nallocs = 0;
     uint32_t replay = 0; /* a recovery's re-run: alloc() hands out allocs[0..replay) again, zeroed, in order */
     uint32_t smr[3] = {}, nsmr = 0; /* the stream-match registers step 3 took (a re-run takes the same) */
+    /* true from the start of a recovery until it succeeded: the GPU is stopped, CX may be off and the bank
+     * geometry is being rebuilt, so the handoff calls stay off the SMMU */
+    bool smmu_down = false;
     /* SMMU */
     uint32_t page = 0, cb_base = 0, num_smr = 0;
     gpu_smmu::Env smmu{};

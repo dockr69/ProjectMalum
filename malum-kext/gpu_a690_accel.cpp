@@ -298,7 +298,8 @@ IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t ty
         kpi_IOLockLock(g_lock);
         uint32_t client = 0;
         const uint64_t proc = caller_proc();
-        const int orc = proc_banned(proc) ? a690svc::kIo : g_svc->open(client);
+        /* no new client on a GPU whose reset failed (it stays stopped until a reboot) */
+        const int orc = proc_banned(proc) || g_reset_failed ? a690svc::kIo : g_svc->open(client);
         if (orc == a690svc::kOk) {
             uc_state(mem) = UcState{client, 1u};
             owner_of(client) = SlotOwner{client, proc};
