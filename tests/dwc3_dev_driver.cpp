@@ -36,6 +36,7 @@ struct Write {
 std::map<uint32_t, uint32_t> g_core, g_qs;
 std::vector<Write> g_writes;
 bool g_csftrst_sticks = false;
+bool g_never_halts = false; /* a core that keeps DEVCTRLHLT clear */
 uint32_t g_evt_pos = 0, g_evt_pending = 0;
 alignas(4096) uint8_t g_dma[ravyn::dwc3::kDmaBytes];
 std::vector<std::string> g_calls;
@@ -52,7 +53,9 @@ uint32_t g_dsts_reads_halted = 0; /* DSTS reads that saw HALTED, the wait connec
 uint32_t core_rd(uint32_t off) noexcept {
     if (off == GEVNTCOUNT) return g_evt_pending;
     if (off == DSTS) { /* the controller halts once RUN_STOP is clear: DSTS.DEVCTRLHLT (bit 22) */
-        const uint32_t v = (g_core[DSTS] & ~(1u << 22)) | ((g_core[DCTL] & kRunStop) ? 0u : (1u << 22));
+        /* the core halts once RUN_STOP is clear and every event is acknowledged (GEVNTCOUNT 0) */
+        const bool halted = !(g_core[DCTL] & kRunStop) && g_evt_pending == 0 && !g_never_halts;
+        const uint32_t v = (g_core[DSTS] & ~(1u << 22)) | (halted ? (1u << 22) : 0u);
         if (v & (1u << 22)) ++g_dsts_reads_halted;
         return v;
     }
@@ -207,6 +210,38 @@ bool disconnect_halts_the_controller() {
     dwc3::dev_backend().connect(false);
     CHECK(!(g_core[DCTL] & kRunStop));
     CHECK(g_dsts_reads_halted >= 1u);
+    return true;
+}
+
+/* shutdown_q8b: halt() acknowledges the events that hold the halt off, and the gadget stays off the bus. */
+bool halt_acks_events_and_latches() {
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    hw.connect(true);
+    inject(dev_event(0));
+    inject(dev_event(4));
+    CHECK(hw.halt());
+    CHECK(!(g_core[DCTL] & kRunStop) && g_evt_pending == 0);
+    const size_t before = g_writes.size();
+    hw.connect(true); /* the stack asking to go on the bus again, e.g. a racing goOnBus */
+    CHECK(!(g_core[DCTL] & kRunStop));
+    for (size_t i = before; i < g_writes.size(); ++i)
+        CHECK(!(g_writes[i].core && g_writes[i].off == DCTL && (g_writes[i].val & kRunStop)));
+    return true;
+}
+
+/* No DEVCTRLHLT in time: a core soft reset stops the DMA, and halt() says the halt was not clean. */
+bool halt_falls_back_to_soft_reset() {
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    hw.connect(true);
+    g_never_halts = true;
+    const size_t before = g_writes.size();
+    CHECK(!hw.halt());
+    bool reset = false;
+    for (size_t i = before; i < g_writes.size(); ++i)
+        reset |= g_writes[i].core && g_writes[i].off == DCTL && (g_writes[i].val & kCsftrst);
+    CHECK(reset && !(g_core[DCTL] & kRunStop));
     return true;
 }
 
@@ -412,6 +447,8 @@ const Case kCases[] = {
     {"full_speed_uses_mps_64", full_speed_uses_mps_64},
     {"reset_returns_ep0_to_setup", reset_returns_ep0_to_setup},
     {"disconnect_halts_the_controller", disconnect_halts_the_controller},
+    {"halt_acks_events_and_latches", halt_acks_events_and_latches},
+    {"halt_falls_back_to_soft_reset", halt_falls_back_to_soft_reset},
     {"disconnect_ends_transfers", disconnect_ends_transfers},
     {"control_in_transfer", control_in_transfer},
     {"control_in_zlp", control_in_zlp},

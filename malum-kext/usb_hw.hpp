@@ -20,6 +20,9 @@ struct UsbHw {
     void (*connect)(bool on) noexcept;
     void (*ep0_idle)() noexcept; /* the control transfer is over: take the next setup packet */
     void (*ready)() noexcept; /* Apple's stack is up: report the cable (on_cable), which puts it on the bus */
+    /* Before power goes away: off the bus for good (later connect(true) calls do nothing) and no more DMA.
+     * True when the controller halted cleanly, false when it took a core reset to stop it. */
+    bool (*halt)() noexcept;
 };
 
 /* Backend -> Apple's stack. Callable from any thread; each runs on the controller's work loop. */

@@ -73,6 +73,10 @@ void hw_ep0_idle() noexcept {
 void hw_ready() noexcept {
     g_ready = true;
 }
+bool hw_halt() noexcept { /* no DMA: the loopback copies under the host thread */
+    g_connected = false;
+    return true;
+}
 
 /* Sleeps in steps until `flag` is set, at most `ms`. */
 bool wait_for(const volatile bool &flag, uint32_t ms) noexcept {
@@ -148,7 +152,7 @@ UsbHw backend() noexcept {
         (void)kpi_IOCreateThread(host_thread, nullptr);
     }
     return UsbHw{hw_activate,    hw_nothing, hw_nothing,  hw_queue, hw_stall,
-                 hw_set_address, hw_connect, hw_ep0_idle, hw_ready};
+                 hw_set_address, hw_connect, hw_ep0_idle, hw_ready, hw_halt};
 }
 
 } // namespace ravyn::usb_loopback

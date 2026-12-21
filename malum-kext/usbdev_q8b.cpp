@@ -529,10 +529,13 @@ bool register_classes() noexcept {
 }
 
 void quiesce() noexcept {
-    if (__atomic_exchange_n(&g_quiesced, true, __ATOMIC_ACQ_REL) || !g_self || !g_hw.connect) return;
+    if (__atomic_exchange_n(&g_quiesced, true, __ATOMIC_ACQ_REL) || !g_self || !g_hw.halt) return;
     g_on_bus = false;
-    g_hw.connect(false); /* RUN_STOP clear, then the wait for DSTS.DEVCTRLHLT: no more gadget DMA */
-    klog("[Q8B-USB] gadget off the bus (controller halted)\n");
+    /* the backend latches "stopped" under its own lock: a goOnBus racing this cannot reconnect */
+    if (g_hw.halt())
+        klog("[Q8B-USB] gadget off the bus (controller halted)\n");
+    else
+        klog("[Q8B-USB] gadget did not halt in time: core soft reset to stop its DMA\n");
 }
 
 bool start(const UsbHw &hw) noexcept {

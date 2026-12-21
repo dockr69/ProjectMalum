@@ -57,6 +57,7 @@ struct Action {
 
 Env g_env{};
 bool g_ready = false, g_cable_pending = false;
+bool g_stopped = false; /* hw_halt ran: the gadget never goes back on the bus */
 EpState g_ep[32]{};
 uint32_t g_evt_pos = 0, g_dsts_speed = 0;
 Ep0 g_ep0 = Ep0::Idle;
@@ -269,6 +270,7 @@ void hw_set_address(uint8_t addr) noexcept {
 
 void hw_connect(bool on) noexcept {
     Locked l;
+    if (on && g_stopped) return; /* tested under the same lock hw_halt sets it under: no racing reconnect */
     const uint32_t dctl = rd(DCTL) & ~kDctlCsftrst;
     wr(DCTL, on ? (dctl | kDctlRunStop) : (dctl & ~kDctlRunStop));
     if (!on) (void)poll(DSTS, kDstsHalted, kDstsHalted);
@@ -396,6 +398,7 @@ bool dev_init(const Env &env) noexcept {
     g_env = env;
     Locked l;
     g_ready = false;
+    g_stopped = false;
     for (EpState &e : g_ep)
         e = EpState{};
     wr(DCTL, (rd(DCTL) & ~kDctlRunStop) | kDctlCsftrst);
@@ -424,9 +427,30 @@ bool dev_init(const Env &env) noexcept {
     return g_ready;
 }
 
+/* The core holds DEVCTRLHLT off while events are unacknowledged, so they are dropped while it halts (nothing is
+ * reported any more). Without a halt within the poll budget a core soft reset stops the device DMA. */
+bool hw_halt() noexcept {
+    Locked l;
+    g_stopped = true;
+    g_ready = false; /* dev_poll reports nothing more */
+    wr(DCTL, rd(DCTL) & ~(kDctlRunStop | kDctlCsftrst));
+    for (uint32_t i = 0; i < kPollSteps; ++i) {
+        if (rd(DSTS) & kDstsHalted) return true;
+        const uint32_t pending = rd(GEVNTCOUNT) & 0xfffcu;
+        if (pending) {
+            g_evt_pos = (g_evt_pos + pending) % kEventBytes;
+            wr(GEVNTCOUNT, pending);
+        }
+        g_env.delay_us(kPollStepUs);
+    }
+    wr(DCTL, (rd(DCTL) & ~kDctlRunStop) | kDctlCsftrst);
+    (void)poll(DCTL, kDctlCsftrst, 0u);
+    return false;
+}
+
 UsbHw dev_backend() noexcept {
     return UsbHw{hw_activate,    hw_deactivate, hw_abort,    hw_queue, hw_stall,
-                 hw_set_address, hw_connect,    hw_ep0_idle, hw_ready};
+                 hw_set_address, hw_connect,    hw_ep0_idle, hw_ready, hw_halt};
 }
 
 void dev_poll() noexcept {

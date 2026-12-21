@@ -103,6 +103,14 @@ class TestDwc3Dev(unittest.TestCase):
         """Leaving the bus (also before power-off) clears RUN_STOP and waits for DSTS.DEVCTRLHLT."""
         self.run_case("disconnect_halts_the_controller")
 
+    def test_halt_acks_events_and_latches(self):
+        """Shutdown halt: pending events acknowledged so the core halts; later connects stay off the bus."""
+        self.run_case("halt_acks_events_and_latches")
+
+    def test_halt_falls_back_to_soft_reset(self):
+        """No DEVCTRLHLT in time: a core soft reset stops the DMA and halt() reports it."""
+        self.run_case("halt_falls_back_to_soft_reset")
+
     def test_disconnect_ends_transfers(self):
         self.run_case("disconnect_ends_transfers")
 
