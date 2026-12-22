@@ -59,10 +59,10 @@ byte-identical throughout.
 
 | # | Task | Where | Needs | Done when |
 |---|---|---|---|---|
-| D1 | Map the V3D coupling: every place in `malum-metal/` that uses V3D commands, `v3d_jobs.h` or V3D shaders, each marked keep / abstract / replace. A first search finds 23 files: `v3d/` 10, `renderer/` 7, `plugin/` 5, `compositor/` 1 | host | - | the list is a document with file and line |
-| D2 | Choose the back end with a small experiment: ir3 plus our own PM4, or Turnip linked into the plug-in | host | D1 | one compute kernel builds both ways; size, symbols and missing pieces compared; decision written here |
-| D3 | A back-end interface in the plug-in (buffers, submit, wait, compute, draw, copy), V3D as the first implementation | host | D1, D2 | the Pi 5 plug-in still passes its tests |
-| D4 | AIR -> ir3 at run time: `air2ir3` is an offline tool today; move it into the plug-in, with one Mesa version for both back ends if possible (today the plug-in uses 26.3.2, `air2ir3` the pin `8deb2050a62`) | host | D2 | the 33 SkyLight functions compile inside the plug-in |
+| D1 | **Done:** map of the V3D coupling, each place marked keep / abstract / replace: [coupling map](../../research/2026-12-22-q8b-metal-v3d-coupling.md) | host | - | the list is a document with file and line |
+| D2 | **Done:** back end chosen: **Turnip linked into the plug-in, fed with NIR** ([experiment](../../research/2026-12-22-q8b-metal-v3d-coupling.md), `malum-vk/turnip/build_air_probe.sh`). 4 compute kernels only; graphics, arm64e and IOSurface import are open | host | D1 | one compute kernel builds both ways; size, symbols and missing pieces compared; decision written here |
+| D3 | A back-end interface in the plug-in at `mfcs.h` and `mfws.h`, plus a device layer for the kernel calls, V3D as the first implementation | host | D1, D2 | the Pi 5 plug-in still passes its tests |
+| D4 | AIR -> ir3 at run time, through Turnip with the plug-in's Mesa 26.3.2. Compute works in the D2 probe; vertex and fragment functions are left (varyings, attributes, framebuffer fetch) | host | D2 | the 33 SkyLight functions compile inside the plug-in |
 | D5 | Function constants: the 33 compile only with constants folded to defaults; cover the variants WindowServer asks for, QuartzCore's `fixed_*_lph` first | host | D4 | a list of variants, each compiled or named as failing |
 | D6 | The plug-in's own fixed programs (copy, fill, mipmaps, conversions) for ir3 | host | D4 | all build; count and names listed |
 | D7 | Persistent shader cache keyed by GPU and compiler version | host | D4 | second start compiles nothing; an old cache is ignored |
@@ -102,7 +102,7 @@ byte-identical throughout.
 ## What to do first
 
 1. Board: A1, G1, then A2 onwards; F1 as soon as the CPU desktop runs.
-2. Host, meanwhile: D1, D2, then D8 and B5.
+2. Host, meanwhile: D8 and B5, then D3 and D4 (D1 and D2 are done).
 
 For the AirPlay goal only A1-A2 (is the GPU usable at all), F1 and G4 are needed early. If F1 shows smooth
 mirroring on the CPU, D-F improve the desktop but no longer block the goal.
