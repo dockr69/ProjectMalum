@@ -131,3 +131,17 @@ at 64 KiB and start at multiples of 64 bytes, its storage buffers at multiples o
 slot as a storage buffer when the function indexes it at run time or reads past 64 KiB, and when the back end asks for
 it because the buffer is bound at another offset. Everything else stays a uniform buffer, which ir3 can preload into
 constant registers. Both libraries compile either way.
+
+### Function constants (D5)
+
+`air_gfx_probe -c` sets every declared constant to 1, alone and with each other one, and adds 32 fixed random sets of
+small values. In SkyLight 10 functions have constants, in QuartzCore 10.
+
+| Library | Variants translated | Refused by the translator | Compiled by Turnip |
+|---|---|---|---|
+| SkyLight | 4901 | 0 | 4901 |
+| QuartzCore | 9059 | 213 | 9059 |
+
+All 213 fail with "unsupported constant of type ptr": the variant uses a buffer or texture that another constant
+switched off. They are in `fixed_frag_*` (201) and `backdrop_capture_compute_tile_*` (12), and the Pi 5 has the same
+limit. Whether the system ever asks for such a set is not known.
