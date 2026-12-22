@@ -66,6 +66,27 @@ on the SC8280XP's Cortex-X1/A78 cores at 1080p (the decoded AirPlay video is the
   asks `com.apple.AirPlayXPCHelper` (`CopySetting`), which runs as root. A value in the user's own
   `com.apple.airplay` domain is therefore ignored; it has to be in `/Library/Preferences/com.apple.airplay.plist`.
 
+## Why WindowServer stalls in the QEMU runs (2026-12-22)
+
+Two 40-minute QEMU runs with `malum_ws_cpu=1` (the second with upstream's `AppleFairplayTextCrypter::start`
+stub, 1d801f4) had WindowServer and loginwindow running with no crash and no log of their own, and no process
+opened the accelerator. A LaunchDaemon that ran `sample` and `spindump` four minutes after boot showed the
+WindowServer main thread waiting for an XPC reply forever:
+
+    WSInitialize -> __WSCAWindowServerInitialize_block_invoke -> +[CAWindowServer serverWithOptions:]
+      -> -[CAWindowServerDisplayExternalSyncManager _init] -> -[DisplayExternalSyncObserver startObservingSSAMDevices]
+      -> +[TSSyncEntityManager sharedSyncEntityManager] -> -[TSXDaemonServiceClient getSyncEntityManagerProxy]
+      -> xpc_connection_send_message_with_reply_sync
+
+The service is `com.apple.timesync.expositor` (clocksyncd). clocksyncd ran but sat idle in its run loop, and the
+kernel logged `IOTimeSyncFamily: Timeout waiting for timesync node to match`. IOTimeSyncClockManager derives its
+clock from the primary IOEthernetInterface; these runs had no Ethernet (no `--eth-crossover`), and upstream
+registers a stub en0 on the Pi 5 for this reason (`eth_registry.cpp`, `register_timesync_ethernet_stub`). In
+the QEMU run with the crossover Ethernet, IOTimeSync created its local clock port. On the board, eth_q8b's en0
+plays that part; if Ethernet does not come up, WindowServer would stall the same way.
+
+The stall is inside `WSInitialize`; in these runs no process opened the accelerator.
+
 ## Proven in a macOS VM (2026-12-22)
 
 A macOS 27.2.1 (26B131, the build Malum runs) guest in UTM on Apple silicon (Virtualization.framework,
