@@ -708,7 +708,7 @@ static bool rp_fold_locked(struct mfrp_pass *ps) {
                 rp_wait_storage_locked(c->bo[b].handle, c->bo[b].offset, c->bo[b].shared_read,
                                        c->bo[b].surface_id);
     if (held_count == RP_MAX_HELD) rp_finish_held_locked(1);
-    ps->fold = g_fold.fold(&ps->job, uses, n);
+    ps->fold = g_fold.fold(mf_job_to_gpu(&ps->job), uses, n);
     if (!ps->fold) {
         if (!rp_fold_ordered()) g_fold.flush();
         return false;

@@ -143,9 +143,8 @@ static id rv_addon_desktop_device(mach_port_t port) {
     if (gDev.isWindowServer && !gDev.displayDirectedSwaps && gDev.conn && !getenv("MALUM_CPU_ONLY")) {
         uint64_t version = 2u, outputs = 0u;
         uint32_t count = 1u;
-        if (IOConnectCallScalarMethod(gDev.conn, MALUM_ENABLE_DISPLAY_SWAPS, &version, 1u, &outputs,
-                                      &count) == KERN_SUCCESS &&
-            count == 1u && outputs == 2u) {
+        if (rv_gpu_display_swaps(gDev.conn, &version, &outputs, &count) == KERN_SUCCESS && count == 1u &&
+            outputs == 2u) {
             gDev.displayDirectedSwaps = 1;
             MALUM_TRACE("IOMFB display-directed hardware swaps enabled");
         }
@@ -717,17 +716,14 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
             tex->_gpuVa = (uint32_t)out3[1];
             mach_vm_address_t addr = 0;
             mach_vm_size_t sz = 0;
-            if (IOConnectMapMemory64(gDev.conn, tex->_boHandle, mach_task_self(), &addr, &sz,
-                                     kIOMapAnywhere | 0x300u) == KERN_SUCCESS &&
-                addr) {
+            if (rv_gpu_bo_map(gDev.conn, tex->_boHandle, &addr, &sz) == KERN_SUCCESS && addr) {
                 tex->_ownedBoMap = addr;
                 tex->_contents = (void *)(uintptr_t)addr;
                 texture_resource_id(tex);
                 return rv_tex_swizzled(tex, desc);
             }
             uint64_t fh = tex->_boHandle;
-            IOConnectCallScalarMethod(gDev.conn, malum_request(gDev.conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL,
-                                      NULL);
+            rv_gpu_bo_release(gDev.conn, &fh);
             tex->_boHandle = 0;
             tex->_gpuVa = 0;
         }
@@ -1871,7 +1867,7 @@ static void malum_warn_stub_library(void) {
     buf->_contents = base;
     buf->_length = sz;
     uint32_t h = 0, va = 0;
-    if (gDev.conn && malum_import(gDev.conn, IOSurfaceGetID(surf), &h, &va) && h && va) {
+    if (gDev.conn && rv_gpu_import_surface(gDev.conn, IOSurfaceGetID(surf), &h, &va) && h && va) {
         buf->_boHandle = h;
         buf->_gpuVa = va;
     } /* else rv_buf_gpu gives GPU jobs a mirror of the surface's memory */

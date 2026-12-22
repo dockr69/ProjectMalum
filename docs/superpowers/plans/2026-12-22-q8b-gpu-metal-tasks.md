@@ -61,7 +61,7 @@ byte-identical throughout.
 |---|---|---|---|---|
 | D1 | **Done:** map of the V3D coupling, each place marked keep / abstract / replace: [coupling map](../../research/2026-12-22-q8b-metal-v3d-coupling.md) | host | - | the list is a document with file and line |
 | D2 | **Done:** back end chosen: **Turnip linked into the plug-in, fed with NIR** ([experiment](../../research/2026-12-22-q8b-metal-v3d-coupling.md), `malum-vk/turnip/build_air_probe.sh`). 4 compute kernels only; graphics, arm64e and IOSurface import are open | host | D1 | one compute kernel builds both ways; size, symbols and missing pieces compared; decision written here |
-| D3 | A back-end interface in the plug-in at `mfcs.h` and `mfws.h`, plus a device layer for the kernel calls, V3D as the first implementation | host | D1, D2 | the Pi 5 plug-in still passes its tests |
+| D3 | **First step done:** back-end interface at `mfcs.h` and `mfws.h` without V3D types, device layer `plugin/gpu_device.h` for the kernel calls, V3D as the only implementation, Pi 5 bundle byte-identical. Left: 64-bit GPU addresses, texture layouts, callers of the direct renderer, device probe ([list](../../research/2026-12-22-q8b-metal-v3d-coupling.md#what-remains-before-a-second-back-end-fits)) | host | D1, D2 | the Pi 5 plug-in still passes its tests, and a second back end links without changes in `plugin/` |
 | D4 | AIR -> ir3 at run time, through Turnip with the plug-in's Mesa 26.3.2. Compute works in the D2 probe; vertex and fragment functions are left (varyings, attributes, framebuffer fetch) | host | D2 | the 33 SkyLight functions compile inside the plug-in |
 | D5 | Function constants: the 33 compile only with constants folded to defaults; cover the variants WindowServer asks for, QuartzCore's `fixed_*_lph` first | host | D4 | a list of variants, each compiled or named as failing |
 | D6 | The plug-in's own fixed programs (copy, fill, mipmaps, conversions) for ir3 | host | D4 | all build; count and names listed |
@@ -102,7 +102,7 @@ byte-identical throughout.
 ## What to do first
 
 1. Board: A1, G1, then A2 onwards; F1 as soon as the CPU desktop runs.
-2. Host, meanwhile: D8 and B5, then D3 and D4 (D1 and D2 are done).
+2. Host, meanwhile: D8 and B5, then the rest of D3 and D4 (D1 and D2 are done).
 
 For the AirPlay goal only A1-A2 (is the GPU usable at all), F1 and G4 are needed early. If F1 shows smooth
 mirroring on the CPU, D-F improve the desktop but no longer block the goal.

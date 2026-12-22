@@ -313,7 +313,7 @@ static inline uint32_t malum_tex_ensure_gpu_va(MalumV3DTexture *tex) {
     if (tex->_iosurface && gDev.conn) {
         uint32_t sid = IOSurfaceGetID(tex->_iosurface);
         uint32_t h = 0, va = 0;
-        if (sid && malum_import(gDev.conn, sid, &h, &va)) {
+        if (sid && rv_gpu_import_surface(gDev.conn, sid, &h, &va)) {
             tex->_boHandle = h;
             tex->_gpuVa = va;
             return va;
@@ -458,8 +458,7 @@ static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
         const MalumSurface surface = malum_surface(malum_texture(w, h, maxLevel));
         uint64_t ubytes = surface.bytes;
         uint64_t out3[3] = {0, 0, 0}; uint32_t oc = 3;
-        if (IOConnectCallScalarMethod(gDev.conn, MALUM_CREATE_BUFFER, &ubytes, 1, out3, &oc) != KERN_SUCCESS)
-            return 0u;
+        if (rv_gpu_bo_create(gDev.conn, &ubytes, out3, &oc) != KERN_SUCCESS) return 0u;
         tex->_uifBoHandle = (uint32_t)out3[0];
         tex->_uifGpuVa = (uint32_t)out3[1];
         tex->_uifLevel0Off = surface.base;
@@ -469,7 +468,7 @@ static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
     if (tex->_uifDirty) {
         if (tex->_boHandle) {
             uint64_t sh = tex->_boHandle;
-            IOConnectCallScalarMethod(gDev.conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+            rv_gpu_bo_sync(gDev.conn, &sh);
         }
         const MalumTexture image =
             malum_texture((uint32_t)tex->_width, (uint32_t)tex->_height, tex->_uifMaxLevel);

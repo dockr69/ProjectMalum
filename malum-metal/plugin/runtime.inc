@@ -102,6 +102,7 @@ extern uint32_t IOSurfaceGetPixelFormat(void *buffer);
 #include "renderer/compute.h"
 #include "renderer/texture.h"
 #include "renderer/display.h"
+#include "plugin/gpu_device.h"
 #include "texture_choice.h"
 #include "desktop.h"
 #include "../malum-kext/addon_slot.h"

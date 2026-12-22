@@ -55,8 +55,7 @@ static int rv_on_word(const char *word) {
 }
 extern void mfws_submit_pending(void);
 extern void mfws_flush_before_pass(void);
-extern void mfws_wait_queued(const struct mf_submit_cl *next);
-extern bool mf_iokit_seq_cache, mf_iokit_wait_room; /* mfv3d_iokit.h */
+extern void mfws_wait_queued(const struct mf_gpu_submit *next);
 extern void mfws_set_pre_flush(void (*fn)(void));
 extern void mf_waitstat_frame(const char *path); /* mfv3d.h: wait statistics, written once a second */
 /* WindowServer's GPU work all goes through the kernel's one in-order queue (uAPI v2): the
@@ -115,8 +114,8 @@ static inline int rv_ws_commit_queue(void) {
  * before (mfws.c checks the word itself). */
 static void rv_ws_queue_depth(void) {
     mfrp_set_depth(rv_off_word("deepqueue") ? 3 : 9);
-    mf_iokit_seq_cache = !rv_off_word("seqcache");
-    mf_iokit_wait_room = !rv_off_word("queueroom");
+    rv_gpu_seq_cache(!rv_off_word("seqcache"));
+    rv_gpu_wait_room(!rv_off_word("queueroom"));
 }
 /* mfws_set_pre_flush: once hand-drawn work stops draining the AIR passes, every compositor flush
  * (they all precede CPU access or untracked GPU work) drains them instead. Adapted from Jeff

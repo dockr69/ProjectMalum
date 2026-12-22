@@ -4494,7 +4494,8 @@ void mfws_submit_for(const struct mfws_use *uses, unsigned n) {
     pthread_mutex_unlock(&g_lock);
 }
 
-void mfws_wait_queued(const struct mf_submit_cl *next) {
+void mfws_wait_queued(const struct mf_gpu_submit *submit) {
+    const struct mf_submit_cl *next = mf_submit_from_gpu(submit);
     if (!g_inited || !has_async_v2()) return;
     uint64_t need = 0;
     for (int k = 0; k < NSUB; k++) {
@@ -4688,10 +4689,10 @@ static uint64_t fold_locked(const struct mf_job *src, const struct mfws_use *rea
     return 0;
 }
 
-uint64_t mfws_fold(const struct mf_job *src, const struct mfws_use *reads, unsigned n) {
+uint64_t mfws_fold(const struct mf_gpu_pass *src, const struct mfws_use *reads, unsigned n) {
     if (!g_inited) return 0;
     pthread_mutex_lock(&g_lock);
-    const uint64_t id = fold_locked(src, reads, n);
+    const uint64_t id = fold_locked(mf_job_from_gpu(src), reads, n);
     if (!id) submit_all_locked('F'); /* the pass runs on its own, after everything drawn before it */
     pthread_mutex_unlock(&g_lock);
     return id;

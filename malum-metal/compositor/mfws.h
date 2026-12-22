@@ -347,10 +347,10 @@ void mfws_flush_for(const struct mfws_use *uses, unsigned n);
  * must keep its memory until mfws_fold_finish. Returns the job's number; 0: not possible, and
  * everything drawn so far is submitted, so the pass can follow it in the queue.
  * mfws_fold_finish: submit that job if it is still open and wait for it; 0 if it did not run. */
-struct mf_job;
+struct mf_gpu_pass; /* mfcs.h */
 enum { MFWS_AIR_FOLDS = 1, MFWS_AIR_QUEUED = 2 };
 void mfws_flush_air(const struct mfws_use *dst, const struct mfws_use *reads, unsigned n, int how);
-uint64_t mfws_fold(const struct mf_job *src, const struct mfws_use *reads, unsigned n);
+uint64_t mfws_fold(const struct mf_gpu_pass *src, const struct mfws_use *reads, unsigned n);
 int mfws_fold_finish(uint64_t id);
 
 /* Submit everything drawn so far, a held clear (clearfold) included, without waiting for it: for
@@ -367,8 +367,8 @@ void mfws_flush_before_pass(void);
  * the compositor jobs it must not follow without a wait (mf_render_needs_wait: it syncs caches
  * from user space, and a BO a queued job writes is one it syncs or still owes a post-job sync).
  * Takes no lock: callers may hold their own. */
-struct mf_submit_cl;
-void mfws_wait_queued(const struct mf_submit_cl *next);
+struct mf_gpu_submit; /* mfcs.h */
+void mfws_wait_queued(const struct mf_gpu_submit *next);
 
 /* Runs at the start of every mfws_flush and mfws_flush_for, outside mfws's lock. The stand-in
  * drains queued render passes there when hand-drawn work no longer does (adapted from Pectin's

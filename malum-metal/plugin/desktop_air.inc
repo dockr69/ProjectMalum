@@ -706,7 +706,7 @@ static void rv_mirror_upload_ranged(struct rv_mirror_set *ms, int ranged, int or
         gRvAirStat.mirSkipped += b->_length - copied;
         if (!wrote[i]) continue;
         uint64_t sh = b->_mirHandle;
-        IOConnectCallScalarMethod(gDev.conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+        rv_gpu_bo_sync(gDev.conn, &sh);
     }
     ms->uploaded = ms->n;
     free(done);

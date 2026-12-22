@@ -1745,7 +1745,7 @@ RV_TILE_SETTERS
         }
         if (_cpuWrote && _colorTex->_boHandle) {
             uint64_t sh = _colorTex->_boHandle;
-            IOConnectCallScalarMethod(_cb->_conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+            rv_gpu_bo_sync(_cb->_conn, &sh);
         }
         MalumV3DTexture *rt0[1] = {_colorTex};
         rv_tex_damage_all(_colorTex);
@@ -2477,7 +2477,7 @@ static int gMalumPresentSeq = 0;
     }
     if (!mfwsPending && _cpuWrote && _colorTex && _cb && _colorTex->_boHandle) {
         uint64_t sh = _colorTex->_boHandle;
-        IOConnectCallScalarMethod(_cb->_conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+        rv_gpu_bo_sync(_cb->_conn, &sh);
     }
 }
 @end

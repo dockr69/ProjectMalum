@@ -13,7 +13,10 @@
  * result is in the IOSurface when the job completes.
  *
  * mfcs_dispatch returns after the job finished and the BO caches were
- * synchronised, unless the caller lets it queue the job (see mfcs_bindings). */
+ * synchronised, unless the caller lets it queue the job (see mfcs_bindings).
+ *
+ * This header and mfws.h are the interface to the GPU back end. The V3D (v3d/mfv3d.h) is the first one; its
+ * types stay out of both headers, and where they name V3D hardware below, that is what it does. */
 #ifndef MFCS_H
 #define MFCS_H
 
@@ -24,8 +27,10 @@
 extern "C" {
 #endif
 
-struct mf_backend_ops;
 struct mf_air_constants;
+/* the back end's own: a pass that is recorded but not ended, and a job about to be submitted */
+struct mf_gpu_pass;
+struct mf_gpu_submit;
 
 #define MFCS_MAX_BUFFERS 31    /* Metal [[buffer(n)]] */
 #define MFCS_MAX_TEXTURES 16   /* Metal [[texture(n)]] */
@@ -144,8 +149,6 @@ struct mfcs_pipeline;
 
 /* Attach to the user client the Metal plug-in opened (BO handles are shared). */
 int mfcs_init(uint32_t conn);
-/* Tests: any libmfv3d backend. */
-int mfcs_init_backend(const struct mf_backend_ops *ops, void *backend);
 /* Keep compiled shaders in 'dir' (mfcs_init() uses the process's Darwin user
  * cache directory). Returns 0 if the directory cannot be used. */
 int mfcs_set_shader_cache_dir(const char *dir);
@@ -536,10 +539,9 @@ void mfrp_desktop_barrier(void);
  *   flush   runs everything the compositor has queued
  * They are called with the back end locked and must not call it. */
 struct mfws_use;
-struct mf_job;
 struct mfrp_fold_ops {
     void (*before)(const struct mfws_use *target, const struct mfws_use *uses, unsigned n, int how);
-    uint64_t (*fold)(const struct mf_job *job, const struct mfws_use *uses, unsigned n);
+    uint64_t (*fold)(const struct mf_gpu_pass *pass, const struct mfws_use *uses, unsigned n);
     int (*finish)(uint64_t id);
     void (*flush)(void);
 };
@@ -559,8 +561,7 @@ void mfrp_wait_queued_access(uint32_t handle, uint32_t sid, int presync);
  * retire its queued jobs before a synchronous mfrp job (next == NULL), which overtakes the
  * queue, and before a queued one that syncs caches from user space. Called with mfrp's lock
  * held: 'fn' must not call back into mfrp. NULL: no such user. */
-struct mf_submit_cl;
-void mfrp_set_foreign_wait(void (*fn)(const struct mf_submit_cl *next));
+void mfrp_set_foreign_wait(void (*fn)(const struct mf_gpu_submit *next));
 /* Out of GPU memory: retire finished passes and free this process's cached GPU memory (shadow
  * copies, pooled upload / scratch buffers, idle job pools) so a refused allocation can be retried.
  * Skips (0) when the lock is held; 1 if anything was given back. */
