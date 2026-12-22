@@ -57,6 +57,9 @@ class TestQ8bDpPlay(unittest.TestCase):
     def test_dead_link_keeps_the_ring(self) -> None:
         self.scenario("dead_link_keeps_the_ring")
 
+    def test_maps_whole_pages(self) -> None:
+        self.scenario("maps_whole_pages")
+
     def test_rejects_bad_configs(self) -> None:
         self.scenario("rejects_bad_configs")
 

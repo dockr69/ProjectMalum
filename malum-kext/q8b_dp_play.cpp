@@ -119,7 +119,7 @@ uint32_t encode(Player &p, uint8_t *out, uint32_t cap, uint32_t token, uint32_t 
     case Step::kConfigShmem: return ar_config_playback_shmem_id(out, cap, kPort, token, kShmem, &c.format);
     case Step::kMap:
         answer = AR_OP_MEM_MAP_DONE;
-        return ar_map(out, cap, kPort, token, c.phys | kStreamIndex, c.period_bytes * c.periods);
+        return ar_map(out, cap, kPort, token, c.phys | kStreamIndex, static_cast<uint32_t>(mapped_bytes(c)));
     case Step::kPrepareDevice: return graph(AR_OP_GRAPH_PREPARE, kDeviceGraph);
     case Step::kPrepareStream: return graph(AR_OP_GRAPH_PREPARE, kStreamGraph);
     case Step::kStartStream: return graph(AR_OP_GRAPH_START, kStreamGraph);
@@ -260,9 +260,9 @@ void send_periods(Player &p) noexcept {
 bool finished(Step s) noexcept { return s == Step::kIdle || s == Step::kStopped || s == Step::kFailed; }
 
 bool start(Player &p, link::Link &l, const Config &c) noexcept {
-    const uint64_t ring = uint64_t{c.period_bytes} * c.periods;
+    const uint64_t ring = mapped_bytes(c);
     if (l.stage != link::Stage::kReady || !c.phys || (c.phys & 0xfff) || !c.period_bytes || c.period_bytes % 8 ||
-        c.periods < 2 || c.periods > kMaxPeriods || ring % 4096 || ring > 0x100000 ||
+        c.periods < 2 || c.periods > kMaxPeriods || ring > 0x100000 ||
         c.phys + ring > kStreamIndex || c.format.bits != 16 || c.format.channels != 2 || !c.format.rate)
         return false;
     const uint32_t token = p.token;  // keep counting: a late answer to an earlier run matches nothing

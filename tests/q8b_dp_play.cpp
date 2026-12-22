@@ -267,6 +267,21 @@ void dead_link_keeps_the_ring() {
     CHECK(g_player.ring_mapped && g_player.failed_step == Step::kPlaying);
 }
 
+/* 10 ms periods, the step Linux keeps to, do not fill pages: the map is rounded up, the periods are not. */
+void maps_whole_pages() {
+    link_up();
+    play::Config c = config();
+    c.period_bytes = 1920;
+    CHECK(play::start(g_player, g_link, c));
+    run();
+    CHECK(g_player.step == Step::kPlaying && g_seen.size() == 14);
+    if (g_seen.size() != 14) return;
+    CHECK(g_seen[5].w[4] == 8192);
+    CHECK(g_seen[13].w[0] == kRing + 3 * 1920 && g_seen[13].w[3] == 1920);
+    c.phys = 0xfffff000;  // the ring's rounded end would cross 4 GiB
+    CHECK(!play::start(g_player, g_link, c));
+}
+
 void rejects_bad_configs() {
     link_up();
     play::Config c = config();
@@ -279,7 +294,7 @@ void rejects_bad_configs() {
     c.periods = play::kMaxPeriods + 1;
     CHECK(!play::start(g_player, g_link, c));
     c = config();
-    c.period_bytes = 1000;
+    c.period_bytes = 1004;  // not a multiple of 8
     CHECK(!play::start(g_player, g_link, c));
     c = config();
     c.format.bits = 24;
@@ -301,6 +316,7 @@ int main(int argc, char **argv) {
                 {"lost_answers_clean_up", lost_answers_clean_up},
                 {"stop_during_map_unmaps", stop_during_map_unmaps},
                 {"dead_link_keeps_the_ring", dead_link_keeps_the_ring},
+                {"maps_whole_pages", maps_whole_pages},
                 {"rejects_bad_configs", rejects_bad_configs}};
     for (const auto &s : kAll) {
         if (argc != 2 || std::strcmp(argv[1], s.name)) continue;

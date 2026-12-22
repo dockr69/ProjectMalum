@@ -24,7 +24,7 @@ Estimated own code: 4,000-5,000 lines, most of it host-testable against a script
 
 - `malum-kext/q8b_adsp_link.*`: SMEM items, GLINK, GPR, APM readiness. Wired to `malum_adsp_link=1`.
 - `malum-kext/q8b_dp_play.*`: opens, configures, maps, prepares and starts the graph, feeds a ring of buffers and
-  takes everything down again. Compiled into the kext, **not called from anywhere yet**. No board has run it.
+  takes everything down again. Called by layer 8 (below) with `malum_q8b_audio=1`. No board has run it.
 - Layer 5 is not needed for HDMI: in Linux only the analogue codec macros request PRM clocks
   (`sc8280xp.dtsi`, users of `q6prmcc`); the DisplayPort route has none.
 
@@ -44,7 +44,31 @@ Open before the first sound:
    opens the USB gadget's stream. The loader now logs the route of `0xc01` in its G9 lines; if it says `translate`
    or `fault`, the stub needs a bypass for it as well. Do not start the graph before that is known.
 2. **Layer 7**, the DP controller's audio packets. Without them the DSP plays and the TV stays silent.
-3. **Layer 8**, the macOS audio engine; the ring's `fill` callback is its hook.
+3. **Layer 8** on the board; written, see below.
+
+## State: layer 8 written, core host-tested, never run on a board
+
+Upstream's engine (`hdmi_audio_engine.cpp`) is reused: `q8b_audio_kext.cpp` implements the interface of
+`hdmi_audio_internal.hpp` over the DSP instead of the Pi's DMA. The only changes to shared files are the sample
+offset and the manufacturer's name, both behind `MALUM_Q8B`; the Pi 5 kernelcache is byte-identical.
+
+- `malum-kext/q8b_audio_out.*` (no kernel calls): keeps the graph playing, in silence without a stream. A macOS
+  stream joins and leaves the running graph, so starting one never waits for the DSP.
+- A period belongs to the DSP from hand-over to return. Each returned one (480 frames, 4 of them) is filled with what
+  macOS wrote 1920 frames ahead of the play position, hence the sample offset of 2400 frames (50 ms).
+- Position: returned periods plus time, at most half a period past the one playing, never past what was handed over.
+- Faults (refused or misordered period, none for 200 ms, no answer in 2 s) take the graph down; it is tried again
+  after 1, 5 and 30 s. A dead link or a buffer the DSP may still hold is final. Meanwhile macOS plays on by the
+  engine's software clock.
+- `q8b_dp_play` now maps the ring rounded up to 4 KiB as Linux does: Linux keeps to steps of 480 frames, which never
+  fill whole pages in a queue this short.
+
+Boot-args: `malum_adsp_probe=1 malum_adsp_link=1 malum_q8b_audio=1`, **not before point 1 is answered `bypass`**.
+Layer 7's place is `dp_controller_audio()` in `q8b_audio_kext.cpp`, marked `HOOK`.
+
+Only the board can tell: whether the DSP accepts the short graph and 10 ms periods, when it returns a period relative
+to the sound (a constant offset between sound and picture), and the real load on the 2 ms polling thread. The device
+is published whether or not a TV is connected, and its formats are assumed, not read from the EDID.
 
 ## Shortcuts worth taking
 

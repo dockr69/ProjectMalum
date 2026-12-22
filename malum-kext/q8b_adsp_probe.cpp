@@ -78,6 +78,8 @@ void report(const DspSpec &d, const Dsp &s, uint32_t ms) {
 
 } // namespace
 
+link::Link *ready_link() noexcept { return g_link.stage == link::Stage::kReady ? &g_link : nullptr; }
+
 void run_if_requested() noexcept {
     int on = 0;
     if (!kpi_PE_parse_boot_argn("malum_adsp_probe", &on, sizeof(on)) || on != 1) return;

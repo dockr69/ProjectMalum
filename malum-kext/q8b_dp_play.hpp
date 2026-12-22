@@ -37,7 +37,7 @@ enum class Step : uint8_t {
 struct Config {
     uint64_t phys;          // physically contiguous ring, 4 KiB aligned, below 4 GiB
     uint32_t period_bytes;  // multiple of 8
-    uint32_t periods;       // 2..kMaxPeriods; the whole ring is a multiple of 4 KiB
+    uint32_t periods;       // 2..kMaxPeriods; the memory goes on to the next 4 KiB boundary: that much is mapped
     ArFormat format;        // 16 bit, 2 channels
     void *ctx;
     void (*fill)(void *ctx, uint32_t period);  // the DSP is done with this period: write new samples
@@ -72,6 +72,10 @@ Step timeout(Player &p) noexcept;
 /* Stops, closes and unmaps; poll until finished(). Free the ring only if ring_mapped is false then: after a lost
  * answer or a dead link the DSP may still have it. */
 void stop(Player &p) noexcept;
+/* What the DSP is given to map: the ring in whole 4 KiB pages, as in Linux. */
+inline uint64_t mapped_bytes(const Config &c) noexcept {
+    return (uint64_t{c.period_bytes} * c.periods + 4095u) & ~uint64_t{4095u};
+}
 bool finished(Step s) noexcept;
 const char *step_name(Step s) noexcept;
 
