@@ -43,6 +43,9 @@ class TestQ8bDpAudio(unittest.TestCase):
     def test_refusals_write_nothing(self) -> None:
         self.scenario("refusals_write_nothing")
 
+    def test_rate_from_video(self) -> None:
+        self.scenario("rate_from_video")
+
     def test_disable(self) -> None:
         self.scenario("disable")
 

@@ -9,6 +9,7 @@
 #include "hdmi_audio_internal.hpp"
 #include "q8b_adsp_probe.hpp"
 #include "q8b_audio_out.hpp"
+#include "q8b_dp_audio.hpp"
 #include "vma2_kpi.hpp"
 
 extern malum::task_t kpi_kernel_task;
@@ -35,11 +36,44 @@ uint64_t to_ns(uint64_t mach) noexcept {
 /* The DSP reads memory, not the CPU's caches: it is no coherent master (no dma-coherent in sc8280xp.dtsi). */
 void clean(void *, const void *at, uint32_t bytes) noexcept { cpu_cache_clean_inv(const_cast<void *>(at), bytes); }
 
-/* >>> HOOK, layer 7: the DisplayPort controller's audio packets (enable, audio InfoFrame, clock values) belong
- * here: on when the DSP's graph has started, off before it is stopped. Called on the audio thread, which may sleep a
- * few milliseconds. Until it is written the TV has nothing to play, and the log says so. <<< */
+MmioRegion g_dp;  // DP controller 2's link registers; valid only when the display block is clocked
+
+uint32_t dp_rd(void *, uint32_t off) { return g_dp.rd32(off); }
+void dp_wr(void *, uint32_t off, uint32_t v) { g_dp.wr32(off, v); }
+
+const char *text(q8b_dp_audio::Result r) noexcept {
+    using R = q8b_dp_audio::Result;
+    switch (r) {
+    case R::kOk: return "on";
+    case R::kBadArgument: return "refused: unknown link rate, set malum_q8b_dp_rate";
+    case R::kLinkDown: return "refused: main link not up";
+    case R::kBadLanes: return "refused: three lanes";
+    case R::kNotHeld: return "the enable bit does not hold";
+    }
+    return "?";
+}
+
+/* The DisplayPort controller's audio packets: on when the DSP's graph has started, off before it is stopped. Called on
+ * the audio thread. A refusal leaves the TV silent and the rest running. */
 void dp_controller_audio(void *, bool on) noexcept {
-    if (on) klog("[Q8B-AUDIO] the DisplayPort controller's audio packets are not implemented: the TV stays silent\n");
+    if (!g_dp.valid()) {
+        if (on) klog("[Q8B-AUDIO] no firmware picture, so the display block may be off: the TV stays silent\n");
+        return;
+    }
+    const q8b_dp_audio::Bus bus{nullptr, dp_rd, dp_wr};
+    if (!on) {
+        (void)q8b_dp_audio::disable(bus);
+        return;
+    }
+    int forced = 0;
+    const uint32_t seen = q8b_dp_audio::rate_at_60hz(bus);
+    if (!kpi_PE_parse_boot_argn("malum_q8b_dp_rate", &forced, sizeof(forced))) forced = 0;
+    const uint32_t rate = forced ? static_cast<uint32_t>(forced) : seen;
+    const auto r = q8b_dp_audio::enable(bus, 2, rate);
+    klog("[Q8B-AUDIO] DP audio packets %s (rate %u, from the video mode %u; ctrl %08x cfg %08x ready %08x mvid %08x "
+         "nvid %08x total %08x)\n",
+         text(r), rate, seen, g_dp.rd32(0x000), g_dp.rd32(0x008), g_dp.rd32(0x040), g_dp.rd32(0x010), g_dp.rd32(0x018),
+         g_dp.rd32(0x01c));
 }
 
 /* Physically contiguous, page-aligned and below 4 GiB, where the DSP's stream index begins. */
@@ -100,7 +134,7 @@ void run(void *) noexcept {
 
 } // namespace
 
-bool start_if_requested() noexcept {
+bool start_if_requested(bool firmware_picture) noexcept {
     int on = 0;
     if (!kpi_PE_parse_boot_argn("malum_q8b_audio", &on, sizeof(on)) || on != 1 || g_prepared) return false;
     g_out.link = q8b_adsp_probe::ready_link();
@@ -112,6 +146,8 @@ bool start_if_requested() noexcept {
         klog("[Q8B-AUDIO] off: no memory the DSP can use\n");
         return false;
     }
+    if (firmware_picture && !g_dp.map(q8b_dp_audio::kDp2LinkPhys, q8b_dp_audio::kDp2LinkSize))
+        klog("[Q8B-AUDIO] the DisplayPort controller could not be mapped\n");
     g_out.env = {nullptr, clean, dp_controller_audio};
     g_prepared = true;
     klog("[Q8B-AUDIO] buffer at 0x%llx, read by the DSP as apps_smmu stream 0xc01: G9 must have said bypass\n",

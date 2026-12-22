@@ -8,6 +8,9 @@ namespace {
 enum Reg : uint32_t {
     kMainlinkCtrl = 0x000,    // bit 0 enable, bit 1 reset
     kConfiguration = 0x008,   // bits 5:4: lanes - 1
+    kMvid = 0x010,            // pixel clock / link clock = MVID / NVID
+    kNvid = 0x018,
+    kTotal = 0x01c,           // vertical total << 16 | horizontal total
     kMainlinkReady = 0x040,   // bit 0: ready for video
     kMainlinkLevels = 0x044,  // bits 4:0: safe-to-exit level
     kAudioCfg = 0x200,        // bit 0: audio enable
@@ -94,6 +97,19 @@ Result enable(const Bus &b, uint32_t channels, uint32_t lane_mbps) noexcept {
     update(b, kMainlinkLevels, kLevelMask, level);
     update(b, kAudioCfg, 0, kAudioOn);
     return b.rd(b.ctx, kAudioCfg) & kAudioOn ? Result::kOk : Result::kNotHeld;
+}
+
+uint32_t rate_at_60hz(const Bus &b) noexcept {
+    const uint64_t m = b.rd(b.ctx, kMvid), n = b.rd(b.ctx, kNvid);
+    const uint32_t total = b.rd(b.ctx, kTotal);
+    const uint64_t pixels = uint64_t{total >> 16} * (total & 0xffff);
+    if (!m || !n || !pixels || m > 0xffffff || n > 0xffffff) return 0;  // both are 24-bit values
+    static constexpr uint32_t kRates[] = {1620, 2700, 5400, 8100};
+    for (const uint32_t mbps : kRates) {
+        const uint64_t mhz = m * mbps * 100'000'000u / n / pixels;  // link clock: 100 kHz per Mbit/s; in 1/1000 Hz
+        if (mhz >= 59'100 && mhz <= 60'900) return mbps;
+    }
+    return 0;
 }
 
 Result disable(const Bus &b) noexcept {

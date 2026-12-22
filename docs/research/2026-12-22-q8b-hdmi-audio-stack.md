@@ -42,15 +42,16 @@ refuses that on the board, add them back in this order; the golden capture shows
 
 `enable(bus, channels, lane_mbps)` sets up the five audio packet types (stream, timestamp, infoframe, copy
 management, ISRC), the ACR rate select and the safe-to-exit level, then sets the audio enable bit; `disable(bus)`
-clears that bit. Compiled into the kext, **not called from anywhere yet**. Offsets, values and order are Linux's
+clears that bit. `q8b_audio_kext.cpp` calls both when the DSP's graph starts and stops. Offsets, values and order are Linux's
 (`dp_reg.h`, `dp_audio.c`, `dp_utils.*`); the link region `0x0ae9a400` is the third `reg` entry of
 `displayport-controller@ae9a000`. It writes nothing unless the main link is enabled, out of reset and ready for
 video.
 
 - **Lane count:** read from the controller (`CONFIGURATION_CTRL` 0x008, bits 5:4 = lanes - 1).
 - **Link rate:** a parameter. No register in `dp_reg.h` states it; MVID/NVID (0x010/0x018) is the pixel clock divided
-  by the link clock, so it gives the rate only once the pixel clock is known. Possible sources for the caller: the
-  sink's DPCD `LINK_BW_SET` (0x100) over AUX, or MVID/NVID with a measured frame rate and `TOTAL_HOR_VER`.
+  by the link clock, so it gives the rate only once the pixel clock is known. `rate_at_60hz()` takes the rate at which the
+  running mode has 60 Hz. That is an inference: 30 Hz at 2700 looks like 60 Hz at 5400. The log shows the result and
+  the registers; boot-arg `malum_q8b_dp_rate=1620|2700|5400|8100` overrides it.
 - **Differs from Linux:** `MAINLINK_LEVELS` keeps its bits 31:12, which Linux clears; an unknown rate or three lanes
   is refused, where Linux falls back to a default.
 
@@ -65,8 +66,8 @@ Open before the first sound:
 1. **SMMU route of the audio stream.** The DSP reads the ring as `apps_smmu` stream `0xc01`. The EL2 stub only
    opens the USB gadget's stream. The loader now logs the route of `0xc01` in its G9 lines; if it says `translate`
    or `fault`, the stub needs a bypass for it as well. Do not start the graph before that is known.
-2. **Layer 7**, the DP controller's audio packets: written, but nothing calls it and the link rate is still unknown
-   (above). Without these packets the DSP plays and the TV stays silent.
+2. **Layer 7**, the DP controller's audio packets: written and connected, never run on a board. If the link rate
+   is inferred wrongly (above) or the packets are refused, the DSP plays and the TV stays silent.
 3. **Layer 8** on the board; written, see below.
 
 ## State: layer 8 written, core host-tested, never run on a board
@@ -87,7 +88,7 @@ offset and the manufacturer's name, both behind `MALUM_Q8B`; the Pi 5 kernelcach
   fill whole pages in a queue this short.
 
 Boot-args: `malum_adsp_probe=1 malum_adsp_link=1 malum_q8b_audio=1`, **not before point 1 is answered `bypass`**.
-Layer 7's place is `dp_controller_audio()` in `q8b_audio_kext.cpp`, marked `HOOK`.
+Layer 7 is called from `dp_controller_audio()` in `q8b_audio_kext.cpp`.
 
 Only the board can tell: whether the DSP accepts the short graph and 10 ms periods, when it returns a period relative
 to the sound (a constant offset between sound and picture), and the real load on the 2 ms polling thread. The device
