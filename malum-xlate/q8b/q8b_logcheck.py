@@ -21,6 +21,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+import q8b_disp_decode
+
 ANSI = re.compile(r"\x1b\[[0-9;?=]*[A-Za-z]|\x1b[()][A-Za-z0-9]|[\x00-\x08\x0b-\x1f]")
 
 
@@ -150,6 +152,10 @@ def check(text: str) -> Report:
                      for m in re.findall(r"\bstep (\d+)\b", line)]
             if steps:
                 s.notes.append(f"highest step seen: {max(steps)}")
+        if s.name == "display" and s.status != "absent":
+            state = q8b_disp_decode.decode(q8b_disp_decode.parse("\n".join(lines)))
+            if state is not None:
+                s.notes.extend(q8b_disp_decode.report(state))
         if s.name == "thermal" and any("powering off" in x for x in lines) and any(
                 x.endswith("[EL2] PSCI SYSTEM_OFF") for x in lines):
             s.notes.append("critical limit reached and the board powered off (PSCI SYSTEM_OFF)")
