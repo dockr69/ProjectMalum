@@ -12,10 +12,10 @@
 
 #include "gpu_spike.hpp"
 
-namespace ravyn::gpu_a690_accel {
+namespace malum::gpu_a690_accel {
 
 /* Builds the queue and the service on a bring-up's handoff and registers the accelerator. False (logged) when
  * memory or the registration fails; the GPU is then left as the spike left it. Called once. */
 bool start(const gpu_spike::Handoff &h) noexcept;
 
-} // namespace ravyn::gpu_a690_accel
+} // namespace malum::gpu_a690_accel

@@ -9,7 +9,7 @@
 #include "gpu_rect_vs.inc"
 #include "gpu_spike_state.hpp"
 
-namespace ravyn::gpu_spike {
+namespace malum::gpu_spike {
 
 namespace {
 
@@ -81,4 +81,4 @@ int step_draw(State &s) noexcept {
     return kOk;
 }
 
-} // namespace ravyn::gpu_spike
+} // namespace malum::gpu_spike

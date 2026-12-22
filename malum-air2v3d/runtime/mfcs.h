@@ -12,8 +12,8 @@
  * imported into the GPU address space as-is (no copies, no tiling), so the
  * result is in the IOSurface when the job completes.
  *
- * Dispatches are synchronous: mfcs_dispatch returns after the job finished
- * and the BO caches were synchronised. */
+ * mfcs_dispatch returns after the job finished and the BO caches were
+ * synchronised, unless the caller lets it queue the job (see mfcs_bindings). */
 #ifndef MFCS_H
 #define MFCS_H
 
@@ -55,7 +55,7 @@ struct mfcs_buffer {
     uint32_t size;     /* bytes from offset (0 = rest of the BO) */
     const void *bytes; /* setBytes: data copied into mfcs' own BO (handle ignored) */
     uint32_t bytes_len;
-    /* the attributeStride: of the binding (2w): the vertex stride where the pipeline's layout
+    /* the attributeStride: of the binding: the vertex stride where the pipeline's layout
     * for this buffer is MTLBufferLayoutStrideDynamic. 0 where none was given
     * (MTLAttributeStrideStatic): Apple's GPU then reads every vertex at the same place */
     uint32_t attr_stride;
@@ -103,7 +103,7 @@ enum {
     MFCS_TEX_3D = 4,
     MFCS_TEX_CUBE = 5,
     MFCS_TEX_2D_MS = 6,
-    MFCS_TEX_CUBE_ARRAY = 7 /* layers: 6 per cube (2r) */
+    MFCS_TEX_CUBE_ARRAY = 7 /* layers: 6 per cube */
 };
 
 struct mfcs_sampler {
@@ -115,19 +115,29 @@ struct mfcs_sampler {
     uint8_t mip;     /* MTLSamplerMipFilter: 0 not mipmapped, 1 nearest, 2 linear */
     uint8_t addr_r;  /* MFCS_ADDR_* of the third (3D) coordinate */
     uint8_t compare; /* MTLCompareFunction of sample_compare / gather_compare (0 never) */
-    /* lodMinClamp / lodMaxClamp (2v; the sampler's, or the encoder's lodMinClamp:lodMaxClamp:
+    /* lodMinClamp / lodMaxClamp (the sampler's, or the encoder's lodMinClamp:lodMaxClamp:
     * override), applied when lod_clamp is 1 - else 0 .. no limit, Metal's default */
     uint8_t lod_clamp;
     uint8_t max_aniso; /* maxAnisotropy (0 or 1: none) */
     float lod_min, lod_max;
 };
 
+struct mfrp_ticket;
 struct mfcs_bindings {
     struct mfcs_buffer buffers[MFCS_MAX_BUFFERS];
     struct mfcs_texture textures[MFCS_MAX_TEXTURES];
     struct mfcs_sampler samplers[MFCS_MAX_SAMPLERS];
     uint32_t imageblock_width, imageblock_height;     /* setImageblockWidth:height: (0 = tg/min) */
     uint32_t threadgroup_length[MFCS_MAX_TG_BUFFERS]; /* setThreadgroupMemoryLength:atIndex: (bytes) */
+    /* With mfrp_set_async on: the dispatch's texture copies join the kernel queue and its job runs
+     * behind them and every earlier job (CSD2), so the caller needs no barrier before it. The
+     * dispatch still returns once its job is done. Ignored when passes are not ordered. */
+    uint8_t queue_behind;
+    /* With queue_behind: a dispatch that writes no buffers, and whose time is known to be short, may return
+     * while its job is queued ('queued' is set then). It counts as a pass of this command buffer
+     * (mfrp_finish), and mfrp_wait_resource and the others wait for it like for a pass. NULL: never. */
+    struct mfrp_ticket *ticket;
+    uint8_t queued;
 };
 
 struct mfcs_pipeline;
@@ -172,7 +182,7 @@ uint32_t mfcs_pipeline_imageblock_pixel_bytes(const struct mfcs_pipeline *p);
 uint32_t mfcs_pipeline_tile_rt_mask(const struct mfcs_pipeline *p);
 #define MFCS_TILE_RT_SLOT(n) (15u - (n)) /* = air2nir.h MF_AIR_TILE_RT_SLOT */
 uint32_t mfcs_pipeline_tex_write_mask(const struct mfcs_pipeline *p);
-/* Texture slots (bit t = texture(t)) this pipeline must read at full precision (2z8): a sampled
+/* Texture slots (bit t = texture(t)) this pipeline must read at full precision: a sampled
  * format whose TMU result is not exact - RGB10A2 and the 16-bit float formats come back as fp16
  * values, filtered in fp16 - is read and filtered in the shader in fp32 instead (the path
  * written textures and 3D textures take). For results that feed further passes, such as the
@@ -182,7 +192,7 @@ void mfcs_pipeline_set_exact_sampling(struct mfcs_pipeline *p, uint32_t tex_mask
 /* dispatchThreadgroups (grid = NULL) or dispatchThreads (grid = thread
  * count; threads past it do not run). Returns 0 and a message on failure. */
 void mfcs_log_failure(const char *what); /* to the MFCS_LOG file */
-int mfcs_dispatch(struct mfcs_pipeline *p, const struct mfcs_bindings *bind, const uint32_t threadgroups[3],
+int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *bind, const uint32_t threadgroups[3],
                   const uint32_t threads_per_group[3], const uint32_t *grid, char *err, size_t err_size);
 
 /* ------------------------------------------------------------------------ *
@@ -233,7 +243,7 @@ struct mfrp_linked_function {
     size_t size;
 };
 /* A kernel with the visible functions its pipeline links statically (MTLComputePipelineDescriptor
- * linkedFunctions .functions / .privateFunctions; 2z2): each is linked into the module and inlined
+ * linkedFunctions .functions / .privateFunctions): each is linked into the module and inlined
  * into its callers, as for render pipelines. mfcs_pipeline_create is this with none. */
 struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
                                                   const struct mf_air_constants *constants,
@@ -262,7 +272,7 @@ struct mfrp_pipeline_desc {
     uint32_t depth_format, stencil_format; /* MTLPixelFormat, 0 = none */
     uint32_t sample_count; /* rasterSampleCount: 1, or 4 for 4x multisampled passes (V3D has no other) */
     uint8_t alpha_to_coverage, alpha_to_one; /* alphaToCoverageEnabled, alphaToOneEnabled */
-    /* rasterizationEnabled; 0 (vertex function only) is refused */
+    /* rasterizationEnabled; 0: the vertex function runs for its stores, the fragment function is ignored */
     uint8_t rasterization_enabled;
     uint8_t has_vertex_desc;
     struct mfrp_vertex_attr attr[MFRP_MAX_ATTRS];
@@ -276,7 +286,7 @@ struct mfrp_pipeline_desc {
     * which variant to compile before the first draw (functions writing [[point_size]] or reading
     * [[point_coord]] are drawn as triangles too - QuartzCore's are) */
     uint8_t topology_class;
-    /* 2z5: translate the AIR on a compile thread instead of in mfrp_pipeline_create (WindowServer,
+    /* translate the AIR on a compile thread instead of in mfrp_pipeline_create (WindowServer,
     * whose frame must not wait for it: QuartzCore's fixed_frag_lph_cpf takes seconds per
     * specialisation on the Pi). The pipeline is returned at once; mfrp_draw_ready answers 0 until
     * it is translated and its variant compiled, -1 with the reason if the AIR does not translate.
@@ -289,12 +299,12 @@ struct mfrp_pipeline_desc {
 struct mfrp_pipeline;
 struct mfrp_pipeline *mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_size);
 void mfrp_pipeline_destroy(struct mfrp_pipeline *p);
-/* 2z5: at most n compile threads for queued (background) translations and compiles; 0 = the
+/* at most n compile threads for queued (background) translations and compiles; 0 = the
  * default (one per CPU, at most 4). MFRP_COMPILE_THREADS overrides. Threads already running are
  * not stopped: set it before the first pipeline. Each compile also uses up to two helper threads
  * (coordinate and vertex shader) at the compile thread's QoS. */
 void mfrp_set_compile_threads(unsigned n);
-/* 2z5: drop every translation and compile still waiting in the background queue (not those
+/* drop every translation and compile still waiting in the background queue (not those
  * already running: at most one per compile thread finishes). Their pipelines stay usable: a later
  * mfrp_draw_ready queues them again, mfrp_draw translates / compiles on the spot. Returns how many
  * were dropped. */
@@ -312,6 +322,9 @@ uint32_t mfrp_zs_pitch(uint32_t width, uint32_t height);
 uint32_t mfrp_s8_pitch(uint32_t width, uint32_t height);
 /* Select the depth plane of a native Depth32Float_Stencil8 shader binding. */
 void mfcs_bind_depth_plane(struct mfcs_texture *tex);
+/* The stencil plane of one, or a Stencil8 texture, for a shader to read: becomes format 261
+ * (X32_Stencil8). False, and nothing changed, for arrays. */
+int mfcs_bind_stencil_plane(struct mfcs_texture *tex);
 
 struct mfrp_attachment {
     uint32_t pixel_format; /* MTLPixelFormat, 0 = no attachment */
@@ -340,7 +353,7 @@ struct mfrp_pass_desc {
     struct mfrp_attachment depth, stencil;
     uint32_t width, height;
     uint32_t samples; /* the attachments' sample count: 0 or 1, or 4 (4x tile buffer) */
-    /* renderTargetArrayLength (2r2): 0 or 1, or the layers a vertex function's
+    /* renderTargetArrayLength: 0 or 1, or the layers a vertex function's
     * [[render_target_array_index]] picks from (single-sampled; layers past it render to layer 0) */
     uint32_t layers;
 };
@@ -374,10 +387,11 @@ struct mfrp_draw_state {
     float blend_color[4];
     float depth_bias, depth_slope;
     uint8_t depth_clamp;
-    /* setDepthBias:slopeScale:clamp:'s clamp (2u): the offset is limited to [0, clamp] for a positive
+    uint8_t fill_lines; /* MTLTriangleFillModeLines */
+    /* setDepthBias:slopeScale:clamp:'s clamp: the offset is limited to [0, clamp] for a positive
     * clamp, [clamp, 0] for a negative one; 0 does not clamp */
     float depth_bias_clamp;
-    /* setDepthTestMinBound:maxBound: (2z): a fragment is kept only where the depth already in the
+    /* setDepthTestMinBound:maxBound: a fragment is kept only where the depth already in the
     * depth attachment is in [min, max] (both inclusive; the incoming depth does not matter - as
     * this Mac's GPU does, dbt_capture). 0: no depth bounds test (the encoder never set bounds). */
     uint8_t depth_bounds;
@@ -386,6 +400,12 @@ struct mfrp_draw_state {
     /* 1: a texture that is also a colour attachment of the pass is copied for the TMU before the
     * job, as other textures are, instead of being read from the target (mfrp_self_read_mask) */
     uint8_t copy_self_reads;
+    /* the bytes at the binding of mfrp_pipeline_config's buffer, as the CPU wrote them (NULL: not
+     * readable, or none), config_size of them */
+    const void *config;
+    uint32_t config_size;
+    /* 1: the buffers the pipeline's argument buffers point to are bound (mfrp_pipeline_indirect) */
+    uint8_t indirect_bound;
 };
 
 struct mfrp_draw {
@@ -428,6 +448,18 @@ uint32_t mfrp_self_read_mask(const struct mfrp_pass *pass, const struct mfrp_dra
 /* 1 when the pipeline's vertex or fragment function can store to memory. Valid after a successful
  * mfrp_draw with it (the pipeline is translated by then). */
 int mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p);
+/* QuartzCore draws with one generic fragment shader while it specialises the one it wants, and tells
+ * the generic one what to do in a small configuration buffer. That shader is 41,000 instructions on
+ * the V3D and takes tens of seconds to compile on a Pi, inside the draw, because Core Animation
+ * takes a pipeline that exists for one that is compiled. So a draw compiles it for the
+ * configuration it has: the same shader with those bytes as constants. Returns the fragment buffer
+ * slot of the configuration and its size (then mfrp_draw_state.config is wanted), or -1. */
+int mfrp_pipeline_config(const struct mfrp_pipeline *p, uint32_t *size);
+/* The i'th buffer the vertex (0) or fragment (1) function reaches through an argument buffer: the
+ * pointer with [[id(id)]] in the argument buffer bound at 'buffer', to be bound at 'slot' for the draw
+ * (then mfrp_draw_state.indirect_bound: a draw without it is refused). 0: there are no more. */
+int mfrp_pipeline_indirect(const struct mfrp_pipeline *p, unsigned stage, unsigned i, unsigned *slot,
+                           unsigned *buffer, unsigned *id);
 /* Whether the variant a draw with this state needs is compiled: 1 yes (mfrp_draw will not
  * compile or wait), 0 not yet (its compile is queued on the compile threads now if nobody had
  * started it), -1 it cannot be (err says why). For callers that must not block on a cold
@@ -464,7 +496,7 @@ int mfrp_pass_set_color_store(struct mfrp_pass *pass, unsigned index, uint8_t st
                               char *err, size_t err_size);
 /* Set the final action of an attachment reserved with MTLStoreActionUnknown. */
 int mfrp_pass_set_zs_store(struct mfrp_pass *pass, uint8_t stencil, uint8_t store);
-/* A render pass barrier (textureBarrier, memoryBarrier... after the fragment or tile stage, 2y):
+/* A render pass barrier (textureBarrier, memoryBarrier... after the fragment or tile stage):
  * what the pass's draws so far wrote is in memory before its next draws read it. V3D renders a
  * job's draws tile by tile from the tile buffer, so the job ends there (every colour target
  * stored, transient depth/stencil saved to scratch) and the pass goes on in a new job that
@@ -478,6 +510,7 @@ uint32_t mfrp_debug_pass_barriers(const struct mfrp_pass *pass);
 struct mfrp_ticket {
     uint32_t outstanding, failed;
     uint32_t queued; /* passes queued with it so far: the last pass ended queued if this moved */
+    uint32_t held;   /* passes folded into a job of the desktop compositor (mfrp_set_fold), not yet run */
 };
 void mfrp_enqueue(struct mfrp_pass *pass, struct mfrp_ticket *ticket);
 int mfrp_finish(struct mfrp_ticket *ticket);
@@ -488,10 +521,46 @@ int mfrp_resource_busy(uint32_t handle);
  * behind the jobs that write their sources instead of running at once after a
  * wait, and a pass is queued behind earlier passes on the same resources
  * without a wait when the kernel does its cache maintenance. CPU access
- * (mfrp_wait_resource, mfrp_finish) still waits. */
+ * (mfrp_wait_resource, mfrp_finish) still waits. 2: so are the passes that become
+ * part of the compositor's jobs (mfrp_set_fold). */
 void mfrp_set_async(int on);
+/* How many submitted passes may wait to be retired (3 by default, at most RP_MAX_QUEUED). */
+void mfrp_set_depth(unsigned n);
 /* Cross from tracked desktop passes to an engine without resource bindings. */
 void mfrp_desktop_barrier(void);
+/* airfold: the desktop compositor (mfws.h) takes a pass on its target into its own open job. The pass
+ * then keeps its memory until that job has run, and stays in order with the compositor's draws:
+ *   before  ahead of a pass's texture copies: what the pass uses is written or queued (mfws_flush_air)
+ *   fold    the pass's draws go into the open job (mfws_fold); 0: it runs as its own job, behind it
+ *   finish  runs that job if it has not run yet; 0 if it failed (mfws_fold_finish)
+ *   flush   runs everything the compositor has queued
+ * They are called with the back end locked and must not call it. */
+struct mfws_use;
+struct mf_job;
+struct mfrp_fold_ops {
+    void (*before)(const struct mfws_use *target, const struct mfws_use *uses, unsigned n, int how);
+    uint64_t (*fold)(const struct mf_job *job, const struct mfws_use *uses, unsigned n);
+    int (*finish)(uint64_t id);
+    void (*flush)(void);
+};
+void mfrp_set_fold(const struct mfrp_fold_ops *ops);
+/* mfrp_desktop_barrier and mfrp_wait_resource for the compositor itself, whose draws are in order with
+ * the folded passes: only for the passes that run as their own jobs */
+void mfrp_draw_barrier(void);
+void mfrp_wait_draw(uint32_t handle);
+/* A pass's job is binned for the part of a large target it draws to (airwin; off by default). */
+void mfrp_set_bin_window(int on);
+/* For a job that will be queued behind the passes in flight and uses the allocation 'handle'
+ * (or any import of IOSurface 'sid'): the kernel runs it after them, so this waits only where
+ * cache maintenance could race them - the job syncs the BO from user space before it is queued
+ * ('presync'), or a pass still owes the BO its post-job sync. */
+void mfrp_wait_queued_access(uint32_t handle, uint32_t sid, int presync);
+/* Another user of the kernel queue (WindowServer's compositor, mfws_wait_queued) is asked to
+ * retire its queued jobs before a synchronous mfrp job (next == NULL), which overtakes the
+ * queue, and before a queued one that syncs caches from user space. Called with mfrp's lock
+ * held: 'fn' must not call back into mfrp. NULL: no such user. */
+struct mf_submit_cl;
+void mfrp_set_foreign_wait(void (*fn)(const struct mf_submit_cl *next));
 /* Out of GPU memory: retire finished passes and free this process's cached GPU memory (shadow
  * copies, pooled upload / scratch buffers, idle job pools) so a refused allocation can be retried.
  * Skips (0) when the lock is held; 1 if anything was given back. */
@@ -504,9 +573,17 @@ int mfrp_pass_end(struct mfrp_pass *pass, uint64_t *gpu_us, char *err, size_t er
  * next_gen on the root texture only if the pass succeeds. */
 int mfrp_pass_end_mip(struct mfrp_pass *pass, const struct mfcs_texture *root, uint64_t next_gen,
                       uint64_t *gpu_us, char *err, size_t err_size);
+/* Occlusion counting: the samples of the pass's next draws that pass depth and stencil count for
+ * 'entry' (0, 1, ...; MFRP_NOT_COUNTED: for none, as when the pass begins). An entry can be taken up
+ * again. 0 when out of memory. */
+#define MFRP_NOT_COUNTED UINT32_MAX
+int mfrp_pass_count(struct mfrp_pass *pass, uint32_t entry);
+/* Where mfrp_pass_end puts the counts of entries 0 to n - 1, if it succeeds. A pass that counts is
+ * never queued: the counts are there when mfrp_pass_end returns. */
+void mfrp_pass_counts(struct mfrp_pass *pass, uint64_t *counts, uint32_t n);
 /* Drop a pass without running it. */
 void mfrp_pass_abort(struct mfrp_pass *pass);
-/* For tests (2w): the vertex stride the last mfrp_draw put in its first vertex buffer's
+/* For tests: the vertex stride the last mfrp_draw put in its first vertex buffer's
  * attribute records. */
 uint32_t mfrp_debug_last_vb_stride(void);
 

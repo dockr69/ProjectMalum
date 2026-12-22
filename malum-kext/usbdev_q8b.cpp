@@ -15,7 +15,7 @@
 #include "kheap.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::usbdev_q8b {
+namespace malum::usbdev_q8b {
 
 namespace {
 
@@ -565,4 +565,4 @@ bool start(const UsbHw &hw) noexcept {
     return true;
 }
 
-} // namespace ravyn::usbdev_q8b
+} // namespace malum::usbdev_q8b

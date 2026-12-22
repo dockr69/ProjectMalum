@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-using namespace ravyn::tc956x;
+using namespace malum::tc956x;
 
 #define CHECK(expr)                                                                                          \
     do {                                                                                                     \

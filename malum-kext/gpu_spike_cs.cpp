@@ -11,7 +11,7 @@
 #include "gpu_saxpy_cs.inc"
 #include "gpu_spike_state.hpp"
 
-namespace ravyn::gpu_spike {
+namespace malum::gpu_spike {
 
 namespace {
 
@@ -113,4 +113,4 @@ int run_kernel(State &s, uint32_t step, const Kernel &k) {
 int step_compute(State &s) noexcept { return run_kernel(s, 10, kIota); }
 int step_saxpy(State &s) noexcept { return run_kernel(s, 11, kSaxpy); }
 
-} // namespace ravyn::gpu_spike
+} // namespace malum::gpu_spike

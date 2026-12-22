@@ -5,6 +5,7 @@ from __future__ import annotations
 import ipaddress
 import os
 import plistlib
+import re
 import sys
 import tempfile
 import unittest
@@ -41,6 +42,21 @@ class TestProvisionDataHost(unittest.TestCase):
     def disabled(self) -> dict:
         return plistlib.loads((self.data / "private/var/db/com.apple.xpc.launchd/disabled.plist").read_bytes())
 
+    def test_lskdd_is_merged_into_launchds_overrides(self) -> None:
+        path = self.data / "private/var/db/com.apple.xpc.launchd/disabled.plist"
+        base = {**bni.DISABLED_SERVICES, **dict.fromkeys(bni.IDLE_DAEMONS, True)}
+        self.assertTrue(base["com.apple.lskdd"])
+        other = {"com.apple.ftpd": True, "org.example.kept": False}
+        for before in (None, {}, other, {**other, "com.apple.lskdd": True}, {**other, "com.apple.lskdd": False}):
+            with self.subTest(before=before), mock.patch("os.chown"):
+                path.unlink(missing_ok=True)
+                if before is not None:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_bytes(plistlib.dumps(before, fmt=plistlib.FMT_BINARY))
+                for _ in range(2):  # a second run changes nothing
+                    bni.provision_data(self.data, None, None)
+                    self.assertEqual(self.disabled(), {**(before or {}), **base})
+
     def test_ntp_server_configures_timed_and_netsetup(self) -> None:
         with mock.patch("os.chown"):
             bni.provision_data(self.data, None, None, "malum", "America/Chicago", "time.apple.com")
@@ -62,6 +78,16 @@ class TestProvisionDataHost(unittest.TestCase):
             ],
         )
 
+    def test_software_update_only_installs_security_data(self) -> None:
+        with mock.patch("os.chown"):
+            bni.provision_data(self.data, None, None)
+        path = self.data / "Library/Preferences/com.apple.SoftwareUpdate.plist"
+        prefs = plistlib.loads(path.read_bytes())
+        self.assertEqual({k for k, on in prefs.items() if on},
+                         {"ConfigDataInstall", "DisableSoftwareUpdateBadging"})
+        self.assertIs(prefs["SplatEnabled"], False)
+        self.assertNotIn("AutomaticCheckEnabled", prefs)  # turning the check off would stop the data updates
+
     def test_no_ntp_omits_timed_override_and_ntp_commands(self) -> None:
         with mock.patch("os.chown"):
             bni.provision_data(self.data, None, None, ntp_server=None)
@@ -76,7 +102,8 @@ class TestProvisionDataHost(unittest.TestCase):
         self.assertNotIn("com.apple.WindowServer", disabled)
         self.assertNotIn("com.apple.DumpPanic", disabled)
         self.assertFalse(disabled["com.openssh.sshd"])
-        self.assertTrue(disabled["com.apple.mobileactivationd"])
+        for label in ("peakpowermanagerd", "iomfb_fdr_loader"):
+            self.assertTrue(disabled["com.apple." + label])
         self.assertFalse((self.data / "private/var/root/.ssh").exists())
         self.assertEqual((self.data / "private/etc/ssh/sshd_config.d/000-malum.conf").read_text(), "UsePAM no\n")
 
@@ -128,32 +155,27 @@ class TestProvisionDataHost(unittest.TestCase):
         self.assertTrue(set(bni.COREAUTH_DAEMONS + bni.COREAUTH_AGENTS).isdisjoint(bni.IDLE_DAEMONS + bni.IDLE_AGENTS))
 
 
-class TestBootCommand(unittest.TestCase):
-    GUID = "1b4e28ba-2fa1-11d2-883f-0016d3cca427"
-
-    def test_renders_the_repository_template(self) -> None:
-        line = bni.boot_command(bni.CMDLINE_TEMPLATE.read_text(), self.GUID)
-        self.assertEqual(line, f"root=PARTUUID={self.GUID.upper()}\n")
-
-    def test_rejects_bad_templates_and_guids(self) -> None:
-        for template in ("root=/dev/disk0s2", "a root=PARTUUID={root_uuid}\nb", "root=PARTUUID={root_uuid} root=x",
-                         "root=PARTUUID={root_uuid} {root_uuid}"):
-            with self.assertRaises(ValueError, msg=template):
-                bni.boot_command(template, self.GUID)
-        with self.assertRaises(ValueError):
-            bni.boot_command("root=PARTUUID={root_uuid}", "not-a-guid")
-
-    def test_parser_defaults_keep_the_old_cli(self) -> None:
-        args = bni.build_parser().parse_args([])
-        self.assertEqual((args.size, args.out, args.boot_dir, args.account), ("48g", Path("build/work/malum-nvme.img"),
-                                                                              None, None))
-        self.assertFalse(args.no_xart_role)
-        self.assertFalse(args.require_group)
-        self.assertIsNone(args.audio_driver)
+WEBKIT_GPU_PROFILE = Path("/System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/Versions/A/Resources/"
+                          "com.apple.WebKit.GPUProcess.sb")
 
 
-class TestInstallBundle(unittest.TestCase):
-    """install_bundle copies with ditto, makes root:wheel and read-only for others, and verifies the signature."""
+def map_exec_subpaths(profile: str) -> list[str]:
+    """The subpaths of a sandbox profile's top-level (allow file-map-executable ...) rules."""
+    paths = []
+    for start in (m.start() for m in re.finditer(r"^\(allow file-map-executable\b", profile, re.M)):
+        depth = 0
+        for end in range(start, len(profile)):
+            depth += {"(": 1, ")": -1}.get(profile[end], 0)
+            if not depth:
+                break
+        for group in re.findall(r"\(subpath([^()]*)\)", profile[start:end + 1]):
+            paths += re.findall(r'"([^"]+)"', group)
+    return paths
+
+
+class TestInstallHalPlugin(unittest.TestCase):
+    """install_hal_plugin copies with ditto to Data's HAL plug-ins, makes root:wheel and read-only for others,
+    and verifies the signature."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -163,29 +185,24 @@ class TestInstallBundle(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp.cleanup()
 
-    def calls(self, bundle: Path, **kw: str) -> list[tuple[str, ...]]:
+    def calls(self, bundle: Path) -> list[tuple[str, ...]]:
         with mock.patch.object(bni, "run") as run:
-            bni.install_bundle(bundle, self.data, **kw)
+            bni.install_hal_plugin(bundle, self.data)
         return [c.args for c in run.call_args_list]
 
-    def test_metal_bundle_goes_to_gpu_bundles(self) -> None:
-        dest = self.data / "Library/GPUBundles/RavynV3DMetal.bundle"
-        calls = self.calls(Path("/x/RavynV3DMetal.bundle"))
-        self.assertEqual(calls[0], ("ditto", "/x/RavynV3DMetal.bundle", str(dest)))
-        self.assertIn(("chown", "-R", "0:0", str(dest)), calls)
-        self.assertEqual(calls[-1][:2], ("codesign", "--verify"))
-
     def test_audio_driver_goes_to_hal_plug_ins(self) -> None:
-        calls = self.calls(Path("/x/MalumNullAudio.driver"), under=bni.HAL_PLUGINS)
+        calls = self.calls(Path("/x/MalumNullAudio.driver"))
         dest = self.data / "Library/Audio/Plug-Ins/HAL/MalumNullAudio.driver"
         self.assertTrue(dest.parent.is_dir())
         self.assertEqual(calls[0], ("ditto", "/x/MalumNullAudio.driver", str(dest)))
+        self.assertIn(("chown", "-R", "0:0", str(dest)), calls)
         self.assertIn(("chmod", "-R", "u+rwX,go+rX,go-w", str(dest)), calls)
+        self.assertEqual(calls[-1][:2], ("codesign", "--verify"))
 
     def test_refuses_to_overwrite(self) -> None:
         (self.data / "Library/Audio/Plug-Ins/HAL/MalumNullAudio.driver").mkdir(parents=True)
         with mock.patch.object(bni, "run") as run, self.assertRaises(SystemExit):
-            bni.install_bundle(Path("/x/MalumNullAudio.driver"), self.data, under=bni.HAL_PLUGINS)
+            bni.install_hal_plugin(Path("/x/MalumNullAudio.driver"), self.data)
         run.assert_not_called()
 
 
@@ -242,8 +259,7 @@ class TestProvisionData(unittest.TestCase):
         self.assertEqual(self.disabled(), {"com.apple.WindowServer": True, "com.apple.DumpPanic": True,
                                            **dict.fromkeys(bni.IDLE_DAEMONS, True), "com.openssh.sshd": False})
         self.assertEqual(self.disabled("disabled.501.plist"), dict.fromkeys(bni.IDLE_AGENTS, True))
-        # No SEP, so these can't work on the Pi: mobileactivationd aborts on launch, intelligenceplatformd is jetsammed
-        self.assertTrue(self.disabled()["com.apple.mobileactivationd"])
+        self.assertNotIn("com.apple.mobileactivationd", self.disabled())  # launchd would ignore it
         self.assertTrue(self.disabled("disabled.501.plist")["com.apple.intelligenceplatformd"])
         keys = self.data / "private/var/root/.ssh/authorized_keys"
         self.assertEqual(keys.read_text(), KEY + "\n")

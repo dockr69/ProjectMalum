@@ -1,7 +1,7 @@
 /* Read-only SMEM view and SMP2P "ready" bit for the Q8B DSPs; see q8b_smem.hpp. */
 #include "q8b_smem.hpp"
 
-namespace ravyn::q8b_smem {
+namespace malum::q8b_smem {
 
 namespace {
 
@@ -167,4 +167,4 @@ const char *state_name(State s) noexcept {
     return "?";
 }
 
-}  // namespace ravyn::q8b_smem
+}  // namespace malum::q8b_smem

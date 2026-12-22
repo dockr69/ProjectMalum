@@ -1,14 +1,14 @@
 """Q8B-only patches to the translated vma2 kernelcache (vma2_arm64_e.img).
 
 Console relay: the Q8B has no PL011, and with HCR_EL2.VM = 0 the EL2 stub cannot trap MMIO. XNU's
-serial_putc() is replaced by an HVC to the stub (RAVYN_HVC_CONSOLE_PUTC, x1 = character), which
+serial_putc() is replaced by an HVC to the stub (MALUM_HVC_CONSOLE_PUTC, x1 = character), which
 writes the character to its own console (GENI on the board, PL011 under QEMU). serial_putc is
 located through com.apple.kernel's LC_SYMTAB and its original prologue is checked before patching.
 The console (cons_ops[0].putc) does not call serial_putc: it points at a one-instruction thunk right
 before it that branches to the internal serial_putc_options(c, poll). That thunk becomes a NOP, so the
 console falls through into the relay too (poll is ignored; the stub's console wait is bounded).
 Input takes the same route: serial_getc() and cons_ops[0].getc (a static function that walks the pl011
-ops itself; w0 = wait) become HVCs (RAVYN_HVC_CONSOLE_GETC) that return the stub console's next character
+ops itself; w0 = wait) become HVCs (MALUM_HVC_CONSOLE_GETC) that return the stub console's next character
 or -1; with wait set the console one asks again until a character comes. The 26B131 console getc also
 counted a repeated debug key there; that count is dropped with it. Left alone, XNU's pl011 getc would read the RAM page below: UARTFR = 0
 means RXFE clear ("a character is waiting") and UARTDR = 0, so the console thread fed NULs into the tty
@@ -34,8 +34,8 @@ MH_MAGIC_64 = 0xFEEDFACF
 KERNEL_ENTRY_ID = "com.apple.kernel"
 LINK_BASE = 0xFFFFFE0007004000  # vma2 kernelcache link address; the image is flat (fileoff == vmaddr - base)
 
-HVC_CONSOLE_PUTC = 0x77770008  # malum_el2.c RAVYN_HVC_CONSOLE_PUTC
-HVC_CONSOLE_GETC = 0x77770009  # malum_el2.c RAVYN_HVC_CONSOLE_GETC
+HVC_CONSOLE_PUTC = 0x77770008  # malum_el2.c MALUM_HVC_CONSOLE_PUTC
+HVC_CONSOLE_GETC = 0x77770009  # malum_el2.c MALUM_HVC_CONSOLE_GETC
 NOP = 0xD503201F
 
 # 26B131 serial_putc prologue: pacibsp; stp x22, x21, [sp, #-0x30]!; stp x20, x19, [sp, #0x10];

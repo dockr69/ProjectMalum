@@ -8,7 +8,7 @@
 #include "dwc3_dev.hpp"
 #include "dwc3_proto.hpp"
 
-namespace ravyn::dwc3 {
+namespace malum::dwc3 {
 
 namespace {
 
@@ -490,4 +490,4 @@ void dev_poll() noexcept {
     }
 }
 
-} // namespace ravyn::dwc3
+} // namespace malum::dwc3

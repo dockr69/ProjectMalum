@@ -8,7 +8,7 @@
 #include "q8b_devtree.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::gpu_a690_spike {
+namespace malum::gpu_a690_spike {
 
 namespace {
 
@@ -125,4 +125,4 @@ bool run_if_requested() noexcept {
     return true;
 }
 
-} // namespace ravyn::gpu_a690_spike
+} // namespace malum::gpu_a690_spike

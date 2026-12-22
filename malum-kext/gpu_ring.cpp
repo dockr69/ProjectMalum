@@ -2,7 +2,7 @@
 
 #include "gpu_ring.hpp"
 
-namespace ravyn::gpu_ring {
+namespace malum::gpu_ring {
 
 void Ring::reset() noexcept {
     for (uint32_t i = 0; i < kRingDwords; ++i) buf_[i] = 0;
@@ -85,4 +85,4 @@ int emit_submit(Ring &r, const Ib *ibs, uint32_t nib, uint32_t seqno, uint64_t f
     return kOk;
 }
 
-} // namespace ravyn::gpu_ring
+} // namespace malum::gpu_ring

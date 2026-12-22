@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::gpucc {
+namespace malum::gpucc {
 
 enum : int { kOk = 0, kInval = -22, kTimeout = -60 };
 enum class Block : uint8_t { Gcc, Gpucc };
@@ -61,4 +61,4 @@ int cx_gdsc_on(const Mmio &m) noexcept;
  * and the caller decides (Linux's recovery logs "cx gdsc didn't collapse" after 1 s and goes on). */
 int cx_gdsc_off(const Mmio &m, uint32_t total_us) noexcept;
 
-} // namespace ravyn::gpucc
+} // namespace malum::gpucc

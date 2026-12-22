@@ -9,7 +9,7 @@
 #include <string>
 #include <vector>
 
-using namespace ravyn::eth;
+using namespace malum::eth;
 
 #define CHECK(expr)                                                                                          \
     do {                                                                                                     \
@@ -315,7 +315,7 @@ bool mac_fallback_from_serial() {
     CHECK(std::memcmp(a, b, 6) != 0);
     CHECK(std::memcmp(a, g_hw.init_mac[0], 6) == 0 && std::memcmp(b, g_hw.init_mac[1], 6) == 0);
     uint8_t usb[6];
-    ravyn::usb_mac::derive(kSerial, kSerialLen, usb);
+    malum::usb_mac::derive(kSerial, kSerialLen, usb);
     CHECK(std::memcmp(a, usb, 6) != 0);
     uint8_t again[6];
     derive_mac(kSerial, kSerialLen, 0, again);

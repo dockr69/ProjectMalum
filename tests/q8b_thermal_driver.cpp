@@ -6,7 +6,7 @@
 #include <cstring>
 #include <string>
 
-using namespace ravyn::q8b_thermal;
+using namespace malum::q8b_thermal;
 
 #define CHECK(c)                                                                                                  \
     do {                                                                                                          \

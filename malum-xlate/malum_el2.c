@@ -2,12 +2,16 @@
  *
  * Design invariants:
  *   - HCR_EL2.VM = 0 ALWAYS (zero Stage-2 overhead; native EL1 16 KiB hardware MMU).
- *   - On BCM2712 (TARGET_PI5), GIC-400 occasionally stops asserting physical nIRQ after early
- *     boot even while PPI 27 (ARM Virtual Timer) or an SGI is pending in GICC_HPPIR.
- *     We trap EL1 WFI (HCR_EL2.TWI; WFE is not trapped) per-CPU and, when EL1 IRQs are unmasked and
- *     ISR_EL1.I == 0 with a real pending PPI 27 or SGI in GIC-400, pulse HCR_EL2.IMO|VI
- *     so EL1 enters its native sleh_irq handler. EL1 clears IMO|VI via HVC 0x77770007 on
- *     sleh_irq entry (or EL2 clears it immediately if a physical IRQ arrives first).
+ *   - On BCM2712 (TARGET_PI5), EL1 takes GIC-400 interrupts itself and WFI is not trapped. Each CPU
+ *     first proves in el2_irq_check() that a pending timer, SGI and SPI raises its nIRQ.
+ *   - Relay (a CPU that fails the check, or every CPU with malum_native_irq=0): trap EL1 WFI
+ *     (HCR_EL2.TWI; WFE is never trapped) and, when ISR_EL1.I == 0 with a real pending PPI 27, SGI or
+ *     registered SPI in GIC-400, pulse HCR_EL2.IMO|VI so EL1 enters its native sleh_irq handler. EL1
+ *     clears IMO|VI via HVC 0x77770007 on sleh_irq entry (or EL2 clears it immediately if a physical
+ *     IRQ arrives first). It was written when the vma2 IOSurface mapper still silenced nIRQ on every
+ *     core about 1.4 s into the boot; malum_pack.py removes that node.
+ *   - The delivery check and the native mode follow Pectin (github.com/Cosmo/pectin, ef7a2d3, 039e2a3,
+ *     d31ba9e, adf68d7) by Cosmo; MIT.
  */
 #include <stdint.h>
 
@@ -22,14 +26,21 @@
 #include "q8b/q8b_smmuv3.h"
 #include "q8b/q8b_vgic.h"
 #endif
+#include "spi_relay.h"
+#include "tlb_pages.h"
 
 #ifdef TARGET_PI5
 #ifndef MALUM_UART_BASE
 #define MALUM_UART_BASE 0x1c00030000ULL /* RP1 UART0; malum_pack.py --console */
 #endif
 #define UART_BASE MALUM_UART_BASE
+#ifndef GICD_BASE /* tests/el2_irq_qemu.c builds this file for QEMU's virt machine */
 #define GICD_BASE 0x107fff9000ULL
 #define GICC_BASE 0x107fffa000ULL
+#endif
+#ifndef MALUM_PSCI_AFF_SHIFT
+#define MALUM_PSCI_AFF_SHIFT 8 /* BCM2712 Cortex-A76 uses Aff1 = core ID */
+#endif
 #elif !defined(TARGET_Q8B)
 #define UART_BASE 0x09000000ULL
 #endif
@@ -48,8 +59,16 @@ uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
 #define BOOT_ARGS_PA (g_handoff.boot_args_pa)
 #else
 #define EL2_TAG "[PI5-M27-EL2] "
-#define KERNEL_ENTRY_PA (0x43004000ULL + (0x09ed0480ULL - 0x07004000ULL))
+#define KERNEL_PA 0x43004000ULL /* malum_pack.py KC_PA */
+#ifndef KERNEL_ENTRY_PA
+#define KERNEL_ENTRY_PA (KERNEL_PA + (0x09ed0480ULL - 0x07004000ULL))
+#endif
 #define BOOT_ARGS_PA    0x48280000ULL
+#define BOOT_CMDLINE_PA (BOOT_ARGS_PA + 0x6cULL) /* char[1024] */
+/* First word of the kext's RW region (TRAP_ABI_VA in malum_el1_shim.c) and the relay switch in it. */
+#define SHIM_ABI_PA (0x43004000ULL + (0x0ad1e000ULL - 0x07004000ULL))
+#define SHIM_ABI_MAGIC 0x32534e4350415254ULL /* "TRAPCNS2" */
+#define SHIM_ABI_NO_RELAY_PA (SHIM_ABI_PA + 64ULL)
 #define RAMDISK_PA 0x48400000ULL       /* malum_pack.py RD_PA */
 #define RAMDISK_STAGE_PA 0x08000000ULL /* malum_pack.py INITRD_STAGE_PA */
 #define MAX_CPUS        4
@@ -68,15 +87,17 @@ uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
 #define HCR_TIDCP (1ULL << 20)
 #define HCR_RW    (1ULL << 31)
 
-#define RAVYN_HVC_EL0_UNHANDLED   0x77770001ULL
-#define RAVYN_HVC_EL0_TIER1       0x77770002ULL
-#define RAVYN_HVC_BREADCRUMB      0x77770003ULL
-#define RAVYN_HVC_TIMER_RELAY_ACK 0x77770007ULL
-#define RAVYN_HVC_CONSOLE_PUTC    0x77770008ULL /* Q8B: XNU serial_putc relay, x1 = character */
-#define RAVYN_HVC_CONSOLE_GETC    0x77770009ULL /* Q8B: XNU serial_getc relay, returns character or -1 */
+#define MALUM_HVC_EL0_UNHANDLED 0x77770001ULL
+#define MALUM_HVC_EL0_TIER1 0x77770002ULL
+#define MALUM_HVC_BREADCRUMB 0x77770003ULL
+#define MALUM_HVC_TIMER_RELAY_ACK 0x77770007ULL
+#define MALUM_HVC_IRQ_STATS 0x77770020ULL /* x1 = cpu -> x0 = 0, x1 = mode, x2 = relayed, x3 = WFI traps */
+#define MALUM_HVC_CONSOLE_PUTC 0x77770008ULL /* Q8B: XNU serial_putc relay, x1 = character */
+#define MALUM_HVC_CONSOLE_GETC 0x77770009ULL /* Q8B: XNU serial_getc relay, returns character or -1 */
 
 static volatile uint64_t g_cpu_entry[MAX_CPUS];
 static volatile uint64_t g_cpu_ctx[MAX_CPUS];
+static volatile uint32_t g_cpu_on_logged[MAX_CPUS]; /* the CPU_ON caller has printed its result */
 static volatile uint64_t g_relay_hcr[MAX_CPUS];
 static volatile uint32_t g_relay_active[MAX_CPUS];
 static volatile uint64_t g_relay_pulses[MAX_CPUS];
@@ -316,9 +337,8 @@ static inline uint64_t read_isr_el1(void) {
     return v;
 }
 
-#define RAVYN_HVC_SPI_RELAY_SET 0x77770008ULL
-#define SPI_RELAY_WORDS 16u
-static volatile uint32_t g_spi_relay_mask[SPI_RELAY_WORDS];
+#define MALUM_HVC_SPI_RELAY_SET 0x77770008ULL
+static volatile uint8_t g_spi_relay[SPI_RELAY_LIMIT];
 
 /* Returns 1 when GIC-400 has a genuine pending PPI 27 (vtimer), SGI (0..15),
  * or registered SPI (e.g. RP1 MIP0 MSI-X) on this core while physical nIRQ
@@ -335,15 +355,122 @@ static inline int el2_gic_needs_relay(void) {
     if (hppir < 16u) {
         return 1;
     }
-    if (hppir >= 32u && hppir < (SPI_RELAY_WORDS * 32u)) {
-        if ((g_spi_relay_mask[hppir >> 5] & (1u << (hppir & 31u))) != 0u) {
-            return 1;
-        }
+    return spi_relay_enabled(g_spi_relay, hppir);
+}
+
+static volatile uint64_t g_wfx_traps[MAX_CPUS];
+
+/* Per-CPU result of el2_irq_check(), as reported by MALUM_HVC_IRQ_STATS. */
+#define IRQ_MODE_NATIVE (1u << 0)
+#define IRQ_MODE_FORCED (1u << 1) /* malum_native_irq=0: relay without checking */
+#define IRQ_MODE_PPI (1u << 2)    /* PPI 27 pending in GICC_HPPIR and seen in ISR_EL1 */
+#define IRQ_MODE_SGI (1u << 3)
+#define IRQ_MODE_SPI (1u << 4) /* CPU0 only: SPIs are shared */
+static volatile uint32_t g_irq_mode[MAX_CPUS];
+
+/* True if boot_args.CommandLine holds `word` as a whole, space-separated word. */
+static int el2_cmdline_has(const char *word) {
+    const volatile char *s = (const volatile char *)BOOT_CMDLINE_PA;
+    for (uint32_t i = 0; i < 1024u && s[i];) {
+        uint32_t k = 0;
+        while (word[k] && i + k < 1024u && s[i + k] == word[k])
+            ++k;
+        if (!word[k] && (i + k >= 1024u || !s[i + k] || s[i + k] == ' ')) return 1;
+        while (i < 1024u && s[i] && s[i] != ' ')
+            ++i;
+        while (i < 1024u && s[i] == ' ')
+            ++i;
     }
     return 0;
 }
 
-static volatile uint64_t g_wfx_traps[MAX_CPUS];
+/* Wait up to 500 us for `intid` to be the CPU interface's highest pending interrupt and for the core to
+ * see it. The caller has made it pending; EL2 runs with DAIF.I set, so nothing is taken. */
+static int el2_irq_seen(uint32_t intid) {
+    volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
+    const uint64_t start = read_cntpct(), limit = read_cntfrq() / 2000ULL;
+    do {
+        if ((gicc[0x018 / 4] & 0x3ffu) == intid && (read_isr_el1() & 0x80ULL) != 0ULL) return 1;
+    } while (read_cntpct() - start < limit);
+    return 0;
+}
+
+/* Does a pending interrupt reach this core? Uses the priorities XNU will run with (all 0, PMR 0xff), so
+ * the answer holds for XNU's own setup. Leaves nothing pending, active or newly enabled. */
+static uint32_t el2_irq_check(uint64_t cpu) {
+    volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
+    volatile uint8_t *gicd8 = (volatile uint8_t *)GICD_BASE;
+    const uint32_t own = gicd[0x800 / 4] & 0xffu; /* banked GICD_ITARGETSR0: this CPU's interface bit */
+    uint32_t got = 0u;
+
+    __asm__ volatile("msr cntv_cval_el0, %0\nmsr cntv_ctl_el0, %1\nisb" ::"r"(0ULL), "r"(1ULL));
+    if (el2_irq_seen(27u)) got |= IRQ_MODE_PPI;
+    __asm__ volatile("msr cntv_ctl_el0, xzr\nisb");
+
+    gicd[0xf00 / 4] = (2u << 24) | 0x8001u; /* GICD_SGIR: SGI 1 to this CPU only, Group 1 */
+    __asm__ volatile("dsb sy" ::: "memory");
+    if (el2_irq_seen(1u)) got |= IRQ_MODE_SGI;
+    gicd8[0xf10 + 1] = (uint8_t)own; /* GICD_CPENDSGIR: not taken, so clear it by hand */
+    __asm__ volatile("dsb sy" ::: "memory");
+
+    if (cpu == 0ULL) {
+        /* SPI 32: nothing has enabled it yet, and XNU sets priority and target again later. */
+        const uint8_t target = gicd8[0x800 + 32], priority = gicd8[0x400 + 32];
+        gicd8[0x400 + 32] = 0u;
+        gicd8[0x800 + 32] = (uint8_t)own;
+        gicd[0x104 / 4] = 1u; /* GICD_ISENABLER1 */
+        gicd[0x204 / 4] = 1u; /* GICD_ISPENDR1 */
+        __asm__ volatile("dsb sy" ::: "memory");
+        if (el2_irq_seen(32u)) got |= IRQ_MODE_SPI;
+        gicd[0x184 / 4] = 1u; /* GICD_ICENABLER1 */
+        gicd[0x284 / 4] = 1u; /* GICD_ICPENDR1 */
+        gicd8[0x800 + 32] = target;
+        gicd8[0x400 + 32] = priority;
+        __asm__ volatile("dsb sy" ::: "memory");
+    }
+    return got;
+}
+
+/* Tell the EL1 shim whether sleh_irq can skip HVC 0x77770007. The word has a cache line to itself that EL1
+ * never writes, so cleaning it around this uncached write cannot lose anything. Without the kext the magic
+ * is missing and EL1 keeps making the call. */
+static void el2_set_no_relay(uint64_t value) {
+    if (*(volatile uint64_t *)SHIM_ABI_PA != SHIM_ABI_MAGIC) return;
+    __asm__ volatile("dc civac, %0\ndsb sy" ::"r"(SHIM_ABI_NO_RELAY_PA) : "memory");
+    *(volatile uint64_t *)SHIM_ABI_NO_RELAY_PA = value;
+    __asm__ volatile("dsb sy\ndc civac, %0\ndsb sy" ::"r"(SHIM_ABI_NO_RELAY_PA) : "memory");
+}
+
+/* Choose this CPU's interrupt mode. Returns nonzero for native. */
+static int el2_choose_irq_mode(uint64_t cpu) {
+    uint32_t mode = 0u;
+    if (el2_cmdline_has("malum_native_irq=0")) {
+        mode = IRQ_MODE_FORCED;
+    } else {
+        const uint32_t want = IRQ_MODE_PPI | IRQ_MODE_SGI | (cpu == 0ULL ? IRQ_MODE_SPI : 0u);
+        mode = el2_irq_check(cpu);
+        if (mode == want) mode |= IRQ_MODE_NATIVE;
+    }
+    g_irq_mode[cpu] = mode;
+    const int native = (mode & IRQ_MODE_NATIVE) != 0u;
+    /* CPU0 decides first. One CPU on the relay is enough to need the acknowledge call. */
+    if (cpu == 0ULL || !native) el2_set_no_relay(native ? 1ULL : 0ULL);
+
+    uart_puts("[EL2 IRQ] cpu=");
+    uart_putc((char)('0' + cpu));
+    if (mode & IRQ_MODE_FORCED) {
+        uart_puts(" malum_native_irq=0");
+    } else {
+        uart_puts(" ppi=");
+        uart_putc((mode & IRQ_MODE_PPI) ? '1' : '0');
+        uart_puts(" sgi=");
+        uart_putc((mode & IRQ_MODE_SGI) ? '1' : '0');
+        uart_puts(" spi=");
+        uart_putc(cpu != 0ULL ? '-' : (mode & IRQ_MODE_SPI) ? '1' : '0');
+    }
+    uart_puts(native ? " -> native\n" : " -> relay\n");
+    return native;
+}
 
 static void el2_handle_wfx(TrapFrame *tf, uint32_t iss) {
     tf->elr += 4;
@@ -433,7 +560,7 @@ static void el2_setup_cpu(uint64_t cpu_id) {
         for (;;)
             __asm__ volatile("wfe");
     }
-    /* Trap WFI (machine_idle) only; do NOT trap WFE (HCR_TWE).
+    /* Until the check below says otherwise, trap WFI (machine_idle) only; do NOT trap WFE (HCR_TWE).
      * XNU machine_idle() executes WFI, while WFE is used by EL1 spinlocks (with DAIF.I=1)
      * and EL0 os_unfair_lock/pthread_mutex. Trapping WFE caused a 5 us stall on every
      * contended kernel spinlock and trapped every userland WFE into EL2. */
@@ -453,13 +580,20 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     /* Enable this core's banked GIC-400 PPI 27 (virtual timer), SGIs 0..15 and CPU interface. */
     volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
     volatile uint32_t *gicc = (volatile uint32_t *)GICC_BASE;
-    gicd[0x080 / 4] = 0xffffffffu;   /* GICD_IGROUPR0 = Group 1 (NS) */
+    if (cpu_id == 0ULL) gicd[0] = 3u; /* GICD_CTLR, as the EL1 shim writes it */
+    gicd[0x080 / 4] = 0xffffffffu;    /* GICD_IGROUPR0 = Group 1 (NS) */
     for (uint32_t i = 0; i < 8u; ++i) gicd[(0x400 / 4) + i] = 0u;
     gicd[0x100 / 4] = 0x0800ffffu;   /* GICD_ISENABLER0 = SGIs 0..15 + PPI 27 */
     gicc[0x008 / 4] = 3u;            /* GICC_BPR */
     gicc[0x004 / 4] = 0xffu;         /* GICC_PMR */
-    gicc[0x000 / 4] = 7u;            /* GICC_CTLR = EnableGrp0 | EnableGrp1 (FIQEn=0) */
+    /* GICC_CTLR = EnableGrp0 | EnableGrp1 (FIQEn=0); keep firmware's bypass-disable bits 5 and 6. */
+    gicc[0x000 / 4] = (gicc[0x000 / 4] & 0x60u) | 7u;
     __asm__ volatile("dsb sy\nisb" ::: "memory");
+    if (cpu_id < MAX_CPUS && el2_choose_irq_mode(cpu_id)) {
+        hcr &= ~HCR_TWI;
+        g_relay_hcr[cpu_id] = hcr;
+        __asm__ volatile("msr hcr_el2, %0\nisb" ::"r"(hcr));
+    }
 #endif
     uint64_t pfr0 = 0;
     __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(pfr0));
@@ -661,9 +795,18 @@ void el2_handle_sync(TrapFrame *tf) {
 
     if (ec == 0x16u || ec == 0x17u) {
         uint64_t fid = tf->x[0];
-        if (fid == RAVYN_HVC_TIMER_RELAY_ACK) {
+        if (fid == MALUM_HVC_TIMER_RELAY_ACK) {
             el2_relay_clear(el2_current_cpu());
             tf->x[0] = 0ULL;
+#ifdef TARGET_PI5
+        } else if (fid == MALUM_HVC_IRQ_STATS) {
+            const uint64_t cpu = tf->x[1];
+            const int ok = cpu < MAX_CPUS;
+            tf->x[0] = ok ? 0ULL : (uint64_t)-2LL;
+            tf->x[1] = ok ? g_irq_mode[cpu] : 0ULL;
+            tf->x[2] = ok ? g_relay_pulses[cpu] : 0ULL;
+            tf->x[3] = ok ? g_wfx_traps[cpu] : 0ULL;
+#endif
         } else if (fid == 0xc4000003ULL) {
             /* PSCI_CPU_ON(target_mpidr, entry_pa, context_id) */
             uint64_t target = (tf->x[1] >> CPU_AFF_SHIFT) & 0xffULL;
@@ -684,7 +827,7 @@ void el2_handle_sync(TrapFrame *tf) {
                                  :: "r"(&g_cpu_ctx[target]), "r"(&g_cpu_entry[target]) : "memory");
 #ifdef TARGET_PI5
                 el2_flush_xnu_smp_handoff();
-                uint64_t psci_mpidr = target << 8; /* BCM2712 Cortex-A76 uses Aff1 = core ID */
+                uint64_t psci_mpidr = target << MALUM_PSCI_AFF_SHIFT;
 #elif defined(TARGET_Q8B)
                 /* The secondary starts XNU's reset path with SCTLR_EL1.M=0, so the data it reads must be
                  * at PoC. */
@@ -698,27 +841,28 @@ void el2_handle_sync(TrapFrame *tf) {
                 con_lock();
                 uart_puts("[EL2 SMP] smc PSCI_CPU_ON rc="); uart_hex(rc); uart_puts("\n");
                 con_unlock();
+                g_cpu_on_logged[target] = 1u;
                 __asm__ volatile("sev" ::: "memory");
                 tf->x[0] = (rc == 0 || rc == (uint64_t)-4LL) ? 0ULL : rc;
             } else {
                 tf->x[0] = (uint64_t)-2LL; /* INVALID_PARAMETERS */
             }
 #ifdef TARGET_Q8B
-        } else if (fid == RAVYN_HVC_CONSOLE_PUTC) {
+        } else if (fid == MALUM_HVC_CONSOLE_PUTC) {
             uart_putc((char)(tf->x[1] & 0xffU));
             tf->x[0] = 0ULL;
-        } else if (fid == RAVYN_HVC_CONSOLE_GETC) {
+        } else if (fid == MALUM_HVC_CONSOLE_GETC) {
             tf->x[0] = (uint64_t)(int64_t)uart_getc();
         } else if (ec == 0x17u && q8b_scm_allowed(tf->x)) {
             /* the GPU SMMU aperture SCM call and its availability query, passed on to TrustZone */
             q8b_scm_forward(tf->x);
 #endif
-        } else if (fid == RAVYN_HVC_BREADCRUMB) {
+        } else if (fid == MALUM_HVC_BREADCRUMB) {
             uart_puts("[BREADCRUMB] id="); uart_hex(tf->x[1]);
             uart_puts(" a0="); uart_hex(tf->x[2]);
             uart_puts(" a1="); uart_hex(tf->x[3]); uart_puts("\n");
             tf->x[0] = 0ULL;
-        } else if (fid == RAVYN_HVC_EL0_TIER1) {
+        } else if (fid == MALUM_HVC_EL0_TIER1) {
             if (g_t1_logs < 12) {
                 g_t1_logs++;
                 uart_puts("[EL1-(e) TIER1] pc="); uart_hex(tf->x[1]);
@@ -726,7 +870,7 @@ void el2_handle_sync(TrapFrame *tf) {
                 uart_puts(" page_rewrites="); uart_hex(tf->x[3]); uart_puts("\n");
             }
             tf->x[0] = 0ULL;
-        } else if (fid == RAVYN_HVC_EL0_UNHANDLED) {
+        } else if (fid == MALUM_HVC_EL0_UNHANDLED) {
             if (g_unhandled_el0_logs < 24) {
                 g_unhandled_el0_logs++;
                 uart_puts("[EL1-(e) UNHANDLED EL0] pc="); uart_hex(tf->x[1]);
@@ -736,29 +880,10 @@ void el2_handle_sync(TrapFrame *tf) {
             tf->x[0] = 0ULL;
         } else if (fid == 0x77770008ULL) {
 #ifdef TARGET_PI5
-            const uint32_t intid = (uint32_t)tf->x[1];
-            const uint32_t en = (uint32_t)tf->x[2];
-            if (intid >= 32u && intid < (SPI_RELAY_WORDS * 32u)) {
-                const uint32_t w = intid >> 5;
-                const uint32_t bit = 1u << (intid & 31u);
-                if (en) {
-                    g_spi_relay_mask[w] |= bit;
-                    /* Route this SPI to all 4 Cortex-A76 cores (GIC-400 1-N model)
-                     * so any idle core in WFI/EL2 delivers it immediately. */
-                    volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;
-                    const uint32_t reg = (0x800u / 4u) + (intid >> 2);
-                    const uint32_t shift = (intid & 3u) * 8u;
-                    uint32_t cur = gicd[reg];
-                    cur = (cur & ~(0xffu << shift)) | (0x0fu << shift);
-                    gicd[reg] = cur;
-                    __asm__ volatile("dsb sy\nisb" ::: "memory");
-                } else {
-                    g_spi_relay_mask[w] &= ~bit;
-                }
-                tf->x[0] = 0ULL;
-            } else {
-                tf->x[0] = (uint64_t)-2LL;
-            }
+            /* Routed to all 4 Cortex-A76 cores (GIC-400 1-N model) so any idle core in WFI/EL2 delivers it. */
+            tf->x[0] = (uint64_t)spi_relay_set(g_spi_relay, (volatile uint8_t *)GICD_BASE, (uint32_t)tf->x[1],
+                                               (uint32_t)tf->x[2] != 0u);
+            __asm__ volatile("dsb sy\nisb" ::: "memory");
 #else
             tf->x[0] = 0ULL;
 #endif
@@ -875,6 +1000,12 @@ void el2_secondary_main(uint64_t cpu_id) {
     __asm__ volatile("dmb ish" ::: "memory");
     uint64_t entry = g_cpu_entry[cpu_id];
     uint64_t ctx   = g_cpu_ctx[cpu_id];
+#ifdef TARGET_PI5
+    /* Let the caller finish its line first, so that this CPU's lines stay readable. At most 20 ms. */
+    for (uint64_t start = read_cntpct();
+         !g_cpu_on_logged[cpu_id] && read_cntpct() - start < read_cntfrq() / 50ULL;)
+        __asm__ volatile("yield");
+#endif
     el2_setup_cpu(cpu_id);
     con_lock();
     uart_puts("[EL2 SMP] Secondary CPU online -> EL1 cpu="); uart_hex(cpu_id); uart_puts("\n");
@@ -946,11 +1077,36 @@ void el2_q8b_main(const struct mq8b_handoff *h) {
     el2_main();
 }
 #endif
+#ifndef TARGET_Q8B
+/* Page-sized TLB flushes (tlb_pages.h). No other core runs the kernel yet; the caches are cleaned before
+ * the writes, so no old line can land on them, and after, so none stays behind. */
+static void el2_tlb_pages(void) {
+    for (int pass = 0;; ++pass) {
+        for (uint32_t i = 0; i < TLB_PAGES_SITES; ++i)
+            __asm__ volatile("dc civac, %0" ::"r"(KERNEL_PA + (tlb_pages_sites[i].va - TLB_PAGES_KC_VA)));
+        __asm__ volatile("dsb sy\nic iallu\ndsb sy\nisb" ::: "memory");
+        if (pass == 1) return;
+        switch (
+            tlb_pages_apply((volatile uint8_t *)KERNEL_PA, (const volatile char *)BOOT_CMDLINE_PA, 1024u)) {
+        case TLB_PAGES_ON:
+            uart_puts("[PI5-M27-EL2] TLB: flushing page by page\n");
+            break;
+        case TLB_PAGES_OFF:
+            uart_puts("[PI5-M27-EL2] TLB: malum_tlb_pages=0, range flushes empty it\n");
+            break;
+        default:
+            uart_puts("[PI5-M27-EL2] TLB: unknown kernel, left as it is\n");
+            break;
+        }
+    }
+}
+#endif
 
 void el2_main(void) {
     for (int i = 0; i < MAX_CPUS; ++i) {
         g_cpu_entry[i]    = 0ULL;
         g_cpu_ctx[i]      = 0ULL;
+        g_cpu_on_logged[i] = 0u;
         g_relay_hcr[i]    = 0ULL;
         g_relay_active[i] = 0u;
         g_relay_pulses[i] = 0ULL;
@@ -985,6 +1141,9 @@ void el2_main(void) {
     el2_check_ramdisk();
 #endif
 
+#ifndef TARGET_Q8B
+    el2_tlb_pages();
+#endif
     uart_puts(EL2_TAG "Entering macOS 27.2.1 (26B131) EL1 @ ");
     uart_hex(KERNEL_ENTRY_PA);
     uart_puts(" boot_args="); uart_hex(BOOT_ARGS_PA); uart_puts("\n");

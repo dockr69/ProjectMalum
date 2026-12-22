@@ -24,7 +24,7 @@ int g_failures = 0;
     } while (0)
 
 void test_bridge() {
-    using namespace ravyn::apple_usb;
+    using namespace malum::apple_usb;
     Bridge bridge;
     constexpr unsigned second = 1u << 11;
     for (auto space : {0u, second}) {
@@ -69,7 +69,7 @@ struct XhciRegs {
 };
 
 void test_probe() {
-    using namespace ravyn::xhci;
+    using namespace malum::xhci;
     XhciRegs io;
     for (unsigned length = 0; length < 256; ++length) {
         io.data[0] = 0x01100000u | length;
@@ -107,7 +107,7 @@ void test_probe() {
 }
 
 void test_handoff() {
-    using namespace ravyn::xhci;
+    using namespace malum::xhci;
     XhciRegs io;
     io.data[0] = 0x01100040u;
     const auto caps = host::probe(io);
@@ -168,18 +168,18 @@ void test_message_window() {
         }
     };
     Host host;
-    CHECK(ravyn::rp1::msi::map_message_window(host));
+    CHECK(malum::rp1::msi::map_message_window(host));
     CHECK(host.rd32(0x40ec) == 0xfffff01cu && host.rd32(0x40f0) == 0xffu);
     CHECK(host.rd32(0x4124) == 0x130001u && host.rd32(0x4128) == 0x10u);
     for (unsigned offset : {0x40ecu, 0x40f0u, 0x4124u, 0x4128u}) {
         Host busy;
         busy.regs[offset / 4] = 1;
-        CHECK(!ravyn::rp1::msi::map_message_window(busy) && !busy.writes);
+        CHECK(!malum::rp1::msi::map_message_window(busy) && !busy.writes);
     }
 }
 
 void test_msix_routing() {
-    using namespace ravyn::rp1::msi;
+    using namespace malum::rp1::msi;
     Regs table, apbs, mip;
     for (unsigned i = 0; i < 64; ++i)
         table.wr32(i * 16 + 12, 1);
@@ -199,6 +199,18 @@ void test_msix_routing() {
     table.readOnly = ~0u;
     CHECK(program(table, apbs, mip, 64, usb0, usb0, Trigger::edge, usbLines));
     CHECK(program(table, apbs, mip, 64, usb1, usb1, Trigger::edge, usbLines));
+    /* The level route (malum_usb_level) turns the IACK handshake on for each of the controller's lines. */
+    {
+        decltype(table) t2;
+        decltype(apbs) a2;
+        decltype(mip) m2;
+        for (unsigned i = 0; i < 64; ++i)
+            t2.wr32(msix::control(i), msix::masked);
+        CHECK(program(t2, a2, m2, 64, usb0, usb0, Trigger::level, usbLines));
+        for (unsigned i = usb0; i < usb0 + usbLines; ++i)
+            CHECK(a2.rd32(apbs::set + apbs::config(i)) == (apbs::enable | apbs::iackEnable) &&
+                  t2.rd32(msix::stride * i + msix::data) == usb0);
+    }
     CHECK(program(table, apbs, mip, 64, 45, 5, Trigger::level));
     CHECK(intid(usb0) == 191u && intid(usb1) == 196u);
     for (auto line : {31u, 32u, 33u, 34u, 36u, 37u, 38u, 39u}) {

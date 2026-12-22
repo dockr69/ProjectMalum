@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-namespace ravyn::tc956x {
+namespace malum::tc956x {
 
 struct Mmio {
     uint32_t (*rd)(uint32_t off) noexcept;
@@ -63,4 +63,4 @@ uint32_t common_revision() noexcept;
 /* TAMAP entry 0 as common_init found it, for the log: firmware that set its own window is worth knowing about. */
 Tamap common_prior_tamap() noexcept;
 
-} // namespace ravyn::tc956x
+} // namespace malum::tc956x

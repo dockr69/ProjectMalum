@@ -8,7 +8,7 @@
 #include "quiesce_policy.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::nvme_core {
+namespace malum::nvme_core {
 
 namespace {
 
@@ -846,4 +846,4 @@ bool register_block_device(const BlockNames &names) noexcept {
     return true;
 }
 
-} // namespace ravyn::nvme_core
+} // namespace malum::nvme_core

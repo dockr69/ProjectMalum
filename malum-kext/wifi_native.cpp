@@ -6,7 +6,7 @@
 #include "vc_mailbox.hpp"
 #include "wifi_native_registry.hpp"
 
-namespace ravyn::wifi_native {
+namespace malum::wifi_native {
 namespace {
 
 constexpr uint8_t kClockRequestOff = 0x20;
@@ -15,14 +15,6 @@ constexpr uint8_t kAlpAvailable = 0x40;
 constexpr uint8_t kForceAlp = 0x01;
 constexpr uint32_t kChipCommonId = kEnumerationBase;
 constexpr uint32_t kChipCommonErom = kEnumerationBase + 0xfcu;
-
-bool str_eq(const char *a, const char *b) noexcept {
-    while (*a && *b && *a == *b) {
-        ++a;
-        ++b;
-    }
-    return *a == '\0' && *b == '\0';
-}
 
 bool validate_firmware(MmioRegion &firmware, FirmwareDescriptor &descriptor) noexcept {
     IORegistryEntry *chosen = kpi_IOBSDRegistryEntryForDeviceTree(const_cast<char *>("/chosen"));
@@ -46,11 +38,11 @@ bool validate_firmware(MmioRegion &firmware, FirmwareDescriptor &descriptor) noe
     const uint32_t crc =
         firmware_crc32([&firmware](uint32_t off) { return firmware.rd32(off); }, descriptor.bytes);
     if (crc != descriptor.crc32) {
-        klog("[RAVYN-WIFI-NATIVE] firmware checksum mismatch (got=%08x expected=%08x)\n", crc,
+        klog("[MALUM-WIFI-NATIVE] firmware checksum mismatch (got=%08x expected=%08x)\n", crc,
              descriptor.crc32);
         return false;
     }
-    klog("[RAVYN-WIFI-NATIVE] firmware handoff verified (bin=%u nvram=%u clm=%u crc32=%08x)\n",
+    klog("[MALUM-WIFI-NATIVE] firmware handoff verified (bin=%u nvram=%u clm=%u crc32=%08x)\n",
          descriptor.binary_bytes, descriptor.nvram_bytes, descriptor.clm_bytes, crc);
     return true;
 }
@@ -81,16 +73,16 @@ bool read_identity(Backplane &bus, WlanCores &cores) noexcept {
     const unsigned chip = id & 0xffffu;
     const unsigned revision = (id >> 16) & 0x0fu;
     const unsigned interconnect = id >> 28;
-    klog("[RAVYN-WIFI-NATIVE] chipcommon id=%04x rev=%u interconnect=%u (raw=%08x)\n", chip, revision,
+    klog("[MALUM-WIFI-NATIVE] chipcommon id=%04x rev=%u interconnect=%u (raw=%08x)\n", chip, revision,
          interconnect, id);
     if (chip != 0x4345u || revision != 6u || interconnect != 1u) return false;
 
     uint32_t erom = 0;
     if (!read(kChipCommonErom, erom) || !read_wlan_cores(read, erom, cores)) {
-        klog("[RAVYN-WIFI-NATIVE] unreadable or incomplete AI EROM (PA=%08x)\n", erom);
+        klog("[MALUM-WIFI-NATIVE] unreadable or incomplete AI EROM (PA=%08x)\n", erom);
         return false;
     }
-    klog("[RAVYN-WIFI-NATIVE] EROM CR4 rev=%u regs=%08x wrapper=%08x SDIO rev=%u regs=%08x wrapper=%08x\n",
+    klog("[MALUM-WIFI-NATIVE] EROM CR4 rev=%u regs=%08x wrapper=%08x SDIO rev=%u regs=%08x wrapper=%08x\n",
          cores.arm_cr4.revision, cores.arm_cr4.registers, cores.arm_cr4.wrapper, cores.sdio.revision,
          cores.sdio.registers, cores.sdio.wrapper);
     return true;
@@ -101,45 +93,46 @@ bool identify_chip(sdio::Bcm2712Host &host, Backplane &bus, WlanCores &cores, bo
     if (!host.read(1, kClockCsr, original)) return false;
     const bool identified = alp_on(host) && read_identity(bus, cores);
     if ((!identified || !keep_alp) && !host.write(1, kClockCsr, original & 0x3fu)) {
-        klog("[RAVYN-WIFI-NATIVE] failed to restore backplane clock request\n");
+        klog("[MALUM-WIFI-NATIVE] failed to restore backplane clock request\n");
         return false;
     }
-    if (!identified) klog("[RAVYN-WIFI-NATIVE] ALP/backplane identification failed\n");
+    if (!identified) klog("[MALUM-WIFI-NATIVE] ALP/backplane identification failed\n");
     return identified;
 }
 
 } // namespace
 
-bool selected() noexcept {
-    char mode[16]{};
-    return kpi_PE_parse_boot_argn("malum_wifi", mode, sizeof(mode)) && str_eq(mode, "native");
+radio::WifiMode requested_mode() noexcept {
+    alignas(uint64_t) char mode[radio::kWifiArgBytes]{};
+    const bool present = kpi_PE_parse_boot_argn("malum_wifi", mode, sizeof(mode)) != 0;
+    return radio::wifi_mode(present, mode);
 }
 
 bool register_wifi() noexcept {
-    if (!selected()) return false;
+    // First, so a machine without firmware never powers the radio or waits for it.
+    MmioRegion firmware;
+    FirmwareDescriptor descriptor{};
+    if (!validate_firmware(firmware, descriptor)) {
+        klog("[MALUM-WIFI-NATIVE] no Wi-Fi firmware in this image; Wi-Fi stays off (see docs/INSTALL.md)\n");
+        return false;
+    }
+
     mbox::Telemetry board{};
     mbox::query_telemetry(board);
     const bool new_style = (board.board_rev & (1u << 23)) != 0u;
     const uint32_t proc = (board.board_rev >> 12) & 0xfu;
     const uint32_t model = (board.board_rev >> 4) & 0xffu;
     if (!new_style || proc != 4u || (model != 0x17u && model != 0x18u && model != 0x19u && model != 0x1au)) {
-        klog("[RAVYN-WIFI-NATIVE] unsupported board revision %08x\n", board.board_rev);
-        return false;
-    }
-
-    MmioRegion firmware;
-    FirmwareDescriptor descriptor{};
-    if (!validate_firmware(firmware, descriptor)) {
-        klog("[RAVYN-WIFI-NATIVE] firmware handoff missing or invalid (pack with --wifi-firmware-dir)\n");
+        klog("[MALUM-WIFI-NATIVE] unsupported board revision %08x\n", board.board_rev);
         return false;
     }
 
     const bool is_d0 = board::is_bcm2712_d0(board.board_rev);
     if (!native::start_native_station(is_d0, firmware, descriptor, identify_chip)) {
-        klog("[RAVYN-WIFI-NATIVE] native station initialization failed before IOKit start\n");
+        klog("[MALUM-WIFI-NATIVE] native station initialization failed before IOKit start\n");
         return false;
     }
     return true;
 }
 
-} // namespace ravyn::wifi_native
+} // namespace malum::wifi_native

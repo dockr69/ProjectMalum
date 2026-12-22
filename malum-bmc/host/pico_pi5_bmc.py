@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host-side AI Agent CLI & library for ravyn-pico-bmc (Pico WH -> Pi 5).
+"""Host-side AI Agent CLI & library for malum-pico-bmc (Pico WH -> Pi 5).
 
 Supports BOTH:
   - USB CDC JSON-RPC:  --usb COM5   (or /dev/ttyACM0 on Linux/WSL)
@@ -9,9 +9,9 @@ Examples:
   python pico_pi5_bmc.py --usb COM5 status
   python pico_pi5_bmc.py --usb COM5 power cycle
   python pico_pi5_bmc.py --usb COM5 uart tail --follow
-  python pico_pi5_bmc.py --usb COM5 uart wait "root#" --timeout 30
+  python pico_pi5_bmc.py --usb COM5 uart wait "root#" --wait-timeout 30
   python pico_pi5_bmc.py --usb COM5 uart send "uname -a\n"
-  python pico_pi5_bmc.py --usb COM5 boot-test --wait "RAVYN-" --timeout 60
+  python pico_pi5_bmc.py --usb COM5 --timeout 60 boot-test --wait "MALUM-"
   python pico_pi5_bmc.py --usb COM5 morse "OK"
 """
 
@@ -199,9 +199,11 @@ def main():
             if args.uop == "clear":
                 print(json.dumps(client.rpc({"cmd": "uart_clear"}), indent=2))
             elif args.uop == "send":
-                text = args.text.encode("utf-8").decode("unicode_escape")
+                # unicode_escape reads Latin-1, so escape what it would garble and let it decode that too.
+                text = args.text.encode("latin-1", "backslashreplace").decode("unicode_escape")
                 print(json.dumps(client.rpc({"cmd": "uart_write", "data": text}), indent=2))
             elif args.uop == "wait":
+                client.timeout = max(client.timeout, args.wait_timeout + 5)  # outlast the BMC's own wait
                 st = client.rpc({"cmd": "status"})
                 res = client.rpc({
                     "cmd": "uart_wait",

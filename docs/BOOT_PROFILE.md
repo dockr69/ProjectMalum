@@ -5,7 +5,7 @@ targeting `boot2_s < 200 s` on Raspberry Pi 5 (macOS 27.2.1 `26B131`).
 
 > **Honesty / Status Notice:** All figures below come from existing 2026-12-16 Pi 5 UART logs
 > (`desk-uart-20261216-*.log`) and host-side code analysis. Stacked 3-boot median Pi runs on
-> `perf/boot-200s` are **PENDING** hardware execution by the Pi driver via `scripts/pi_bench.sh`.
+> `perf/boot-200s` are **PENDING** hardware execution by the Pi driver (its `pi_bench.sh` harness isn't in this repository).
 
 ## 1. End-to-End Timestamp Waterfall (Firmware -> Kernel -> launchd -> loginwindow -> Desktop)
 
@@ -43,7 +43,7 @@ audits:
 | Rank | Stall | Measured / Est. Cost | Phase | Evidence / Root Cause | Owning Branch / Mitigation |
 |---:|---|---:|---|---|---|
 | 1 | `imagent` runnable-thread storm (386–396 `R` threads, ~240% CPU) | **60–350 s** (drives `boot2_s` variance 245->669 s) | Desktop / Userspace | `desk-20261215-153618-load.txt` (`loadavg 663.47`, `r 396 imagent`); starves `hook.sh` and desktop | `feat/daemon-diet` (`imagent` in tier 1) |
-| 2 | `malum_gpud` cold GPU pipeline warmup (AIR->NIR + V3D QPU compile for 155 pipelines) | **~49.0 s** (cold first desktop) | Desktop / GPU | `GEMINI_ROUND3.md` 1.C `warm-cache` & `docs/GPU-PIPELINE-CACHE.md` | `perf/pipeline-cache` (warm disk cache / prebuilt cache in image) |
+| 2 | Cold GPU pipeline warmup in the since-retired `malum_gpud` (AIR->NIR + V3D QPU compile for 155 pipelines) | **~49.0 s** (cold first desktop) | Desktop / GPU | 1.C `warm-cache` | `perf/pipeline-cache` (warm disk cache / prebuilt cache in image) |
 | 3 | `VTDecoderXPCService` / `WallpaperAerialsExtension` animated wallpaper decode (~85–115% CPU) | **20–45 s** (CPU contention) | Desktop / Userspace | `desk-20261215-153618-load.txt` (`VTDecoderXPCService` 109.4% CPU) | `feat/daemon-diet` + static wallpaper / disable aerials |
 | 4 | Apple Silicon ML / Continuity / iCloud background daemons (`rapportd`, `duetexpertd`, `intelligenceflowd`, `mediaanalysisd`, `photoanalysisd`, `hybridsearchd`) | **15–40 s** (CPU & I/O contention) | Desktop / Userspace | `docs/DAEMON-DIET.md` & `desk-20261215-154356-load.txt` (`hybridsearchd 49.8%`) | `feat/daemon-diet` (`malum-quiet.sh` / image-time `IDLE_DAEMONS`) |
 | 5 | Pi 5 EEPROM + DHCP/TFTP netboot discovery | **16.3–23.1 s** | Firmware | `16.35 MESS: boardrev d04170` (every netboot) | Bench-only (local SD/NVMe boot avoids all ~27 s netboot) |
@@ -53,7 +53,7 @@ audits:
 | 9 | Firmware post-TFTP network teardown & handoff | **2.60 s** | Firmware | `24.59 TFTP complete -> 27.05 Stopping network -> 27.19` | Pi 5 EEPROM firmware |
 | 10 | Serial UART log churn (`219–345` AMFI LCV + `234–738` AppleVPKeyStore errors) | **~1.2–2.0 s** | Userspace / UART | 115200 baud synchronous serial output during early userspace | Non-enforcing; quiet serial / reduce verbose boot-args when not debugging |
 | 11 | Ethernet PHY synchronous auto-negotiation timeout spin | **1.00 s** | `malum-kext` (Stage 5) | `eth_rp1_macb.cpp`: `wait_us_until(1000000u)` timed out 100% of boots | **Fixed** on `perf/boot-cuts`, `perf/boot-time`, and `perf/boot-200s` (`423251c`) |
-| 12 | Post-Stage-8 `ravyn::udelay(300000u)` busy-spin | **0.30 s** | `malum-kext` (entry) | `malum_pi5_entry.cpp`: obsolete holdover before `IOFindBSDRoot` | **Fixed** on `perf/boot-time` and `perf/boot-200s` (`be00c07`) |
+| 12 | Post-Stage-8 `malum::udelay(300000u)` busy-spin | **0.30 s** | `malum-kext` (entry) | `malum_pi5_entry.cpp`: obsolete holdover before `IOFindBSDRoot` | **Fixed** on `perf/boot-time` and `perf/boot-200s` (`be00c07`) |
 | 13 | PCIe1 empty-slot link training wait | **0.20 s** | `malum-kext` (Stage 2b) | `pcie_bcm2712.cpp`: blind 100 ms sleep + 100 ms poll when no NVMe HAT present | **Fixed** on `perf/boot-cuts` and `perf/boot-200s` (`b93eb88`: 200->100 ms default, 0 ms with `malum_nvme=0`) |
 | 14 | `sdio_bcm2712.cpp` `WL_REG_ON` + `eth_rp1_macb.cpp` GPIO32 reset busy-spins | **0.325 s** CPU-0 stall (`170 ms + 155 ms`) | `malum-kext` (Stages 5 & 7) | `udelay()` stalled CPU 0 while APFS/USB/IOMFB threads were runnable | **Fixed** on `perf/boot-time` and `perf/boot-200s` (converted to cooperative `kpi_IOSleep`) |
 | 15 | SDHCI 8 MiB sequential read boot self-benchmark | **~0.096 s** (higher on slower cards) | `malum-kext` (Stage 2) | `sdhci_bcm2712.cpp`: 16x512 KiB ADMA2 reads every boot | **Fixed** on `perf/boot-time` and `perf/boot-200s` (`malum_sd_bench=0` default) |
@@ -68,14 +68,14 @@ Branch `perf/boot-200s` (worktree `/mnt/build/ProjectMalum/wt-r3-boot200`, branc
 2. `perf(pcie)`: shorten empty-slot PCIe1 link wait (`200 ms -> 100 ms`, preserving 100 ms CEM
    `T_pvperl` when a device trains) and add `malum_nvme=0` opt-out.
 3. `perf(boot)`: drop obsolete 300 ms post-Stage-8 `udelay`, default `malum_sd_bench=0` (~96 ms),
-   convert 170 ms `WL_REG_ON` `udelay` to `kpi_IOSleep`, add `[RAVYN-PI5] Boot timings (ms): ...`
-   UART telemetry and `BootInitMs` on `RavynPi5Status`.
+   convert 170 ms `WL_REG_ON` `udelay` to `kpi_IOSleep`, add `[MALUM-PI5] Boot timings (ms): ...`
+   UART telemetry and `BootInitMs` on `MalumPi5Status`.
 4. `scripts/boot_timeline.py` + `scripts/boot_profile.py` + `docs/BOOT_PROFILE.md`: waterfall,
    stall ranking, and 3-boot median comparison table generator.
 
 ## 4. Pi Driver 3-Boot Median Bench Plan (Target: `boot2_s < 200 s`)
 
-Run **3 cold boots per configuration** via `scripts/pi_bench.sh` (reporting median `boot2_s` and
+Run **3 cold boots per configuration** (reporting median `boot2_s` and
 run IDs). Parse all groups together with `scripts/boot_profile.py --group ...`:
 
 | Step | Configuration / Branch | Expected Delta vs `main` (245–290 s) | 3-Boot Run IDs | Median `boot2_s` | Status |

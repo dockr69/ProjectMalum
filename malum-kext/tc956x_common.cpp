@@ -1,7 +1,7 @@
 /* TC956x function 0: the resources both MACs share (clocks, resets, TAMAP, MSIGEN, PHY resets). */
 #include "tc956x_hw.hpp"
 
-namespace ravyn::tc956x {
+namespace malum::tc956x {
 namespace {
 
 bool g_ready;
@@ -73,4 +73,4 @@ Tamap common_prior_tamap() noexcept {
     return g_prior;
 }
 
-} // namespace ravyn::tc956x
+} // namespace malum::tc956x

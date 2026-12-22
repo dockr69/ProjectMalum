@@ -1,7 +1,7 @@
 #pragma once
 #include "v3d71_hw.hpp"
 
-namespace ravyn::v3d_svc {
+namespace malum::v3d_svc {
 
 inline bool valid_wait_input(const uint64_t *in, uint32_t count) noexcept {
     return in && (count == 2 || (count == 3 && in[2] == MALUM_WAIT_RELEASE)) && in[0] != 0;
@@ -38,9 +38,11 @@ inline IOReturn completion(v3d::V2Result result) noexcept {
 
 // Infer the wire size and completion contract directly from the engine entry point.
 // Queued work needs a receipt. A synchronous caller can discard its duration.
+// Inlined, the compiler merges what the variants have in common; as functions they are larger.
 template <class Result, class Job>
-IOReturn submit(IOExternalMethodArguments &request, uintptr_t owner,
-                Result (*run)(const Job &, uintptr_t, uint64_t *) noexcept) noexcept {
+__attribute__((always_inline)) inline IOReturn submit(IOExternalMethodArguments &request, uintptr_t owner,
+                                                      Result (*run)(const Job &, uintptr_t,
+                                                                    uint64_t *) noexcept) noexcept {
     const bool output = request.scalarOutput && request.scalarOutputCount;
     if (!request.structureInput || request.structureInputSize < sizeof(Job) ||
         (__is_same(Result, v3d::V2Result) && !output))
@@ -70,4 +72,4 @@ IOReturn publish_buffer(IOExternalMethodArguments &request, IOReturn failure, Ac
     return kIOReturnSuccess;
 }
 
-} // namespace ravyn::v3d_svc
+} // namespace malum::v3d_svc

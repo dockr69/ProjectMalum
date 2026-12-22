@@ -5,7 +5,7 @@
 #include "boot_device.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::bootdev {
+namespace malum::bootdev {
 
 bool entry_is_recorded_root(const uint8_t *) noexcept { return false; }
 
@@ -15,4 +15,4 @@ bool publish_before_root(Transport transport, bool, bool, const char *name) noex
     return false;
 }
 
-} // namespace ravyn::bootdev
+} // namespace malum::bootdev

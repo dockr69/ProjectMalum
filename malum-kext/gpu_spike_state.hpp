@@ -6,7 +6,7 @@
 #include "gpu_smmu.hpp"
 #include "gpu_spike.hpp"
 
-namespace ravyn::gpu_spike {
+namespace malum::gpu_spike {
 
 /* ~22 GMU chunks (gmu::kRanges, 16.6 MiB) + ~20 page tables + the SQE image + ring, memptrs, sentinel + the
  * buffers of steps 10-12 (4 + 6 + 5) and their page tables: 70 through step 12 (host-counted), 10 spare */
@@ -122,4 +122,4 @@ void cp_report(const State &s, uint32_t step) noexcept;
 bool wait_fence(State &s, uint32_t seqno) noexcept;
 int probe_irq_line(State &s) noexcept; /* after step 9: gpu_spike_irq.cpp */
 
-} // namespace ravyn::gpu_spike
+} // namespace malum::gpu_spike

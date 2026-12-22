@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::usb_mac {
+namespace malum::usb_mac {
 
 inline void derive(const uint8_t *serial, size_t n, uint8_t out[6]) noexcept {
     if (!serial || n == 0u) {
@@ -29,4 +29,4 @@ inline void host_of(const uint8_t device[6], uint8_t out[6]) noexcept {
     out[5] = static_cast<uint8_t>(out[5] ^ 1u);
 }
 
-} // namespace ravyn::usb_mac
+} // namespace malum::usb_mac

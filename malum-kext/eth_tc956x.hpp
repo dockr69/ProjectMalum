@@ -3,9 +3,9 @@
 
 #include "eth_hw.hpp"
 
-namespace ravyn::eth_tc956x {
+namespace malum::eth_tc956x {
 
 /* False, after logging, when /chosen/malum-eth names no function. */
 bool backend(eth::EthHw &out) noexcept;
 
-} // namespace ravyn::eth_tc956x
+} // namespace malum::eth_tc956x

@@ -2,7 +2,7 @@
 
 #include "gpu_gmu_boot.hpp"
 
-namespace ravyn::gmu {
+namespace malum::gmu {
 
 namespace {
 
@@ -87,4 +87,4 @@ const Write kAfterInit[2] = {gmu(0x1f991, 0xffffffff) /* GMU2HOST_INTR_CLR */,
 const Msg kVote = {30, kVoteWords, 3};
 const Write kScache[2] = {gpu(0x3c01, 0x00003100), gpu(0x3c02, 0x00c6318c)};
 
-} // namespace ravyn::gmu
+} // namespace malum::gmu

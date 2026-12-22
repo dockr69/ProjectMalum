@@ -6,7 +6,7 @@
 
 #include "tc956x_mac.hpp"
 
-namespace ravyn::tc956x {
+namespace malum::tc956x {
 
 inline constexpr uint32_t kPhyAddr = 0x1c, kQep8121Id = 0x004dd101;
 
@@ -25,4 +25,4 @@ Link phy_link(Mac &m, uint32_t addr) noexcept;
  * is released on link up and held on link down. */
 bool phy_link_changed(Mac &m, uint32_t addr, bool up) noexcept;
 
-} // namespace ravyn::tc956x
+} // namespace malum::tc956x

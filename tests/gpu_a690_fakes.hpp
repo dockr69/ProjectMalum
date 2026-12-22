@@ -9,11 +9,11 @@
 
 namespace fake {
 
-using namespace ravyn;
-using namespace ravyn::a690svc;
-namespace sm = ravyn::gpu_smmu;
-namespace vm = ravyn::a690vm;
-namespace aq = ravyn::a690queue;
+using namespace malum;
+using namespace malum::a690svc;
+namespace sm = malum::gpu_smmu;
+namespace vm = malum::a690vm;
+namespace aq = malum::a690queue;
 
 constexpr uint64_t kPage = 0x1000, kTableBase = 0x40000000ull, kMemBase = 0x100000000ull;
 constexpr uint64_t kFenceIova = 0x0001000000010000ull, kInfoIova = kFenceIova + gpu_ring::kMemptrsSmmuInfo;

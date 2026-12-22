@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gpu_a690_uc.hpp"
 
-namespace ravyn::a690uc {
+namespace malum::a690uc {
 
 namespace {
 
@@ -98,4 +98,4 @@ int dispatch(a690svc::Service &svc, uint32_t client, Call &c) noexcept {
     return rc;
 }
 
-} // namespace ravyn::a690uc
+} // namespace malum::a690uc

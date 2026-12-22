@@ -9,11 +9,11 @@
 #include "shutdown_q8b.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::q8b_thermal_kext {
+namespace malum::q8b_thermal_kext {
 
 namespace {
 
-using namespace ravyn::q8b_thermal;
+using namespace malum::q8b_thermal;
 
 struct Maps {
     MmioRegion tm[kNumBlocks], srot[kNumBlocks], epss[2];
@@ -82,4 +82,4 @@ bool start() noexcept {
     return kpi_IOCreateThread(run, nullptr) != nullptr;
 }
 
-} // namespace ravyn::q8b_thermal_kext
+} // namespace malum::q8b_thermal_kext

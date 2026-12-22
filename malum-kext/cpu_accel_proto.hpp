@@ -1,5 +1,5 @@
 #pragma once
-/* The user-client protocol of a CPU-only accelerator for the upstream Metal plug-in (RavynV3DMetal), free of kernel
+/* The user-client protocol of a CPU-only accelerator for the upstream Metal plug-in (MalumV3DMetal), free of kernel
  * calls (host-tested in tests/cpu_accel_proto.cpp). It answers just what the plug-in needs to run WindowServer's
  * compositor on the CPU into the boot framebuffer (malum-metal: v3d/iokit_probe.h, renderer/display.h):
  *
@@ -16,7 +16,7 @@
 
 #include "v3d_jobs.h"
 
-namespace ravyn::cpu_accel {
+namespace malum::cpu_accel {
 
 inline constexpr uint32_t kSuccess = 0, kNotPrivileged = 0xe00002c1u, kBadArgument = 0xe00002c2u,
                           kUnsupported = 0xe00002c7u, kNotFound = 0xe00002f0u;
@@ -48,4 +48,4 @@ uint32_t dispatch(Call &c, const Framebuffer &fb) noexcept;
 uint32_t memory_for_type(uint32_t type, bool may_scan_out, const Framebuffer &fb, uint64_t &phys,
                          uint64_t &size) noexcept;
 
-}  // namespace ravyn::cpu_accel
+}  // namespace malum::cpu_accel

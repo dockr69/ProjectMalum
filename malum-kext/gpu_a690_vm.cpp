@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gpu_a690_vm.hpp"
 
-namespace ravyn::a690vm {
+namespace malum::a690vm {
 
 namespace {
 
@@ -197,4 +197,4 @@ uint32_t Vm::quarantined() const noexcept {
     return n;
 }
 
-} // namespace ravyn::a690vm
+} // namespace malum::a690vm

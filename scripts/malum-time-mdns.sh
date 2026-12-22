@@ -3,7 +3,7 @@
 #
 # Configures and verifies:
 #   1. Automatic NTP clock sync (timed + one-shot sntp step once en0 is online),
-#      needed on Pi 5 boards without an RTC battery where RavynPi5RTC boots at
+#      needed on Pi 5 boards without an RTC battery where MalumPi5RTC boots at
 #      the build floor (RTCPlausible=0) until NTP writes real wall-clock time.
 #   2. mDNS / Bonjour (.local) discovery and advertising over RP1 Ethernet (en0)
 #      via mDNSResponder, SystemConfiguration hardware detection, and LocalHostName.
@@ -70,7 +70,7 @@ Options:
 Notes:
   - --apply, --install-daemon, and --uninstall-daemon require root unless --dry-run.
   - --status never modifies system state and does not require root.
-  - On battery-less Pi 5 boards, RavynPi5RTC starts at the build floor epoch
+  - On battery-less Pi 5 boards, MalumPi5RTC starts at the build floor epoch
     (RTCPlausible=0). Running 'sntp -sS' once en0 is up steps the wall clock
     immediately and writes the epoch back to the DA9091 PMIC RTC via IORTC.
 EOF
@@ -229,15 +229,9 @@ iface_is_online() {
     out="$(ifconfig "$ifname" 2>/dev/null || true)"
     [ -n "$out" ] || return 1
     printf '%s\n' "$out" | grep -Eq 'flags=.*<.*UP.*RUNNING.*>|flags=.*<.*RUNNING.*UP.*>' || return 1
-    if printf '%s\n' "$out" | grep -Eq '^[[:space:]]+inet[[:space:]]+[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+'; then
-        if ! printf '%s\n' "$out" | grep -Eq '^[[:space:]]+inet[[:space:]]+127\.'; then
-            return 0
-        fi
-    fi
-    if printf '%s\n' "$out" | grep -Eq '^[[:space:]]+inet6[[:space:]]+[0-9a-fA-F:]+'; then
-        return 0
-    fi
-    return 1
+    # A link-local address is there before DHCP answers and reaches no time server.
+    printf '%s\n' "$out" | grep -E '^[[:space:]]+inet6?[[:space:]]' |
+        grep -Evq '^[[:space:]]+inet6?[[:space:]]+(127\.|169\.254\.|[fF][eE]80:|::1[[:space:]])'
 }
 
 wait_for_iface() {
@@ -453,14 +447,14 @@ do_status() {
     printf '=== Malum Time & mDNS Status ===\n'
     printf 'UTC clock: %s\n' "$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
 
-    printf '\n-- Hardware RTC (RavynPi5RTC) --\n'
+    printf '\n-- Hardware RTC (MalumPi5RTC) --\n'
     if command -v ioreg >/dev/null 2>&1; then
         local rtc_out=""
-        rtc_out="$(ioreg -r -l -n RavynPi5RTC 2>/dev/null || true)"
+        rtc_out="$(ioreg -r -l -n MalumPi5RTC 2>/dev/null || true)"
         if [ -n "$rtc_out" ]; then
             printf '%s\n' "$rtc_out" | grep -E 'RTC(EpochSeconds|Plausible|BatteryLow|BatteryMicrovolts)' || printf '(no RTC properties matched)\n'
         else
-            printf 'RavynPi5RTC: not present in IORegistry\n'
+            printf 'MalumPi5RTC: not present in IORegistry\n'
         fi
     else
         printf 'ioreg: unavailable\n'
@@ -574,7 +568,8 @@ do_install_daemon() {
     fi
 
     mkdir -p "$dest_dir" "$plist_dir"
-    cp "$self_path" "$dest_script"
+    # Run again from the installed copy, there is nothing to copy (and cp would fail).
+    [ "$self_path" -ef "$dest_script" ] || cp "$self_path" "$dest_script"
     chmod 0755 "$dest_script"
 
     cat > "$plist_path" <<EOF

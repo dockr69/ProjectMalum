@@ -2,7 +2,7 @@
 
 #include "gpu_a690_init.hpp"
 
-namespace ravyn::a690 {
+namespace malum::a690 {
 
 const uint32_t kProtect[35] = {
     0x13fc0000, 0x00040501, 0x0bd0050b, 0x8000050e, 0x80000510, 0x80000534, 0x82080800, 0x802008a0,
@@ -137,4 +137,4 @@ size_t hw_init_sequence(RegWrite *out, size_t cap) noexcept {
     return s.done();
 }
 
-} // namespace ravyn::a690
+} // namespace malum::a690

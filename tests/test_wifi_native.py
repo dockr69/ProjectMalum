@@ -19,6 +19,7 @@ TESTS = Path(__file__).resolve().parent
 
 sys.path.insert(0, str(XLATE))
 import malum_pack  # noqa: E402
+import radio_firmware  # noqa: E402
 
 
 def _compiler() -> str | None:
@@ -81,6 +82,7 @@ class TestWifiNative(unittest.TestCase):
     _wcl_exe: Path
     _skywalk_exe: Path
     _sdio_exe: Path
+    _link_exe: Path
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -89,7 +91,12 @@ class TestWifiNative(unittest.TestCase):
             raise unittest.SkipTest("no C++ compiler (clang++ or g++)")
         cls._tmp = tempfile.TemporaryDirectory()
         out = Path(cls._tmp.name)
-        base = [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(KEXT)]
+        base = [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", str(KEXT), "-I", str(out)]
+        subprocess.run(
+            [sys.executable, str(KEXT / "gen_vma2_kpi.py"), "--synthetic", "--out-dir", str(out)],
+            capture_output=True,
+            check=True,
+        )
 
         builds = [
             (
@@ -113,6 +120,19 @@ class TestWifiNative(unittest.TestCase):
                 [
                     str(TESTS / "wifi_native_sdio_driver.cpp"),
                     str(KEXT / "wifi_native_wpa2.cpp"),
+                    str(KEXT / "wifi_native_sae.cpp"),
+                ],
+            ),
+            (
+                "link",
+                [
+                    str(TESTS / "wifi_link_driver.cpp"),
+                    str(KEXT / "wifi_native_sae.cpp"),
+                    str(KEXT / "wifi_native_sae_join.cpp"),
+                    str(KEXT / "cyw43455_link.cpp"),
+                    str(KEXT / "wifi_native_join_worker.cpp"),
+                    str(KEXT / "wifi_native_wcl_join.cpp"),
+                    str(KEXT / "wifi_native_wcl_scan.cpp"),
                 ],
             ),
         ]
@@ -130,6 +150,11 @@ class TestWifiNative(unittest.TestCase):
 
     def test_wcl_scan_join_and_events(self) -> None:
         proc = subprocess.run([str(self._wcl_exe)], capture_output=True, text=True, check=False)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("PASS:", proc.stdout)
+
+    def test_link_against_simulated_firmware(self) -> None:
+        proc = subprocess.run([str(self._link_exe)], capture_output=True, text=True, check=False)
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("PASS:", proc.stdout)
 
@@ -171,8 +196,8 @@ class TestWifiNative(unittest.TestCase):
             '#include "wifi_native_channels.hpp"\n'
             '#include "wifi_native_wpa2.hpp"\n'
             "uint32_t probe(const uint8_t *d, size_t n) {\n"
-            "  ravyn::wifi_native::FirmwareDescriptor fd{};\n"
-            "  return ravyn::wifi_native::decode_firmware_descriptor(d, n, fd) ? fd.crc32 : 0u;\n"
+            "  malum::wifi_native::FirmwareDescriptor fd{};\n"
+            "  return malum::wifi_native::decode_firmware_descriptor(d, n, fd) ? fd.crc32 : 0u;\n"
             "}\n"
         )
         proc = subprocess.run(
@@ -194,11 +219,11 @@ class TestWifiNative(unittest.TestCase):
             (fw_dir / "brcmfmac43455-sdio.txt").write_bytes(b_txt)
             (fw_dir / "brcmfmac43455-sdio.clm_blob").write_bytes(b_clm)
 
-            payload, desc = malum_pack.load_wifi_firmware(fw_dir, require_pinned=False)
+            payload, desc = radio_firmware.load_wifi_firmware(fw_dir, require_pinned=False)
             self.assertEqual(payload, b_bin + b_txt + b_clm)
             self.assertEqual(len(desc), 32)
             pa, total, n_bin, n_txt, n_clm, crc = struct.unpack("<QQIIII", desc)
-            self.assertEqual(pa, malum_pack.WIFI_FW_PA)
+            self.assertEqual(pa, radio_firmware.WIFI_FW_PA)
             self.assertEqual(total, len(payload))
             self.assertEqual((n_bin, n_txt, n_clm), (len(b_bin), len(b_txt), len(b_clm)))
             self.assertEqual(crc, zlib.crc32(payload) & 0xFFFFFFFF)
@@ -207,24 +232,24 @@ class TestWifiNative(unittest.TestCase):
         import hashlib
         from unittest import mock
 
-        self.assertEqual(len(malum_pack.WIFI_FW_SHA256), len(malum_pack.WIFI_FW_NAMES))
-        for digest in malum_pack.WIFI_FW_SHA256:
+        self.assertEqual(len(radio_firmware.WIFI_FW_SHA256), len(radio_firmware.WIFI_FW_NAMES))
+        for digest in radio_firmware.WIFI_FW_SHA256:
             self.assertRegex(digest, r"^[0-9a-f]{64}$")
         with tempfile.TemporaryDirectory() as td:
             fw_dir = Path(td)
             blobs = [b"BIN" * 40, b"boardflags=0x1\n", b"CLM" * 30]
-            for name, blob in zip(malum_pack.WIFI_FW_NAMES, blobs):
+            for name, blob in zip(radio_firmware.WIFI_FW_NAMES, blobs):
                 (fw_dir / name).write_bytes(blob)
-            with self.assertRaisesRegex(SystemExit, "pinned"):
-                malum_pack.load_wifi_firmware(fw_dir)
+            with self.assertRaisesRegex(ValueError, "pinned"):
+                radio_firmware.load_wifi_firmware(fw_dir)
             pins = tuple(hashlib.sha256(b).hexdigest() for b in blobs)
-            with mock.patch.object(malum_pack, "WIFI_FW_SHA256", pins):
-                payload, _ = malum_pack.load_wifi_firmware(fw_dir)
+            with mock.patch.object(radio_firmware, "WIFI_FW_SHA256", pins):
+                payload, _ = radio_firmware.load_wifi_firmware(fw_dir)
                 self.assertEqual(payload, b"".join(blobs))
                 # A swapped file fails even though its own digest is one of the pins.
-                (fw_dir / malum_pack.WIFI_FW_NAMES[0]).write_bytes(blobs[2])
-                with self.assertRaisesRegex(SystemExit, "brcmfmac43455-sdio.bin"):
-                    malum_pack.load_wifi_firmware(fw_dir)
+                (fw_dir / radio_firmware.WIFI_FW_NAMES[0]).write_bytes(blobs[2])
+                with self.assertRaisesRegex(ValueError, "brcmfmac43455-sdio.bin"):
+                    radio_firmware.load_wifi_firmware(fw_dir)
         args = malum_pack.build_parser().parse_args(["--allow-unpinned-wifi-firmware"])
         self.assertTrue(args.allow_unpinned_wifi_firmware)
         self.assertFalse(malum_pack.build_parser().parse_args([]).allow_unpinned_wifi_firmware)
@@ -267,7 +292,7 @@ class TestWifiNative(unittest.TestCase):
     def test_defer_bsd_attach_checks_ioreturn(self) -> None:
         kpi_hdr = (KEXT / "vma2_kpi.hpp").read_text()
         self.assertIn(
-            "ravyn::IOReturn kpi_IOSkywalkNetworkInterface_deferBSDAttach(void *self, bool defer);",
+            "malum::IOReturn kpi_IOSkywalkNetworkInterface_deferBSDAttach(void *self, bool defer);",
             kpi_hdr,
         )
         reg_src = (KEXT / "wifi_native_registry.cpp").read_text()

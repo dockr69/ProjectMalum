@@ -9,7 +9,7 @@
 #include "usbdev_q8b.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::usb_q8b {
+namespace malum::usb_q8b {
 
 namespace {
 
@@ -100,4 +100,4 @@ bool start_gadget() noexcept {
     return true;
 }
 
-} // namespace ravyn::usb_q8b
+} // namespace malum::usb_q8b

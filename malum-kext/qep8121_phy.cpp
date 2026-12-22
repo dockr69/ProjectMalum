@@ -1,7 +1,7 @@
 /* QEP8121 PHY (see qep8121_phy.hpp). Register values: IEEE 802.3 clauses 22/28/45 (Linux mii.h / mdio.h). */
 #include "qep8121_phy.hpp"
 
-namespace ravyn::tc956x {
+namespace malum::tc956x {
 namespace {
 
 constexpr uint32_t BMCR = 0, BMSR = 1, PHYID1 = 2, PHYID2 = 3, ADVERTISE = 4, LPA = 5, CTRL1000 = 9, STAT1000 = 10;
@@ -60,4 +60,4 @@ bool phy_link_changed(Mac &m, uint32_t addr, bool up) noexcept {
                         static_cast<uint16_t>(up ? v | kFifoRstn : v & ~kFifoRstn));
 }
 
-} // namespace ravyn::tc956x
+} // namespace malum::tc956x

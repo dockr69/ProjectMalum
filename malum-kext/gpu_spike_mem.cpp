@@ -2,7 +2,7 @@
 
 #include "gpu_spike_state.hpp"
 
-namespace ravyn::gpu_spike {
+namespace malum::gpu_spike {
 
 namespace {
 
@@ -238,4 +238,4 @@ void smmu_report(const State &s, uint32_t step) noexcept {
     }
 }
 
-} // namespace ravyn::gpu_spike
+} // namespace malum::gpu_spike

@@ -6,7 +6,7 @@
 #include <utility>
 #include <vector>
 
-using namespace ravyn::gpucc;
+using namespace malum::gpucc;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

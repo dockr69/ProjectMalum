@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <initializer_list>
 
-using namespace ravyn::a690;
+using namespace malum::a690;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

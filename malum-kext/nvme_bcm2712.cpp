@@ -1,4 +1,4 @@
-/* Clean-room BCM2712 PCIe1 x1 Root Complex & NVMe 1.4+ Storage Driver (`RavynPi5NVMe`).
+/* Clean-room BCM2712 PCIe1 x1 Root Complex & NVMe 1.4+ Storage Driver (`MalumPi5NVMe`).
  *
  * Implements native PCIe1 link/ECAM bring-up, proven BCM2712 RC_BAR4+UBUS inbound DMA,
  * NVMe Admin & I/O queues, Identify/SMART telemetry, PRP1/PRP2/PRP-List 64-bit DMA with
@@ -8,6 +8,7 @@
 
 #include "nvme_bcm2712.hpp"
 #include "boot_device.hpp"
+#include "device_memory.hpp"
 #include "nvme_host_memory.hpp"
 #include "nvme_io_slots.hpp"
 #include "nvme_smart_uc.hpp"
@@ -20,7 +21,7 @@
 #include "storage_props.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::nvme {
+namespace malum::nvme {
 
 namespace {
 
@@ -65,6 +66,7 @@ inline constexpr uint32_t kProvInstanceSize = 0x200u;
 
 inline constexpr uint32_t kPcieStatusPhylinkup = (1u << 4);
 inline constexpr uint32_t kPcieStatusDlActive = (1u << 5);
+inline constexpr uint32_t kPciBusMaster = 1u << 2; /* PCI Command register */
 inline constexpr uint32_t kPcieCapLinkStatusOff = 0xBCu;
 
 struct alignas(64) NvmeSqe {
@@ -147,9 +149,12 @@ struct NvmeDriver {
     slots::Table<kIoSlots> io;
     /* When the last I/O completion was reaped, or the queue last went from idle to busy. */
     uint64_t io_progress_us;
-    /* One waiter polls the CQ, so a 4-core Pi keeps one core busy however many threads wait; the others sleep
-     * on their slot's entry here until a reap finds their command done. Threads waiting for a free slot sleep on io_free_waiters. All under the lock. */
-    bool io_poller;
+    /* Up to io_poller_max waiters poll the CQ; the others sleep on their slot's entry here until a reap finds
+     * their command done. Threads waiting for a free slot sleep on io_free_waiters. All under the lock. */
+    uint32_t io_pollers;
+    /* 1 by default, so a 4-core Pi keeps one core busy however many threads wait. Boot-arg
+     * malum_nvme_pollers=N (1..kIoSlots) lets more poll, for machines where an XNU thread wakeup is slow. */
+    uint32_t io_poller_max;
     uint8_t io_sleeping[kIoSlots];
     uint32_t io_free_waiters;
     HostMemory hmb;
@@ -241,14 +246,18 @@ void release_queue_pair(QueuePair &q) noexcept {
     q.depth = 0u;
 }
 
-void cleanup_driver(NvmeDriver *drv) noexcept {
+/* Frees everything, or nothing if the controller may still write to it. */
+void cleanup_driver(NvmeDriver *drv, DeviceDone done) noexcept {
     if (!drv) return;
+    if (!done) {
+        klog("[PI5-NVME] the controller cannot be stopped, keeping its memory\n");
+        return;
+    }
     release_queue_pair(drv->io_q);
     release_queue_pair(drv->admin_q);
     drv->slot_pages.release();
     drv->scratch_dma.release();
-    /* Callers clean up only before the buffer is offered to the controller. */
-    if (!drv->hmb.enabled) drv->hmb.release();
+    drv->hmb.release();
     if (drv->lock) {
         kpi_IOLockFree(drv->lock);
         drv->lock = nullptr;
@@ -282,6 +291,9 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
         d.needs_reset = true;
         return false;
     }
+    /* The barrier in the loop comes before the phase bit is read. Without one after it, the CPU may have
+     * read the rest of the entry, or the data the command returned, before the controller wrote them. */
+    platform::dsb_ld();
 
     const uint32_t dw0 = cq[q.cq_head].dw0;
     const uint16_t cqe_cid = cq[q.cq_head].cid;
@@ -310,6 +322,18 @@ bool wait_csts_ready(NvmeDriver &d, bool expect_ready) noexcept {
         if (expect_ready && (csts & (1u << 1))) return false; /* CSTS.CFS */
         return ((csts & 1u) != 0u) == expect_ready;
     });
+}
+
+/* Ends the controller's access to host memory. Needed before memory it knows about is freed when it did not
+ * confirm a reset or a command: it may still be working on what it was given. A hung controller can ignore
+ * CC.EN, so the endpoint loses Bus Master as well. The read back completes only after the writes the drive
+ * had already sent. With the link down the drive cannot reach memory, and there is nothing to access. */
+DeviceDone stop_controller_dma(NvmeDriver &d) noexcept {
+    constexpr uint32_t kUp = kPcieStatusPhylinkup | kPcieStatusDlActive;
+    if ((d.rc.rd32(platform::kPcieMiscPcieStatus) & kUp) != kUp) return DeviceDone::when(true);
+    d.bar0.wr32(kRegCc, 0u);
+    pcie::ep_wr32(d.rc, 0x04u, pcie::ep_rd32(d.rc, 0x04u) & 0xFFFFu & ~kPciBusMaster);
+    return DeviceDone::when((pcie::ep_rd32(d.rc, 0x04u) & kPciBusMaster) == 0u);
 }
 
 bool enable_controller_and_create_ioq(NvmeDriver &d) noexcept {
@@ -372,8 +396,9 @@ bool enable_host_memory(NvmeDriver &d, bool returning) noexcept {
 }
 
 /* Allocate up to the planned size in the largest chunks available, halving the chunk size when
- * contiguous memory runs short. Boot-arg pi5_nvme_hmb_mb=<MiB> changes the 128 MiB cap; 0 = off. */
-void setup_host_memory(NvmeDriver &d) noexcept {
+ * contiguous memory runs short. Boot-arg pi5_nvme_hmb_mb=<MiB> changes the 128 MiB cap; 0 = off.
+ * The drive works without the buffer. False means that the controller no longer answers. */
+bool setup_host_memory(NvmeDriver &d) noexcept {
     const auto &info = d.info;
     uint32_t cap_mb = static_cast<uint32_t>(hmb::kDefaultCapBytes >> 20);
     (void)kpi_PE_parse_boot_argn("pi5_nvme_hmb_mb", &cap_mb, sizeof(cap_mb));
@@ -383,10 +408,10 @@ void setup_host_memory(NvmeDriver &d) noexcept {
         if (info.hmpre_pages)
             klog("[PI5-NVME] HMB not offered (preferred %u pages, minimum %u, cap %u MiB)\n",
                  info.hmpre_pages, info.hmmin_pages, cap_mb);
-        return;
+        return true;
     }
     auto &h = d.hmb;
-    if (!h.list.alloc(hmb::kPageSize, hmb::kPageSize)) return;
+    if (!h.list.alloc(hmb::kPageSize, hmb::kPageSize)) return true;
     auto *entries = h.list.as<volatile hmb::Entry>();
     for (uint64_t chunk = plan.largest; chunk >= plan.smallest; chunk /= 2u) {
         while (h.bytes < plan.target && h.count < plan.entries) {
@@ -410,12 +435,15 @@ void setup_host_memory(NvmeDriver &d) noexcept {
     platform::dsb_st();
     if (!hmb::usable(h.bytes, plan) || !enable_host_memory(d, false)) {
         klog("[PI5-NVME] HMB unavailable (%llu of %llu MiB allocated)\n", h.bytes >> 20, plan.target >> 20);
+        /* A Set Features that timed out can still take effect. Reset the controller before the buffer goes. */
+        if (d.needs_reset && !enable_controller_and_create_ioq(d)) return false;
         h.release();
-        return;
+        return true;
     }
     d.info.hmb_bytes = h.bytes;
     klog("[PI5-NVME] HMB enabled: %llu MiB in %u descriptors (preferred %llu MiB)\n", h.bytes >> 20, h.count,
          (uint64_t(info.hmpre_pages) * hmb::kPageSize) >> 20);
+    return true;
 }
 
 /* Wakes every sleeping waiter whose command is done. */
@@ -433,7 +461,10 @@ bool nvme_recover_controller_locked(NvmeDriver &d) noexcept {
     klog("[PI5-NVME] Controller timeout/CFS detected; executing reset recovery #%u\n", d.resets);
     /* A controller reset disables the host memory buffer. Return the same one. */
     const bool ok = enable_controller_and_create_ioq(d) && (!d.hmb.count || enable_host_memory(d, true));
-    d.io.fail_issued(); /* CC.EN was cleared: nothing in flight will complete */
+    /* The owners of the failed commands free their buffers. After a reset nothing in flight can complete, but
+     * a controller that did not confirm the reset could still write to them. */
+    if (!ok && !stop_controller_dma(d)) klog("[PI5-NVME] the controller cannot be stopped\n");
+    d.io.fail_issued();
     wake_done_locked(d);
     if (!ok) {
         d.online = false;
@@ -572,8 +603,9 @@ bool await_io(NvmeDriver &d, int i, uint64_t timeout_us) noexcept {
                 kpi_IOLockUnlock(d.lock);
                 break;
             }
-            if (!d.io_poller) {
-                d.io_poller = polling = true;
+            if (d.io_pollers < d.io_poller_max) {
+                ++d.io_pollers;
+                polling = true;
                 kpi_IOLockUnlock(d.lock);
             } else {
                 d.io_sleeping[i] = 1u;
@@ -596,7 +628,7 @@ bool await_io(NvmeDriver &d, int i, uint64_t timeout_us) noexcept {
     }
     if (polling) { /* hand the CQ to a waiter whose command is still in flight */
         platform::ScopedIoLock guard(d.lock);
-        d.io_poller = false;
+        --d.io_pollers;
         for (uint32_t j = 0; j < kIoSlots; ++j) {
             if (d.io_sleeping[j] && !d.io.done(static_cast<int>(j))) {
                 (void)kpi_thread_wakeup_prim(&d.io_sleeping[j], true, kThreadAwakened);
@@ -765,8 +797,13 @@ struct BufferMapping {
         va = kpi_IOMemoryMap_getVirtualAddress(map);
         length = va ? kpi_IOMemoryDescriptor_getLength(md) : 0ULL;
     }
-    ~BufferMapping() {
+    ~BufferMapping() { unmap(); }
+    /* Call this before completing the request: its owner may then free the pages, and XNU panics
+     * (pmap_recycle_page) when a freed page is still mapped. */
+    void unmap() noexcept {
         if (map) kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+        map = nullptr;
+        va = 0u;
     }
     BufferMapping(const BufferMapping &) = delete;
     BufferMapping &operator=(const BufferMapping &) = delete;
@@ -844,7 +881,7 @@ bool start_rw(NvmeDriver &d, int i, IOMemoryDescriptor *md, uint64_t md_offset, 
 }
 
 /* =========================================================================
- * IOBlockStorageDevice virtual methods (`RavynPi5NVMe`)
+ * IOBlockStorageDevice virtual methods (`MalumPi5NVMe`)
  * ========================================================================= */
 const OSMetaClass *prov_getMetaClass(const void *) noexcept {
     return g_prov_meta.as_meta();
@@ -1059,7 +1096,10 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
     constexpr uint32_t kWindow = 16u;
     NvmeDriver &d = *g_nvme;
     const uint64_t sb = d.info.sector_bytes;
-    const BufferMapping mapping(buffer);
+    BufferMapping mapping(buffer);
+    /* Without a mapping there is no cache maintenance: a write would store stale memory, and a read would be
+     * overwritten by dirty lines later. */
+    if (nblks != 0u && !mapping.va) return kIOReturnNoMemory;
     mapping.sync(0u, nblks * sb);
 
     int win_slot[kWindow];
@@ -1114,6 +1154,7 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
     while (used > 0u)
         finish_oldest();
     if (!is_write) mapping.sync(0u, nblks * sb);
+    mapping.unmap();
 
     const IOReturn st = good_until == nblks ? kIOReturnSuccess : kIOReturnIOError;
     if (completion && completion->action)
@@ -1211,6 +1252,15 @@ bool shutdown_notify() noexcept {
     return done;
 }
 
+/* Starts the controller. On failure the driver is freed, after the controller has lost access to it. */
+bool start_controller(NvmeDriver *drv) noexcept {
+    if (enable_controller_and_create_ioq(*drv) && nvme_identify_and_smart(*drv) && setup_host_memory(*drv))
+        return true;
+    klog("[PI5-NVME] NVMe controller init/Identify failed\n");
+    cleanup_driver(drv, stop_controller_dma(*drv));
+    return false;
+}
+
 bool register_nvme() noexcept {
     if (g_nvme && g_nvme->online) return true;
 
@@ -1281,7 +1331,7 @@ bool register_nvme() noexcept {
         !drv->slot_pages.alloc(kIoSlots * kPrpPageSize, 4096u) ||
         !init_queue_pair(drv->admin_q, 0u, kAdminQDepth) || !init_queue_pair(drv->io_q, 1u, kIoQDepth)) {
         klog("[PI5-NVME] Failed to map BAR0 @ 0x%llx or allocate DMA rings\n", bar0_pa);
-        cleanup_driver(drv);
+        cleanup_driver(drv, DeviceDone::never_given());
         return false;
     }
 
@@ -1291,13 +1341,12 @@ bool register_nvme() noexcept {
     drv->db_stride_bytes = 4u << ((cap >> 32) & 0xFu);
     const uint32_t to_500ms = static_cast<uint32_t>((cap >> 24) & 0xFFu);
     drv->timeout_ms = (to_500ms ? to_500ms : 10u) * 500u;
+    uint32_t pollers = 1u;
+    (void)kpi_PE_parse_boot_argn("malum_nvme_pollers", &pollers, sizeof(pollers));
+    drv->io_poller_max = pollers < 1u ? 1u : pollers > kIoSlots ? kIoSlots : pollers;
+    if (drv->io_poller_max != 1u) klog("[PI5-NVME] %u I/O waiters poll the CQ\n", drv->io_poller_max);
 
-    if (!enable_controller_and_create_ioq(*drv) || !nvme_identify_and_smart(*drv)) {
-        klog("[PI5-NVME] NVMe controller init/Identify failed\n");
-        cleanup_driver(drv);
-        return false;
-    }
-    setup_host_memory(*drv);
+    if (!start_controller(drv)) return false;
 
     drv->online = true;
     drv->info.online = true;
@@ -1314,9 +1363,9 @@ bool register_nvme() noexcept {
          drv->info.smart.temperature_k > 273u ? (drv->info.smart.temperature_k - 273u) : 0u);
 
     void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
-    if (!g_prov_meta.init("RavynPi5NVMeController", &kpi_gMetaClass_IOService, kProvInstanceSize,
+    if (!g_prov_meta.init("MalumPi5NVMeController", &kpi_gMetaClass_IOService, kProvInstanceSize,
                           meta_alloc_null) ||
-        !g_blk_meta.init("RavynPi5NVMe", &kpi_gMetaClass_IOBlockStorageDevice, kBlkInstanceSize,
+        !g_blk_meta.init("MalumPi5NVMe", &kpi_gMetaClass_IOBlockStorageDevice, kBlkInstanceSize,
                          meta_alloc_null)) {
         if (mod) kpi_OSMetaClass_postModLoad(mod);
         return false;
@@ -1341,7 +1390,7 @@ bool register_nvme() noexcept {
     install_vptr(prov, g_prov_vptr);
     kpi_OSMetaClass_instanceConstructed(g_prov_meta.as_meta());
     if (!kpi_IOService_init(prov, nullptr)) return false;
-    kpi_IORegistryEntry_setName(prov, "RavynPi5NVMeController", nullptr);
+    kpi_IORegistryEntry_setName(prov, "MalumPi5NVMeController", nullptr);
     kpi_IORegistryEntry_setPropStr(prov, "Model", drv->info.model);
     kpi_IORegistryEntry_setPropStr(prov, "Serial Number", drv->info.serial);
     kpi_IORegistryEntry_setPropStr(prov, "Firmware Revision", drv->info.firmware);
@@ -1384,7 +1433,7 @@ bool register_nvme() noexcept {
     install_vptr(blk, g_blk_vptr);
     kpi_OSMetaClass_instanceConstructed(g_blk_meta.as_meta());
     if (!kpi_IOBlockStorageDevice_init(blk, nullptr)) return false; /* see usb_storage_rp1.cpp */
-    kpi_IORegistryEntry_setName(blk, "RavynPi5NVMe", nullptr);
+    kpi_IORegistryEntry_setName(blk, "MalumPi5NVMe", nullptr);
     storage_props::publish(blk, {nullptr, drv->info.model, drv->info.firmware, drv->info.serial,
                                  "Solid State", "PCI-Express", "Internal"});
     /* IOBlockStorageDriver copies these at start: Unmap routes APFS TRIM to doUnmap. */
@@ -1492,4 +1541,4 @@ void poll_smart(uint32_t now_ms) noexcept {
     }
 }
 
-} // namespace ravyn::nvme
+} // namespace malum::nvme

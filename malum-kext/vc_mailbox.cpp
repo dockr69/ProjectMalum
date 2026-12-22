@@ -1,6 +1,7 @@
 /* Clean-room BCM2712 VideoCore Property Mailbox implementation. */
 
 #include "vc_mailbox.hpp"
+#include "malum_platform.hpp"
 #include "nvme_bcm2712.hpp"
 #include "board_info.hpp"
 #include "status_bcm2712.hpp"
@@ -8,13 +9,12 @@
 #include "clock_policy.hpp"
 #include "cpu_dvfs_governor.hpp"
 #include "cpu_report.hpp"
-#include "eth_rp1_macb.hpp"
 #include "fan_control.hpp"
 #include "mbox_protocol.hpp"
 #include "pmic_rails.hpp"
 #include "malum_v3d_service.hpp"
 
-namespace ravyn::mbox {
+namespace malum::mbox {
 
 namespace {
 
@@ -95,10 +95,10 @@ bool call_property_locked(uint32_t *words, uint32_t count, uint64_t timeout_us) 
     if (!ok && !g_timeout_logged) {
         if (stats.tx_timeout) {
             g_timeout_logged = true;
-            klog("[RAVYN-MBOX] timeout waiting for mailbox full clear (tag=0x%08x)\n", req_tag);
+            klog("[MALUM-MBOX] timeout waiting for mailbox full clear (tag=0x%08x)\n", req_tag);
         } else if (stats.rx_timeout) {
             g_timeout_logged = true;
-            klog("[RAVYN-MBOX] timeout waiting for property reply (tag=0x%08x drained=%u discarded=%u)\n",
+            klog("[MALUM-MBOX] timeout waiting for property reply (tag=0x%08x drained=%u discarded=%u)\n",
                  req_tag, stats.drained, stats.discarded);
         }
     }
@@ -153,7 +153,7 @@ bool apply_target_clocks(bool log_result) noexcept {
             const bool read = get_clock_rate(kClkArm, &cur);
             g.clocks.requested.arm = read ? cur : 0u;
             publish_clock_mirrors_locked();
-            klog("[RAVYN-MBOX] ARM clock set to %u MHz failed; target now %u MHz%s\n", writes.arm / 1000000u,
+            klog("[MALUM-MBOX] ARM clock set to %u MHz failed; target now %u MHz%s\n", writes.arm / 1000000u,
                  read ? cur / 1000000u : 0u, read ? "" : " (unread)");
         }
     }
@@ -164,7 +164,7 @@ bool apply_target_clocks(bool log_result) noexcept {
             const bool read = get_clock_rate(kClkV3d, &cur);
             g.clocks.requested.v3d = read ? cur : 0u;
             publish_clock_mirrors_locked();
-            klog("[RAVYN-MBOX] V3D clock set to %u MHz failed; target now %u MHz%s\n", writes.v3d / 1000000u,
+            klog("[MALUM-MBOX] V3D clock set to %u MHz failed; target now %u MHz%s\n", writes.v3d / 1000000u,
                  read ? cur / 1000000u : 0u, read ? "" : " (unread)");
         }
     }
@@ -173,7 +173,7 @@ bool apply_target_clocks(bool log_result) noexcept {
     if (log_result && arm_ok && writes.arm != 0u) {
         uint32_t meas = 0;
         get_clock_measured(kClkArm, &meas);
-        klog("[RAVYN-MBOX] ARM clock target=%u MHz -> actual=%u MHz (meas=%u MHz)\n", writes.arm / 1000000u,
+        klog("[MALUM-MBOX] ARM clock target=%u MHz -> actual=%u MHz (meas=%u MHz)\n", writes.arm / 1000000u,
              arm_actual / 1000000u, meas / 1000000u);
     }
     return arm_ok && v3d_ok;
@@ -189,7 +189,7 @@ bool poll_throttle() noexcept {
     for (unsigned i = 0; i < 4; ++i) {
         const uint32_t bit = 1u << i;
         if (changed & bit)
-            klog("[RAVYN-PWR] %s now=%u has occurred=%u (flags=0x%x)\n", names[i], (sample & bit) ? 1u : 0u,
+            klog("[MALUM-PWR] %s now=%u has occurred=%u (flags=0x%x)\n", names[i], (sample & bit) ? 1u : 0u,
                  (g.throttle.sticky & bit) ? 1u : 0u, sample);
     }
     return true;
@@ -248,7 +248,7 @@ void thermal_watchdog_thread(void *) {
         const auto step = wd.step(read_ok, raw_temp);
         if (step.implausible && !bad_temp_logged) {
             bad_temp_logged = true;
-            klog("[RAVYN-THERMAL] rejecting implausible die temp raw=0x%08x (%d mC), fail=%u/%u\n", raw_temp,
+            klog("[MALUM-THERMAL] rejecting implausible die temp raw=0x%08x (%d mC), fail=%u/%u\n", raw_temp,
                  static_cast<int>(static_cast<int32_t>(raw_temp)), step.consecutive_failures,
                  wd.fail_safe_threshold);
         }
@@ -272,29 +272,29 @@ void thermal_watchdog_thread(void *) {
             hot = next_hot;
             if (next_hot && step.fail_safe) {
                 if (arm_ok && v3d_ok)
-                    klog("[RAVYN-THERMAL] %u consecutive temp failures -> fail-safe clocks (%u/%u MHz%s)\n",
+                    klog("[MALUM-THERMAL] %u consecutive temp failures -> fail-safe clocks (%u/%u MHz%s)\n",
                          step.consecutive_failures, cap.arm / 1000000u, cap.v3d / 1000000u,
                          governed ? ", dvfs-capped" : "");
                 else
-                    klog("[RAVYN-THERMAL] %u consecutive temp failures -> fail-safe clock set FAILED "
+                    klog("[MALUM-THERMAL] %u consecutive temp failures -> fail-safe clock set FAILED "
                          "(arm=%s v3d=%s)\n",
                          step.consecutive_failures, arm_ok ? "ok" : "failed", v3d_ok ? "ok" : "failed");
             } else if (next_hot) {
                 if (arm_ok && v3d_ok)
-                    klog("[RAVYN-THERMAL] die=%u.%u C >= 82.0 C -> safe clocks (%u/%u MHz%s)\n",
+                    klog("[MALUM-THERMAL] die=%u.%u C >= 82.0 C -> safe clocks (%u/%u MHz%s)\n",
                          step.temp_millic_u / 1000u, (step.temp_millic_u % 1000u) / 100u, cap.arm / 1000000u,
                          cap.v3d / 1000000u, governed ? ", dvfs-capped" : "");
                 else
-                    klog("[RAVYN-THERMAL] die=%u.%u C >= 82.0 C -> safe clock set FAILED (arm=%s v3d=%s)\n",
+                    klog("[MALUM-THERMAL] die=%u.%u C >= 82.0 C -> safe clock set FAILED (arm=%s v3d=%s)\n",
                          step.temp_millic_u / 1000u, (step.temp_millic_u % 1000u) / 100u,
                          arm_ok ? "ok" : "failed", v3d_ok ? "ok" : "failed");
             } else {
                 if (arm_ok && v3d_ok)
-                    klog("[RAVYN-THERMAL] die=%u.%u C -> restored clocks (%u/%u MHz%s)\n",
+                    klog("[MALUM-THERMAL] die=%u.%u C -> restored clocks (%u/%u MHz%s)\n",
                          step.temp_millic_u / 1000u, (step.temp_millic_u % 1000u) / 100u, cap.arm / 1000000u,
                          cap.v3d / 1000000u, governed ? ", dvfs-uncapped" : "");
                 else
-                    klog("[RAVYN-THERMAL] die=%u.%u C -> clock restore FAILED\n", step.temp_millic_u / 1000u,
+                    klog("[MALUM-THERMAL] die=%u.%u C -> clock restore FAILED\n", step.temp_millic_u / 1000u,
                          (step.temp_millic_u % 1000u) / 100u);
             }
         }
@@ -309,9 +309,9 @@ bool init() noexcept {
     if (g.ready) return true;
     g.lock = kpi_IOLockAlloc();
     g.policy_lock = kpi_IOLockAlloc();
-    if (!g.lock || !g.policy_lock) return false;
+    if (!g.lock || !g.policy_lock || !ddc_init()) return false;
     if (!g.reg.map(kVcMboxPhys, 0x1000u) || !g.dma.map(kMboxDmaPhys, 0x1000u)) {
-        klog("[RAVYN-MBOX] failed to map VideoCore mailbox MMIO/DMA\n");
+        klog("[MALUM-MBOX] failed to map VideoCore mailbox MMIO/DMA\n");
         return false;
     }
     g.ready = true;
@@ -333,10 +333,10 @@ bool init() noexcept {
     query_u32(kTagGetMaxTemp, 0u, &max_temp);
     const bool throttle_ok = poll_throttle();
 
-    klog("[RAVYN-MBOX] BCM2712 rev=0x%x temp=%u.%u C (max=%u.%u C) throttled=0x%x%s\n", g.board_rev,
+    klog("[MALUM-MBOX] BCM2712 rev=0x%x temp=%u.%u C (max=%u.%u C) throttled=0x%x%s\n", g.board_rev,
          temp / 1000u, (temp % 1000u) / 100u, max_temp / 1000u, (max_temp % 1000u) / 100u, g.throttle.raw,
          throttle_ok ? "" : " (read failed)");
-    klog("[RAVYN-MBOX] CLOCKS ARM=%u/%u MHz (meas=%u) V3D=%u/%u MHz CORE=%u/%u MHz EMMC2=%u MHz\n",
+    klog("[MALUM-MBOX] CLOCKS ARM=%u/%u MHz (meas=%u) V3D=%u/%u MHz CORE=%u/%u MHz EMMC2=%u MHz\n",
          arm_cur / 1000000u, g.clocks.arm.high / 1000000u, arm_meas / 1000000u, v3d_cur / 1000000u,
          g.clocks.v3d.high / 1000000u, core_cur / 1000000u, g.core_max_hz / 1000000u, emmc_cur / 1000000u);
 
@@ -346,10 +346,10 @@ bool init() noexcept {
 
     g.clocks.start({req_arm_mhz, req_v3d_mhz});
     if (req_arm_mhz && static_cast<uint64_t>(req_arm_mhz) * 1000000ull != g.clocks.requested.arm)
-        klog("[RAVYN-MBOX] pi5_arm_mhz=%u MHz clamped to %u MHz (range %u..%u MHz)\n", req_arm_mhz,
+        klog("[MALUM-MBOX] pi5_arm_mhz=%u MHz clamped to %u MHz (range %u..%u MHz)\n", req_arm_mhz,
              g.clocks.requested.arm / 1000000u, g.clocks.arm.low / 1000000u, g.clocks.arm.high / 1000000u);
     if (req_v3d_mhz && static_cast<uint64_t>(req_v3d_mhz) * 1000000ull != g.clocks.requested.v3d)
-        klog("[RAVYN-MBOX] pi5_v3d_mhz=%u MHz clamped to %u MHz (range %u..%u MHz)\n", req_v3d_mhz,
+        klog("[MALUM-MBOX] pi5_v3d_mhz=%u MHz clamped to %u MHz (range %u..%u MHz)\n", req_v3d_mhz,
              g.clocks.requested.v3d / 1000000u, g.clocks.v3d.low / 1000000u, g.clocks.v3d.high / 1000000u);
     publish_clock_mirrors_locked();
 
@@ -359,12 +359,12 @@ bool init() noexcept {
     g.pmic_period_s = pmic_s;
 
     apply_target_clocks(true);
-    klog("[RAVYN-MBOX] Starting thermal watchdog thread...\n");
+    klog("[MALUM-MBOX] Starting thermal watchdog thread...\n");
     kpi_IOCreateThread(thermal_watchdog_thread, nullptr);
-    klog("[RAVYN-MBOX] Starting low-priority telemetry poller thread...\n");
+    klog("[MALUM-MBOX] Starting low-priority telemetry poller thread...\n");
     kpi_IOCreateThread(telemetry_poller_thread, nullptr);
     cpu_dvfs_start();
-    klog("[RAVYN-MBOX] Mailbox ready!\n");
+    klog("[MALUM-MBOX] Mailbox ready!\n");
     return true;
 }
 
@@ -579,37 +579,11 @@ bool get_physical_wh(uint32_t *out_w, uint32_t *out_h) noexcept {
     return (*out_w > 0u && *out_h > 0u);
 }
 
-bool set_display_num(uint32_t display_id) noexcept {
-    if (!g.ready) return false;
-    uint32_t req[7] = {28u, 0u, 0x00048013u, 4u, 4u, display_id, 0u};
-    return call_property(req, 7u) && board::tag_reply(req[4], 0u, 0x00048013u, req[2], 4u, req[3]);
-}
-
 namespace {
-uint32_t g_edid_display_id = 0xffffffffu;
-
-bool edid_sum_ok(const uint8_t *b) noexcept {
-    uint8_t sum = 0u;
-    for (uint32_t i = 0; i < 128u; ++i)
-        sum = static_cast<uint8_t>(sum + b[i]);
-    return sum == 0u;
-}
-
-bool edid_header_ok(const uint8_t *b) noexcept {
-    static constexpr uint8_t kHeader[8] = {0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u};
-    for (uint32_t i = 0; i < 8u; ++i)
-        if (b[i] != kHeader[i]) return false;
-    return edid_sum_ok(b);
-}
-
 bool edid_block_ok(uint32_t block_num, const uint8_t *b) noexcept {
     return block_num == 0u ? edid_header_ok(b) : (b[0] != 0u && edid_sum_ok(b));
 }
 } // namespace
-
-uint32_t edid_display_id() noexcept {
-    return g_edid_display_id;
-}
 
 bool get_edid_block(uint32_t block_num, uint8_t out_block[128]) noexcept {
     if (!g.ready || !out_block) return false;
@@ -651,209 +625,10 @@ bool get_edid_block(uint32_t block_num, uint8_t out_block[128]) noexcept {
         if (call_property(r, 40u) && board::tag_reply(r[4], 0u, 0x00030023u, r[2], 136u, r[3]) &&
             edid_block_ok(block_num, reinterpret_cast<const uint8_t *>(&r[7]))) {
             mem_copy(out_block, &r[7], 128u);
-            g_edid_display_id = ids[i];
             return true;
         }
     }
     return false;
-}
-
-/* ---- BCM2712 HDMI DDC I2C (ported from Pectin, 60541f9, by Cosmo; used with permission) ---- */
-namespace {
-
-inline constexpr uint64_t kBcm2712DdcPhys[2] = {0x107d508200ULL, 0x107d508280ULL};
-inline constexpr uint32_t kBscRegChipAddr = 0x00u;
-inline constexpr uint32_t kBscRegDataIn0 = 0x04u;
-inline constexpr uint32_t kBscRegCnt = 0x24u;
-inline constexpr uint32_t kBscRegCtl = 0x28u;
-inline constexpr uint32_t kBscRegIicEn = 0x2cu;
-inline constexpr uint32_t kBscRegDataOut0 = 0x30u;
-inline constexpr uint32_t kBscRegCtlHi = 0x50u;
-
-inline constexpr uint32_t kBscCtlDtfWr = 0x00u;
-inline constexpr uint32_t kBscCtlDtfRd = 0x01u;
-inline constexpr uint32_t kBscCtl93k = 0x80u;
-inline constexpr uint32_t kBscCtlHiData4B = 0x40u;
-inline constexpr uint32_t kBscIicEnable = 0x01u;
-inline constexpr uint32_t kBscIicIntrp = 0x02u;
-inline constexpr uint32_t kBscIicNoAck = 0x04u;
-inline constexpr uint32_t kBscIicRestart = 0x40u;
-
-MmioRegion g_ddc[2]{};
-
-bool ddc_region(uint32_t port, MmioRegion &out) noexcept {
-    if (port >= 2u) return false;
-    if (!g_ddc[port].valid() && !g_ddc[port].map(kBcm2712DdcPhys[port], 0x58u)) return false;
-    out = g_ddc[port];
-    return true;
-}
-
-bool bsc_wait_intrp(const MmioRegion &bsc, uint32_t *out_st) noexcept {
-    const uint64_t t0 = now_usec();
-    uint32_t st = 0u;
-    while (now_usec() - t0 < 30000ULL) {
-        st = bsc.rd32(kBscRegIicEn);
-        if ((st & kBscIicIntrp) != 0u) break;
-        udelay(20u);
-    }
-    if (out_st) *out_st = st;
-    return (st & kBscIicIntrp) != 0u && (st & kBscIicNoAck) == 0u;
-}
-
-bool bsc_ddc_read_32(const MmioRegion &bsc, uint8_t reg_off, uint8_t out[32], uint32_t clk_bits,
-                     uint32_t *out_st) noexcept {
-    bsc.wr32(kBscRegIicEn, 0u);
-    bsc.wr32(kBscRegCtlHi, kBscCtlHiData4B);
-
-    bsc.wr32(kBscRegChipAddr, 0x50u << 1);
-    bsc.wr32(kBscRegDataIn0, static_cast<uint32_t>(reg_off));
-    bsc.wr32(kBscRegCnt, 1u);
-    bsc.wr32(kBscRegCtl, clk_bits | kBscCtlDtfWr);
-    bsc.wr32(kBscRegIicEn, kBscIicRestart | kBscIicEnable);
-    if (!bsc_wait_intrp(bsc, out_st)) {
-        bsc.wr32(kBscRegIicEn, 0u);
-        return false;
-    }
-    bsc.wr32(kBscRegIicEn, kBscIicRestart);
-
-    bsc.wr32(kBscRegChipAddr, (0x50u << 1) | 1u);
-    bsc.wr32(kBscRegCnt, 32u);
-    bsc.wr32(kBscRegCtl, clk_bits | kBscCtlDtfRd);
-    bsc.wr32(kBscRegIicEn, kBscIicEnable);
-    if (!bsc_wait_intrp(bsc, out_st)) {
-        bsc.wr32(kBscRegIicEn, 0u);
-        return false;
-    }
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        const uint32_t w = bsc.rd32(kBscRegDataOut0 + i * 4u);
-        out[i * 4u + 0u] = static_cast<uint8_t>(w & 0xFFu);
-        out[i * 4u + 1u] = static_cast<uint8_t>((w >> 8) & 0xFFu);
-        out[i * 4u + 2u] = static_cast<uint8_t>((w >> 16) & 0xFFu);
-        out[i * 4u + 3u] = static_cast<uint8_t>((w >> 24) & 0xFFu);
-    }
-    bsc.wr32(kBscRegIicEn, 0u);
-    return true;
-}
-
-bool bsc_ddc_read_block(const MmioRegion &bsc, uint32_t base_off, uint8_t block[128], uint32_t clk_bits,
-                        uint32_t *out_st) noexcept {
-    for (uint32_t off = 0u; off < 128u; off += 32u) {
-        if (!bsc_ddc_read_32(bsc, static_cast<uint8_t>(base_off + off), block + off, clk_bits, out_st)) {
-            return false;
-        }
-    }
-    return true;
-}
-
-bool read_ddc_edid_mask(uint32_t port_mask, uint8_t out_edid[256], uint32_t *out_len, uint32_t *out_port,
-                        uint32_t *out_attempts) noexcept {
-    if (!out_edid || !out_len) return false;
-    *out_len = 0u;
-    if (out_attempts) *out_attempts = 0u;
-    mem_zero(out_edid, 256u);
-
-    constexpr uint32_t kDdcMaxAttempts = 3u;
-    constexpr uint32_t kDdcRetryDelayMs = 150u;
-    constexpr uint64_t kDdcTotalBudgetUs = 500000ULL;
-
-    MmioRegion bsc[2]{};
-    bool any_mapped = false;
-    for (uint32_t port = 0u; port < 2u; ++port) {
-        if ((port_mask & (1u << port)) != 0u && ddc_region(port, bsc[port])) any_mapped = true;
-    }
-    if (!any_mapped) return false;
-
-    const uint64_t start_us = now_usec();
-    for (uint32_t attempt = 1u; attempt <= kDdcMaxAttempts; ++attempt) {
-        if (out_attempts) *out_attempts = attempt;
-        for (uint32_t port = 0u; port < 2u; ++port) {
-            if (!bsc[port].valid()) continue;
-            const uint32_t init_ctl = bsc[port].rd32(kBscRegCtl);
-            const uint32_t clk_bits = (init_ctl & 0x80u) ? (init_ctl & 0xB0u) : kBscCtl93k;
-            uint32_t last_st = 0u;
-            const bool rd_ok = bsc_ddc_read_block(bsc[port], 0u, out_edid, clk_bits, &last_st);
-            if (!rd_ok || !edid_header_ok(out_edid)) {
-                bsc[port].wr32(kBscRegIicEn, 0u);
-                mem_zero(out_edid, 128u);
-                continue;
-            }
-            uint32_t len = 128u;
-            if (out_edid[126] >= 1u) {
-                for (uint32_t ext_try = 0u; ext_try < 2u; ++ext_try) {
-                    uint32_t st1 = 0u;
-                    if (bsc_ddc_read_block(bsc[port], 128u, out_edid + 128u, clk_bits, &st1) &&
-                        edid_sum_ok(out_edid + 128u)) {
-                        len = 256u;
-                        break;
-                    }
-                    bsc[port].wr32(kBscRegIicEn, 0u);
-                    mem_zero(out_edid + 128u, 128u);
-                    if (ext_try == 0u) kpi_IOSleep(10u);
-                }
-            }
-            *out_len = len;
-            if (out_port) *out_port = port;
-            return true;
-        }
-        if (attempt < kDdcMaxAttempts) {
-            const uint64_t elapsed_us = now_usec() - start_us;
-            if (elapsed_us >= kDdcTotalBudgetUs) break;
-            const uint32_t rem_ms = static_cast<uint32_t>((kDdcTotalBudgetUs - elapsed_us) / 1000ULL);
-            if (rem_ms < 20u) break;
-            kpi_IOSleep((rem_ms < kDdcRetryDelayMs) ? rem_ms : kDdcRetryDelayMs);
-        }
-    }
-    return false;
-}
-
-} // namespace
-
-DdcProbe probe_ddc(uint32_t port, uint8_t out_head[32], uint32_t *out_st) noexcept {
-    if (out_st) *out_st = 0u;
-    if (!out_head) return DdcProbe::kUnavailable;
-    mem_zero(out_head, 32u);
-    MmioRegion bsc{};
-    if (!ddc_region(port, bsc)) return DdcProbe::kUnavailable;
-    const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
-    const uint32_t clk_bits = (init_ctl & 0x80u) ? (init_ctl & 0xB0u) : kBscCtl93k;
-    if (!bsc_ddc_read_32(bsc, 0u, out_head, clk_bits, out_st)) {
-        bsc.wr32(kBscRegIicEn, 0u);
-        return DdcProbe::kNoAnswer;
-    }
-    static constexpr uint8_t kHeader[8] = {0x00u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0x00u};
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        if (out_head[i] != kHeader[i]) return DdcProbe::kNotEdid;
-    }
-    return DdcProbe::kEdid;
-}
-
-bool read_ddc_edid(uint8_t out_edid[256], uint32_t *out_len, uint32_t *out_port,
-                   uint32_t *out_attempts) noexcept {
-    return read_ddc_edid_mask(3u, out_edid, out_len, out_port, out_attempts);
-}
-
-bool read_ddc_edid_on_port(uint32_t port, uint8_t out_edid[256], uint32_t *out_len,
-                           uint32_t *out_attempts) noexcept {
-    if (port >= 2u) return false;
-    return read_ddc_edid_mask(1u << port, out_edid, out_len, nullptr, out_attempts);
-}
-
-bool scdc_write(uint32_t port, uint8_t reg, uint8_t val) noexcept {
-    MmioRegion bsc{};
-    if (!ddc_region(port, bsc)) return false;
-    const uint32_t init_ctl = bsc.rd32(kBscRegCtl);
-    const uint32_t clk_bits = (init_ctl & 0x80u) ? (init_ctl & 0xB0u) : kBscCtl93k;
-    bsc.wr32(kBscRegIicEn, 0u);
-    bsc.wr32(kBscRegCtlHi, kBscCtlHiData4B);
-    bsc.wr32(kBscRegChipAddr, 0x54u << 1);
-    bsc.wr32(kBscRegDataIn0, static_cast<uint32_t>(reg) | (static_cast<uint32_t>(val) << 8));
-    bsc.wr32(kBscRegCnt, 2u);
-    bsc.wr32(kBscRegCtl, clk_bits | kBscCtlDtfWr);
-    bsc.wr32(kBscRegIicEn, kBscIicEnable);
-    uint32_t st = 0u;
-    const bool ok = bsc_wait_intrp(bsc, &st);
-    bsc.wr32(kBscRegIicEn, 0u);
-    return ok;
 }
 
 bool get_rtc_reg(uint32_t reg_id, uint32_t *out_val) noexcept {
@@ -968,7 +743,7 @@ bool set_target_clocks(uint32_t arm_mhz, uint32_t v3d_mhz, uint32_t *actual_arm_
                 publish_clock_mirrors_locked();
             } else {
                 accepted = false;
-                klog("[RAVYN-MBOX] ARM clock set to %u MHz failed (target remains %u MHz)\n", req / 1000000u,
+                klog("[MALUM-MBOX] ARM clock set to %u MHz failed (target remains %u MHz)\n", req / 1000000u,
                      g.clocks.requested.arm / 1000000u);
                 (void)get_clock_rate(kClkArm, &a_hz);
             }
@@ -985,7 +760,7 @@ bool set_target_clocks(uint32_t arm_mhz, uint32_t v3d_mhz, uint32_t *actual_arm_
             publish_clock_mirrors_locked();
         } else {
             accepted = false;
-            klog("[RAVYN-MBOX] V3D clock set to %u MHz failed (target remains %u MHz)\n", req / 1000000u,
+            klog("[MALUM-MBOX] V3D clock set to %u MHz failed (target remains %u MHz)\n", req / 1000000u,
                  g.clocks.requested.v3d / 1000000u);
             (void)get_clock_rate(kClkV3d, &v_hz);
         }
@@ -1006,7 +781,7 @@ bool set_target_clocks(uint32_t arm_mhz, uint32_t v3d_mhz, uint32_t *actual_arm_
  * configured target so the fan controller's 68 C overclock safeguard lock stays in charge. */
 namespace {
 
-namespace dv = ravyn::dvfs;
+namespace dv = malum::dvfs;
 
 constexpr uint32_t kDvfsBootHoldMs = 60000u;
 constexpr uint32_t kDvfsPublishMs = 2000u;
@@ -1145,7 +920,7 @@ bool dvfs_set_hz(uint32_t hz, uint32_t skip_turbo, uint32_t *ack_out, bool relea
         ++gd.set_failures;
         ++gd.consecutive_failures;
         if (gd.set_failures <= 4u)
-            klog("[RAVYN-DVFS] SET_CLOCK_RATE(ARM, %u MHz) not honoured: call=%u ack=%u MHz\n", hz / 1000000u,
+            klog("[MALUM-DVFS] SET_CLOCK_RATE(ARM, %u MHz) not honoured: call=%u ack=%u MHz\n", hz / 1000000u,
                  called ? 1u : 0u, ack / 1000000u);
         return false;
     }
@@ -1167,7 +942,7 @@ bool dvfs_keep_v3d(uint32_t *fw_hz_out) noexcept {
     if (!restore) return !want || (cur && dv::ack_exact(want, cur));
     ++gd.v3d_restores;
     if (gd.v3d_restores <= 4u)
-        klog("[RAVYN-DVFS] V3D was %u MHz after ARM change; requested %u MHz -> %u MHz\n", cur / 1000000u,
+        klog("[MALUM-DVFS] V3D was %u MHz after ARM change; requested %u MHz -> %u MHz\n", cur / 1000000u,
              want / 1000000u, ack / 1000000u);
     return dv::ack_exact(want, ack);
 }
@@ -1230,7 +1005,7 @@ void dvfs_probe_level(uint32_t hz, DvfsProbe &p) noexcept {
     p.loop_ticks = dvfs_time_loop_ticks();
     p.counter_hz = dvfs_measure_counter_hz();
     const uint64_t loop_mhz = p.loop_ticks ? ((1ull << 20) * f) / p.loop_ticks / 1000000u : 0u;
-    klog("[RAVYN-DVFS] probe %u MHz: set=%u ack=%u MHz (%llu us) rate=%u meas=%u MHz "
+    klog("[MALUM-DVFS] probe %u MHz: set=%u ack=%u MHz (%llu us) rate=%u meas=%u MHz "
          "V3D=%u (fw %u) CORE=%u MHz turbo=%u Vcore=%u uV loop=%llu ticks "
          "(~%llu MHz at 1 it/cycle) counter=%llu Hz\n",
          hz / 1000000u, p.set_ok ? 1u : 0u, p.ack_hz / 1000000u, static_cast<unsigned long long>(p.set_us),
@@ -1249,7 +1024,7 @@ bool dvfs_self_test() noexcept {
     const uint32_t hi = gd.table.hz[hi_idx];
     if (hi <= lo) {
         dv::append_str(gd.selftest, sizeof(gd.selftest), 0u, "FAIL: ceiling leaves only one ARM level");
-        klog("[RAVYN-DVFS] self-test %s\n", gd.selftest);
+        klog("[MALUM-DVFS] self-test %s\n", gd.selftest);
         return false;
     }
     const uint32_t mid = gd.table.hz[hi_idx / 2u];
@@ -1268,7 +1043,7 @@ bool dvfs_self_test() noexcept {
         if (mid_used && !(pm.set_ok && dv::ack_exact(mid, pm.ack_hz))) {
             dv::collapse_to_endpoints(gd.table);
             gd.st.idx = dv::index_of_rate(gd.table, gd.cur_hz);
-            klog("[RAVYN-DVFS] firmware answered %u MHz for %u MHz: using only %u and %u MHz\n",
+            klog("[MALUM-DVFS] firmware answered %u MHz for %u MHz: using only %u and %u MHz\n",
                  pm.ack_hz / 1000000u, mid / 1000000u, gd.table.hz[0] / 1000000u, gd.table.hz[1] / 1000000u);
         }
 
@@ -1304,7 +1079,7 @@ bool dvfs_self_test() noexcept {
             }
         }
         if (!why || !retryable) break;
-        klog("[RAVYN-DVFS] self-test attempt %u transient (%s), retrying...\n", attempt + 1u, why);
+        klog("[MALUM-DVFS] self-test attempt %u transient (%s), retrying...\n", attempt + 1u, why);
     }
 
     uint32_t pos = 0;
@@ -1341,7 +1116,7 @@ bool dvfs_self_test() noexcept {
         pos = dv::append_str(st, cap, pos, why);
         (void)dv::append_str(st, cap, pos, ")");
     }
-    klog("[RAVYN-DVFS] self-test %s\n", gd.selftest);
+    klog("[MALUM-DVFS] self-test %s\n", gd.selftest);
     return why == nullptr;
 }
 
@@ -1371,7 +1146,7 @@ void dvfs_summary() noexcept {
     get_temperature(&temp);
     const uint64_t avg = gd.load_ms ? gd.load_weighted / gd.load_ms : 0u;
     (void)dv::format_time_in_state(gd.table, gd.tis_ns, g_tis_text, sizeof(g_tis_text));
-    klog("[RAVYN-DVFS] %s arm=%u MHz meas=%u MHz ceiling=%u MHz busiest-cpu load avg=%llu.%llu%% "
+    klog("[MALUM-DVFS] %s arm=%u MHz meas=%u MHz ceiling=%u MHz busiest-cpu load avg=%llu.%llu%% "
          "peak=%u.%u%% transitions=%llu set-failures=%llu v3d-restores=%llu die=%u.%u C tis[s] %s\n",
          gd.state, gd.cur_hz / 1000000u, meas / 1000000u, dvfs_ceiling_hz() / 1000000u,
          static_cast<unsigned long long>(avg / 10u), static_cast<unsigned long long>(avg % 10u),
@@ -1388,7 +1163,7 @@ void dvfs_give_up(const char *why) noexcept {
     dvfs_set_hz(dvfs_ceiling_hz(), 0u, nullptr, true);
     (void)dvfs_keep_v3d(nullptr);
     dvfs_set_state_text("off (self-test or mailbox failure)");
-    klog("[RAVYN-DVFS] governor off: %s; ARM back at %u MHz\n", why, gd.cur_hz / 1000000u);
+    klog("[MALUM-DVFS] governor off: %s; ARM back at %u MHz\n", why, gd.cur_hz / 1000000u);
 }
 
 void cpu_dvfs_thread(void *) {
@@ -1405,7 +1180,7 @@ void cpu_dvfs_thread(void *) {
     }
     if (gd.enabled) {
         dvfs_set_state_text("ondemand");
-        klog("[RAVYN-DVFS] governor on: %u levels %u..%u MHz (ceiling %u MHz), sample %u ms, up %u%%, "
+        klog("[MALUM-DVFS] governor on: %u levels %u..%u MHz (ceiling %u MHz), sample %u ms, up %u%%, "
              "target %u%%, down factor %u, skip_turbo=%u\n",
              gd.table.count, gd.table.hz[0] / 1000000u, gd.table.hz[gd.table.count - 1u] / 1000000u,
              dvfs_ceiling_hz() / 1000000u, gd.sample_ms, gd.params.up_permille / 10u,
@@ -1489,14 +1264,14 @@ void cpu_dvfs_start() noexcept {
     kpi_PE_parse_boot_argn("malum_cpu_report", &report_on, sizeof(report_on));
     if (report_on != 0u && gd.table.count >= 2u && cur != 0u) {
         if (cpu_report::start(gd.table, cur)) {
-            klog("[RAVYN-CLOCK] CPU operating-point reporting active (%u levels, %u..%u MHz, cur=%u MHz)\n",
+            klog("[MALUM-CLOCK] CPU operating-point reporting active (%u levels, %u..%u MHz, cur=%u MHz)\n",
                  gd.table.count, gd.table.hz[0] / 1000000u, gd.table.hz[gd.table.count - 1u] / 1000000u,
                  cur / 1000000u);
         } else {
-            klog("[RAVYN-CLOCK] CPU residency reporting unavailable\n");
+            klog("[MALUM-CLOCK] CPU residency reporting unavailable\n");
         }
     } else if (report_on == 0u) {
-        klog("[RAVYN-CLOCK] CPU operating-point reporting disabled (malum_cpu_report=0)\n");
+        klog("[MALUM-CLOCK] CPU operating-point reporting disabled (malum_cpu_report=0)\n");
     }
 
     if (!on) {
@@ -1514,269 +1289,10 @@ void cpu_dvfs_start() noexcept {
         why = "configured ARM target leaves only one level";
     gd.enabled = (why == nullptr);
     dvfs_set_state_text(gd.enabled ? "starting (boot clock for 60 s)" : "off");
-    klog("[RAVYN-DVFS] ARM %u..%u MHz (target %u MHz), %u CPUs, hz=%d: governor %s%s%s\n",
+    klog("[MALUM-DVFS] ARM %u..%u MHz (target %u MHz), %u CPUs, hz=%d: governor %s%s%s\n",
          g.clocks.arm.low / 1000000u, g.clocks.arm.high / 1000000u, dvfs_ceiling_hz() / 1000000u, gd.ncpu, hz,
          gd.enabled ? "starts after the 60 s boot hold" : "off", why ? " - " : "", why ? why : "");
     if (gd.enabled) kpi_IOCreateThread(cpu_dvfs_thread, nullptr);
 }
 
-void cpu_dvfs_status(CpuDvfsStatus &out) noexcept {
-    out.governed = __atomic_load_n(&g.arm_governed, __ATOMIC_ACQUIRE);
-    out.cur_hz = __atomic_load_n(&gd.cur_hz, __ATOMIC_ACQUIRE);
-    out.min_hz = g.clocks.arm.low;
-    out.max_hz = g.clocks.arm.high;
-    out.ceiling_hz = dvfs_ceiling_hz();
-    out.transitions = gd.transitions;
-}
-
-}  // namespace ravyn::mbox
-
-namespace ravyn::fan {
-
-namespace {
-
-/* RP1 register blocks, as offsets from RP1 BAR1 (RP1 address 0x4000_0000), per the
- * Raspberry Pi rp1.dtsi / clk-rp1 / pinctrl-rp1 / pwm-rp1 sources. */
-inline constexpr uint64_t kClocksOff = 0x18000u; /* clocks_main */
-inline constexpr uint64_t kPwm1Off = 0x9c000u;   /* pwm1 */
-inline constexpr uint64_t kIoBank2 = 0xd8000u;   /* io_bank0 + 0x8000 (GPIO34..53) */
-inline constexpr uint64_t kPadsBank2 = 0xf8000u; /* pads_bank0 + 0x8000 */
-
-inline constexpr uint32_t kClkPwm1Ctrl = 0x84u;
-inline constexpr uint32_t kClkPwm1DivInt = 0x88u;
-inline constexpr uint32_t kClkPwm1DivFrac = 0x8cu;
-inline constexpr uint32_t kClkCtrlEnable = 1u << 11;
-inline constexpr uint32_t kClkAuxSrcMask = 0x3e0u;
-inline constexpr uint32_t kClkAuxXosc = 2u << 5; /* 50 MHz crystal */
-
-inline constexpr uint32_t kGpio45Index = 45u - 34u;
-inline constexpr uint32_t kGpioCtrl = kGpio45Index * 8u + 4u;
-inline constexpr uint32_t kPadReg = 0x4u + kGpio45Index * 4u;
-
-inline constexpr uint32_t kPwmGlobal = 0x00u;
-inline constexpr uint32_t kPwmChan = 3u;
-inline constexpr uint32_t kPwmCtrl = 0x14u + kPwmChan * 16u;
-inline constexpr uint32_t kPwmRange = 0x18u + kPwmChan * 16u;
-inline constexpr uint32_t kPwmDuty = 0x20u + kPwmChan * 16u;
-inline constexpr uint32_t kPwmTach = 0x3cu; /* pwm-fan rpm-offset */
-inline constexpr uint32_t kPwmUpdate = 1u << 31;
-inline constexpr uint32_t kPwmCtrlInv = (1u << 8) | (1u << 0) | (1u << 3); /* FIFO_POP, M/S, inverted */
-inline constexpr uint32_t kPwmRangeCounts = 2078u; /* 41566 ns period at 50 MHz, like Linux */
-
-/* The policy (modes, controller, safeguard, stall) lives in fan_control.hpp; this file only drives the
- * hardware. Level is 0..255. */
-MmioRegion g_pwm;
-IOLock *g_fan_lock = nullptr;
-bool g_ready = false;
-uint32_t g_level = 0xffffffffu;
-fanctl::Controller g_ctl;
-fanctl::Mode g_mode = fanctl::Mode::Pios;
-bool g_oc = false;
-bool g_prev_manual = false;
-bool g_test_mode = false;
-uint32_t g_flags = 0;
-bool g_throttled = false;
-uint32_t g_last_duty = 0u;
-uint32_t g_last_rpm = 0u;
-bool g_last_measured = false;
-
-bool overclocked() noexcept {
-    return mbox::arm_target_hz() > fanctl::kOverclockArmHz;
-}
-
-void set_level(uint32_t level) noexcept {
-    if (level > 255u) level = 255u;
-    g_pwm.wr32(kPwmDuty, kPwmRangeCounts * level / 255u);
-    g_pwm.wr32(kPwmGlobal, g_pwm.rd32(kPwmGlobal) | kPwmUpdate);
-    g_level = level;
-}
-
-} // namespace
-
-bool init() noexcept {
-    const uint64_t bar = eth::rp1_bar1_phys();
-    if (!bar) {
-        klog("[RAVYN-FAN] RP1 BAR1 unknown (Ethernet not up) -> fan left alone\n");
-        return false;
-    }
-    MmioRegion clk{}, io{}, pads{};
-    if (!clk.map(bar + kClocksOff, 0x1000u) || !io.map(bar + kIoBank2, 0x1000u) ||
-        !pads.map(bar + kPadsBank2, 0x1000u) || !g_pwm.map(bar + kPwm1Off, 0x100u)) {
-        klog("[RAVYN-FAN] failed to map RP1 clock/GPIO/PWM blocks\n");
-        return false;
-    }
-    const uint32_t clk0 = clk.rd32(kClkPwm1Ctrl), div0 = clk.rd32(kClkPwm1DivInt);
-    const uint32_t io0 = io.rd32(kGpioCtrl), pad0 = pads.rd32(kPadReg);
-    const uint32_t g0 = g_pwm.rd32(kPwmGlobal), c0 = g_pwm.rd32(kPwmCtrl);
-
-    /* clk_pwm1 = xosc / 1 = 50 MHz */
-    clk.wr32(kClkPwm1Ctrl, (clk0 & ~(kClkAuxSrcMask | kClkCtrlEnable)) | kClkAuxXosc);
-    clk.wr32(kClkPwm1DivInt, 1u);
-    clk.wr32(kClkPwm1DivFrac, 0u);
-    clk.wr32(kClkPwm1Ctrl, clk.rd32(kClkPwm1Ctrl) | kClkCtrlEnable);
-
-    /* PWM1 channel 3: inverted trailing-edge M/S, start at full for a spin-up kick */
-    g_pwm.wr32(kPwmCtrl, kPwmCtrlInv);
-    g_pwm.wr32(kPwmRange, kPwmRangeCounts);
-    g_pwm.wr32(kPwmDuty, kPwmRangeCounts);
-    g_pwm.wr32(kPwmGlobal, g_pwm.rd32(kPwmGlobal) | (1u << kPwmChan) | kPwmUpdate);
-
-    /* GPIO45 -> function 0 (pwm1), peripheral-driven output; pad: input on, output on, pull-down */
-    pads.wr32(kPadReg, (pad0 & ~(0x80u | 0x0cu)) | 0x40u | 0x04u);
-    io.wr32(kGpioCtrl, io0 & ~(0x1fu | 0x3000u | 0xc000u));
-    g_level = 255u;
-
-    klog(
-        "[RAVYN-FAN] RP1 @0x%llx: clk_pwm1 ctrl 0x%x->0x%x div %u->1, gpio45 ctrl 0x%x->0x%x pad 0x%x->0x%x, "
-        "pwm glob 0x%x->0x%x ch3 0x%x->0x%x tach=0x%x; spin-up at 100%%\n",
-        static_cast<unsigned long long>(bar), clk0, clk.rd32(kClkPwm1Ctrl), div0, io0, io.rd32(kGpioCtrl),
-        pad0, pads.rd32(kPadReg), g0, g_pwm.rd32(kPwmGlobal), c0, g_pwm.rd32(kPwmCtrl), g_pwm.rd32(kPwmTach));
-
-    g_fan_lock = kpi_IOLockAlloc();
-    if (!g_fan_lock) {
-        klog("[RAVYN-FAN] failed to allocate fan state lock\n");
-        return false;
-    }
-
-    char arg[16] = {};
-    const bool have_arg = kpi_PE_parse_boot_argn("malum_fan", arg, sizeof(arg) - 1) != 0;
-    const uint32_t arm_hz = mbox::arm_target_hz();
-    const fanctl::ModeChoice mc = fanctl::select_mode(have_arg ? arg : nullptr, arm_hz);
-    g_oc = overclocked();
-    g_mode = mc.mode;
-    g_ctl.reset(mc.mode, g_oc, static_cast<uint32_t>(now_usec() / 1000u));
-    if (mc.unknown_arg)
-        klog("[RAVYN-FAN] unknown malum_fan='%s', using %s\n", arg, fanctl::mode_name(mc.mode));
-    if (g_ctl.target_millic() != 0u) {
-        klog("[RAVYN-FAN] mode=%s target=%u C floor=%u/255 (%s: arm %u MHz)\n", fanctl::mode_name(mc.mode),
-             g_ctl.target_millic() / 1000u, g_ctl.floor_level(), mc.from_arg ? "boot-arg" : "default",
-             arm_hz / 1000000u);
-    } else {
-        klog("[RAVYN-FAN] mode=%s (%s: arm %u MHz)\n", fanctl::mode_name(mc.mode),
-             mc.from_arg ? "boot-arg" : "default", arm_hz / 1000000u);
-    }
-    if (g_oc) klog("[RAVYN-FAN] overclocked: fan locks at 100%% from 68 C until 60 C\n");
-
-    const uint32_t tach0 = g_pwm.rd32(kPwmTach);
-    __atomic_store_n(&g_last_duty, 255u, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_last_rpm, (tach0 != 0xFFFFFFFFu) ? fanctl::tach_rpm(tach0) : 0u, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_last_measured, tach0 != 0xFFFFFFFFu, __ATOMIC_RELEASE);
-    __atomic_store_n(&g_ready, true, __ATOMIC_RELEASE); /* the watchdog thread may already be polling */
-    return true;
-}
-
-Sample update(bool temp_ok, uint32_t temp_millic, uint32_t now_ms, bool throttled) noexcept {
-    if (!__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return {};
-
-    const bool oc = overclocked(); /* the V3D service can change the Arm target at runtime */
-    const uint32_t tach = g_pwm.rd32(kPwmTach);
-    bool oc_changed = false;
-    fanctl::Outputs out{};
-    bool manual_now = false;
-    uint32_t target_now = 0u;
-
-    kpi_IOLockLock(g_fan_lock);
-    if (oc != g_oc) {
-        g_oc = oc;
-        g_ctl.set_overclocked(oc);
-        oc_changed = true;
-    }
-    out = g_ctl.step({now_ms, temp_ok, temp_millic, tach});
-    manual_now = g_ctl.manual();
-    target_now = g_ctl.target_rpm();
-    kpi_IOLockUnlock(g_fan_lock);
-
-    if (out.duty != g_level) set_level(out.duty);
-
-    if (oc_changed) {
-        klog("[RAVYN-FAN] arm target now %u MHz -> 68 C fan lock %s\n", mbox::arm_target_hz() / 1000000u,
-             oc ? "on" : "off");
-    }
-    if (manual_now != g_prev_manual) {
-        g_prev_manual = manual_now;
-        if (manual_now)
-            klog("[RAVYN-FAN] smc: manual mode on (target=%u RPM, duty=%u/255)\n", target_now, out.duty);
-        else
-            klog("[RAVYN-FAN] smc: returned to auto (%s)\n", fanctl::mode_name(g_mode));
-    }
-
-    const uint32_t rose = out.flags & ~g_flags, fell = g_flags & ~out.flags;
-    if (rose & fanctl::kFlagStalled) klog("[RAVYN-FAN] stalled: duty>=30%% with tach 0 for 6 s -> 100%%\n");
-    if (fell & fanctl::kFlagStalled) klog("[RAVYN-FAN] tach recovered (0x%x)\n", tach);
-    if (rose & fanctl::kFlagOvertemp)
-        klog("[RAVYN-FAN] overtemp: die=%u.%u C >= 85.0 C -> forcing 100%%\n", temp_millic / 1000u,
-             (temp_millic % 1000u) / 100u);
-    if (fell & fanctl::kFlagOvertemp)
-        klog("[RAVYN-FAN] overtemp cleared: die=%u.%u C <= 78.0 C\n", temp_millic / 1000u,
-             (temp_millic % 1000u) / 100u);
-    if (out.log_now || throttled != g_throttled) {
-        klog("[RAVYN-FAN] die=%u.%u C%s -> fan %u/255 tach=0x%x%s%s%s%s%s%s%s\n", temp_millic / 1000u,
-             (temp_millic % 1000u) / 100u, temp_ok ? "" : " (read failed)", out.duty, tach,
-             (out.flags & fanctl::kFlagSpinUp) ? " [spinup]" : "",
-             (out.flags & fanctl::kFlagSafeguard) ? " [safeguard]" : "",
-             (out.flags & fanctl::kFlagStalled) ? " [stalled]" : "",
-             (out.flags & fanctl::kFlagTempFail) ? " [tempfail]" : "",
-             (out.flags & fanctl::kFlagManual) ? " [manual]" : "",
-             (out.flags & fanctl::kFlagOvertemp) ? " [overtemp]" : "", throttled ? " [throttled]" : "");
-    }
-    g_flags = out.flags;
-    g_throttled = throttled;
-    const uint32_t rpm = fanctl::tach_rpm(tach);
-    __atomic_store_n(&g_last_duty, out.duty, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_last_rpm, rpm, __ATOMIC_RELAXED);
-    __atomic_store_n(&g_last_measured, tach != 0xFFFFFFFFu, __ATOMIC_RELEASE);
-    return {true, out.duty, rpm, fanctl::stalled(out.flags)};
-}
-
-void query_telemetry(Telemetry &out) noexcept {
-    mem_zero(&out, sizeof(out));
-    (void)mbox::latest_temperature_millic(&out.temp_millic);
-    if (!__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return;
-    out.active = true;
-    out.automatic = true;
-    out.controllable = true;
-    out.measured = __atomic_load_n(&g_last_measured, __ATOMIC_ACQUIRE);
-    out.duty = __atomic_load_n(&g_last_duty, __ATOMIC_RELAXED);
-    out.tach_rpm = out.measured ? __atomic_load_n(&g_last_rpm, __ATOMIC_RELAXED) : 0u;
-    out.test_mode = __atomic_load_n(&g_test_mode, __ATOMIC_ACQUIRE);
-    kpi_IOLockLock(g_fan_lock);
-    out.manual = g_ctl.manual();
-    out.requested_rpm = g_ctl.target_rpm();
-    out.min_rpm = g_ctl.curve().min_rpm;
-    out.max_rpm = g_ctl.curve().max_rpm;
-    kpi_IOLockUnlock(g_fan_lock);
-}
-
-bool set_manual_mode(bool manual) noexcept {
-    if (!__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return false;
-    const bool oc = overclocked();
-    kpi_IOLockLock(g_fan_lock);
-    if (oc != g_oc) {
-        g_oc = oc;
-        g_ctl.set_overclocked(oc);
-    }
-    g_ctl.set_manual(manual);
-    kpi_IOLockUnlock(g_fan_lock);
-    return true;
-}
-
-bool set_target_rpm(uint32_t rpm) noexcept {
-    if (!__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return false;
-    const bool oc = overclocked();
-    kpi_IOLockLock(g_fan_lock);
-    if (oc != g_oc) {
-        g_oc = oc;
-        g_ctl.set_overclocked(oc);
-    }
-    g_ctl.set_target_rpm(rpm);
-    kpi_IOLockUnlock(g_fan_lock);
-    return true;
-}
-
-bool set_test_mode(bool enabled) noexcept {
-    if (!__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return false;
-    __atomic_store_n(&g_test_mode, enabled, __ATOMIC_RELEASE);
-    return true;
-}
-
-} // namespace ravyn::fan
+} // namespace malum::mbox

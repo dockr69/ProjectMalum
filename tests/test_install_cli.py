@@ -7,9 +7,11 @@ Runs the real main() in-process on a small synthetic base image, with a fake lsb
 from __future__ import annotations
 
 import contextlib
+import gzip
 import io
 import json
 import os
+import struct
 import sys
 import tempfile
 import unittest
@@ -202,7 +204,7 @@ class TestComposeRuns(Contract):
         with mock.patch.object(mi, "check_kernel", lambda p: {"path": str(p), "sha256": "k", "boot_args": "",
                                                              "warnings": []}), \
                 mock.patch.object(mi, "check_armstub", lambda p: None), \
-                mock.patch.object(mi.build_armstub, "verify_boot_files", lambda boot, src: None), \
+                mock.patch.object(mi.build_armstub, "verify_boot_files", lambda boot, src, stub: None), \
                 mock.patch.object(mi.media, "DTBS", dtbs), \
                 mock.patch.object(mi.media, "fetch_dtbs", fetch_dtbs), \
                 mock.patch.object(mi.media, "dtbs_cached", lambda d: bool(fetched)):
@@ -224,12 +226,38 @@ class TestComposeRuns(Contract):
             self.assertEqual(code, 0, err)
             self.assertIn(("dtbs", "skipped"), {(e["step"], e["status"]) for e in ev})
 
+    def test_an_armstub_under_another_name_is_staged(self) -> None:
+        files = self.dir / "built"
+        files.mkdir()
+        handoff = bytearray(0x1100)
+        handoff[:4] = struct.pack("<I", 0x14000400)
+        handoff[0xF0:0x100] = struct.pack("<4I", 0x5AFE570B, 0, 0, 0)
+        (files / "custom.bin").write_bytes(handoff)
+        (files / mi.build_armstub.NOTICES).write_bytes(mi.build_armstub.notices())
+        (files / "kernel").write_bytes(b"k")
+        (files / "config.txt").write_text(f"armstub={mi.build_armstub.STUB}\n")
+        args = mi.build_parser().parse_args(["--cache", str(self.cache), "--kernel", str(files / "kernel"),
+                                             "--armstub", str(files / "custom.bin"), "--config",
+                                             str(files / "config.txt")])
+        with mock.patch.object(mi.media, "fetch_dtbs", lambda d: []), \
+                mock.patch.object(mi.media, "dtbs_cached", lambda d: True):
+            mi.stage_boot(self.dir / "boot", args)
+        self.assertEqual((self.dir / "boot" / mi.build_armstub.STUB).read_bytes(), handoff)
+
     def test_missing_kernel_is_a_preflight_failure(self) -> None:
         argv = ["--base-image", str(self.base), "--cache", str(self.cache), "--json", "--out",
                 str(self.dir / "k.img"), "--size", "96m", "--kernel", str(self.dir / "nope.img")]
         code, ev, _ = run_cli(argv)
         self.assertEqual(code, events.PREFLIGHT)
         self.assertEqual(self.check_stream(ev, code)["hint"], "--kernel PATH")
+
+    def test_a_cut_off_gzip_kernel_is_a_preflight_failure(self) -> None:
+        kernel = self.dir / "kernel.gz"
+        kernel.write_bytes(gzip.compress(bytes(0x4000))[:-12])
+        code, ev, _ = run_cli(["--base-image", str(self.base), "--cache", str(self.cache), "--json", "--out",
+                               str(self.dir / "g.img"), "--size", "96m", "--kernel", str(kernel)])
+        self.assertEqual(code, events.PREFLIGHT)
+        self.assertIn("damaged gzip", self.check_stream(ev, code)["message"])
 
     def test_changed_base_is_a_media_failure(self) -> None:
         with self.base.open("r+b") as f:
@@ -242,6 +270,34 @@ class TestComposeRuns(Contract):
 
 
 class TestDriveSafety(Contract):
+    def test_the_drive_holding_a_file_url_base_is_refused(self) -> None:
+        with mock.patch.object(drv, "disks_behind", lambda p: {"sdb"} if Path(p) == self.base else set()):
+            code, ev, _ = run_cli(["--base-image", self.base.as_uri(), "--boot-from-base", "--cache",
+                                   str(self.cache), "--json", "--disk", "sdb", "--dry-run"])
+        self.assertEqual(code, events.REFUSED)
+        self.assertIn(drv.PROTECTED, self.check_stream(ev, code)["message"])
+
+    def test_the_writer_is_told_every_source_with_home_expanded(self) -> None:
+        args = mi.build_parser().parse_args(["--disk", "sdb", "--cache", str(self.cache), "--ipsw=~/a.ipsw",
+                                             "--base-image", "file:///mnt/my%20usb/base.img",
+                                             "--base-manifest", "/mnt/b/base.json", "--kernel", "/mnt/k/kernel.img",
+                                             "--armstub=~/stub.bin", "--radio-firmware", "/mnt/r"])
+        ran = []
+
+        def run(cmd, **kw):
+            ran.append(cmd)
+            return mock.Mock(returncode=events.WRITE)
+
+        rep = mock.Mock(json=False)
+        drive = drv.Drive("sdb", 1, "m", "USB", (), "f")
+        with mock.patch.dict(os.environ, {"HOME": str(self.dir)}), mock.patch.object(mi.subprocess, "run", run), \
+                self.assertRaises(mi.InstallError):
+            (self.cache / "work").mkdir(parents=True)
+            mi.write_drive(args, rep, drive, self.base)
+        protected = [ran[0][i + 1] for i, a in enumerate(ran[0]) if a == "--protect"]
+        self.assertEqual(protected, [str(self.cache), str(self.dir / "a.ipsw"), "/mnt/my usb/base.img",
+                                     "/mnt/b/base.json", "/mnt/k/kernel.img", str(self.dir / "stub.bin"), "/mnt/r"])
+
     def test_refused_drives_exit_10_with_the_reason(self) -> None:
         for disk, reason in (("sda", "not on a USB or SD bus"), ("sdc", "mounted at"), ("nvme1n1", "internal NVMe"),
                              ("sdz", "not connected"), ("nvme0n1", "mounted at /")):
@@ -276,7 +332,7 @@ class TestDriveSafety(Contract):
     def test_drive_run_hands_the_checked_drive_to_the_writer(self) -> None:
         seen = {}
 
-        def fake_write(args, rep, drive, image, ipsw):
+        def fake_write(args, rep, drive, image):
             seen.update(drive=drive, image=image, size=image.stat().st_size)
             return {"disk": drive.name, "bytes_written": 1, "verified": True}
 

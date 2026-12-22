@@ -1,4 +1,4 @@
-/* IOKit IOAccelerator service (`RavynV3DAccelerator`) & Sandbox-compatible
+/* IOKit IOAccelerator service (`MalumV3DAccelerator`) & Sandbox-compatible
  * `IOAccelV3DUserClient` for Broadcom VideoCore VII (V3D 7.1.7) on macOS 27.2.1.
  *
  * v3d_jobs.h defines the requests shared with Metal. Framebuffer access
@@ -12,7 +12,7 @@
 #include "vc_mailbox.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::v3d_svc {
+namespace malum::v3d_svc {
 
 namespace {
 
@@ -75,7 +75,62 @@ bool uc_initWithTask4(void *self, task_t task, void *security, uint32_t type,
     return true;
 }
 
+/* GPU time per client, for its AppUsage property (Activity Monitor's GPU columns). A client is listed from
+ * the moment it is open until clientClose, so a listed one always holds references of its own and may be
+ * retained under usage_lock. */
+struct ClientUsage {
+    uintptr_t owner;
+    uint64_t gpu_us, last_us;
+    bool changed;
+};
+constexpr uint32_t kUsageClients = 64u;
+ClientUsage *usage = nullptr;
+IOLock *usage_lock = nullptr;
+
+// Turns the entry of `from` (0: a free one) into one of `to`: a client that comes or goes starts at no time,
+// one that stays (`to` is `from`) gets `busy_us` more. A full table loses the client.
+void usage_update(uintptr_t from, uintptr_t to, uint64_t busy_us) noexcept {
+    if (!usage) return;
+    const uint64_t now = now_usec();
+    kpi_IOLockLock(usage_lock);
+    for (uint32_t i = 0; i < kUsageClients; ++i) {
+        auto &u = usage[i];
+        if (u.owner != from) continue;
+        u = {to, from == to ? u.gpu_us + busy_us : 0ULL, now, busy_us != 0ULL};
+        break;
+    }
+    kpi_IOLockUnlock(usage_lock);
+}
+
+void publish_usage() noexcept {
+    for (uint32_t i = 0; usage && i < kUsageClients; ++i) {
+        kpi_IOLockLock(usage_lock);
+        const ClientUsage now = usage[i];
+        auto *client = reinterpret_cast<IOService *>(now.owner);
+        usage[i].changed = false;
+        if (now.changed) kpi_OSObject_retain(reinterpret_cast<const OSObject *>(client));
+        kpi_IOLockUnlock(usage_lock);
+        if (!now.changed) continue;
+        // The array, its one dictionary, and that dictionary's three values.
+        OSObject *const o[5] = {kpi_OSArray_withCapacity(1u), kpi_OSDictionary_withCapacity(3u),
+                                kpi_OSString_withCString("Metal"),
+                                kpi_OSNumber_withNumber(now.gpu_us * 1000ULL, 64u),
+                                kpi_OSNumber_withNumber(now.last_us * 1000ULL, 64u)};
+        if (o[0] && o[1] && o[2] && o[3] && o[4]) {
+            kpi_OSDictionary_setObject(o[1], "API", o[2]);
+            kpi_OSDictionary_setObject(o[1], "accumulatedGPUTime", o[3]); // both in ns
+            kpi_OSDictionary_setObject(o[1], "lastSubmittedTime", o[4]);
+            kpi_OSArray_setObject(o[0], o[1]);
+            kpi_IORegistryEntry_setPropObj(client, "AppUsage", o[0]);
+        }
+        for (const OSObject *object : o)
+            if (object) kpi_OSObject_release(object);
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(client));
+    }
+}
+
 IOReturn uc_clientClose(void *self) noexcept {
+    usage_update(uc_owner(self), 0u, 0ULL);
     uc_release_bos(self, "clientClose");
     kpi_IOService_terminate(static_cast<IOService *>(self), 0u);
     return kIOReturnSuccess;
@@ -102,12 +157,12 @@ IOReturn uc_clientMemoryForType(void *self, uint32_t type, IOOptionBits *options
                      : v3d::retain_bo_memory(type, uc_owner(self));
     if (!md) return kIOReturnNotFound;
     *memory = md;
-    /* kIOMapCopybackCache (0x300) maps V3D BOs as Normal Cacheable WB RAM (SIMD memcpy-safe + fast CPU writes,
+    /* kIOMapCopybackCache maps V3D BOs as Normal Cacheable WB RAM (SIMD memcpy-safe + fast CPU writes,
      * flushed via dc civac in SUBMIT_CL_BATCH / CACHE_SYNC); keep default for HDMI FB (0xFB00). The other
      * scanout buffers (0xFB01..0xFB03, RAM the display reads directly) are mapped write-combined
      * (kIOMapWriteCombineCache) so CPU-written frames reach memory without cache maintenance. */
     if (options) {
-        *options = plane ? (dram ? 0x400u : 0u) : 0x300u;
+        *options = plane ? (dram ? kIOMapWriteCombineCache : 0u) : kIOMapCopybackCache;
     }
     return kIOReturnSuccess;
 }
@@ -133,10 +188,17 @@ void log_wait_failure(uint64_t seqno, uint64_t timeout_us, uint64_t waited_us, I
 IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
                            IOExternalMethodDispatch *, OSObject *, void *) noexcept {
     if (!args) return kIOReturnBadArgument;
+    selector = malum_plain_method(selector);
     if ((selector == MALUM_FRAMEBUFFER_VA || selector == MALUM_ACQUIRE_SCANOUT ||
          selector == MALUM_FLIP_SCANOUT) &&
         !can_access_scanout())
         return kIOReturnNotPrivileged;
+    // A synchronous job hands back how long it ran. Queued ones are charged by the queue's thread.
+    const auto charged = [&](IOReturn ret) __attribute__((noinline)) noexcept {
+        if (ret == kIOReturnSuccess && args->scalarOutput && args->scalarOutputCount)
+            charge_client(uc_owner(self), args->scalarOutput[0]);
+        return ret;
+    };
     switch (selector) {
     case MALUM_GPU_INFO: { /* GET_INFO */
         if (!args->structureOutput || args->structureOutputSize < sizeof(v3d::DeviceInfo)) {
@@ -177,13 +239,13 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
                    : kIOReturnNotFound;
     }
     case MALUM_SUBMIT_TFU:
-        return submit(*args, uc_owner(self), v3d::submit_tfu);
+        return charged(submit(*args, uc_owner(self), v3d::submit_tfu));
     case MALUM_SUBMIT_CL:
-        return submit(*args, uc_owner(self), v3d::submit_cl);
+        return charged(submit(*args, uc_owner(self), v3d::submit_cl));
     case MALUM_SUBMIT_CSD:
-        return submit(*args, uc_owner(self), v3d::submit_csd);
+        return charged(submit(*args, uc_owner(self), v3d::submit_csd));
     case MALUM_SUBMIT_BATCH:
-        return submit(*args, uc_owner(self), v3d::submit_cl_batch);
+        return charged(submit(*args, uc_owner(self), v3d::submit_cl_batch));
     case MALUM_SUBMIT_CL2:
         return submit(*args, uc_owner(self), v3d::submit_cl_v2);
     case MALUM_SUBMIT_CSD2:
@@ -398,7 +460,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
 }
 
 /* =========================================================================
- * RavynV3DAccelerator IOService virtual methods
+ * MalumV3DAccelerator IOService virtual methods
  * ========================================================================= */
 const OSMetaClass *svc_getMetaClass(const void *) noexcept {
     return accelerator.type.as_meta();
@@ -409,9 +471,11 @@ void svc_dtor_noop(void *) noexcept {}
 IOReturn svc_newUserClient5(void *self, task_t owning_task, void *security_id, uint32_t type,
                             OSDictionary *properties, IOUserClient **handler) noexcept {
     if (!owning_task || type != 0u) return kIOReturnBadArgument;
-    return clients.open(static_cast<IOService *>(self), handler, [&](IOService *client) {
+    const IOReturn ret = clients.open(static_cast<IOService *>(self), handler, [&](IOService *client) {
         return uc_initWithTask4(client, owning_task, security_id, type, properties);
     });
+    if (ret == kIOReturnSuccess) usage_update(0u, uc_owner(*handler), 0ULL);
+    return ret;
 }
 
 IOReturn svc_newUserClient4(void *self, task_t owning_task, void *security_id, uint32_t type,
@@ -437,9 +501,9 @@ AcceleratorBase accelerator_base() noexcept {
 bool define_classes(const OSMetaClass *base_meta, bool &hasNode) noexcept {
     void *mod = kpi_OSMetaClass_preModLoad("com.apple.driver.FairPlayIOKit");
     hasNode =
-        profilerNode.type.init("RavynPi5SGXNode", &kpi_gMetaClass_IOService, kSgxInstanceSize, svc_alloc);
+        profilerNode.type.init("MalumPi5SGXNode", &kpi_gMetaClass_IOService, kSgxInstanceSize, svc_alloc);
     if (!clients.type.init("IOAccelV3DUserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize, uc_alloc) ||
-        !accelerator.type.init("RavynV3DAccelerator", base_meta, kSvcInstanceSize, svc_alloc)) {
+        !accelerator.type.init("MalumV3DAccelerator", base_meta, kSvcInstanceSize, svc_alloc)) {
         if (mod) kpi_OSMetaClass_postModLoad(mod);
         klog("[malum:gpu] failed to init OSMetaClass\n");
         return false;
@@ -465,12 +529,12 @@ template <class Meta> void permanent_methods(uint64_t *methods, Meta meta) noexc
 }
 
 void describe_gpu(IOService *svc, const v3d::DeviceInfo &gpu) noexcept {
-    kpi_IORegistryEntry_setName(svc, "RavynV3DAccelerator", nullptr);
-    kpi_IORegistryEntry_setPropStr(svc, "IOClass", "RavynV3DAccelerator");
+    kpi_IORegistryEntry_setName(svc, "MalumV3DAccelerator", nullptr);
+    kpi_IORegistryEntry_setPropStr(svc, "IOClass", "MalumV3DAccelerator");
     kpi_IORegistryEntry_setPropStr(svc, "IOMatchCategory", "IOAccelerator");
     kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "IOAccelV3DUserClient");
-    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "RavynV3DMetal");
-    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "RavynV3DMTLDevice");
+    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "MalumV3DMetal");
+    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "MalumV3DMTLDevice");
     /* No IOGLBundleName / IOGLESBundleName: OpenGL's gfxInitializeLibrary loads the bundle a
      * service names, and Apple's GL-on-Metal renderers only run on AMD, NVIDIA, Intel or Apple
      * GPUs of family Apple5 or later (AppleMetalOpenGLRenderer GLDDeviceRec::initWithDisplayMask
@@ -507,7 +571,7 @@ IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
     auto *sgx = profilerNode.create(kpi_IOService_ctor);
     if (!sgx || !kpi_IOService_init(sgx, nullptr)) return resources;
     kpi_IORegistryEntry_setName(sgx, "sgx", nullptr);
-    kpi_IORegistryEntry_setPropStr(sgx, "IOClass", "RavynPi5SGXNode");
+    kpi_IORegistryEntry_setPropStr(sgx, "IOClass", "MalumPi5SGXNode");
     kpi_IORegistryEntry_setPropStr(sgx, "device_type", "sgx");
     kpi_IORegistryEntry_setPropU64(sgx, "gpu-core-count", cores, 32u);
     const uint32_t phandle = 0x56334401u;
@@ -519,6 +583,11 @@ IOService *profiler_parent(IOService *resources, uint32_t cores) noexcept {
 }
 
 IOService *publish_accelerator() noexcept {
+    usage_lock = kpi_IOLockAlloc();
+    if (void *table = usage_lock ? kpi_IOMallocData(kUsageClients * sizeof(ClientUsage)) : nullptr) {
+        mem_zero(table, kUsageClients * sizeof(ClientUsage));
+        usage = static_cast<ClientUsage *>(table);
+    }
     const auto base = accelerator_base();
     bool hasNode = false;
     if (!define_classes(base.meta, hasNode)) return nullptr;
@@ -577,9 +646,10 @@ void update_perf_stats() noexcept {
     const uint64_t til_pct = pct(d_cl + d_tfu);
 
     const auto display_stats = display::primary_scanout_stats();
-    auto *dict = kpi_OSDictionary_withCapacity(52u);
+    auto *dict = kpi_OSDictionary_withCapacity(72u);
     if (!dict) return;
-    auto put_u64 = [dict](const char *key, uint64_t val) noexcept {
+    // Kept out of line: it is called for each of the keys below, and kext code space is short.
+    auto put_u64 = [dict](const char *key, uint64_t val) __attribute__((noinline)) noexcept {
         if (OSObject *n = kpi_OSNumber_withNumber(val, 64u)) {
             kpi_OSDictionary_setObject(dict, key, n);
             kpi_OSObject_release(n);
@@ -593,6 +663,10 @@ void update_perf_stats() noexcept {
     put_u64("In use system memory (driver)", cur.alloc_bytes);
     put_u64("V3DBuffers", cur.live_buffers);
     put_u64("V3DBufferFailures", cur.buffer_failures);
+    put_u64("V3DBuffersCleared", cur.cleared_buffers);
+    put_u64("V3DBuffersClearedBytes", cur.cleared_bytes);
+    put_u64("V3DBuffersClearUs", cur.clear_us);
+    put_u64("V3DBuffersUncached", cur.buffers_uncached);
     put_u64("V3DAddressBytes", cur.va_bytes);
     put_u64("V3DAddressHoles", cur.va_holes);
     put_u64("V3DAddressLostBytes", cur.va_lost_bytes);
@@ -615,6 +689,20 @@ void update_perf_stats() noexcept {
     put_u64("MalumPrimaryDirectFrames", display_stats.direct.frames);
     put_u64("MalumPrimaryDirectEncodeUs", display_stats.direct.encode_us);
     put_u64("MalumPrimaryDirectGpuUs", display_stats.direct.gpu_us);
+    // What a swap costs WindowServer, on all displays: a pointer move (SwapBegin to the armed list), the
+    // SwapSubmit call, and waiting for another swap on the same connection.
+    const auto times = display::swap_times();
+    auto put_times = [&put_u64](const display::CallTimes &t, const char *calls, const char *us,
+                                const char *ms1, const char *ms8) noexcept {
+        put_u64(calls, t.calls);
+        put_u64(us, t.total_us);
+        put_u64(ms1, t.over_1ms);
+        put_u64(ms8, t.over_8ms);
+    };
+    put_times(times.cursor, "MalumCursorMoves", "MalumCursorUs", "MalumCursorOver1ms", "MalumCursorOver8ms");
+    put_times(times.submit, "MalumSubmits", "MalumSubmitUs", "MalumSubmitOver1ms", "MalumSubmitOver8ms");
+    put_times(times.lock, "MalumSwapLocks", "MalumSwapLockUs", "MalumSwapLockOver1ms",
+              "MalumSwapLockOver8ms");
     const auto &p = display_stats.presentation;
     put_u64("MalumPrimaryCopiesRejected", p.rejected);
     put_u64("MalumPrimaryCopiesStarted", p.copies);
@@ -644,9 +732,16 @@ void update_perf_stats() noexcept {
     put_u64("V3DSoftMmuFaultJobs", cur.soft_fault_jobs);
     put_u64("V3DSoftMmuMutedJobs", cur.soft_muted_jobs);
     put_u64("V3DLateRclJobs", cur.late_rcl_jobs);
+    put_u64("V3DHubInterrupts", cur.hub_irqs);
+    put_u64("V3DCoreInterrupts", cur.core_irqs);
     kpi_IORegistryEntry_setPropObj(live.current(), "PerformanceStatistics",
                                    reinterpret_cast<OSObject *>(dict));
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(dict));
+    publish_usage();
 }
 
-}  // namespace ravyn::v3d_svc
+void charge_client(uintptr_t owner, uint64_t busy_us) noexcept {
+    if (owner && busy_us) usage_update(owner, owner, busy_us);
+}
+
+} // namespace malum::v3d_svc

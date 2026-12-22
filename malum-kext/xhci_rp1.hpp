@@ -6,7 +6,7 @@
 #include <stdint.h>
 #endif
 
-namespace ravyn::xhci {
+namespace malum::xhci {
 
 #ifdef MALUM_Q8B
 /* Q8B: one xHCI at `phys` (`size` bytes mapped; DWC3 globals only when the window reaches them). */
@@ -17,4 +17,4 @@ bool register_usb() noexcept;
 /* Halt/restart path only: halt both controllers (RS off, wait HCH) and leave them offline. */
 void quiesce() noexcept;
 
-}  // namespace ravyn::xhci
+} // namespace malum::xhci

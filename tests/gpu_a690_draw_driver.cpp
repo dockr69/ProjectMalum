@@ -11,7 +11,7 @@
 #include "gpu_rect_vs.inc"
 #include "gpu_ring.hpp"
 
-using namespace ravyn;
+using namespace malum;
 
 namespace {
 

@@ -43,6 +43,8 @@ struct mf_bo {
     bool no_post_sync;  /* skip post-job cache sync (GPU->GPU handoff; pre-sync still runs if !no_sync) */
     bool client_mapped; /* wrapped client BO that is CPU-mapped in the kernel (for prefer_userspace_sync) */
     bool shared_read;   /* render wrapper only, all bindings proven read-only on an owned BO */
+    bool binning;    /* render wrapper only: a vertex stage reads it, while the job before may still render */
+    bool gpu_writes; /* wrapper of a queued compute job only: the job stores to it */
     char name[32];
     uint32_t surface_id; /* IOSurface aliases can have distinct GPU handles. */
 };
@@ -152,8 +154,12 @@ struct mf_shader {
     struct mf_bo *bo; /* QPU code (+ prefetch padding) */
     uint32_t code_offset;
     uint32_t qpu_count;
+    bool reads_position; /* the program reads the pixel position registers */
     struct v3d_prog_data *prog_data;
 };
+
+/* Threads each QPU runs of a compiled shader (1, 2 or 4); 0 without a program. */
+uint32_t mf_shader_threads(const struct mf_shader *sh);
 
 /* A render pipeline = coordinate shader + vertex shader + fragment shader. */
 struct mf_render_pipeline {
@@ -172,7 +178,7 @@ struct mf_render_pipeline {
     bool msaa, sample_rate;
     uint32_t vpm_bin_As, vpm_bin_Vc, vpm_bin_Ve;
     uint32_t vpm_As, vpm_Vc, vpm_Ve;
-    /* layered rendering (2r2): the vertex function writes [[render_target_array_index]]. V3D's
+    /* layered rendering: the vertex function writes [[render_target_array_index]]. V3D's
     * binner sorts a primitive into a layer's tile lists only by a geometry shader's vertex
     * header, so a pass-through GS (as v3dv adds for multiview) hands every primitive on with the
     * layer of its first vertex (Apple's provoking vertex); gs_prim: MF_GS_PRIM_* it takes in.
@@ -185,12 +191,12 @@ struct mf_render_pipeline {
 };
 
 /* MF_GS_PRIM_TRIANGLE_STRIP: triangles of a strip. V3D hands a strip's odd triangle i to the GS
- * as (i + 1, i, i + 2) (GL's order), Apple takes triangle i's layer from vertex i (lay_capture
- * strip; 2z2 hardware run: 425 pixels in other layers), so this GS reads the layer from input
+ * as (i + 1, i, i + 2) (GL's order), Apple takes triangle i's layer from vertex i (measured
+ * with lay_capture strip: 425 pixels in other layers), so this GS reads the layer from input
  * vertex 1 for odd primitive IDs. */
 enum { MF_GS_PRIM_POINTS = 0, MF_GS_PRIM_LINES = 1, MF_GS_PRIM_TRIANGLES = 2, MF_GS_PRIM_TRIANGLE_STRIP = 3 };
 
-/* The vertex stage of a layered pipeline (2r2), after the FS of 'out' is compiled: 'vs' (gone
+/* The vertex stage of a layered pipeline, after the FS of 'out' is compiled: 'vs' (gone
  * through mf_vs_prepare, consumed) writes VARYING_SLOT_LAYER; a pass-through geometry shader
  * for 'gs_prim' primitives is made from its outputs and the coordinate, vertex, GS bin and GS
  * render programs compiled and linked; the pipeline is finished (VPM configuration). */
@@ -257,6 +263,37 @@ enum mf_tiling {
     MF_TILING_UBLINEAR_2
 };
 
+/* Render targets that need nothing but their description (v3dvx_formats.c): name, the tile buffer's
+ * type and bits per pixel there, bytes per pixel in memory, the image format, Gallium's format. The
+ * normalised ones are integers there: the shader converts (mf_format_norm). */
+#define MF_PLAIN_TARGETS(X)                                                                                  \
+    X(R11G11B10F, 16F, 64, 4, R11F_G11F_B10F, R11G11B10_FLOAT)                                               \
+    X(R8_SINT, 8I, 32, 1, R8I, R8_SINT)                                                                      \
+    X(RG8_SINT, 8I, 32, 2, RG8I, R8G8_SINT)                                                                  \
+    X(RG8_UINT, 8UI, 32, 2, RG8UI, R8G8_UINT)                                                                \
+    X(RGBA8_SINT, 8I, 32, 4, RGBA8I, R8G8B8A8_SINT)                                                          \
+    X(RGBA8_UINT, 8UI, 32, 4, RGBA8UI, R8G8B8A8_UINT)                                                        \
+    X(R16_SINT, 16I, 32, 2, R16I, R16_SINT)                                                                  \
+    X(R16_UINT, 16UI, 32, 2, R16UI, R16_UINT)                                                                \
+    X(RG16_SINT, 16I, 32, 4, RG16I, R16G16_SINT)                                                             \
+    X(RGBA16_SINT, 16I, 64, 8, RGBA16I, R16G16B16A16_SINT)                                                   \
+    X(RGBA16_UINT, 16UI, 64, 8, RGBA16UI, R16G16B16A16_UINT)                                                 \
+    X(RGB10A2_UINT, 16UI, 64, 4, RGB10_A2UI, R10G10B10A2_UINT)                                               \
+    X(R16_UNORM, 16UI, 32, 2, R16UI, R16_UNORM)                                                              \
+    X(RG16_UNORM, 16UI, 32, 4, RG16UI, R16G16_UNORM)                                                         \
+    X(RGBA16_UNORM, 16UI, 64, 8, RGBA16UI, R16G16B16A16_UNORM)                                               \
+    X(R16_SNORM, 16I, 32, 2, R16I, R16_SNORM)                                                                \
+    X(RG16_SNORM, 16I, 32, 4, RG16I, R16G16_SNORM)                                                           \
+    X(RGBA16_SNORM, 16I, 64, 8, RGBA16I, R16G16B16A16_SNORM)                                                 \
+    X(R8_SNORM, 8I, 32, 1, R8I, R8_SNORM)                                                                    \
+    X(RG8_SNORM, 8I, 32, 2, RG8I, R8G8_SNORM)                                                                \
+    X(RGBA8_SNORM, 8I, 32, 4, RGBA8I, R8G8B8A8_SNORM)                                                        \
+    X(R32_SINT, 32I, 32, 4, R32I, R32_SINT)                                                                  \
+    X(RG32_SINT, 32I, 64, 8, RG32I, R32G32_SINT)                                                             \
+    X(RG32_UINT, 32UI, 64, 8, RG32UI, R32G32_UINT)                                                           \
+    X(RGBA32_SINT, 32I, 128, 16, RGBA32I, R32G32B32A32_SINT)                                                 \
+    X(RGBA32_UINT, 32UI, 128, 16, RGBA32UI, R32G32B32A32_UINT)
+
 /* Only what stage 1 needs: 32bpp BGRA8/RGBA8 surfaces. */
 /* R32_UINT: raw 32-bit pixels; the FS reads (framebuffer fetch) and writes them
  * itself, e.g. to blend in the shader or to encode formats the TLB lacks. */
@@ -286,12 +323,19 @@ enum mf_format {
     MF_FORMAT_S8,
     MF_FORMAT_ASTC_8X8,
     MF_FORMAT_ASTC_8X8_SRGB,
+    MF_FORMAT_RGB9E5, /* sampled only */
+#define X(name, ...) MF_FORMAT_##name,
+    MF_PLAIN_TARGETS(X)
+#undef X
 };
 
 /* Bytes per stored element (one block for compressed textures). */
 uint32_t mf_format_cpp(enum mf_format fmt);
 /* whether the tile buffer can resolve a 4x target of this format (8-bit and 16-bit float) */
 bool mf_format_tlb_resolvable(enum mf_format fmt);
+bool mf_format_is_int(enum mf_format fmt);
+/* what 1.0 is in a normalised format the tile buffer holds as integers; 0 for every other format */
+uint32_t mf_format_norm(enum mf_format fmt);
 
 /* Compare functions (match V3D_COMPARE_FUNC_* 0..7). */
 enum mf_compare_func {
@@ -351,6 +395,8 @@ enum mf_attr_type {
     MF_ATTR_USHORT = 8,
     MF_ATTR_UBYTE = 9,
     MF_ATTR_UBYTE_SCALED = 10, /* unsigned byte converted to float, 0..255 */
+    MF_ATTR_SHORT = 11,
+    MF_ATTR_BYTE = 12,
 };
 
 struct mf_stencil_face {
@@ -428,7 +474,7 @@ struct mf_rt_target {
     struct mf_surface surf; /* surf.bo == NULL: no target in this slot */
     enum mf_load_action load;
     bool store;
-    float clear[4];
+    double clear[4]; /* a float does not hold every 32-bit integer */
     /* 4x multisampled passes (mf_job_begin_targets samples 4): 'surf' holds the samples, as V3D
     * lays them out (v3d_nir_lower_txf_ms.c): an image twice as wide and as tall, sample s of
     * pixel (x, y) at (2x + (s & 1), 2y + (s >> 1)) - surf.width / height are the pixels', the
@@ -449,6 +495,7 @@ struct mf_zs_target {
     bool load, store;
 };
 
+#define MF_MAX_WINDOW_DRAWS 384
 struct mf_job {
     /* Half-open pixel extent of contiguous loaded tiles stored by the RCL.
     * Empty when callers cannot assume preservation outside a rectangle. */
@@ -494,6 +541,13 @@ struct mf_job {
     bool tile_cover;
     uint32_t cover_draws;
     uint32_t cover_touch[8], cover_full[8];
+    /* copystore: with 'copy_only', supertiles in cover_touch but not in cover_drawn are touched only by
+    * the draw that writes RT1 (color1_out), so RT0 is loaded there but not stored again. */
+    bool copy_only;
+    uint32_t cover_drawn[8];
+    /* tilesnap: RT0 is stored here instead of over the target it was loaded from (mf_job_snapshot) */
+    bool has_store_to;
+    struct mf_surface store_to;
     /* general pass (mf_job_begin_targets): up to MF_MAX_RTS targets of any
     * supported format, each with its own load/store/clear */
     bool general;
@@ -504,10 +558,27 @@ struct mf_job {
     * every sample of every target and of depth/stencil; loads and stores move all samples
     * (struct mf_rt_target), a depth/stencil surface is 2x as wide and tall as the pass */
     bool msaa;
-    /* layered pass (2r2): 'layers' layers rendered from per-layer tile lists (the binner sorts
+    /* layered pass: 'layers' layers rendered from per-layer tile lists (the binner sorts
     * primitives by their geometry shader's layer); each target's layer k at k * layer_stride,
     * depth/stencil's at k * zs[i].layer_stride. 0 or 1: one layer. */
     uint32_t layers;
+    /* binwindow: the binner closes one tile list per tile of the frame, drawn on or not, and on a
+    * 1920x1080 target that is most of the time of a job with a small damage rectangle. With
+    * 'bin_window', mf_job_end cuts the frame down to the supertiles the job renders: the targets'
+    * addresses move to that rectangle's corner, and each draw's clip window and viewport move back
+    * by as much. Only for fragment shaders that do not read their pixel position. */
+    bool bin_window;
+    bool reads_position;   /* a draw's fragment shader reads its pixel position: no window */
+    bool base_used;        /* a draw set a base vertex or instance */
+    uint32_t draws_at;     /* offset in the BCL of the first draw's state */
+    uint32_t bin_cfg_at;   /* TILE_BINNING_MODE_CFG's offset in the BCL */
+    uint32_t st_w, st_h;   /* supertile size kept from the full frame (0: chosen by the frame) */
+    uint32_t win_x, win_y; /* the corner, once applied */
+    struct mf_job_clip {
+        uint32_t clip_at, vp_at; /* CLIP_WINDOW and VIEWPORT_OFFSET offsets in the BCL */
+        uint16_t x0, y0, x1, y1;
+        float tx, ty;
+    } clips[MF_MAX_WINDOW_DRAWS];
 };
 
 /* General render pass: colour targets 'rts[0..nrt-1]' (empty slots allowed)
@@ -515,7 +586,7 @@ struct mf_job {
 bool mf_job_begin_targets(struct mf_device *dev, struct mf_job *job, struct mf_job_pool *pool,
                           const struct mf_rt_target *rts, uint32_t nrt, uint32_t width, uint32_t height,
                           uint32_t samples);
-/* Same, 'layers' layers (2r2: 1 .. MF_MAX_LAYERS; single-sampled): tile lists and tile state for
+/* Same, 'layers' layers (1 .. MF_MAX_LAYERS; single-sampled): tile lists and tile state for
  * each, every target's layer k at k * its layer_stride (mf_job.zs[i].layer_stride for depth/stencil) */
 #define MF_MAX_LAYERS 256
 bool mf_job_begin_targets_layers(struct mf_device *dev, struct mf_job *job, struct mf_job_pool *pool,
@@ -528,6 +599,32 @@ bool mf_job_begin(struct mf_device *dev, struct mf_job *job, const struct mf_sur
  * write; each 'full' rectangle is written completely, with every channel, whatever was there before. */
 void mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,
                   const struct mf_rect *full, uint32_t nfull);
+/* tilesnap: what an open job has drawn so far, in the supertiles a few rectangles touch, without ending it.
+ * A second job loads those supertiles, repeats the draws and stores the result in memory of its own; the
+ * open job goes on as if nothing had happened. Pixel (x, y) is then at y * pitch + x * bytes per pixel, as
+ * in the target. The pitch is only a few supertiles: columns that would share memory are kept apart by it. */
+struct mf_snapshot {
+    uint32_t mask[8];    /* the supertiles, as in mf_job.cover_touch */
+    uint32_t supertiles; /* how many */
+    uint32_t pitch;      /* bytes, 0: no small pitch keeps them apart */
+    uint32_t size;       /* bytes of the memory at that pitch */
+    uint64_t px;         /* the job loads and stores */
+    bool drawn;          /* the open job may have drawn there. Otherwise memory is up to date. */
+};
+/* False when 'job' cannot be repeated (it does not load its target, or stores a second one). */
+bool mf_job_snapshot_plan(const struct mf_job *job, const struct mf_rect *rects, uint32_t n,
+                          struct mf_snapshot *plan);
+/* 'snap' is a fresh job on the target of 'job' (same second target, if any). It has to be submitted before
+ * 'job' is. False: discard 'snap'. */
+bool mf_job_snapshot(struct mf_job *snap, const struct mf_job *job, const struct mf_snapshot *plan,
+                     struct mf_bo *to);
+/* Move the draws of 'src' to the end of 'dst', as if they had been encoded there. 'src' is a pass of one
+ * colour target that loads it and has not been ended; 'dst' is an open job on the same target. The
+ * draws keep pointing at the records and buffers of 'src', which must stay as they are until 'dst' has
+ * run; 'src' itself is never submitted. False, with 'dst' unchanged, when they do not fit or match. */
+bool mf_job_append(struct mf_job *dst, const struct mf_job *src);
+/* The part of the target whose pixels the draws can change, as whole supertiles. Empty: none. */
+struct mf_rect mf_job_touched(const struct mf_job *job);
 /* pixels of the target the job will load or store, as encoded so far */
 uint64_t mf_job_render_px(const struct mf_job *job);
 /* Attach depth and stencil after mf_job_begin* and before mf_job_end.
@@ -614,6 +711,9 @@ struct mf_draw {
     bool depth_write;
     uint8_t depth_func; /* enum mf_compare_func */
     bool depth_clamp;
+    bool
+        discard; /* no fragments: the binner runs the coordinate shader, with its stores, and keeps nothing */
+    bool wireframe; /* the edges of triangles instead of their inside */
     bool depth_bias_enable;
     float depth_bias_factor, depth_bias_units;
     float depth_bias_limit; /* DEPTH_OFFSET Limit (Vulkan depthBiasClamp: 0 = none) */
@@ -708,10 +808,16 @@ typedef void (*mf_fs_inputs_cb)(void *ctx, const struct mf_fs_inputs *in);
 struct mf_fs_ms {
     bool msaa;
     bool alpha_to_coverage, alpha_to_one;
-    /* the FS rasterises points (2t): [[point_coord]] comes from V3D's implicit point varyings
+    /* the FS rasterises points: [[point_coord]] comes from V3D's implicit point varyings
     * (v3d_fs_key.is_points) */
     bool points;
     uint8_t clip_distances;
+    /* V3D blends 8-bit and 16-bit float targets only: with soft_blend the shader blends all of them
+     * (Gallium's enums; a target without blending: ADD, ONE, ZERO), and the draws say blend = false */
+    bool soft_blend;
+    struct {
+        uint8_t func_rgb, src_rgb, dst_rgb, func_a, src_a, dst_a;
+    } blend[MF_MAX_RTS];
 };
 bool mf_pipeline_compile_fs_targets_cb(struct mf_device *dev, struct nir_shader *fs, uint32_t num_vattrs,
                                        const uint8_t *vattr_components, const enum mf_format *rt_formats,
@@ -736,6 +842,12 @@ struct mf_draw_rt {
 };
 
 bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw);
+/* The samples that pass depth and stencil in the job's next draws are added to the 32-bit counter at
+ * bo + offset (bo NULL: not counted, as when a job begins). Counters lie in groups of up to 16, one
+ * after another, each group on a 1024-byte boundary. */
+#define MF_COUNTER_GROUP 1024u
+#define MF_COUNTERS_PER_GROUP 16u
+void mf_job_count_samples(struct mf_job *job, struct mf_bo *bo, uint32_t offset);
 /* Number of BOs mf_job_draw(job, draw) would add to the job's list (at most
  * MF_MAX_JOB_BOS per job): the shader code, the constant buffers and textures
  * the shaders' uniform streams reference, spill memory, vertex and index
@@ -774,7 +886,14 @@ struct mf_compute_dispatch {
     * application's buffers need no cache maintenance because an earlier / later slice does it */
     uint32_t all_x, all_y, all_z;
     bool not_first, not_last;
+    /* mapped memory of at least mf_compute_uniform_bytes for the uniforms and texture states, which stays
+     * until the job is done; NULL: the device's own, which the next dispatch overwrites */
+    struct mf_bo *unif_bo;
 };
+
+uint32_t mf_compute_uniform_bytes(const struct mf_compute_pipeline *p);
+/* threadgroup memory for num_wgs workgroups, in dev->csd_shared_bo (0: none) */
+uint32_t mf_compute_shared_bytes(const struct mf_compute_pipeline *p, uint32_t num_wgs);
 
 /* Encode uniforms/state/shared memory and submit a V3D 7.1 CSD dispatch. */
 bool mf_compute_run(struct mf_device *dev, const struct mf_compute_dispatch *disp);
@@ -796,12 +915,12 @@ struct mf_cl_stats {
     uint32_t bcl_packets, rcl_packets, gtl_packets;
     uint32_t draws, supertiles, shader_records, gs_records;
     uint32_t errors;
-    /* the last SAMPLER_STATE a shader's TMU config P1 points at (2v) */
+    /* the last SAMPLER_STATE a shader's TMU config P1 points at */
     uint32_t samplers;
     float sampler_min_lod, sampler_max_lod;
     bool sampler_aniso;
     uint32_t sampler_max_aniso;
-    /* draws binned with CFG_BITS' depth bounds test on, and the last DEPTH_BOUNDS_TEST_LIMITS (2z) */
+    /* draws binned with CFG_BITS' depth bounds test on, and the last DEPTH_BOUNDS_TEST_LIMITS */
     uint32_t depth_bounds_draws;
     float depth_bounds_min, depth_bounds_max;
 };
@@ -881,6 +1000,7 @@ void mf_perf_record_job(uint64_t target_px, uint64_t render_px, int load_action)
 /* Frame trace (measurement runs only, see mfcs.c perf_frames_log): while tracing is on, the
  * recorders append one short event each, and mfws waits for each render job right after
  * submitting it so that the wait is the job's GPU time. */
+#define MF_PERF_TRACE_MAX 65536
 bool mf_perf_tracing(void);
 void mf_perf_set_tracing(bool on);
 void mf_perf_trace(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -912,6 +1032,77 @@ void mf_perf_record_mfws(uint64_t ns);
 void mf_perf_record_sync(uint64_t ns, uint64_t synced_bytes, uint64_t skipped_bytes, uint32_t calls,
                          uint32_t skipped);
 void mf_perf_take_reset(struct mf_perf_counters *out);
+
+/* ------------------------------------------------------------------------ */
+/* Wait statistics: where threads block on the GPU (always on)              */
+/* ------------------------------------------------------------------------ */
+
+/* Every WAIT_SEQNO (v2) and every synchronous v1 submit adds its wall time to
+ * the site the calling thread is in. A thread names its site with
+ * MF_WAIT_SCOPE; the outermost name wins, so a caller can claim the waits of
+ * the helpers it calls. Unnamed waits go to the default the primitive gives. */
+enum mf_wait_site {
+    MF_WAIT_OTHER,
+    MF_WAIT_WS_RING,     /* mfws: the job slot about to be reused is still in flight */
+    MF_WAIT_WS_FLUSH,    /* mfws_flush / mfws_flush_for: everything the compositor queued */
+    MF_WAIT_WS_DEP,      /* mfws: a job that must not be queued behind an earlier one */
+    MF_WAIT_AIR_FLUSH,   /* WindowServer AIR draw: compositor work before the pass */
+    MF_WAIT_RP_BARRIER,  /* mfrp_desktop_barrier: every queued render pass */
+    MF_WAIT_RP_RESOURCE, /* render passes that use one allocation (CPU access, dependencies) */
+    MF_WAIT_RP_POOL,     /* mfrp: every pass slot in flight */
+    MF_WAIT_RP_FINISH,   /* mfrp_finish: one command buffer's passes */
+    MF_WAIT_COMPUTE,     /* compute dispatches */
+    MF_WAIT_FOREIGN,     /* mfrp: compositor jobs before a synchronous job */
+    MF_WAIT_QUEUE_FULL,  /* kernel queue full: this client's last job */
+    MF_WAIT_SYNC_TFU,    /* synchronous TFU copy (v1) */
+    MF_WAIT_SYNC_CL,     /* synchronous render job */
+    MF_WAIT_SITES
+};
+const char *mf_wait_site_name(enum mf_wait_site site);
+/* Names the calling thread's site unless an outer scope did; returns what to restore. */
+enum mf_wait_site mf_wait_site_enter(enum mf_wait_site site);
+void mf_wait_site_leave(const enum mf_wait_site *saved);
+#define MF_WAIT_CAT_(a, b) a##b
+#define MF_WAIT_CAT(a, b) MF_WAIT_CAT_(a, b)
+#define MF_WAIT_SCOPE(site)                                                                                  \
+    const enum mf_wait_site MF_WAIT_CAT(mf_wait_scope_, __LINE__)                                            \
+        __attribute__((cleanup(mf_wait_site_leave), unused)) = mf_wait_site_enter(site)
+/* One wait of 'ns', counted at the thread's site, or at 'unnamed' outside every scope. */
+void mf_waitstat_add(enum mf_wait_site unnamed, uint64_t ns);
+
+/* The GPU work this process hands the kernel, by kind (always on, like the waits): jobs, the
+ * pixels they render or copy, and 'px2', the part of those a render job first loads from memory
+ * (hand, pass) or a conversion redoes in full (convert). */
+enum mf_job_kind {
+    MF_JOB_HAND,        /* mfws render job */
+    MF_JOB_PASS,        /* mfrp render job: an AIR pass, or a part of one */
+    MF_JOB_COPY_SYNC,   /* texture copy for sampling (TFU), run synchronously: one per mip level */
+    MF_JOB_COPY_QUEUED, /* the same, queued */
+    MF_JOB_BLUR_COPY,   /* mfws tiled blur's TFU copy */
+    MF_JOB_COMPUTE,     /* compute dispatch (all its slices) */
+    MF_JOB_CONVERT,     /* scanout conversion (RGBA16F -> BGRA) */
+    MF_JOB_KINDS
+};
+const char *mf_job_kind_name(enum mf_job_kind kind);
+void mf_jobstat_add(enum mf_job_kind kind, uint64_t px, uint64_t px2);
+
+struct mf_waitstat {
+    uint64_t frames;
+    uint64_t n[MF_WAIT_SITES][2]; /* [site][0]: main thread, [1]: other threads */
+    uint64_t ns[MF_WAIT_SITES][2];
+    uint64_t jobs[MF_JOB_KINDS], px[MF_JOB_KINDS], px2[MF_JOB_KINDS];
+};
+void mf_waitstat_get(struct mf_waitstat *out);
+/* One presented frame. At most once a second, 'path' (if not NULL) is replaced with a
+ * table of the waits and the work per frame since the last write and in total. */
+void mf_waitstat_frame(const char *path);
+/* The table mf_waitstat_frame writes, for 'now' against 'then' (the totals at the last write;
+ * zeroed: since start), over 'seconds'. Returns the length, as snprintf does. */
+int mf_waitstat_format(char *buf, size_t cap, const struct mf_waitstat *now, const struct mf_waitstat *then,
+                       double seconds);
+/* More lines for that table (the kernel's view of the GPU, from the caller's process), written after
+ * it: returns the length as snprintf does. NULL: none. */
+void mf_waitstat_set_extra(int (*fn)(char *buf, size_t cap, double seconds, uint64_t frames));
 
 #ifdef __cplusplus
 }

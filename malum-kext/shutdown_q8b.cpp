@@ -16,7 +16,7 @@
 #include "vma2_kpi.hpp"
 #include "xhci_rp1.hpp"
 
-namespace ravyn::shutdown_q8b {
+namespace malum::shutdown_q8b {
 
 namespace {
 
@@ -99,4 +99,4 @@ bool register_quiesce() noexcept {
     return true;
 }
 
-} // namespace ravyn::shutdown_q8b
+} // namespace malum::shutdown_q8b

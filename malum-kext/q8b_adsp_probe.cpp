@@ -5,11 +5,11 @@
 #include "q8b_smem.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::q8b_adsp_probe {
+namespace malum::q8b_adsp_probe {
 
 namespace {
 
-using namespace ravyn::q8b_smem;
+using namespace malum::q8b_smem;
 
 MmioRegion g_smem;
 
@@ -52,4 +52,4 @@ void run_if_requested() noexcept {
          last[1].state == State::kReady ? "alive" : "not up");
 }
 
-} // namespace ravyn::q8b_adsp_probe
+} // namespace malum::q8b_adsp_probe

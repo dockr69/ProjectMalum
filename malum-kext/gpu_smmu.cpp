@@ -2,7 +2,7 @@
 
 #include "gpu_smmu.hpp"
 
-namespace ravyn::gpu_smmu {
+namespace malum::gpu_smmu {
 
 namespace {
 
@@ -135,4 +135,4 @@ size_t bank_config(int bank, Walk walk, uint64_t ttbr0_table, uint64_t ttbr1_tab
     return i;
 }
 
-} // namespace ravyn::gpu_smmu
+} // namespace malum::gpu_smmu

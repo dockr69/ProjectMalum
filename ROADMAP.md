@@ -10,12 +10,11 @@ on a Raspberry Pi 5 (`BCM2712`), with `HCR_EL2.VM = 0`. Metal runs on the Broadc
   on all 4 Cortex-A76 cores at full speed.
 - `malum-kext`: the C++20 BCM2712 drivers. Boots an APFS root from the SD card over SDHCI (`Macintosh HD` +
   `Data` + System Cryptex), talks to the VideoCore mailbox, negotiates `1920×1080` over HDMI, and drives the
-  `V3D 7.1.7` GPU (`4 GiB` MMU, `2,048` BOs, coalescing VA free list, `2 MiB` OOM tile pool, zero-copy
+  `V3D 7.1.7` GPU (`4 GiB` MMU, `8,192` BOs, coalescing VA free list, `2 MiB` OOM tile pool, zero-copy
   `IOSurface` import, single-syscall `SUBMIT_CL_BATCH`).
 - The macOS 27.2.1 desktop with `WindowServer`, `Finder`, `Dock` and `WallpaperAgent`: 4K Golden Gate wallpaper,
   transparent menu bar, 20 Dock icons and the Trash in the Liquid Glass pill, Notification Center, and
-  anti-aliased Finder shadows on plane 1. Glass and blur are broken again on the GPU path
-  ([known problems](README.md#known-problems)), and the NVMe image now turns `WallpaperAgent` off.
+  anti-aliased Finder shadows on plane 1. The NVMe image now turns `WallpaperAgent` off.
 - `malum-metal`: Metal 3D, 2D and compute on the V3D's 16 QPUs.
   - 29 shaders compiled with Mesa for 16-QPU SIMD16 (4× occupancy, 0 spills): 3D Blinn-Phong lit, 3D Blinn-Phong
     textured, 2D bilinear BGRA8, 2D bilinear `RGBA16Float`→sRGB, 2D 2-plane `RGB10A8_2P_XR10`, 2D 5-tap Liquid
@@ -39,7 +38,7 @@ on a Raspberry Pi 5 (`BCM2712`), with `HCR_EL2.VM = 0`. Metal runs on the Broadc
 
 - [ ] Wire `malum-metal`'s `presentDrawable:` straight to double-buffered `1920×1080×32` HDMI scanout, using the
   VideoCore VII TFU (`3.17–3.43 GB/s`) and a mailbox virtual-offset page flip, paced at 60 Hz vsync.
-  WindowServer already negotiates display-directed swaps with `RavynV3DAccelerator`.
+  WindowServer already negotiates display-directed swaps with `MalumV3DAccelerator`.
 
 ### 3. Wall-clock time (RTC + NTP)
 
@@ -74,19 +73,21 @@ on a Raspberry Pi 5 (`BCM2712`), with `HCR_EL2.VM = 0`. Metal runs on the Broadc
 - [x] `IOEthernetController` in `malum-kext` for the RP1 Cadence `MACB` (`0x1f00100000`) and the `BCM54213PE`
   PHY. `en0` gets a DHCP lease, takes SSH and measures 920 Mbps receive. The original goal listed
   DHCP/DNS/Safari/SSH.
-- [x] CYW43455 Wi-Fi over SDIO and Bluetooth, both opt-in and less tested (see the [README](README.md#what-works)).
+- [x] CYW43455 Wi-Fi over SDIO and Bluetooth, on by default when the firmware is there, and less tested (see the
+  [README](README.md#what-works)).
 
 ### 7. PCIe Gen 3 NVMe boot
 
-- [x] macOS boots from NVMe over Pi 5 PCIe (Gen 1 to 3, and `config.pi5.txt` already sets
+- [x] macOS boots from NVMe over Pi 5 PCIe (Gen 1 to 3, and `malum-xlate/config.pi5.txt` already sets
   `dtparam=pciex1_gen=3`), through `malum-kext`'s own NVMe block driver rather than `IONVMeFamily`.
 - [ ] Speed. It does about 90 MB/s read and 40 MB/s write at Gen 3. The target is 800+ MB/s.
 
 ### 8. HDMI audio (CoreAudio)
 
 - [ ] `IOAudioEngine` over BCM2712 HDMI audio, giving CoreAudio stereo LPCM output. The goal is macOS system
-  sounds, media playback and games over HDMI. An earlier driver was removed for now while it's reimplemented.
-  Until it's back there's no sound, and videos with sound in Safari (YouTube included) won't play.
+  sounds, media playback and games over HDMI. The earlier driver was removed and rewritten clean-room
+  ([docs/CLEANROOM-HDMI-AUDIO.md](docs/CLEANROOM-HDMI-AUDIO.md)); it's opt-in (`malum_hdmi_audio=1`) until
+  it's tested on the Pi with sound.
 - [ ] Stopgap: [`malum-audio/`](malum-audio/README.md)'s null output device, so apps that need an output
   device have one. Built and tested on a Mac; not yet tried on the Pi.
 

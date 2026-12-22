@@ -18,19 +18,22 @@
  *      other transports from being published before root, so the legacy rd=disk0sN still names
  *      the boot drive.
  *
+ * With malum_netdisk=2 (netdisk.hpp) the startup transport is the network disk, whatever the
+ * firmware booted from.
+ *
  * Boot-arg `malum_bootdev=0` (default 1) disables deterministic root selection and disk deferral.
  */
 
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn {
+namespace malum {
 struct OSDictionary;
 }
 
-namespace ravyn::bootdev {
+namespace malum::bootdev {
 
-enum class Transport : uint8_t { Unknown = 0, Sd, Usb, Nvme, Other };
+enum class Transport : uint8_t { Unknown = 0, Sd, Usb, Nvme, Net, Other };
 
 /* Stage 1 (before any storage driver publishes a disk): read the firmware FDT and, if the boot
  * partition records the startup partition, install /chosen "root-matching". */
@@ -97,4 +100,4 @@ void publish_boot_uuid(uint64_t root_id) noexcept;
  * found). */
 uint64_t root_resolved(const char *root_name) noexcept;
 
-} // namespace ravyn::bootdev
+} // namespace malum::bootdev

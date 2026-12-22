@@ -5,7 +5,7 @@
 #include <map>
 #include <string>
 
-using namespace ravyn::q8b_regdump;
+using namespace malum::q8b_regdump;
 
 #define CHECK(c)                                                                                                  \
     do {                                                                                                          \

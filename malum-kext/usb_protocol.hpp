@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 
-namespace ravyn::usb {
+namespace malum::usb {
 
 inline constexpr uint8_t kClassAudio = 0x01u;
 inline constexpr uint8_t kClassCdc = 0x02u;
@@ -35,6 +35,7 @@ inline constexpr uint16_t kHubFeatPortPower = 8u;
 inline constexpr uint16_t kHubFeatCPortConn = 16u;
 inline constexpr uint16_t kHubFeatCPortReset = 20u;
 
+inline constexpr uint16_t kHubPortChangeConn = (1u << 0); /* wPortChange */
 inline constexpr uint16_t kHubPortStatConn = (1u << 0);
 inline constexpr uint16_t kHubPortStatEnable = (1u << 1);
 inline constexpr uint16_t kHubPortStatReset = (1u << 4);
@@ -100,4 +101,4 @@ inline const char *class_name(uint8_t cls) noexcept {
     }
 }
 
-} // namespace ravyn::usb
+} // namespace malum::usb

@@ -64,7 +64,7 @@ def render_draw(meta: dict, code: bytes, namespace: str, source: str) -> str:
 
 #include "gpu_a690_draw.hpp"
 
-namespace ravyn::{namespace} {{
+namespace malum::{namespace} {{
 
 /* {stage}: {io} */
 
@@ -76,7 +76,7 @@ inline constexpr a690draw::Shader kShader{{
     {meta['branchstack']}, {str(meta['double_threadsize']).lower()}, {str(meta['mergedregs']).lower()},
     {meta['immediates_offset_vec4']}, kImm, {len(imm)}, 0x{in_regid:02x}, 0x{outs[0]['regid']:02x}}};
 
-}} // namespace ravyn::{namespace}
+}} // namespace malum::{namespace}
 """
 
 
@@ -118,7 +118,7 @@ def render(meta: dict, code: bytes, namespace: str, source: str) -> str:
 
 #include "gpu_a690_cs.hpp"
 
-namespace ravyn::{namespace} {{
+namespace malum::{namespace} {{
 
 /* {bindings} */
 
@@ -134,7 +134,7 @@ inline constexpr a690cs::Program kProgram{{
     {meta['immediates_offset_vec4']}, kImm, {len(imm)}, {len(uavs)},
     {len(ranges)}, {{{ubo_init}}}}};
 
-}} // namespace ravyn::{namespace}
+}} // namespace malum::{namespace}
 """
 
 

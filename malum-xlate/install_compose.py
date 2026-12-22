@@ -230,7 +230,12 @@ def _copy_extents(src_fd: int, dst_fd: int, start: int, length: int, dst_start: 
             if len(data) != count:
                 raise ComposeError(f"short read from the base image at {at}")
             if data != ZERO[:count]:
-                os.pwrite(dst_fd, data, dst_start + (at - start))
+                left, to = memoryview(data), dst_start + (at - start)
+                while left:  # a write can be short, e.g. as the disk fills up
+                    done = os.pwrite(dst_fd, left, to)
+                    if not done:
+                        raise ComposeError(f"short write at {to}")
+                    left, to = left[done:], to + done
             copied += count
             meter.add(count)
             at += count
@@ -280,9 +285,11 @@ def target_layout(base: dict, size: int, keep_guids: bool = False) -> dict:
 
 
 def boot_partition_files(boot_files: dict, root_guid: str, receipt: dict | None) -> dict:
-    """The BOOT files with cmdline.txt and the receipt (which records the others' SHA-256)."""
-    if "cmdline.txt" in boot_files or builder.RECEIPT_NAME in boot_files:
-        raise ComposeError(f"the staged BOOT files must not contain cmdline.txt or {builder.RECEIPT_NAME}")
+    """The BOOT files with cmdline.txt and the receipt, which records the others' SHA-256. The NVRAM store is
+    left out: scripts/malum-nvram-store.sh makes it for those who want to try it."""
+    if {"cmdline.txt", builder.RECEIPT_NAME, builder.NVRAM_STORE} & set(boot_files):
+        raise ComposeError(f"the staged BOOT files must not contain cmdline.txt, {builder.RECEIPT_NAME} "
+                           f"or {builder.NVRAM_STORE}")
     if not {"kernel_2712.img", "config.txt"} <= set(boot_files):
         raise ComposeError("the staged BOOT files need kernel_2712.img and config.txt", events.PREFLIGHT)
     files = dict(boot_files)

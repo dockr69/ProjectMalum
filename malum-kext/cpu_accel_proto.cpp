@@ -1,7 +1,7 @@
 /* CPU-only accelerator protocol; see cpu_accel_proto.hpp. */
 #include "cpu_accel_proto.hpp"
 
-namespace ravyn::cpu_accel {
+namespace malum::cpu_accel {
 
 namespace {
 
@@ -59,4 +59,4 @@ uint32_t memory_for_type(uint32_t type, bool may_scan_out, const Framebuffer &fb
     return kSuccess;
 }
 
-}  // namespace ravyn::cpu_accel
+}  // namespace malum::cpu_accel

@@ -11,7 +11,7 @@
  */
 #include <stdint.h>
 
-namespace ravyn::q8b_usb_host {
+namespace malum::q8b_usb_host {
 
 inline constexpr uint64_t kGcc = 0x00100000, kGccWindow = 0xab000, kGccWindowSize = 0x100;
 inline constexpr uint32_t kGdscr = 0x04, kMasterCbcr = 0x10, kAggreCbcr = 0x84, kCfgNocCbcr = 0x88; /* - 0xab000 */
@@ -32,4 +32,4 @@ void write_s2cr(volatile uint32_t *reg, uint32_t value) noexcept;
 Dma bypass_stream(volatile uint32_t *gr0, uint16_t sid, int32_t *index, S2crWrite write = write_s2cr) noexcept;
 const char *dma_text(Dma d) noexcept;
 
-} // namespace ravyn::q8b_usb_host
+} // namespace malum::q8b_usb_host

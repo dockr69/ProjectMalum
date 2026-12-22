@@ -7,11 +7,11 @@
 #include "vma2_kpi.hpp"
 #include "xhci_rp1.hpp"
 
-namespace ravyn::usb_host_q8b {
+namespace malum::usb_host_q8b {
 
 namespace {
 
-using namespace ravyn::q8b_usb_host;
+using namespace malum::q8b_usb_host;
 
 #ifdef MALUM_XHCI_QEMU
 constexpr uint64_t kQemuEcam = 0x4010000000ull; /* hw/arm/virt.c VIRT_HIGH_PCIE_ECAM */
@@ -67,4 +67,4 @@ bool start() noexcept {
 #endif
 }
 
-} // namespace ravyn::usb_host_q8b
+} // namespace malum::usb_host_q8b

@@ -1,7 +1,7 @@
 /* One TC956x eMAC (see tc956x_mac.hpp). Offsets below are from the eMAC base (BAR4 + 0x40000 / 0x48000). */
 #include "tc956x_mac.hpp"
 
-namespace ravyn::tc956x {
+namespace malum::tc956x {
 namespace {
 
 /* XGMAC (dwxgmac2.h) */
@@ -332,4 +332,4 @@ bool Mac::mdio_write(uint32_t phy, int dev, uint32_t reg, uint16_t v) noexcept {
     return mdio_idle();
 }
 
-} // namespace ravyn::tc956x
+} // namespace malum::tc956x

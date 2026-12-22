@@ -12,7 +12,7 @@
 
 #include <stdint.h>
 
-namespace ravyn::nvme::slots {
+namespace malum::nvme::slots {
 
 inline constexpr uint32_t kFree = 0u, kOwned = 1u, kIssued = 2u;
 inline constexpr uint16_t kAborted = 0xFFFFu; /* status of a command ended by a controller reset */
@@ -87,8 +87,9 @@ template <uint32_t N> struct Table {
 };
 
 /* Consumes every posted CQE from cq (depth entries), crediting each to t. Cqe needs cid and status
- * members; barrier() runs before each phase check so later fields are read after it. Returns the
- * number consumed (the caller rings the CQ head doorbell if non-zero) and counts strays. */
+ * members; barrier() runs before each phase check, and after it so that the command id is not read
+ * before the controller wrote it. Returns the number consumed (the caller rings the CQ head doorbell if
+ * non-zero) and counts strays. */
 template <typename Cqe, typename TableT, typename Barrier>
 uint32_t reap(volatile Cqe *cq, uint32_t depth, uint16_t &head, uint8_t &phase, TableT &t, uint32_t &strays,
               Barrier &&barrier) noexcept {
@@ -97,6 +98,7 @@ uint32_t reap(volatile Cqe *cq, uint32_t depth, uint16_t &head, uint8_t &phase, 
         barrier();
         const uint16_t status = cq[head].status;
         if ((status & 1u) != phase) break;
+        barrier();
         if (!t.complete(cq[head].cid, static_cast<uint16_t>(status >> 1))) ++strays;
         if (++head >= depth) {
             head = 0u;
@@ -107,4 +109,4 @@ uint32_t reap(volatile Cqe *cq, uint32_t depth, uint16_t &head, uint8_t &phase, 
     return n;
 }
 
-} // namespace ravyn::nvme::slots
+} // namespace malum::nvme::slots

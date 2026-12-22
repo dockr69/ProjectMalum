@@ -6,7 +6,7 @@
 #include <cstring>
 #include <string>
 
-using namespace ravyn::cpu_accel;
+using namespace malum::cpu_accel;
 
 namespace {
 

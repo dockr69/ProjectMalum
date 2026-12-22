@@ -5,7 +5,7 @@
 #include <string>
 #include <vector>
 
-using namespace ravyn::gpu_smmu;
+using namespace malum::gpu_smmu;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

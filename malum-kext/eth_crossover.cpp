@@ -5,7 +5,7 @@
 #include "dhcp_responder.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::eth_crossover {
+namespace malum::eth_crossover {
 
 namespace {
 
@@ -158,4 +158,4 @@ bool self_test(const eth::EthHw &hw, eth::Port *ports) noexcept {
     return ok;
 }
 
-} // namespace ravyn::eth_crossover
+} // namespace malum::eth_crossover

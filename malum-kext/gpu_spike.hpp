@@ -21,7 +21,7 @@
 
 #include "gpu_ring.hpp"
 
-namespace ravyn::gpu_spike {
+namespace malum::gpu_spike {
 
 enum class Win : uint8_t { Gcc, Gpucc, Gpu, Gmu, Rscc, Pdc, Smmu, Gicd };
 
@@ -94,4 +94,4 @@ bool parse_fw_place(const uint8_t raw[32], FwPlace &out) noexcept;
  * instruction; GMU parses (gpu_gmu::parse_image) into at least one loadable block. */
 int check_firmware(const Firmware &fw, void (*log)(const char *, uint32_t, uint32_t)) noexcept;
 
-} // namespace ravyn::gpu_spike
+} // namespace malum::gpu_spike

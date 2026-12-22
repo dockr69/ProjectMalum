@@ -5,7 +5,7 @@
 
 #include "gpu_a690_cs.hpp"
 
-namespace ravyn::gpu_saxpy {
+namespace malum::gpu_saxpy {
 
 /* UAV 0 = Metal buffer 0 (x); UAV 1 = Metal buffer 1 (y); UBO 0 = Metal buffer 2 (alpha) */
 
@@ -30,4 +30,4 @@ inline constexpr a690cs::Program kProgram{
     8, kImm, 1, 2,
     1, {{0, 64, 0, 64}}};
 
-} // namespace ravyn::gpu_saxpy
+} // namespace malum::gpu_saxpy

@@ -19,7 +19,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::trap_census {
+namespace malum::trap_census {
 
 /* First three words of the kext's RW region. The shim (which has no data of its own) reads them on every trap
  * and calls `record` when the magic matches and the pointer lies inside the kext's code. The magic keeps a
@@ -33,6 +33,24 @@ inline constexpr uint64_t kFlagCorecryptoRw = 1ULL;
 inline constexpr uint64_t kFlagFlagmFast = 2ULL;
 /* flags: replace FlagM instructions whose flags are dead by NOPs (flagm_policy()); needs flagm_kept. */
 inline constexpr uint64_t kFlagFlagmNop = 4ULL;
+/* flags bits 15:8: malum_rosetta_cpu + 1, the CPU the EL1 shim binds every x86_64 (Rosetta 2) thread to (it
+ * takes the highest CPU present at or below it); 0 keeps the shim's default, kRosettaCpuDefault. Capped at the
+ * last CPU (ncpu - 1, from ml_get_cpu_count()) and at kRosettaCpuMax: cpu_to_processor() does not check its
+ * index, and the entries past the real CPUs are not all null. With no CPU count the default stays. */
+inline constexpr uint64_t kRosettaCpuShift = 8u;
+inline constexpr uint64_t kRosettaCpuMask = 0xffULL << kRosettaCpuShift;
+inline constexpr uint32_t kRosettaCpuDefault = 3u;
+inline constexpr uint32_t kRosettaCpuMax = 63u;
+constexpr uint64_t rosetta_cpu_flags(bool has_arg, uint32_t arg, int ncpu) noexcept {
+    if (!has_arg || ncpu <= 0) return 0u;
+    uint32_t last = static_cast<uint32_t>(ncpu - 1);
+    if (last > kRosettaCpuMax) last = kRosettaCpuMax;
+    return static_cast<uint64_t>((arg > last ? last : arg) + 1u) << kRosettaCpuShift;
+}
+constexpr uint32_t rosetta_cpu(uint64_t flags) noexcept {
+    const uint64_t v = (flags & kRosettaCpuMask) >> kRosettaCpuShift;
+    return v != 0u ? static_cast<uint32_t>(v - 1u) : kRosettaCpuDefault;
+}
 /* Slots of the flagm_kept table: physical addresses (| 1) of FlagM sites the shim has seen and kept. */
 inline constexpr uint32_t kFlagmKeptSlots = 16384u;
 using RecordFn = void (*)(uint64_t pc, uint32_t insn, uint32_t disp, uint32_t detail);
@@ -41,6 +59,12 @@ struct Abi {
     RecordFn record; /* nullptr until start() has enabled the census */
     uint64_t flags;  /* set once by configure_shim(), before userland runs */
     uint64_t *flagm_kept; /* kFlagmKeptSlots words, or nullptr; set before kFlagFlagmNop */
+    uint64_t reserved[4];
+    /* Interrupts. EL2 writes no_relay before XNU starts (and clears it if a later CPU needs the relay), so it
+     * has a cache line that nothing in EL1 writes. sleh_irq counts every interrupt entry in irqs. */
+    uint64_t no_relay;
+    uint64_t no_relay_line[7];
+    uint64_t irqs[4]; /* TRAP_ABI_IRQ_CPUS */
 };
 
 /* Trap fast-path policy from malum_flagm_patch, a bit mask; absent = kFlagmPatchDefault, 0 = all off:
@@ -562,7 +586,7 @@ bool start() noexcept;
  * Must run before userland starts; returns the flags published. */
 uint64_t configure_shim() noexcept;
 
-/* Copy what configure_shim() decided to the "TrapShim" property of RavynPi5Status (ioreg -rn RavynPi5Status
+/* Copy what configure_shim() decided to the "TrapShim" property of MalumPi5Status (ioreg -rn MalumPi5Status
  * -w0), where it stays readable after the boot log has scrolled out of the message buffer. Call after
  * status::publish(). False if the property could not be set. */
 bool publish_policy() noexcept;
@@ -570,10 +594,10 @@ bool publish_policy() noexcept;
 /* One reporting step: log the interval and refresh the ioreg copy. Called by the census thread. */
 void tick(uint32_t up_s, uint32_t dt_s) noexcept;
 
-} // namespace ravyn::trap_census
+} // namespace malum::trap_census
 
 extern "C" {
 /* The two words the shim reads, and the function it calls once start() has filled the pointer in. */
-extern ravyn::trap_census::Abi ravyn_trap_census_abi;
-void ravyn_trap_census_record(uint64_t pc, uint32_t insn, uint32_t disp, uint32_t detail);
+extern malum::trap_census::Abi malum_trap_census_abi;
+void malum_trap_census_record(uint64_t pc, uint32_t insn, uint32_t disp, uint32_t detail);
 }

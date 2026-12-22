@@ -6,9 +6,9 @@
 #include <memory>
 #include <vector>
 
-using namespace ravyn;
-using namespace ravyn::a690vm;
-namespace sm = ravyn::gpu_smmu;
+using namespace malum;
+using namespace malum::a690vm;
+namespace sm = malum::gpu_smmu;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

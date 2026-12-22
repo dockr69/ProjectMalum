@@ -32,48 +32,48 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
         s_initialized = true;
         int is_q8b = 0;
         if (kpi_PE_parse_boot_argn("malum_q8b", &is_q8b, sizeof(is_q8b)) && is_q8b == 1) {
-            ravyn::klog("[MALUM-Q8B] SC8280XP driver suite starting\n");
+            malum::klog("[MALUM-Q8B] SC8280XP driver suite starting\n");
             /* The thermal guard first: the board may run passively cooled, and nothing else in the suite watches heat */
-            const bool thermal = ravyn::q8b_thermal_kext::start();
-            ravyn::q8b_adsp_probe::run_if_requested(); /* silent without malum_adsp_probe=1 */
+            const bool thermal = malum::q8b_thermal_kext::start();
+            malum::q8b_adsp_probe::run_if_requested(); /* silent without malum_adsp_probe=1 */
             /* Every OSMetaClass first, so a failure shows before any stage has registered a service */
-            const bool classes = ravyn::nvme_q8b::register_classes() &&
-                                 ravyn::display_q8b::register_classes() &&
-                                 ravyn::usbdev_q8b::register_classes() &&
-                                 ravyn::eth_q8b::register_classes();
-            ravyn::klog("[MALUM-Q8B] OSMetaClasses registered (ok=%u)\n", classes ? 1u : 0u);
-            ravyn::klog("[MALUM-Q8B] Stage 3a: GOP framebuffer display...\n");
-            const bool display = ravyn::display_q8b::register_display();
-            ravyn::q8b_disp_probe::run_if_requested(display); /* silent without malum_disp_probe=1 */
-            (void)ravyn::q8b_cpu_accel::start_if_requested(display); /* silent without malum_ws_cpu=1 */
-            ravyn::klog("[MALUM-Q8B] Stage 2: NVMe on the BAR0 UEFI enumerated...\n");
-            const bool nvme = ravyn::nvme_q8b::register_nvme();
+            const bool classes = malum::nvme_q8b::register_classes() &&
+                                 malum::display_q8b::register_classes() &&
+                                 malum::usbdev_q8b::register_classes() &&
+                                 malum::eth_q8b::register_classes();
+            malum::klog("[MALUM-Q8B] OSMetaClasses registered (ok=%u)\n", classes ? 1u : 0u);
+            malum::klog("[MALUM-Q8B] Stage 3a: GOP framebuffer display...\n");
+            const bool display = malum::display_q8b::register_display();
+            malum::q8b_disp_probe::run_if_requested(display); /* silent without malum_disp_probe=1 */
+            (void)malum::q8b_cpu_accel::start_if_requested(display); /* silent without malum_ws_cpu=1 */
+            malum::klog("[MALUM-Q8B] Stage 2: NVMe on the BAR0 UEFI enumerated...\n");
+            const bool nvme = malum::nvme_q8b::register_nvme();
             /* Ethernet after NVMe: the port addresses derive from the NVMe serial; bring-up runs on its own thread */
-            ravyn::eth::EthHw eth_hw{};
+            malum::eth::EthHw eth_hw{};
 #ifdef MALUM_ETH_CROSSOVER
-            const bool eth = ravyn::eth_crossover::backend(eth_hw) && ravyn::eth_q8b::start(eth_hw);
+            const bool eth = malum::eth_crossover::backend(eth_hw) && malum::eth_q8b::start(eth_hw);
 #else
-            const bool eth = ravyn::eth_tc956x::backend(eth_hw) && ravyn::eth_q8b::start(eth_hw);
+            const bool eth = malum::eth_tc956x::backend(eth_hw) && malum::eth_q8b::start(eth_hw);
 #endif
 #ifdef MALUM_USB_LOOPBACK
-            ravyn::klog("[MALUM-Q8B] Stage U: USB gadget on the QEMU loopback host (test build)...\n");
-            const bool usb = ravyn::usbdev_q8b::start(ravyn::usb_loopback::backend());
+            malum::klog("[MALUM-Q8B] Stage U: USB gadget on the QEMU loopback host (test build)...\n");
+            const bool usb = malum::usbdev_q8b::start(malum::usb_loopback::backend());
 #else
-            const bool usb = ravyn::usb_q8b::start_gadget(); /* silent without /chosen/malum-usb */
+            const bool usb = malum::usb_q8b::start_gadget(); /* silent without /chosen/malum-usb */
 #endif
             /* USB host on the multiport DWC3 (USB-A ports): board only with malum_usb_host=1 for now */
-            const bool usb_host = ravyn::usb_host_q8b::start();
+            const bool usb_host = malum::usb_host_q8b::start();
             /* NVMe write cache and xHCI DMA stopped before PSCI off/reset (halt/restart action) */
-            (void)ravyn::shutdown_q8b::register_quiesce();
+            (void)malum::shutdown_q8b::register_quiesce();
             /* Board-only GPU spike after display, NVMe, Ethernet and USB; silent without malum_gpu_spike=N */
-            (void)ravyn::gpu_a690_spike::run_if_requested();
-            ravyn::klog(
+            (void)malum::gpu_a690_spike::run_if_requested();
+            malum::klog(
                 "[MALUM-Q8B] bring-up complete (thermal=%u display=%u nvme=%u usb=%u usb_host=%u eth=%u) -> entering "
                 "IOFindBSDRoot\n",
                 thermal ? 1u : 0u, display ? 1u : 0u, nvme ? 1u : 0u, usb ? 1u : 0u, usb_host ? 1u : 0u, eth ? 1u : 0u);
         }
     }
     const int status = kpi_IOFindBSDRoot(rootName, rootNameSize, rootDev, flags);
-    ravyn::usb_stor::root_device_resolved(); /* deferred USB disks may publish now (boot_device_q8b.cpp) */
+    malum::usb_stor::root_device_resolved(); /* deferred USB disks may publish now (boot_device_q8b.cpp) */
     return status;
 }

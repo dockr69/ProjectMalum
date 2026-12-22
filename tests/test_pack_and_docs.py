@@ -42,7 +42,7 @@ class TestMalumPackCli(unittest.TestCase):
         self.assertTrue(args.keep_rtc)
         self.assertEqual(args.mem_gb, 7)
         self.assertEqual(args.console, "rp1")
-        self.assertEqual(args.extra_args, "ravyn_pi5=1")
+        self.assertEqual(args.extra_args, "malum_pi5=1")
         self.assertFalse(args.with_ramdisk)
         self.assertFalse(args.el2_ramdisk_check)
         self.assertFalse(args.deploy_tftp)
@@ -70,7 +70,7 @@ class TestMalumPackCli(unittest.TestCase):
                 "--with-ramdisk",
                 "--el2-ramdisk-check",
                 "--extra-args",
-                "ravyn_pi5=1 malum_sd_bench=0",
+                "malum_pi5=1 malum_sd_bench=0",
             ]
         )
         self.assertEqual(args.cpus, 2)
@@ -79,7 +79,7 @@ class TestMalumPackCli(unittest.TestCase):
         self.assertEqual(args.root_dev, "disk0s3")
         self.assertTrue(args.with_ramdisk)
         self.assertTrue(args.el2_ramdisk_check)
-        self.assertEqual(args.extra_args, "ravyn_pi5=1 malum_sd_bench=0")
+        self.assertEqual(args.extra_args, "malum_pi5=1 malum_sd_bench=0")
 
 
 class TestPlatformProfilesAndPacker(unittest.TestCase):
@@ -102,7 +102,7 @@ class TestPlatformProfilesAndPacker(unittest.TestCase):
         src = PACK_PATH.read_text(encoding="utf-8")
         self.assertIn("/device-tree/arm-io/rp1-msi", src)
         self.assertIn("brcm,bcm2712-mip", src)
-        self.assertIn("160, 0, 161, 0, 162, 0, 163, 0, 164, 0, 165, 0", src)
+        self.assertIn("for n in range(160, 167) for x in (n, 0)", src)  # the last one is Ethernet
 
     def test_packer_bluetooth_hcd_helper(self):
         import struct
@@ -110,6 +110,7 @@ class TestPlatformProfilesAndPacker(unittest.TestCase):
         import zlib
 
         mod = _load_malum_pack()
+        rf = mod.radio_firmware
         with tempfile.TemporaryDirectory() as td:
             hcd = Path(td) / "BCM4345C0.hcd"
             sample = b"\x01\x02\x03\x04\x05\x06\x07\x08\x09"
@@ -117,7 +118,7 @@ class TestPlatformProfilesAndPacker(unittest.TestCase):
             payload, desc = mod.load_bluetooth_hcd(hcd)
             self.assertEqual(payload, sample)
             pa, size, crc, reserved = struct.unpack("<QQII", desc)
-            self.assertEqual(pa, mod.BT_HCD_PA)
+            self.assertEqual(pa, rf.BT_HCD_PA)
             self.assertEqual(size, len(sample))
             self.assertEqual(crc, zlib.crc32(sample) & 0xFFFFFFFF)
             self.assertEqual(reserved, 0)
@@ -127,12 +128,12 @@ class TestPlatformProfilesAndPacker(unittest.TestCase):
 
             empty = Path(td) / "empty.hcd"
             empty.write_bytes(b"")
-            with self.assertRaises(SystemExit):
+            with self.assertRaises(ValueError):
                 mod.load_bluetooth_hcd(empty)
 
             huge = Path(td) / "huge.hcd"
-            huge.write_bytes(b"\x00" * (mod.RADIO_FW_LIMIT - mod.BT_HCD_PA + 1))
-            with self.assertRaises(SystemExit):
+            huge.write_bytes(b"\x00" * (rf.RADIO_FW_LIMIT - rf.BT_HCD_PA + 1))
+            with self.assertRaises(ValueError):
                 mod.load_bluetooth_hcd(huge)
 
 

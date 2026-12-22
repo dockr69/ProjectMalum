@@ -4,7 +4,7 @@
 #include "gpu_gpucc.hpp"
 #include "gpu_spike_state.hpp"
 
-namespace ravyn::gpu_spike {
+namespace malum::gpu_spike {
 
 namespace {
 
@@ -204,4 +204,4 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req, Handoff *out) 
     return Outcome{reached, last < req.last_step ? kSkipped : kOk};
 }
 
-} // namespace ravyn::gpu_spike
+} // namespace malum::gpu_spike

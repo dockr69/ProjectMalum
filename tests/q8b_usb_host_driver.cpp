@@ -4,7 +4,7 @@
 #include <cstdio>
 #include <cstring>
 
-using namespace ravyn::q8b_usb_host;
+using namespace malum::q8b_usb_host;
 
 #define CHECK(c)                                                                                                  \
     do {                                                                                                          \

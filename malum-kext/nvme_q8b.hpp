@@ -2,7 +2,7 @@
 /* Q8B NVMe binding: the controller the UEFI loader enumerated (gate G10) and handed over as
  * /chosen/malum-nvme reg = <BAR0 base, size> (little-endian u64 pair). */
 
-namespace ravyn::nvme_q8b {
+namespace malum::nvme_q8b {
 
 /* Registers the block-storage OSMetaClasses (idempotent; register_nvme calls it again). */
 bool register_classes() noexcept;
@@ -11,4 +11,4 @@ bool register_classes() noexcept;
  * DeviceTree names no controller or bring-up fails. */
 bool register_nvme() noexcept;
 
-} // namespace ravyn::nvme_q8b
+} // namespace malum::nvme_q8b

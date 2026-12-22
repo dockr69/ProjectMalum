@@ -3,9 +3,9 @@
 
 #include "usb_hw.hpp"
 
-namespace ravyn::usb_loopback {
+namespace malum::usb_loopback {
 
 /* Starts the scripted host's thread on first use; it waits for the controller to go on the bus. */
 usbdev_q8b::UsbHw backend() noexcept;
 
-} // namespace ravyn::usb_loopback
+} // namespace malum::usb_loopback

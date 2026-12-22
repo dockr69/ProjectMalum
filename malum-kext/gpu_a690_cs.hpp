@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::a690cs {
+namespace malum::a690cs {
 
 inline constexpr int kOk = 0, kInval = -22;
 inline constexpr uint32_t kInvalidReg = 0xfc;
@@ -64,4 +64,4 @@ size_t emit_dispatch(uint32_t *ib, size_t cap, const Program &p, const Dispatch 
 /* The hardware's branch-stack field: align(min(branchstack, 64), 2) (ir3_shader_branchstack_hw). */
 inline constexpr uint32_t branchstack_hw(uint32_t b) noexcept { return ((b < 64 ? b : 64) + 1u) & ~1u; }
 
-} // namespace ravyn::a690cs
+} // namespace malum::a690cs

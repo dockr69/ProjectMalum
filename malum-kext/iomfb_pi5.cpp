@@ -6,7 +6,7 @@
 #include "iomfb_pi5.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::display::iomfb {
+namespace malum::display::iomfb {
 
 namespace {
 
@@ -1154,4 +1154,4 @@ IOService *start(IOService *provider, const Scanout &scanout) noexcept {
     return svc;
 }
 
-} // namespace ravyn::display::iomfb
+} // namespace malum::display::iomfb

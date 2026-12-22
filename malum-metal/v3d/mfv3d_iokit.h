@@ -35,14 +35,28 @@ struct mf_iokit {
     uint32_t live_bos;
     bool queued_compute;     /* extended queue statistics and CSD2 */
     unsigned render_pending; /* retained AIR passes on this connection */
-    bool borrowed;           /* conn belongs to someone else (mf_iokit_attach) */
+    bool csd_queue;          /* queue compute (CSD2) behind earlier jobs even without retained passes */
+    /* csasync: the next queued compute job that needs no cache maintenance after it is not waited for;
+     * csd_seqno is its number, 0 if it has run */
+    bool csd_async;
+    uint64_t csd_seqno;
+    bool borrowed; /* conn belongs to someone else (mf_iokit_attach) */
     uint64_t last_seqno;
     uint32_t wait_timeout_us; /* WAIT_SEQNO timeout for synchronous submits (default 2 s) */
     struct mf_wait_note last_wait;
+    /* job census (mf_perf_tracing): the last queued job, run alone. Submit to retired, and what its
+    * binning alone took when it was run a second time (the kernel's clock); 0 = no binning. */
+    uint32_t census_us, census_bin_us;
 };
 
 /* "; ..." describing k->last_wait for an error message, or "" (always NUL-terminated). */
 void mf_iokit_describe_wait(const struct mf_iokit *k, char *buf, size_t size);
+
+/* seqcache: a wait for a job that an earlier wait saw retired asks the kernel only if a later or the same
+ * job failed (after Pectin's completed-job cache by Cosmo, MIT). Off by default. */
+extern bool mf_iokit_seq_cache;
+/* a job that finds the kernel's queue full waits for room (default), whoever filled it */
+extern bool mf_iokit_wait_room;
 
 extern const struct mf_backend_ops mf_iokit_ops;
 
@@ -50,7 +64,7 @@ extern const struct mf_backend_ops mf_iokit_ops;
  * handles are shared with it; close does not close the connection. */
 bool mf_iokit_attach(struct mf_iokit *k, uint32_t conn, FILE *log);
 
-/* Find RavynV3DAccelerator, open a user client and read GET_INFO. */
+/* Find MalumV3DAccelerator, open a user client and read GET_INFO. */
 bool mf_iokit_open(struct mf_iokit *k, FILE *log);
 /* Close the user client; the kernel frees any BO this client still owns. */
 void mf_iokit_close(struct mf_iokit *k);

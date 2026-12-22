@@ -16,7 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::mt7925bt {
+namespace malum::mt7925bt {
 
 inline constexpr uint32_t kHeaderSize = 32;
 inline constexpr uint32_t kGlobalSize = 64;
@@ -68,4 +68,4 @@ struct Chunker {
  * but 0x7925 or a buffer too small. */
 bool firmware_name(uint32_t dev_id, uint32_t fw_version, char *out, size_t cap) noexcept;
 
-}  // namespace ravyn::mt7925bt
+}  // namespace malum::mt7925bt

@@ -193,6 +193,13 @@ void mf_perf_record_shadow_miss(void) {
 }
 
 void mf_perf_record_mfrp(uint64_t ns, const struct mf_job *job, enum mf_rp_end reason, unsigned pending) {
+    if (job && !job->failed) {
+        /* the supertiles it renders, of the target's */
+        const uint64_t all = (uint64_t)job->width * job->height;
+        const uint64_t px = job->perf_st_grid ? all * job->perf_st_emit / job->perf_st_grid : all;
+        const enum mf_load_action load = job->general ? job->rt[0].load : job->load;
+        mf_jobstat_add(MF_JOB_PASS, px, load == MF_LOAD_LOAD ? px : 0);
+    }
     pthread_mutex_lock(&g_perf_lock);
     g_perf.mfrp_ns += ns;
     g_perf.mfrp_passes++;
@@ -283,7 +290,7 @@ void mf_perf_record_flush(uintptr_t caller, uint64_t ns, bool had_work) {
     g_perf.flush_ns += ns;
     if (had_work) {
         pthread_mutex_unlock(&g_perf_lock);
-        mf_perf_trace("F%llu", (unsigned long long)(ns / 1000u));
+        mf_perf_trace("F%llu@%lx", (unsigned long long)(ns / 1000u), (unsigned long)caller);
         pthread_mutex_lock(&g_perf_lock);
         g_perf.flush_work++;
         /* per caller; a full table keeps the callers already in it (first come) */
@@ -300,6 +307,7 @@ void mf_perf_record_flush(uintptr_t caller, uint64_t ns, bool had_work) {
 }
 
 void mf_perf_record_job(uint64_t target_px, uint64_t render_px, int load_action) {
+    mf_jobstat_add(MF_JOB_HAND, render_px, load_action == MF_LOAD_LOAD ? render_px : 0);
     pthread_mutex_lock(&g_perf_lock);
     g_perf.jobs++;
     g_perf.jobs_target_px += target_px;
@@ -312,7 +320,7 @@ void mf_perf_record_job(uint64_t target_px, uint64_t render_px, int load_action)
 }
 
 static volatile bool g_trace_on;
-static char g_trace_buf[8192];
+static char g_trace_buf[MF_PERF_TRACE_MAX];
 static size_t g_trace_len;
 
 bool mf_perf_tracing(void) {
@@ -325,7 +333,7 @@ void mf_perf_set_tracing(bool on) {
 
 void mf_perf_trace(const char *fmt, ...) {
     if (!mf_perf_tracing()) return;
-    char ev[160];
+    char ev[320];
     va_list ap;
     va_start(ap, fmt);
     int n = vsnprintf(ev, sizeof(ev), fmt, ap);
@@ -360,4 +368,166 @@ void mf_perf_take_reset(struct mf_perf_counters *out) {
     if (out) *out = g_perf;
     memset(&g_perf, 0, sizeof(g_perf));
     pthread_mutex_unlock(&g_perf_lock);
+}
+
+/* ------------------------------------------------------------------------ */
+/* Wait statistics                                                          */
+/* ------------------------------------------------------------------------ */
+
+static _Thread_local enum mf_wait_site t_wait_site;
+static struct mf_waitstat g_waits; /* relaxed atomics only */
+static pthread_mutex_t g_waits_write_lock = PTHREAD_MUTEX_INITIALIZER;
+
+const char *mf_wait_site_name(enum mf_wait_site site) {
+    static const char *const names[MF_WAIT_SITES] = {
+        "other",   "ws-ring",   "ws-flush", "ws-dep",     "air-flush",  "rp-barrier", "rp-resource",
+        "rp-pool", "rp-finish", "compute",  "rp-foreign", "queue-full", "sync-tfu",   "sync-cl",
+    };
+    return (unsigned)site < MF_WAIT_SITES ? names[site] : "?";
+}
+
+enum mf_wait_site mf_wait_site_enter(enum mf_wait_site site) {
+    const enum mf_wait_site prev = t_wait_site;
+    if (prev == MF_WAIT_OTHER) t_wait_site = site;
+    return prev;
+}
+
+void mf_wait_site_leave(const enum mf_wait_site *saved) {
+    t_wait_site = *saved;
+}
+
+/* 0: the main thread (WindowServer composites there), 1: any other */
+static int waitstat_thread(void) {
+#ifdef __APPLE__
+    return pthread_main_np() ? 0 : 1;
+#else
+    return 1;
+#endif
+}
+
+void mf_waitstat_add(enum mf_wait_site unnamed, uint64_t ns) {
+    enum mf_wait_site site = t_wait_site != MF_WAIT_OTHER ? t_wait_site : unnamed;
+    if ((unsigned)site >= MF_WAIT_SITES) site = MF_WAIT_OTHER;
+    const int th = waitstat_thread();
+    __atomic_fetch_add(&g_waits.n[site][th], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_waits.ns[site][th], ns, __ATOMIC_RELAXED);
+}
+
+const char *mf_job_kind_name(enum mf_job_kind kind) {
+    static const char *const names[MF_JOB_KINDS] = {"hand",      "pass",    "copy-sync", "copy-queued",
+                                                    "blur-copy", "compute", "convert"};
+    return (unsigned)kind < MF_JOB_KINDS ? names[kind] : "?";
+}
+
+void mf_jobstat_add(enum mf_job_kind kind, uint64_t px, uint64_t px2) {
+    if ((unsigned)kind >= MF_JOB_KINDS) return;
+    __atomic_fetch_add(&g_waits.jobs[kind], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_waits.px[kind], px, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_waits.px2[kind], px2, __ATOMIC_RELAXED);
+}
+
+void mf_waitstat_get(struct mf_waitstat *out) {
+    out->frames = __atomic_load_n(&g_waits.frames, __ATOMIC_RELAXED);
+    for (unsigned s = 0; s < MF_WAIT_SITES; s++)
+        for (unsigned t = 0; t < 2; t++) {
+            out->n[s][t] = __atomic_load_n(&g_waits.n[s][t], __ATOMIC_RELAXED);
+            out->ns[s][t] = __atomic_load_n(&g_waits.ns[s][t], __ATOMIC_RELAXED);
+        }
+    for (unsigned k = 0; k < MF_JOB_KINDS; k++) {
+        out->jobs[k] = __atomic_load_n(&g_waits.jobs[k], __ATOMIC_RELAXED);
+        out->px[k] = __atomic_load_n(&g_waits.px[k], __ATOMIC_RELAXED);
+        out->px2[k] = __atomic_load_n(&g_waits.px2[k], __ATOMIC_RELAXED);
+    }
+}
+
+static int (*g_waits_extra)(char *buf, size_t cap, double seconds, uint64_t frames);
+void mf_waitstat_set_extra(int (*fn)(char *buf, size_t cap, double seconds, uint64_t frames)) {
+    __atomic_store_n(&g_waits_extra, fn, __ATOMIC_RELEASE);
+}
+
+int mf_waitstat_format(char *buf, size_t cap, const struct mf_waitstat *now, const struct mf_waitstat *then,
+                       double seconds) {
+    size_t len = 0;
+#define WS_APPEND(...)                                                                                       \
+    do {                                                                                                     \
+        const int n_ = snprintf(buf + (len < cap ? len : cap), len < cap ? cap - len : 0, __VA_ARGS__);      \
+        if (n_ > 0) len += (size_t)n_;                                                                       \
+    } while (0)
+    const uint64_t frames = now->frames - then->frames;
+    const double per = frames ? 1.0 / (double)frames : 0.0;
+    WS_APPEND("GPU waits: last %.2f s, %llu frames (%.1f fps); %llu frames in total\n", seconds,
+              (unsigned long long)frames, seconds > 0 ? (double)frames / seconds : 0.0,
+              (unsigned long long)now->frames);
+    WS_APPEND("%-12s %12s %10s %12s | %12s %10s\n", "site", "waits/frame", "us/frame", "main us/fr",
+              "total waits", "total ms");
+    uint64_t an = 0, ans = 0, amain = 0, tn = 0, tns = 0;
+    for (unsigned s = 0; s < MF_WAIT_SITES; s++) {
+        const uint64_t n = (now->n[s][0] + now->n[s][1]) - (then->n[s][0] + then->n[s][1]);
+        const uint64_t ns = (now->ns[s][0] + now->ns[s][1]) - (then->ns[s][0] + then->ns[s][1]);
+        const uint64_t main_ns = now->ns[s][0] - then->ns[s][0];
+        const uint64_t total_n = now->n[s][0] + now->n[s][1];
+        const uint64_t total_ns = now->ns[s][0] + now->ns[s][1];
+        an += n;
+        ans += ns;
+        amain += main_ns;
+        tn += total_n;
+        tns += total_ns;
+        if (!total_n) continue;
+        WS_APPEND("%-12s %12.2f %10.1f %12.1f | %12llu %10.1f\n", mf_wait_site_name((enum mf_wait_site)s),
+                  (double)n * per, (double)ns * per / 1e3, (double)main_ns * per / 1e3,
+                  (unsigned long long)total_n, (double)total_ns / 1e6);
+    }
+    WS_APPEND("%-12s %12.2f %10.1f %12.1f | %12llu %10.1f\n", "all", (double)an * per,
+              (double)ans * per / 1e3, (double)amain * per / 1e3, (unsigned long long)tn, (double)tns / 1e6);
+    bool head = false;
+    for (unsigned k = 0; k < MF_JOB_KINDS; k++) {
+        if (!now->jobs[k]) continue;
+        if (!head) {
+            /* px2: loaded from memory first (hand, pass), or redone in full (convert) */
+            WS_APPEND("%-12s %12s %10s %12s | %12s %10s\n", "work", "jobs/frame", "Mpx/frame", "px2 Mpx/fr",
+                      "total jobs", "total Mpx");
+            head = true;
+        }
+        WS_APPEND("%-12s %12.2f %10.3f %12.3f | %12llu %10.1f\n", mf_job_kind_name((enum mf_job_kind)k),
+                  (double)(now->jobs[k] - then->jobs[k]) * per,
+                  (double)(now->px[k] - then->px[k]) * per / 1e6,
+                  (double)(now->px2[k] - then->px2[k]) * per / 1e6, (unsigned long long)now->jobs[k],
+                  (double)now->px[k] / 1e6);
+    }
+#undef WS_APPEND
+    return (int)len;
+}
+
+void mf_waitstat_frame(const char *path) {
+    __atomic_fetch_add(&g_waits.frames, 1, __ATOMIC_RELAXED);
+    if (!path) return;
+    static uint64_t last_ns;
+    static struct mf_waitstat last;
+    const uint64_t t = mf_perf_now_ns();
+    if (t - __atomic_load_n(&last_ns, __ATOMIC_RELAXED) < 1000000000ull) return;
+    if (pthread_mutex_trylock(&g_waits_write_lock) != 0) return;
+    if (t - last_ns >= 1000000000ull) {
+        struct mf_waitstat now;
+        mf_waitstat_get(&now);
+        char buf[4096];
+        const double secs = last_ns ? (double)(t - last_ns) / 1e9 : 0.0;
+        int n = mf_waitstat_format(buf, sizeof(buf), &now, &last, secs);
+        int (*extra)(char *, size_t, double, uint64_t) = __atomic_load_n(&g_waits_extra, __ATOMIC_ACQUIRE);
+        if (extra && n > 0 && n < (int)sizeof(buf) - 1) {
+            const int m = extra(buf + n, sizeof(buf) - (size_t)n, secs, now.frames - last.frames);
+            if (m > 0) n += m;
+        }
+        if (n >= (int)sizeof(buf)) n = (int)sizeof(buf) - 1;
+        /* written whole, then renamed: a reader never sees half a table */
+        char tmp[1024];
+        snprintf(tmp, sizeof(tmp), "%s.tmp", path);
+        FILE *f = fopen(tmp, "w");
+        if (f) {
+            const bool ok = n > 0 && fwrite(buf, 1, (size_t)n, f) == (size_t)n;
+            if (fclose(f) == 0 && ok) rename(tmp, path);
+        }
+        last = now;
+        __atomic_store_n(&last_ns, t, __ATOMIC_RELAXED);
+    }
+    pthread_mutex_unlock(&g_waits_write_lock);
 }

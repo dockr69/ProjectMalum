@@ -15,7 +15,7 @@
  * 32-bit reads are made, so the region can be mapped as device memory. */
 #include <stdint.h>
 
-namespace ravyn::q8b_smem {
+namespace malum::q8b_smem {
 
 /* SMEM on the SC8280XP: sc8280xp.dtsi smem-region@80900000, reg <0 0x80900000 0 0x200000> */
 inline constexpr uint64_t kPhys = 0x80900000;
@@ -58,4 +58,4 @@ inline constexpr uint32_t kBitFatal = 1u << 0, kBitReady = 1u << 1, kBitHandover
 Dsp probe(const Mem &m, const DspSpec &dsp) noexcept;
 const char *state_name(State s) noexcept;
 
-}  // namespace ravyn::q8b_smem
+}  // namespace malum::q8b_smem

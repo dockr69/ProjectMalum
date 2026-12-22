@@ -13,7 +13,7 @@
 
 #include "gpu_spike_state.hpp"
 
-namespace ravyn::gpu_spike {
+namespace malum::gpu_spike {
 
 namespace {
 
@@ -92,4 +92,4 @@ int probe_irq_line(State &s) noexcept {
     return rc == gpu_ring::kOk ? kOk : rc;
 }
 
-} // namespace ravyn::gpu_spike
+} // namespace malum::gpu_spike

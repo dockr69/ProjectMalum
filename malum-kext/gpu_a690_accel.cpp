@@ -9,7 +9,7 @@
 #include "q8b_thermal_kext.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::gpu_a690_accel {
+namespace malum::gpu_a690_accel {
 
 namespace {
 
@@ -435,4 +435,4 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     return true;
 }
 
-} // namespace ravyn::gpu_a690_accel
+} // namespace malum::gpu_a690_accel

@@ -10,11 +10,11 @@
 #include "tc956x_mac.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::eth_tc956x {
+namespace malum::eth_tc956x {
 
 namespace {
 
-using namespace ravyn::tc956x;
+using namespace malum::tc956x;
 
 constexpr uint64_t kBar0MinBytes = 0x1000u;  /* TAMAP at 0x800 */
 constexpr uint64_t kBar4MinBytes = 0x50000u; /* through eMAC1's PMA (0x48000 + 0x4000 + 0x18a8); real size open */
@@ -171,4 +171,4 @@ bool backend(eth::EthHw &out) noexcept {
     return true;
 }
 
-} // namespace ravyn::eth_tc956x
+} // namespace malum::eth_tc956x

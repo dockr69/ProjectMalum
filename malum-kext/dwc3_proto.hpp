@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-namespace ravyn::dwc3 {
+namespace malum::dwc3 {
 
 struct Trb {
     uint32_t bpl, bph, size, ctrl;
@@ -69,4 +69,4 @@ Ep0Plan ep0_plan(const uint8_t setup[8]) noexcept;
 /* A bulk transfer that is a non-zero multiple of the max packet size needs a zero-length packet. */
 bool zlp_needed(uint32_t len, uint16_t mps) noexcept;
 
-} // namespace ravyn::dwc3
+} // namespace malum::dwc3

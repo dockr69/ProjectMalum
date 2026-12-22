@@ -1,6 +1,7 @@
 #pragma once
 /* Ported from Pectin (github.com/Cosmo/pectin, 60541f9) by Cosmo; used with permission. */
 
+#include "wifi_tx_rings.hpp"
 #include "cyw43455_link.hpp"
 #include "wifi_native_channels.hpp"
 #include "wifi_native_wcl_join.hpp"
@@ -12,7 +13,7 @@ struct IOSkywalkPacketBufferPool;
 struct IOSkywalkRxCompletionQueue;
 struct IOSkywalkTxCompletionQueue;
 
-namespace ravyn::wifi_native::native {
+namespace malum::wifi_native::native {
 
 struct PendingCipherKey {
     uint32_t cipher_type;
@@ -25,7 +26,7 @@ struct PendingCipherKey {
 
 struct StationEndpoint {
     static constexpr unsigned kKeyRingSize = 8;
-    static constexpr unsigned kTxRingSize = 128;
+    static constexpr unsigned kTxQueues = 4, kTxRingSize = 128;
 
     ControlLink *radio;
     IOLock *lock;
@@ -41,8 +42,10 @@ struct StationEndpoint {
     char pending_country[3];
     bool scan_pending;
     bool scan_running;
+    bool scan_abort_pending;
     bool join_pending;
     bool leave_pending;
+    bool leave_involuntary;
     bool join_abort_pending;
     bool link_up_done;
     bool associated;
@@ -56,7 +59,12 @@ struct StationEndpoint {
     size_t active_rsn_len;
     int16_t cached_rssi;
     int16_t cached_noise;
+    bool quiet_when_connected; // malum_wifi_diag
     uint32_t cached_rate_mbps;
+    uint32_t rate_word;           // 0 until the firmware has reported one for this connection.
+    uint8_t tx_quarter_dbm;       // The firmware's setting, 0 until read.
+    uint8_t board_quarter_dbm[2]; // Calibrated maximum for 2.4 and 5 GHz.
+    bool large_pool;
     uint64_t tx_packets;
     uint64_t rx_packets;
     uint8_t scan_request[kWclScanRequestBytes];
@@ -68,21 +76,24 @@ struct StationEndpoint {
     uint8_t cached_pmk[64];
     unsigned cached_pmk_len;
     bool cached_pmk_passphrase;
+    bool cached_sae_password; // cached_pmk holds a WPA3 password instead of a key.
+    bool wpa3;                // malum_wifi_wpa3
     WclKernelTarget wcl;
     ::IOSkywalkPacketBufferPool *pool;
     ::IOSkywalkRxCompletionQueue *rx;
     ::IOSkywalkTxCompletionQueue *tx;
-    ::IOSkywalkPacket *tx_ring[kTxRingSize];
-    unsigned tx_head;
-    unsigned tx_tail;
+    TxRings<::IOSkywalkPacket, kTxQueues, kTxRingSize> tx_waiting;
+    sdio::Dat1Interrupt *dat1; // Set while the worker may be asleep in its wait(). Guarded by lock.
 };
 
 bool start_mac80211_service(StationEndpoint &station) noexcept;
 bool publish_mac80211_availability(bool available) noexcept;
 void service_mac80211_scan(StationEndpoint &station) noexcept;
 void stop_mac80211_requests(StationEndpoint &station) noexcept;
+// Shows the counters on the Wi-Fi interface in the IORegistry. `in_use`: the malum_wifi_fast bits in effect.
+void publish_link_counters(const LinkCounters &counters, uint32_t in_use) noexcept;
 bool start_native_station(bool is_d0, const MmioRegion &firmware, const FirmwareDescriptor &descriptor,
                           bool (*identify)(sdio::Bcm2712Host &, Backplane &, WlanCores &,
                                            bool) noexcept) noexcept;
 
-} // namespace ravyn::wifi_native::native
+} // namespace malum::wifi_native::native

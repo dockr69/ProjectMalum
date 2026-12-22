@@ -13,6 +13,7 @@
 #ifndef MFWS_H
 #define MFWS_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -184,6 +185,15 @@ enum {
     MFWS_BLEND_ADC = 8 /* peak-limited addition ("Badc", blend_function 61) */
 };
 
+/* How a texture's smaller levels are used (mfws_surface.mip) */
+enum {
+    MFWS_MIP_NONE = 0,    /* level 0 only */
+    MFWS_MIP_NEAREST = 1, /* MTLSamplerMipFilterNearest */
+    MFWS_MIP_LINEAR = 2,  /* MTLSamplerMipFilterLinear */
+    MFWS_MIP_FOUR = 3 /* one level, four samples: CoreAnimation's Lanczos setting ("Fmb"), see mip_level.h */
+};
+#define MFWS_MAX_LEVELS 15
+
 /* Same layout as the stand-in's RvVert. */
 struct mfws_vertex {
     float x, y; /* window pixels, y down */
@@ -218,6 +228,12 @@ struct mfws_surface {
     uint64_t gen;         /* textures: content generation (changes on every CPU or GPU write; 0 = unknown).
                                * 2z22b: once a submit has cache-synced the BO at this generation, later jobs
                                * treat it as GPU-clean until the generation changes */
+    uint32_t surface_id;  /* IOSurface behind it, which can have several handles; 0: none */
+    /* textures in a BO: levels 1 .. levels - 1, raster like level 0; byte offsets are from level 0 */
+    uint8_t mip, levels; /* MFWS_MIP_*, number of levels (0 and 1: level 0 only) */
+    struct {
+        uint32_t offset, pitch;
+    } level[MFWS_MAX_LEVELS];
 };
 
 /* Blend factors/operations use Metal's MTLBlendFactor / MTLBlendOperation values */
@@ -312,7 +328,56 @@ int mfws_submit_async(void);
 void mfws_flush(void);
 /* clearkeep: submit and wait for everything, like mfws_flush, except a held clear (clearfold) whose
  * target is none of 'handles': the caller runs GPU work that uses exactly these BOs. */
-void mfws_flush_for(const uint32_t *handles, unsigned n);
+struct mfws_use {
+    uint32_t handle, surface_id; /* surface_id: the IOSurface behind it, 0: none */
+    /* queued work that writes it has to be done, not only to come first: the CPU cleans its cache lines
+     * before the job, or the job's vertex stage reads it */
+    bool done;
+};
+void mfws_flush_for(const struct mfws_use *uses, unsigned n);
+
+/* airfold: render passes of another engine (mfrp) between the draws queued here.
+ * mfws_flush_air: before such a pass draws to 'dst' and uses reads[0..n): like mfws_flush, except that a
+ * large target's open job stays open when the pass does not need its result. folds: the pass may be on
+ * that target itself, because mfws_fold follows. queued: the pass and its texture copies join the kernel
+ * queue behind this work, so it is submitted, and only what a use needs 'done' is waited for. A held clear
+ * of other memory stays held.
+ * mfws_fold: put the finished pass 'src' (not ended, not submitted) into the open job on its target, after
+ * the draws queued so far. reads: the memory its draws use, the target only if they read it. The pass
+ * must keep its memory until mfws_fold_finish. Returns the job's number; 0: not possible, and
+ * everything drawn so far is submitted, so the pass can follow it in the queue.
+ * mfws_fold_finish: submit that job if it is still open and wait for it; 0 if it did not run. */
+struct mf_job;
+enum { MFWS_AIR_FOLDS = 1, MFWS_AIR_QUEUED = 2 };
+void mfws_flush_air(const struct mfws_use *dst, const struct mfws_use *reads, unsigned n, int how);
+uint64_t mfws_fold(const struct mf_job *src, const struct mfws_use *reads, unsigned n);
+int mfws_fold_finish(uint64_t id);
+
+/* Submit everything drawn so far, a held clear (clearfold) included, without waiting for it: for
+ * a caller whose next GPU work joins the same in-order kernel queue (an ordered mfrp pass). */
+void mfws_submit_pending(void);
+/* mfws_flush_for without the wait: for GPU work that uses exactly these BOs and is queued behind
+ * the compositor's jobs (a compute job with mfcs_bindings.queue_behind). */
+void mfws_submit_for(const struct mfws_use *uses, unsigned n);
+/* mfws_flush, for an AIR render pass about to begin; its waits count as "air-flush" */
+void mfws_flush_before_pass(void);
+
+/* For other users of the kernel queue (mfrp), before they submit. NULL: a synchronous job is next;
+ * v1 jobs overtake the queue, so every queued compositor job retires first. A job: wait only for
+ * the compositor jobs it must not follow without a wait (mf_render_needs_wait: it syncs caches
+ * from user space, and a BO a queued job writes is one it syncs or still owes a post-job sync).
+ * Takes no lock: callers may hold their own. */
+struct mf_submit_cl;
+void mfws_wait_queued(const struct mf_submit_cl *next);
+
+/* Runs at the start of every mfws_flush and mfws_flush_for, outside mfws's lock. The stand-in
+ * drains queued render passes there when hand-drawn work no longer does (adapted from Pectin's
+ * pectin_ws_nobarrier pre-flush hook by Jeff Geerling, MIT). NULL: nothing. */
+void mfws_set_pre_flush(void (*fn)(void));
+
+/* A scanout conversion of 'px' pixels, 'full_px' of them because the buffer could not be patched
+ * (the wait table's "convert" row, mf_jobstat_add). */
+void mfws_count_conversion(uint64_t px, uint64_t full_px);
 
 /* One-line statistics (static buffer). */
 const char *mfws_stats(void);

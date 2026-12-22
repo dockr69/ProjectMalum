@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::gmu {
+namespace malum::gmu {
 
 enum class Win : uint8_t { Gpu, Gmu, Rscc, Pdc };
 /* `off` is the byte offset in its window (GMU: from GPU word 0x1a800). */
@@ -61,4 +61,4 @@ extern const Write kScache[2];
 /* This firmware's GPU OOB: bit 30 requests, bit 31 is granted and releases (a6xx_gmu.xml's 18/26 do not apply). */
 inline constexpr uint32_t kOobGpuRequest = 1u << 30, kOobGpuGranted = 1u << 31, kOobGpuRelease = 1u << 31;
 
-} // namespace ravyn::gmu
+} // namespace malum::gmu

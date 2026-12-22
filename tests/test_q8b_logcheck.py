@@ -103,7 +103,7 @@ class TestSections(unittest.TestCase):
 
     def test_usb_host(self) -> None:
         ok = ("[Q8B-USBH] stream 0x800: bypass (group 0)\n"
-              "[RAVYN-USB] xHCI0 ONLINE! @ 0xa600000 DWC3=0x5533330a xHCI=0x0110 ports=4 slots=64 ctx=32B sp=2\n")
+              "[MALUM-USB] xHCI0 ONLINE! @ 0xa600000 DWC3=0x5533330a xHCI=0x0110 ports=4 slots=64 ctx=32B sp=2\n")
         self.assertEqual(self.section(ok, "USB host").status, "ok")
         bad = "[Q8B-USBH] controller not powered/clocked by the firmware (mask 0x3): left alone\n"
         self.assertEqual(self.section(bad, "USB host").status, "fail")

@@ -12,6 +12,7 @@ bare-metal at EL1 on the Pi 5's Cortex-A76 cores (ARMv8.2-A, `BCM2712`). Stage-2
 | `malum_el1_shim.c` | EL1/EL2 boot trampoline. Builds Apple's `boot_args`, hands over the BCM2712 GIC-400, PL011 UART and generic timer, and stages TrustCache v2. |
 | `inject_el1_shim.py` | Injects the EL1 shim and platform patches into the translated kernelcache. |
 | `malum_el2.S` / `malum_el2.c` | Small EL2 stub that drops to EL1 with `HCR_EL2.VM = 0`. |
+| `tlb_pages.h` | Four words the EL2 stub changes in the kernel, so range TLB flushes go page by page on the Cortex-A76 (`malum_tlb_pages=0` turns it off). |
 | `malum_pack.py` | Packs the Apple DeviceTree, TrustCache and translated `vma2` Mach-O into the Pi 5 kernel image. Needs the matching 24 MHz armstub at boot. |
 | `build_armstub.py` | Builds the Pi 5 EL3 firmware and its notices from pinned TF-A sources. |
 | `insncheck/` | Guest-side check that instructions the EL1 shim emulates or rewrites give the same results as real Apple hardware (below). |
@@ -56,14 +57,15 @@ Requires Python 3.10+. Run from the repository root.
    python3 malum-kext/build_malum_kext.py    # rewrites vma2_arm64_e.img in place
    ```
 
-4. For the graphics desktop, build [RavynV3DMetal](../malum-metal/README.md) on
+4. For the graphics desktop, build [MalumV3DMetal](../malum-metal/README.md) on
    an Apple silicon Mac from the same commit. Make the signed bundle available
-   to the packer and stage it intact in the target Data volume's
-   `/Library/GPUBundles/`. Pack `build/work/kernel_2712_macos27.img` with both
+   to the packer and stage it intact in the target System volume's
+   `/System/Library/Extensions/` (Safari can't load it from
+   `/Library/GPUBundles/`). Pack `build/work/kernel_2712_macos27.img` with both
    slices of the executable in the trust cache.
 
    ```bash
-   binary=build/malum-metal/RavynV3DMetal.bundle/Contents/MacOS/RavynV3DMetal
+   binary=build/malum-metal/MalumV3DMetal.bundle/Contents/MacOS/MalumV3DMetal
    python3 malum-xlate/malum_pack.py --trustcaches "$(ls build/macos27-rootfs/*.trustcache | paste -sd, -)" \
      --extra-bins "$binary"
    ```
@@ -111,6 +113,32 @@ To test on a board, pack with `--console debug` and capture J14 at 115200 8N1. L
 `Malum: verified counter 24000000 Hz` and `CNTFRQ=0x00000000016e3600`. Check that all four cores start, and
 time a sleep against an external clock. Host tests can't tell you the physical rate, how responsive the desktop
 is, or whether it boots.
+
+## Interrupts
+
+XNU runs at EL1 and takes GIC-400 interrupts directly. Before each core enters XNU, `malum_el2.c` makes a timer
+interrupt (PPI 27), an SGI and, on CPU0, an SPI pending and checks that the core sees them. The result is on the
+UART, once per core:
+
+```
+[EL2 IRQ] cpu=0 ppi=1 sgi=1 spi=1 -> native
+```
+
+A core that fails goes to the relay instead: EL2 traps its WFI, polls the GIC for up to 2 ms and raises a virtual
+interrupt when something is pending that the core can't see. The check only covers the moment it runs. If something
+silences the interrupt line later, as the vma2 IOSurface mapper did about 1.4 s into the boot until
+`malum_pack.py` dropped its node, nothing switches over. Use the relay for such a boot:
+
+- Add `malum_native_irq=0` to `cmdline.txt` on the boot partition. Stage-1 then changes the packed
+  `malum_native_irq=1`, so the same image can boot either way.
+- Or pack the image with `--extra-args "... malum_native_irq=0"`.
+
+With the relay, a core never sleeps for more than 2 ms, so it also hides a wakeup that software forgot to send. With
+native interrupts that core sleeps until its next interrupt. `malum_hb=1` publishes the counters of both modes as
+`MalumInterrupts` on `MalumPi5Status`; `tests/pi/irqbench.c` compares them. `tests/test_el2_irq.py` runs both modes
+and the fallback under QEMU.
+
+The check and the native mode follow Pectin (ef7a2d3, 039e2a3, d31ba9e, adf68d7) by Cosmo.
 
 ## Preserving the userspace corecrypto self-test on 26B131
 
@@ -227,14 +255,20 @@ Data, Preboot and VM volumes added, and the SystemOS and AppOS cryptexes in `Pre
   rewrites PAC instructions in user code pages, and launchd panics on that.
 - disables WindowServer and DumpPanic, which crash-loop until the GPU bundle is installed.
 - disables background daemons and per-user agents (for uid 501, the first account) that keep the load
-  average high and starve `malum_gpud`: `rapportd`, `searchpartyd`, `backupd`, `coreduetd`, `dasd`, `duetexpertd`,
+  average high and slow the desktop: `rapportd`, `searchpartyd`, `backupd`, `coreduetd`, `dasd`, `duetexpertd`,
   `parsecd`, `axassetsd`, `intelligenceflowd`, `intelligenceplatformd`, `imagent`, `promotedcontentd` and
-  `adprivacyd`. It also disables `mobileactivationd`, which aborts on every launch without a SEP (no OS
-  identity certificate) and leaves a crash report each time. Re-enable one
-  with `launchctl enable system/<label>` or `launchctl enable gui/501/<label>`; the labels are
-  `IDLE_DAEMONS` and `IDLE_AGENTS` in `build_nvme_image.py`.
+  `adprivacyd`. It also disables `peakpowermanagerd` and `iomfb_fdr_loader`, which exit with an error
+  because the Pi has no battery and no built-in panel, and `lskdd` (FairPlay streaming keys), which exits and
+  restarts every 10 seconds ([details](../docs/DAEMON-DIET.md#lskdd-and-protected-video)). `mobileactivationd`
+  isn't on the list: launchd ignores a disable for it, and it runs as long as the kext's NVRAM controller is on
+  ([why](../docs/DAEMON-DIET.md#labels-launchd-wont-disable)). Re-enable one with
+  `launchctl enable system/<label>` or `launchctl enable gui/501/<label>`; the labels are `IDLE_DAEMONS` and `IDLE_AGENTS` in `build_nvme_image.py`.
 - disables `WallpaperAgent` (uid 501), leaving WindowServer's plain background: its wallpaper extensions
   time out without a user keybag, so any wallpaper choice falls back to the 8 MB Golden Gate still.
+- turns off automatic download and install of macOS updates and Rapid Security Responses, and their badge on
+  System Settings (`SOFTWARE_UPDATE`): they replace the kernel and cryptexes Malum boots with. Security fixes to
+  macOS itself therefore don't arrive on their own; they come with a new Malum image. XProtect and Gatekeeper
+  data updates stay on. macOS can still notify you about an update; don't install it.
 - with `--disable-coreauth`, also disables CoreAuthentication (`coreauthd`, 88% CPU on a Pi 5 desktop in
   Sven Guenther's measurement). The desktop can then no longer ask for an administrator password; `sudo`
   and SSH still work.
@@ -242,9 +276,9 @@ Data, Preboot and VM volumes added, and the SystemOS and AppOS cryptexes in `Pre
   PAM's account stage here).
 - adds a LaunchDaemon (`local.malum.netsetup`) that runs `networksetup -detectnewhardware` at boot, which
   creates the Ethernet service so en0 gets a DHCP lease, enables `timed` NTP sync (`--ntp-server`, default
-  `time.apple.com`; opt out with `--no-ntp`), with `--hostname` sets the computer, Bonjour (`.local`), and
-  host names (otherwise macOS calls itself `Apple-Virtual-Machine-1`), and with `--timezone` sets the time
-  zone (otherwise Pacific).
+  `time.apple.com`; opt out with `--no-ntp`), sets the computer, Bonjour (`.local`), and host names
+  (`--hostname`, default `malum`; macOS would call itself `Apple-Virtual-Machine-1`), and with `--timezone`
+  sets the time zone (otherwise Pacific).
 - with `--ip`, adds a LaunchDaemon (`local.malum.en0`) that also sets that static address on en0, so SSH
   has a fixed address alongside the DHCP one.
 - builds and installs `apfs_grow` and `apfs_grow_xart` (the second claims `com.apple.private.apfs.xart`) to
@@ -268,7 +302,7 @@ single-user pass. On the Pi, pack with `-s` and both tools' CDHashes:
 ```bash
 python3 malum-xlate/malum_pack.py --trustcaches "$(ls build/macos27-rootfs/*.trustcache | paste -sd, -)" \
   --extra-bins build/work/apfs_grow,build/work/apfs_grow_xart --root-dev system \
-  --extra-args "ravyn_pi5=1 pi5_pcie_gen=3 -s"
+  --extra-args "malum_pi5=1 pi5_pcie_gen=3 -s"
 sudo cp build/work/kernel_2712_macos27.img /boot/firmware/malum/kernel_2712.img
 sudo reboot '0 tryboot'
 ```
@@ -288,7 +322,7 @@ Then repack without `-s` and boot; `ssh root@10.0.2.250` comes up on its own:
 ```bash
 python3 malum-xlate/malum_pack.py --trustcaches "$(ls build/macos27-rootfs/*.trustcache | paste -sd, -)" \
   --extra-bins build/work/apfs_grow,build/work/apfs_grow_xart --root-dev system \
-  --extra-args "ravyn_pi5=1 pi5_pcie_gen=3"
+  --extra-args "malum_pi5=1 pi5_pcie_gen=3"
 sudo cp build/work/kernel_2712_macos27.img /boot/firmware/malum/kernel_2712.img
 sudo reboot '0 tryboot'
 ```
@@ -433,7 +467,7 @@ Some differences are expected and are not emulation bugs:
 
 Anything reported as `values` for an instruction the shim emulates is a wrong result delivered to the application.
 
-insncheck runs with the default FPCR. `insncheck/fpcheck.c` goes further for FEAT_FRINTTS and FEAT_JSCVT: on the Mac it runs every FRINT32/64 Z/X form (scalar and vector) and FJCVTZS natively and through the shim's emulation code (`el0_translate.h`) for every FPCR.RMode with FZ off and on, and compares Vd or Wd, NZCV and FPSR. `insncheck/trapbench.c` times a trapped FRINT32Z or FJCVTZS on the system under test, from a normal text page and from a MAP_JIT page, against a native control, to compare shim builds.
+insncheck runs with the default FPCR. `insncheck/fpcheck.c` goes further for FEAT_FRINTTS and FEAT_JSCVT: on the Mac it runs every FRINT32/64 Z/X form (scalar and vector) and FJCVTZS natively and through the shim's emulation code (`el0_translate.h`) for every FPCR.RMode with FZ off and on, and compares Vd or Wd, NZCV and FPSR. An M1 sets NZCV.Z for FJCVTZS of a positive subnormal with FZ; Arm's pseudocode, an M4 and an M5 Max don't, and neither does the shim, so on an M1 `fpcheck` lists that case as a known difference and still passes. `insncheck/trapbench.c` times a trapped FRINT32Z or FJCVTZS on the system under test, from a normal text page and from a MAP_JIT page, against a native control, to compare shim builds.
 
 ```bash
 # On an Apple Silicon Mac:

@@ -14,7 +14,7 @@
 #include "v3d_completion.hpp"
 #include "display_transfer.hpp"
 
-namespace ravyn::v3d {
+namespace malum::v3d {
 
 using TfuJobReq = MalumTfuJob;
 using ClJobReq = MalumClJob;
@@ -39,6 +39,10 @@ struct PerfStats {
     uint64_t alloc_bytes;
     uint64_t live_buffers;    /* BO table entries of every kind (allocations, imports, scanout) */
     uint64_t buffer_failures; /* client CREATE_BUFFER / IMPORT_SURFACE requests refused */
+    uint64_t cleared_buffers; /* new buffers, and the time spent clearing them */
+    uint64_t cleared_bytes;
+    uint64_t clear_us;
+    bool buffers_uncached;    /* malum_bo_cache=0 */
     uint64_t va_bytes;        /* GPU address window used up to the frontier, holes included */
     uint64_t va_holes;        /* free ranges below the frontier */
     uint64_t va_lost_bytes;   /* released addresses the allocator could not record (must stay 0) */
@@ -50,6 +54,7 @@ struct PerfStats {
     uint64_t soft_faults;    /* page-table faults running control lists were let past */
     uint64_t soft_fault_jobs;
     uint64_t soft_muted_jobs; /* jobs whose later faults no longer woke the driver */
+    uint64_t hub_irqs, core_irqs;
     uint64_t late_rcl_jobs;   /* render lists that ended in the grace after their deadline */
 };
 
@@ -132,4 +137,4 @@ void query_queue(QueueStatus &st, uint64_t seqno = 0, uintptr_t owner = kKernelO
 /* Cancel the owner's queued v2 jobs and wait for its running one (client close). */
 void quiesce_owner(uintptr_t owner) noexcept;
 
-}  // namespace ravyn::v3d
+} // namespace malum::v3d

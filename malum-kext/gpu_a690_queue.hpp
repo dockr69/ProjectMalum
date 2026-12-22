@@ -26,7 +26,7 @@
 #include "gpu_a690_vm.hpp"
 #include "gpu_ring.hpp"
 
-namespace ravyn::a690queue {
+namespace malum::a690queue {
 
 enum : int { kOk = 0, kNoEnt = -2, kIo = -5, kTooBig = -7, kInval = -22, kAgain = -35, kTimeout = -60 };
 
@@ -104,4 +104,4 @@ private:
     bool dead_ = false;
 };
 
-} // namespace ravyn::a690queue
+} // namespace malum::a690queue

@@ -1,7 +1,7 @@
 /* Ported from Pectin (github.com/Cosmo/pectin, 60541f9) by Cosmo; used with permission. */
 #include "wifi_sdio_dat1.hpp"
 
-namespace ravyn::wifi_native::sdio {
+namespace malum::wifi_native::sdio {
 
 constexpr int kThreadWaiting = -1;
 namespace {
@@ -42,7 +42,7 @@ bool Dat1Interrupt::start() noexcept {
     ien_changed_ = true;
     if (!host_.write(0, kCccrIen, original_ien_ | kMasterAndFunctions)) return false;
     if (!rearm_after_drain()) return false;
-    klog("[RAVYN-WIFI-NATIVE] SDIO2 DAT1 enabled (GIC INTID=%u)\n", kDat1IntId);
+    klog("[MALUM-WIFI-NATIVE] SDIO2 DAT1 enabled (GIC INTID=%u)\n", kDat1IntId);
     return true;
 }
 
@@ -55,7 +55,7 @@ Dat1Interrupt::~Dat1Interrupt() {
         (void)kpi_IOService_unregisterInterrupt(nub_, 0);
         // A running handler can only have masked the signal, never enabled it.
         if (ien_changed_) (void)host_.write(0, kCccrIen, original_ien_);
-        klog("[RAVYN-WIFI-NATIVE] SDIO2 DAT1 disabled (interrupts=%u)\n", count());
+        klog("[MALUM-WIFI-NATIVE] SDIO2 DAT1 disabled (interrupts=%u)\n", count());
     }
     if (nub_) kpi_OSObject_release(reinterpret_cast<const OSObject *>(nub_));
     if (lock_) kpi_IOSimpleLockFree(lock_);
@@ -74,13 +74,18 @@ void Dat1Interrupt::handle(OSObject *, void *context, IOService *, int) noexcept
     kpi_IOSimpleLockUnlock(irq.lock_);
 }
 
-bool Dat1Interrupt::rearm_after_drain() noexcept {
+bool Dat1Interrupt::rearm_after_drain(unsigned retries) noexcept {
     uint8_t card_pending = 0;
     if (!host_.read(0, kCccrIntPending, card_pending)) return false;
     const bool card_has_work = card_pending & kFunctionInterrupts;
     // The mailbox ACK can take effect after the last F2 read. Keep DAT1
     // masked and let the owner check again without generating a level storm.
-    if (card_has_work) kpi_IOSleep(1);
+    if (!card_has_work)
+        early_ = 0;
+    else if (early_ < retries)
+        ++early_;
+    else
+        kpi_IOSleep(1);
     const bool interrupts = kpi_ml_set_interrupts_enabled(false);
     kpi_IOSimpleLockLock(lock_);
     if (card_has_work) {
@@ -94,6 +99,17 @@ bool Dat1Interrupt::rearm_after_drain() noexcept {
     kpi_IOSimpleLockUnlock(lock_);
     kpi_ml_set_interrupts_enabled(interrupts);
     return true;
+}
+
+void Dat1Interrupt::kick() noexcept {
+    const bool interrupts = kpi_ml_set_interrupts_enabled(false);
+    kpi_IOSimpleLockLock(lock_);
+    if (!pending_) {
+        pending_ = true;
+        (void)kpi_thread_wakeup_prim(&pending_, true, 0);
+    }
+    kpi_IOSimpleLockUnlock(lock_);
+    kpi_ml_set_interrupts_enabled(interrupts);
 }
 
 bool Dat1Interrupt::take() noexcept {
@@ -120,4 +136,4 @@ bool Dat1Interrupt::wait(uint64_t deadline_abs) noexcept {
     return received;
 }
 
-} // namespace ravyn::wifi_native::sdio
+} // namespace malum::wifi_native::sdio

@@ -51,6 +51,12 @@ build/mip_air_gen malum-air2v3d/runtime/mfcs_copy_bytes.metal malum-air2v3d/runt
 The bytes depend on the macOS Metal compiler version, so review the diff after a
 macOS or Xcode update.
 
+## ggml test kernels
+
+`tests/pi/ggml_mma.metal` holds `kernel_mul_mv_mma_blk` from llama.cpp's ggml Metal backend
+(copyright 2023-2026 The ggml authors, [MIT](tests/pi/ggml_mma.LICENSE)), cut down to compile on its own by
+Jeff Geerling. It is a test input and is not part of any Malum binary.
+
 ## Pectin installer
 
 The guided installer (`malum-install`, `malum-xlate/malum_install.py`, `install_drive.py`,
@@ -60,6 +66,14 @@ The guided installer (`malum-install`, `malum-xlate/malum_install.py`, `install_
 through efaf062, copyright 2026 pectin
 contributors under the [MIT license](licenses/pectin.txt), used with permission. The pinned
 26B131 release digests and device tree hashes come from the same tools.
+
+## Raw block access for the NVRAM store
+
+`malum-kext/apple_block_raw.cpp` and `.hpp` come from
+[Pectin pull request 22](https://github.com/Cosmo/pectin/pull/22) by Jeff Geerling, under the
+[MIT license](licenses/pectin.txt). The NVRAM controller they serve is a port of Pectin 342ff47 by Cosmo,
+who also suggested keeping NVRAM on the FAT partition. The store itself (`nvram_store.*`, `nvram_vars.hpp`,
+`nvram_persist.*`) is Malum's own.
 
 ## Pi 5 system counter
 
@@ -93,28 +107,39 @@ binaries must include the HakiOS MIT notice with them.
 
 ## Wi-Fi and Bluetooth firmware (not distributed)
 
-The CYW43455 drivers need Infineon (Cypress) / Broadcom firmware. No firmware is in
-this repository. The user supplies it:
+Parts of the CYW43455 Wi-Fi drivers follow Linux's `brcmfmac`, copyright 2010-2014
+Broadcom Corporation, under the [ISC license](licenses/broadcom-isc.txt): the core reset
+and RAM-size steps in `malum-kext/cyw43455_firmware.cpp`, and the core reset, core
+scan and RAM-size functions in `malum-kext/wifi_bcm43455.cpp`. Frame layouts and
+command, event and structure numbers in the other `malum-kext/cyw43455_*` files are
+published there too. Copies of a kernel image that contains the kext must carry this
+notice.
 
-- Wi-Fi: `brcmfmac43455-sdio.bin`, `.txt` (NVRAM) and `.clm_blob`. Either
-  `malum_pack.py --wifi-firmware-dir <dir>` copies them into the packed boot image
-  (boot RAM at `0x42e00000`, for `malum_wifi=native`), or the
-  `malum-wifi` tool loads them from a directory on the running system (default
-  `en1` driver).
-- Bluetooth: `BCM4345C0.hcd`. `malum_pack.py --bt-hcd <file>` copies it into the
-  packed boot image (boot RAM at `0x42ef0000`, for `malum_bt=1`).
+The CYW43455 drivers need Infineon (Cypress) / Broadcom firmware. No firmware is in
+this repository. `malum-install` downloads it to the user's machine from the
+Raspberry Pi repositories below, at pinned commits and SHA-256s
+(`malum-xlate/radio_firmware.py`), and writes it into that user's kernel image.
+`--radio-firmware <dir>` takes the user's own copy and `--no-radio-firmware`
+leaves it out.
+
+- Wi-Fi: `brcmfmac43455-sdio.bin`, `.txt` (NVRAM) and `.clm_blob`.
+  `malum_pack.py --wifi-firmware-dir <dir>` also puts them in an image. The
+  `malum-wifi` tool of the older `en1` driver (`malum_wifi=legacy`) loads them from a
+  directory on the running system.
+- Bluetooth: `BCM4345C0.hcd`. `malum_pack.py --bt-hcd <file>` also puts it in an
+  image.
 
 Raspberry Pi OS ships these files in
 [RPi-Distro/firmware-nonfree](https://github.com/RPi-Distro/firmware-nonfree)
-(`debian/config/brcm80211/cypress/cyfmac43455-sdio-*`) and
+(`debian/added-firmware/cypress` and `brcm`) and
 [RPi-Distro/bluez-firmware](https://github.com/RPi-Distro/bluez-firmware)
-(`debian/firmware/broadcom/BCM4345C0.hcd`). Their redistribution terms are in those
+(`broadcom/BCM4345C0.hcd`). Their redistribution terms are in those
 packages' `debian/copyright` and licence files, and in
 [linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git)'s
 `LICENCE.cypress` and `LICENCE.broadcom_bcm43xx`. The firmware is not covered by
-this repository's MIT license. A boot image packed with `--wifi-firmware-dir` or
-`--bt-hcd` contains the firmware, so anyone who shares that image must follow those
-terms.
+this repository's MIT license. An installed drive, a base image from `malum-install`,
+or a boot image packed with `--wifi-firmware-dir` or `--bt-hcd` contains the firmware,
+so anyone who shares one must follow those terms.
 
 ## Companion Source Forks
 

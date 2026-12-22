@@ -32,6 +32,12 @@ struct nir_shader;
  * kernel's own threadgroup memory), and sizes the workgroup's shared memory to match. */
 #define MF_AIR_TG_PARAM_OFF 4384
 #define MF_AIR_MAX_TG_BUFFERS 31
+/* The dispatch's size in MF_AIR_IB_PARAM_UBO: uvec3 [[threads_per_grid]] (any size with dispatchThreads:,
+ * else threadgroups x threadgroup size), and uvec3 [[threads_per_threadgroup]], which is smaller in the
+ * last group of a row of an uneven grid. The grid is a real word of the block; mfcs replaces loads of the
+ * threadgroup's size, which has no memory behind it. */
+#define MF_AIR_GRID_PARAM_OFF 0
+#define MF_AIR_GROUP_PARAM_OFF 4512
 /* A tile function's implicit imageblock (TBDR tile memory: the render pass's colour attachments)
  * on V3D, which has no programmable tile memory: render target n is read and written in memory as
  * texture slot MF_AIR_TILE_RT_SLOT(n), at the threadgroup's tile (threadgroup_position_in_grid x
@@ -79,11 +85,27 @@ enum {
     MF_AIR_TEX_2D_MS = 10,            /* texture2d_ms: read(coord, sample) -> nir_texop_txf_ms */
     MF_AIR_TEX_2D_MS_DEPTH = 11,      /* depth2d_ms */
     MF_AIR_TEX_CUBE_ARRAY_DEPTH = 12, /* depthcube_array */
+    MF_AIR_TEX_BUFFER = 13,           /* texture_buffer: a linear 2D texture, 4096 texels a row */
 };
 
 struct mf_air_varyings {
     uint32_t count;
     char names[MF_AIR_MAX_VARYINGS][128];
+};
+
+/* The argument type through which QuartzCore's unspecialised ("generic") fragment shader learns, for
+ * each draw, what its specialised versions have compiled in: small enumerations and flags, each
+ * read once at a constant offset. */
+#define MF_AIR_CONFIG_TYPE "CA::OGL::Metal::FragmentShaderConfig"
+
+/* A buffer a vertex or fragment function reaches through an argument buffer: the pointer with
+ * [[id(id)]] in the argument buffer at [[buffer(buffer)]]. V3D binds buffers by number, so the
+ * translated function reads it as buffer 'slot', a number the function does not use itself; whoever
+ * draws binds there what the argument buffer points to. */
+#define MF_AIR_MAX_INDIRECT 16
+struct mf_air_indirect {
+    uint8_t slot, buffer;
+    uint16_t id;
 };
 
 struct mf_air_info {
@@ -119,6 +141,13 @@ struct mf_air_info {
     bool writes_layer, reads_layer;
     /* vertex: writes [[point_size]]; fragment: reads [[point_coord]] (2t) */
     bool writes_point_size, reads_point_coord;
+    /* fragment: 1 + the [[buffer(n)]] of QuartzCore's shader configuration (MF_AIR_CONFIG_TYPE),
+     * 0: none. Its size is buffer_size[n]. */
+    uint8_t config_buffer;
+    bool writes_stencil;     /* fragment: has a [[stencil]] output (FRAG_RESULT_STENCIL) */
+    uint32_t vs_output_mask; /* vertex function without a result: the device buffers it may write */
+    uint8_t indirect_count;  /* argument buffer entries read (vertex, fragment) */
+    struct mf_air_indirect indirect[MF_AIR_MAX_INDIRECT];
 };
 
 /* Translate function 'name' of one AIR bitcode module. Returns NULL and a

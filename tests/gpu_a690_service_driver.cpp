@@ -7,11 +7,11 @@
 #include <memory>
 #include <vector>
 
-using namespace ravyn;
-using namespace ravyn::a690svc;
-namespace sm = ravyn::gpu_smmu;
-namespace vm = ravyn::a690vm;
-namespace aq = ravyn::a690queue;
+using namespace malum;
+using namespace malum::a690svc;
+namespace sm = malum::gpu_smmu;
+namespace vm = malum::a690vm;
+namespace aq = malum::a690queue;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

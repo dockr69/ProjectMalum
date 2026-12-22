@@ -3,14 +3,16 @@
 
 #include "cyw43455_scan.hpp"
 
-namespace ravyn::wifi_native {
+namespace malum::wifi_native {
 
 inline constexpr unsigned kStationFrameMax = 1514;
 inline constexpr unsigned kStationFrameHead = kSdpcmHeader + 4;
 inline constexpr unsigned kRsnIeMax = 257, kRsnxeMax = 17;
 inline constexpr uint32_t kSetSsidEvent = 0;
+inline constexpr uint32_t kAuthEvent = 3;
 inline constexpr uint32_t kDeauthEvent = 5;
 inline constexpr uint32_t kDeauthIndEvent = 6;
+inline constexpr uint32_t kAssocEvent = 7;
 inline constexpr uint32_t kDisassocIndEvent = 12;
 inline constexpr uint32_t kLinkEvent = 16;
 inline constexpr uint32_t kRoamEvent = 19;
@@ -59,11 +61,9 @@ constexpr void pack_sae_events(uint8_t (&request)[4 + kExtendedEventBytes],
         request[4 + event / 8] |= 1u << (event % 8);
 }
 
-constexpr uint64_t mac_number(const uint8_t *mac) noexcept {
-    uint64_t number = 0;
-    for (unsigned i = 0; i < 6; ++i)
-        number = (number << 8) | mac[i];
-    return number;
+// The last two bytes, for logs: enough to tell access points apart, too little to locate one.
+constexpr unsigned mac_tag(const uint8_t *mac) noexcept {
+    return (static_cast<unsigned>(mac[4]) << 8) | mac[5];
 }
 
 enum class SaeRequest : unsigned { Invalid, Start, Abort };
@@ -192,16 +192,25 @@ constexpr void pack_station_join(uint8_t (&join)[70], ByteView ssid, const Stati
     for (unsigned i = 0; i < ssid.count && i < 32; ++i)
         join[4 + i] = ssid.bytes[i];
     join[36] = 0xff; // Default scan type.
-    for (unsigned i = 40; i < 56; ++i)
-        join[i] = 0xff; // Firmware dwell and probe defaults.
+    // The network was just seen on this one channel. Stay long enough for its next beacon, one every 102 ms as a
+    // rule, so that finding it does not hang on a single answered probe.
+    store_le32(join + 40, 3);   // Probes.
+    store_le32(join + 44, 150); // Active, ms.
+    store_le32(join + 48, 250); // Passive, ms.
+    for (unsigned i = 52; i < 56; ++i)
+        join[i] = 0xff; // Home channel: firmware default.
     for (unsigned i = 0; i < 6; ++i)
         join[56 + i] = bss.bssid[i];
     store_le32(join + 64, 1);
     store_le16(join + 68, station_join_chanspec(bss));
 }
 
+// The authentication frame's body, with or without its management header in front.
 constexpr ByteView sae_event_body(ByteView payload) noexcept {
     constexpr unsigned metadata = 16, management = 24, authentication = 6;
+    if (payload.count >= metadata + authentication && payload.count <= metadata + kSaeFrameMax &&
+        load_le16(payload.bytes + metadata) == 3)
+        return {payload.bytes + metadata, payload.count - metadata};
     if (payload.count < metadata + management + authentication ||
         payload.count > metadata + management + kSaeFrameMax)
         return {};
@@ -263,6 +272,10 @@ constexpr void pack_ccmp_key(uint8_t (&out)[kWsecKeyBytes], const uint8_t *bssid
             out[156 + i] = bssid[i];
 }
 
+// Only for diagnosis: join, start, frame given up, candidate refused (with its reason), automatic authentication, and
+// beacons lost.
+inline constexpr uint8_t kJoinDetailEvents[]{1, 2, 20, 23, 24, 31};
+
 constexpr void pack_station_data(uint8_t *frame, uint16_t size, uint8_t sequence) noexcept {
     pack_sdpcm_control(frame, size, sequence);
     frame[5] = 2;     // SDPCM data.
@@ -272,4 +285,4 @@ constexpr void pack_station_data(uint8_t *frame, uint16_t size, uint8_t sequence
     frame[15] = 0;
 }
 
-} // namespace ravyn::wifi_native
+} // namespace malum::wifi_native

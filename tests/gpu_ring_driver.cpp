@@ -3,7 +3,7 @@
 #include <cstdio>
 #include <cstring>
 
-using namespace ravyn::gpu_ring;
+using namespace malum::gpu_ring;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

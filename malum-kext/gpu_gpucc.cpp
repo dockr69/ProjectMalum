@@ -2,7 +2,7 @@
 
 #include "gpu_gpucc.hpp"
 
-namespace ravyn::gpucc {
+namespace malum::gpucc {
 
 namespace {
 
@@ -94,4 +94,4 @@ int cx_gdsc_off(const Mmio &m, uint32_t total_us) noexcept {
     return poll(m, Block::Gpucc, kCxGdscStatus, kGdscPwrOn, 0, total_us) ? kOk : kTimeout;
 }
 
-} // namespace ravyn::gpucc
+} // namespace malum::gpucc

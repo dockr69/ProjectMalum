@@ -9,7 +9,7 @@
 
 #include <stdint.h>
 
-namespace ravyn::usbdev_q8b {
+namespace malum::usbdev_q8b {
 
 inline constexpr uint32_t kQueueDepth = 16u;
 
@@ -84,4 +84,4 @@ inline void epq_flush(EpQueue &e, uint8_t addr, int32_t status, bool restart, co
     if (restart) epq_kick(e, addr, ops);
 }
 
-} // namespace ravyn::usbdev_q8b
+} // namespace malum::usbdev_q8b

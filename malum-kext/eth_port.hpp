@@ -4,7 +4,7 @@
 
 #include "eth_hw.hpp"
 
-namespace ravyn::eth {
+namespace malum::eth {
 
 inline constexpr uint32_t kRxBudget = 64, kLinkPollTicks = 500;
 inline constexpr int kOutputDone = 0, kOutputNoResources = 1;
@@ -40,4 +40,4 @@ uint32_t bring_up_all(const EthHw &hw, const Family &fam, Port *ports, const uin
 /* Stable locally administered unicast address from the board serial, distinct per port (and from USB's). */
 void derive_mac(const uint8_t *serial, size_t n, uint32_t port, uint8_t out[6]) noexcept;
 
-} // namespace ravyn::eth
+} // namespace malum::eth

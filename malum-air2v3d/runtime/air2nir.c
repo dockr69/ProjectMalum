@@ -53,15 +53,27 @@ struct aval {
     uint64_t cand;      /* AV_PTR_SSBO: the buffers (bits) a run-time choice (select / phi of pointers
                            * into different buffers) can point into; 0 = always 'res' */
     nir_def *which;     /* with cand: the chosen buffer's number (32-bit) */
+    LLVMValueRef argbuf; /* an argument buffer: its type's members (air.struct_type_info); only
+                          * pointers can be read from it (argbuf_load) */
 };
 #define MAX_CAND 32u
 #define PRIV_PTR_NOT_NULL 0x100u /* in the buffer-number word of a pointer kept in thread memory */
 
-/* what the pointers stored in one alloca point into */
+/* what the pointers stored in one alloca (or in one group of them) point into */
 struct priv_ptrs {
     enum aval_kind kind; /* AV_VALUE: none stored yet (only null) */
     uint64_t cand;       /* the buffers any of them points into */
     bool nn;             /* one may be null */
+    bool grouped;        /* the variable holds several allocas (group_allocas) */
+    bool loaded;         /* a load was translated with the kind/cand/nn known so far */
+};
+
+/* An alloca that a pointer select / phi can choose besides another one (group_allocas). */
+struct alloca_group {
+    struct alloca_group *parent; /* union-find: the root is its own parent */
+    uint64_t off;                /* byte offset in the root's variable */
+    uint64_t total;              /* root: bytes of the variable */
+    nir_variable *var;           /* root: NULL until its first alloca is translated */
 };
 
 static bool is_mem_ptr(const struct aval *a) {
@@ -108,6 +120,8 @@ struct ctx {
     struct util_dynarray phis;    /* struct phi_var: phi -> nir_variable */
     struct util_dynarray aggphis; /* struct phi_var: struct phi -> nir_variable *[members] */
     bool has_priv;                /* allocas were translated (indirect derefs to lower) */
+    /* alloca -> struct alloca_group, or NULL if none is grouped */
+    struct hash_table *alloca_group;
     /* pointers stored in thread memory (an array of buffer pointers), per alloca variable:
      * struct priv_ptrs. Kept there as two words: the offset, and the buffer number with
      * PRIV_PTR_NOT_NULL set unless the pointer is null. */
@@ -158,6 +172,19 @@ static void fail(struct ctx *c, const char *fmt, ...) {
     va_start(ap, fmt);
     vsnprintf(c->err, c->err_size, fmt, ap);
     va_end(ap);
+}
+
+/* A pointer into the buffers 'cand' (may be null: 'nn') is stored in thread memory. A load of a
+ * pointer selects among the buffers known when it was translated. In a grouped variable a store to
+ * one alloca can widen that set after a load from another, so this is reported. */
+static bool priv_ptrs_add(struct ctx *c, struct priv_ptrs *pp, uint64_t cand, bool nn) {
+    if (pp->grouped && pp->loaded && ((cand & ~pp->cand) || (nn && !pp->nn))) {
+        fail(c, "a pointer into another buffer stored in grouped thread arrays after a load from them");
+        return false;
+    }
+    pp->cand |= cand;
+    pp->nn |= nn;
+    return true;
 }
 
 /* ---- metadata helpers ---------------------------------------------------- */
@@ -686,6 +713,11 @@ static void io_store(struct ctx *c, nir_variable *var, nir_def *d) {
     nir_store_var(&c->b, var, d, nir_component_mask(d->num_components));
 }
 
+static nir_def *load_dispatch_param(nir_builder *b, unsigned offset) {
+    return nir_load_ubo(b, 3, 32, nir_imm_int(b, MF_AIR_IB_PARAM_UBO), nir_imm_int(b, (int)offset),
+                        .align_mul = 16, .align_offset = 0, .range_base = 0, .range = ~0u);
+}
+
 static nir_def *cast_compute_sysval(nir_builder *b, nir_def *v, LLVMTypeRef ty) {
     unsigned n, bits;
     bool f;
@@ -796,6 +828,7 @@ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
             (!strcmp(kind, "air.threadgroup_position_in_grid") ||
              !strcmp(kind, "air.threads_per_threadgroup") || !strcmp(kind, "air.threadgroups_per_grid") ||
              !strcmp(kind, "air.threads_per_grid") || !strcmp(kind, "air.threads_per_simdgroup") ||
+             !strcmp(kind, "air.dispatch_threads_per_threadgroup") ||
              !strcmp(kind, "air.simdgroups_per_threadgroup") || !strcmp(kind, "air.buffer") ||
              !strcmp(kind, "air.texture") || !strcmp(kind, "air.sampler") || !strcmp(kind, "air.imageblock")))
             c->s32_uniform_args |= 1ull << argi; /* (a buffer argument: its address) */
@@ -815,6 +848,19 @@ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
             c->info->vertex_input_mask |= 1u << loc;
             c->info->vertex_input_components[loc] = glsl_get_vector_elements(gt);
             new_val(c, arg, AV_VALUE)->def = io_load(c, var, ty);
+        } else if (!strcmp(kind, "air.indirect_buffer") && b->shader->info.stage != MESA_SHADER_COMPUTE &&
+                   loc < 31) {
+            const int si = md_find(ops, n, "air.struct_type_info");
+            if (si < 0 || (unsigned)si + 1 >= n) {
+                fail(c, "argument buffer %u without a description of its members", loc);
+                return;
+            }
+            struct aval *a = new_val(c, arg, AV_PTR_UBO);
+            a->res = loc;
+            a->offset = nir_imm_int(b, 0);
+            a->argbuf = ops[si + 1];
+            c->info->buffer_mask |= 1u << loc;
+            c->info->buffer_size[loc] = 0;
         } else if (!strcmp(kind, "air.buffer")) {
             int as = md_find(ops, n, "air.address_space");
             /* older AIR (e.g. the iOS Simulator's runtime libraries) leaves air.address_space
@@ -824,7 +870,9 @@ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
                                       ? (int64_t)LLVMGetPointerAddressSpace(ty)
                                       : -1;
             /* constant buffers (addrspace 2) become UBOs; device buffers (addrspace 1)
-          * become SSBOs in compute kernels (read+write) or UBOs in graphics stages;
+          * become SSBOs in compute kernels (read+write) or UBOs in graphics stages, except those a
+          * vertex function without a result writes (transform feedback: nothing is rasterized, so
+          * V3D runs it once a vertex, not once to bin and once to draw);
           * threadgroup buffers (addrspace 3) map to compute shared memory. */
             if (space == 3) {
                 if (b->shader->info.stage != MESA_SHADER_COMPUTE) {
@@ -851,12 +899,24 @@ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
                 return;
             } else {
                 int sz = md_find(ops, n, "air.buffer_size");
-                const bool is_ssbo = (space == 1 && b->shader->info.stage == MESA_SHADER_COMPUTE);
+                const bool vs_output =
+                    space == 1 && b->shader->info.stage == MESA_SHADER_VERTEX &&
+                    md_find(ops, n, "air.read") < 0 &&
+                    LLVMGetTypeKind(LLVMGetReturnType(LLVMGlobalGetValueType(LLVMGetParamParent(arg)))) ==
+                        LLVMVoidTypeKind;
+                const bool is_ssbo =
+                    (space == 1 && b->shader->info.stage == MESA_SHADER_COMPUTE) || vs_output;
+                if (vs_output) c->info->vs_output_mask |= 1u << loc;
                 struct aval *a = new_val(c, arg, is_ssbo ? AV_PTR_SSBO : AV_PTR_UBO);
                 a->res = loc;
                 a->offset = nir_imm_int(b, 0);
                 c->info->buffer_mask |= 1u << loc;
                 if (loc < 31) c->info->buffer_size[loc] = sz >= 0 ? (uint32_t)md_int(ops[sz + 1], 0) : 0;
+                const int tn = md_find(ops, n, "air.arg_type_name");
+                const char *type = tn >= 0 && (unsigned)tn + 1 < n ? md_str(ops[tn + 1]) : NULL;
+                if (type && loc < 31 && b->shader->info.stage == MESA_SHADER_FRAGMENT &&
+                    !strcmp(type, MF_AIR_CONFIG_TYPE))
+                    c->info->config_buffer = (uint8_t)(1 + loc);
             }
         } else if (!strcmp(kind, "air.texture")) {
             new_val(c, arg, AV_TEXTURE)->res = loc;
@@ -990,12 +1050,15 @@ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
         } else if (!strcmp(kind, "air.threadgroup_position_in_grid")) {
             new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_workgroup_id(b), ty);
         } else if (!strcmp(kind, "air.threads_per_threadgroup")) {
+            new_val(c, arg, AV_VALUE)->def =
+                cast_compute_sysval(b, load_dispatch_param(b, MF_AIR_GROUP_PARAM_OFF), ty);
+        } else if (!strcmp(kind, "air.dispatch_threads_per_threadgroup")) {
             new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_workgroup_size(b), ty);
         } else if (!strcmp(kind, "air.threadgroups_per_grid")) {
             new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_num_workgroups(b), ty);
         } else if (!strcmp(kind, "air.threads_per_grid")) {
-            nir_def *tpg = nir_imul(b, nir_load_num_workgroups(b), nir_load_workgroup_size(b));
-            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, tpg, ty);
+            new_val(c, arg, AV_VALUE)->def =
+                cast_compute_sysval(b, load_dispatch_param(b, MF_AIR_GRID_PARAM_OFF), ty);
         } else if (!c->simd32 && !strcmp(kind, "air.thread_index_in_threadgroup")) {
             new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_local_invocation_index(b), ty);
         } else if (c->simd32 && (!strcmp(kind, "air.thread_position_in_threadgroup") ||
@@ -1190,6 +1253,10 @@ static void make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, s
             }
             var->data.location = FRAG_RESULT_DEPTH;
             b->shader->info.fs.depth_layout = FRAG_DEPTH_LAYOUT_ANY;
+        } else if (!strcmp(kind, "air.stencil") && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+            /* V3D cannot write it: mfrp draws once for every bit (rp_lower_stencil) */
+            var->data.location = FRAG_RESULT_STENCIL;
+            c->info->writes_stencil = true;
         } else if (!strcmp(kind, "air.sample_mask") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
             /* [[sample_mask]]: ANDed with the coverage (nir_to_vir.c emit_frag_end: SETMSF) */
             var->data.location = FRAG_RESULT_SAMPLE_MASK;
@@ -1794,7 +1861,186 @@ static bool ptr_root_all_null(struct ctx *c, LLVMValueRef v) {
     return r;
 }
 
+/* ---- allocas chosen by a pointer select / phi ---------------------------------
+ *
+ * 'cond ? &a[i] : &b[j]' over two thread arrays (ggml's mul_mv kernels) yields a pointer that is
+ * one variable and a byte offset, so such allocas share one variable, each at its own offset. */
+
+static struct alloca_group *group_find(struct alloca_group *g) {
+    while (g->parent != g)
+        g = g->parent = g->parent->parent;
+    return g;
+}
+
+/* Append the allocas pointer 'v' can point into to 'roots'. One that is missed stays in its own
+ * variable, and the select or phi that reaches it is refused. */
+static void alloca_roots(LLVMValueRef v, struct util_dynarray *roots, struct hash_table *seen,
+                         unsigned depth) {
+    if (depth > 256 || !LLVMIsAInstruction(v) || _mesa_hash_table_search(seen, v)) return;
+    _mesa_hash_table_insert(seen, v, v);
+    switch (LLVMGetInstructionOpcode(v)) {
+    case LLVMAlloca:
+        util_dynarray_append(roots, v);
+        break;
+    case LLVMGetElementPtr:
+    case LLVMBitCast:
+    case LLVMAddrSpaceCast:
+    case LLVMFreeze:
+        alloca_roots(LLVMGetOperand(v, 0), roots, seen, depth + 1);
+        break;
+    case LLVMSelect: {
+        LLVMValueRef cond = LLVMGetOperand(v, 0);
+        const bool known = LLVMIsAConstantInt(cond);
+        const bool first = known && LLVMConstIntGetZExtValue(cond);
+        if (!known || first) alloca_roots(LLVMGetOperand(v, 1), roots, seen, depth + 1);
+        if (!known || !first) alloca_roots(LLVMGetOperand(v, 2), roots, seen, depth + 1);
+        break;
+    }
+    case LLVMPHI:
+        for (unsigned i = 0, n = LLVMCountIncoming(v); i < n; i++)
+            alloca_roots(LLVMGetIncomingValue(v, i), roots, seen, depth + 1);
+        break;
+    default:
+        break;
+    }
+}
+
+static struct alloca_group *group_of(struct ctx *c, LLVMValueRef alloca) {
+    if (!c->alloca_group) c->alloca_group = _mesa_pointer_hash_table_create(NULL);
+    struct hash_entry *e = _mesa_hash_table_search(c->alloca_group, alloca);
+    if (e) return e->data;
+    struct alloca_group *g = rzalloc(c->alloca_group, struct alloca_group);
+    g->parent = g;
+    _mesa_hash_table_insert(c->alloca_group, alloca, g);
+    return g;
+}
+
+static void group_allocas(struct ctx *c, LLVMValueRef fn) {
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        for (LLVMValueRef i = LLVMGetFirstInstruction(bb); i; i = LLVMGetNextInstruction(i)) {
+            const LLVMOpcode op = LLVMGetInstructionOpcode(i);
+            if ((op != LLVMSelect && op != LLVMPHI) || LLVMGetTypeKind(LLVMTypeOf(i)) != LLVMPointerTypeKind)
+                continue;
+            struct hash_table *seen = _mesa_pointer_hash_table_create(NULL);
+            struct util_dynarray roots;
+            util_dynarray_init(&roots, seen);
+            alloca_roots(i, &roots, seen, 0);
+            if (util_dynarray_num_elements(&roots, LLVMValueRef) > 1) {
+                struct alloca_group *first = NULL;
+                util_dynarray_foreach(&roots, LLVMValueRef, a) {
+                    struct alloca_group *g = group_find(group_of(c, *a));
+                    if (first)
+                        g->parent = first;
+                    else
+                        first = g;
+                }
+            }
+            _mesa_hash_table_destroy(seen, NULL);
+        }
+    }
+    if (!c->alloca_group) return;
+    /* the offsets, in program order */
+    for (LLVMBasicBlockRef bb = LLVMGetFirstBasicBlock(fn); bb; bb = LLVMGetNextBasicBlock(bb)) {
+        for (LLVMValueRef i = LLVMGetFirstInstruction(bb); i; i = LLVMGetNextInstruction(i)) {
+            struct hash_entry *e = _mesa_hash_table_search(c->alloca_group, i);
+            if (!e) continue;
+            struct alloca_group *g = e->data, *root = group_find(g);
+            LLVMValueRef cnt = LLVMGetOperand(i, 0); /* a run-time count is refused in emit_inst */
+            const uint64_t n = LLVMIsAConstantInt(cnt) ? LLVMConstIntGetZExtValue(cnt) : 1;
+            const uint64_t align = MAX2(LLVMGetAlignment(i), 16u);
+            g->off = (root->total + align - 1) & ~(align - 1);
+            root->total = g->off + n * LLVMABISizeOfType(c->td, LLVMGetAllocatedType(i));
+        }
+    }
+}
+
 /* ---- instructions ---------------------------------------------------------- */
+
+/* The [[id(n)]] of the buffer pointer at byte 'want' of an argument buffer's type, or -1. Each member
+ * is { offset, size, array length, type, name, "air.indirect_argument", X }: X is the argument's own
+ * entry, or for a nested struct or array its first id, with the member's own list in front of it. */
+static int64_t argbuf_id(LLVMValueRef members, uint64_t want, int64_t base_id) {
+    LLVMValueRef m[256];
+    const unsigned n = members ? md_ops(members, m, 256) : 0;
+    LLVMValueRef nested = NULL;
+    for (unsigned k = 0; k + 1 < n; k++) {
+        const char *key = md_str(m[k]);
+        if (key && !strcmp(key, "air.struct_type_info")) nested = m[k + 1];
+        if (!key || strcmp(key, "air.indirect_argument") || k < 5) continue;
+        const int64_t off = md_int(m[k - 5], -1), size = md_int(m[k - 4], -1), len = md_int(m[k - 3], 0);
+        const LLVMValueRef x = m[k + 1], sub = nested;
+        nested = NULL;
+        if (off < 0 || size <= 0 || want < (uint64_t)off) continue;
+        const uint64_t at = want - (uint64_t)off;
+        if (at >= (uint64_t)size * (uint64_t)(len > 1 ? len : 1)) continue;
+        if (LLVMIsAConstantInt(x)) return len ? -1 : argbuf_id(sub, at, base_id + md_int(x, 0));
+        LLVMValueRef ops[32];
+        const unsigned nops = md_ops(x, ops, 32);
+        const char *kind = nops > 1 ? md_str(ops[1]) : NULL;
+        const int li = md_find(ops, nops, "air.location_index");
+        if (!kind || strcmp(kind, "air.buffer") || li < 0 || (unsigned)li + 1 >= nops || size != 8 || at % 8)
+            return -1;
+        return base_id + md_int(ops[li + 1], 0) + (int64_t)(at / 8);
+    }
+    return -1;
+}
+
+/* A pointer read from an argument buffer in a vertex or fragment function: the buffer it points to gets
+ * a number of its own (struct mf_air_indirect). The place in the argument buffer must be known now. */
+static void argbuf_load(struct ctx *c, LLVMValueRef inst, const struct aval *p) {
+    nir_builder *b = &c->b;
+    uint64_t off = 0;
+    LLVMValueRef at = LLVMGetOperand(inst, 0);
+    for (; LLVMIsAGetElementPtrInst(at); at = LLVMGetOperand(at, 0)) {
+        LLVMTypeRef t = LLVMGetGEPSourceElementType(at);
+        for (unsigned i = 1; i < (unsigned)LLVMGetNumOperands(at); i++) {
+            LLVMValueRef idx = LLVMGetOperand(at, i);
+            if (!LLVMIsAConstantInt(idx)) {
+                fail(c, "an argument buffer entry chosen at run time is not supported");
+                return;
+            }
+            const uint64_t v = LLVMConstIntGetZExtValue(idx);
+            if (i == 1) {
+                off += v * LLVMABISizeOfType(c->td, t);
+            } else if (LLVMGetTypeKind(t) == LLVMStructTypeKind) {
+                off += LLVMOffsetOfElement(c->td, t, (unsigned)v);
+                t = LLVMStructGetTypeAtIndex(t, (unsigned)v);
+            } else {
+                t = LLVMGetElementType(t);
+                off += v * LLVMABISizeOfType(c->td, t);
+            }
+        }
+    }
+    const LLVMTypeRef ty = LLVMTypeOf(inst);
+    const unsigned space = LLVMGetTypeKind(ty) == LLVMPointerTypeKind ? LLVMGetPointerAddressSpace(ty) : 0;
+    const int64_t id = LLVMIsAArgument(at) && (space == 1 || space == 2) ? argbuf_id(p->argbuf, off, 0) : -1;
+    if (id < 0 || id > UINT16_MAX) {
+        fail(c, "only buffer pointers can be read from an argument buffer (byte %llu)",
+             (unsigned long long)off);
+        return;
+    }
+    struct mf_air_info *info = c->info;
+    unsigned i = 0;
+    while (i < info->indirect_count && (info->indirect[i].buffer != p->res || info->indirect[i].id != id))
+        i++;
+    if (i == info->indirect_count) {
+        /* from the top: vertex descriptors use the low numbers */
+        int slot = 30;
+        while (slot >= 0 && (info->buffer_mask & (1u << slot)))
+            slot--;
+        if (slot < 0 || i == MF_AIR_MAX_INDIRECT) {
+            fail(c, "too many buffers read through argument buffers");
+            return;
+        }
+        info->indirect[info->indirect_count++] =
+            (struct mf_air_indirect){.slot = (uint8_t)slot, .buffer = (uint8_t)p->res, .id = (uint16_t)id};
+        info->buffer_mask |= 1u << slot;
+        info->buffer_size[slot] = 0;
+    }
+    struct aval *r = new_val(c, inst, AV_PTR_UBO);
+    r->res = info->indirect[i].slot;
+    r->offset = nir_imm_int(b, 0);
+}
 
 static nir_def *gep_offset(struct ctx *c, LLVMValueRef inst) {
     nir_builder *b = &c->b;
@@ -2033,6 +2279,68 @@ static nir_def *sample_tex(struct ctx *c, LLVMValueRef call, const char *name, i
     return res;
 }
 
+/* air.sample_{texture,depth}_*_grad.*: sample(s, coord, gradient2d(dx, dy)). Operands: texture, sampler,
+ * [i32 mode if depth], coord, [layer], dx, dy, min_lod_clamp, [i1, offset], i32. */
+static nir_def *sample_tex_grad(struct ctx *c, LLVMValueRef call, const char *name, int dim) {
+    const struct tex_dim_info di = tex_dim_props(dim);
+    const unsigned nargs = LLVMGetNumArgOperands(call);
+    struct aval *tex = get_tex(c, LLVMGetOperand(call, 0));
+    struct aval *smp = get(c, LLVMGetOperand(call, 1));
+    unsigned idx = di.is_depth ? 3 : 2;
+    if (nargs < idx + 4u + di.is_array) {
+        fail(c, "gradient sample with %u operands", nargs);
+        return NULL;
+    }
+    nir_def *coord = getd(c, LLVMGetOperand(call, idx++));
+    nir_def *layer = di.is_array ? getd(c, LLVMGetOperand(call, idx++)) : NULL;
+    nir_def *dx = getd(c, LLVMGetOperand(call, idx++));
+    nir_def *dy = getd(c, LLVMGetOperand(call, idx++));
+    nir_def *min_lod = getd(c, LLVMGetOperand(call, idx++));
+    if (c->failed) return NULL;
+    if (tex->kind != AV_TEXTURE || (tex->res != ~0u && smp->kind != AV_SAMPLER)) {
+        fail(c, "texture sample with non-argument texture/sampler (argument buffers)");
+        return NULL;
+    }
+    nir_builder *b = &c->b;
+    LLVMTypeRef ret = LLVMTypeOf(call);
+    if (LLVMGetTypeKind(ret) == LLVMStructTypeKind) ret = LLVMStructGetTypeAtIndex(ret, 0);
+    unsigned rn = 4, rbits = 32;
+    bool rf = true;
+    type_shape(ret, &rn, &rbits, &rf);
+    if (tex->res == ~0u) return nir_imm_zero(b, rn, rbits);
+    LLVMValueRef offset = di.has_offset && idx + 1 < nargs ? LLVMGetOperand(call, idx + 1) : NULL;
+    const bool has_off = offset && !LLVMIsAConstantAggregateZero(offset) &&
+                         !(LLVMIsAConstantInt(offset) && LLVMConstIntGetZExtValue(offset) == 0);
+    if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)dim;
+    if (coord->bit_size == 16) coord = nir_f2f32(b, coord);
+    if (dx->bit_size == 16) dx = nir_f2f32(b, dx);
+    if (dy->bit_size == 16) dy = nir_f2f32(b, dy);
+    if (min_lod->bit_size == 16) min_lod = nir_f2f32(b, min_lod);
+    if (di.is_array) coord = append_coord_layer(b, coord, layer, true);
+    nir_tex_instr *t = nir_tex_instr_create(b->shader, has_off ? 5 : 4);
+    t->op = nir_texop_txd;
+    t->sampler_dim = di.glsl_dim;
+    t->is_array = di.is_array;
+    t->dest_type = tex_dest_type_from_name(name, rf);
+    t->coord_components = di.base_dims + di.is_array;
+    t->texture_index = tex->res;
+    t->sampler_index = smp->res;
+    t->src[0] = nir_tex_src_for_ssa(nir_tex_src_coord, coord);
+    t->src[1] = nir_tex_src_for_ssa(nir_tex_src_ddx, dx);
+    t->src[2] = nir_tex_src_for_ssa(nir_tex_src_ddy, dy);
+    t->src[3] = nir_tex_src_for_ssa(nir_tex_src_min_lod, min_lod);
+    if (has_off) t->src[4] = nir_tex_src_for_ssa(nir_tex_src_offset, getd(c, offset));
+    if (c->failed) return NULL;
+    nir_def_init(&t->instr, &t->def, 4, 32);
+    nir_builder_instr_insert(b, &t->instr);
+    nir_def *res = &t->def;
+    if (di.is_depth && rn == 1) res = nir_channel(b, res, 0);
+    if (rbits == 16)
+        res =
+            rf ? nir_f2f16(b, res) : (t->dest_type == nir_type_int32 ? nir_i2i16(b, res) : nir_u2u16(b, res));
+    return res;
+}
+
 /* air.gather_texture_{2d,2d_array,cube}.*
  * air.gather_depth_{2d,2d_array,cube}.*
  * air.gather_compare_depth_{2d,2d_array,cube}.* */
@@ -2204,6 +2512,46 @@ static nir_def *read_tex(struct ctx *c, LLVMValueRef call, const char *name, int
     nir_builder_instr_insert(b, &t->instr);
     nir_def *res = &t->def;
     if (di.is_depth && rn == 1) res = nir_channel(b, res, 0);
+    if (rbits == 16)
+        res =
+            rf ? nir_f2f16(b, res) : (t->dest_type == nir_type_int32 ? nir_i2i16(b, res) : nir_u2u16(b, res));
+    return res;
+}
+
+/* air.read_texture_buffer_1d.*(tex, read sampler, x, i32 1) */
+static nir_def *read_tex_buffer(struct ctx *c, LLVMValueRef call, const char *name) {
+    const unsigned nargs = LLVMGetNumArgOperands(call);
+    struct aval *tex = get_tex(c, LLVMGetOperand(call, 0));
+    const bool no_read_sampler =
+        nargs > 1 && LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(call, 1))) != LLVMPointerTypeKind;
+    nir_def *x = getd(c, LLVMGetOperand(call, no_read_sampler ? 1 : 2));
+    if (c->failed) return NULL;
+    if (!tex || tex->kind != AV_TEXTURE) {
+        fail(c, "read_texture_buffer with non-argument texture");
+        return NULL;
+    }
+    nir_builder *b = &c->b;
+    LLVMTypeRef ret = LLVMTypeOf(call);
+    if (LLVMGetTypeKind(ret) == LLVMStructTypeKind) ret = LLVMStructGetTypeAtIndex(ret, 0);
+    unsigned rn = 4, rbits = 32;
+    bool rf = true;
+    type_shape(ret, &rn, &rbits, &rf);
+    if (tex->res == ~0u) return nir_imm_zero(b, rn, rbits);
+    if (tex->res < 16) c->info->texture_dim[tex->res] = (uint8_t)MF_AIR_TEX_BUFFER;
+    x = nir_u2u32(b, x);
+    nir_tex_instr *t = nir_tex_instr_create(b->shader, 2);
+    t->sampler_dim = GLSL_SAMPLER_DIM_2D;
+    t->op = nir_texop_txf;
+    t->dest_type = tex_dest_type_from_name(name, rf);
+    t->coord_components = 2;
+    t->texture_index = tex->res;
+    t->sampler_index = tex->res;
+    t->src[0] =
+        nir_tex_src_for_ssa(nir_tex_src_coord, nir_vec2(b, nir_iand_imm(b, x, 4095), nir_ushr_imm(b, x, 12)));
+    t->src[1] = nir_tex_src_for_ssa(nir_tex_src_lod, nir_imm_int(b, 0));
+    nir_def_init(&t->instr, &t->def, 4, 32);
+    nir_builder_instr_insert(b, &t->instr);
+    nir_def *res = &t->def;
     if (rbits == 16)
         res =
             rf ? nir_f2f16(b, res) : (t->dest_type == nir_type_int32 ? nir_i2i16(b, res) : nir_u2u16(b, res));
@@ -3515,6 +3863,20 @@ static void emit_call(struct ctx *c, LLVMValueRef inst) {
             return;
         }
     }
+    if (starts(name, "air.sample_") && !starts(name, "air.sample_compare_") && strstr(name, "_grad")) {
+        char kind[64];
+        snprintf(kind, sizeof(kind), "%.*s", (int)(strstr(name, "_grad") - (name + 11)), name + 11);
+        const int dim = parse_tex_dim_suffix(kind);
+        if (dim >= 0) {
+            nir_def *s = sample_tex_grad(c, inst, name, dim);
+            if (!s) return;
+            struct aval *r = new_val(c, inst, AV_AGG);
+            r->m[0] = s;
+            r->m[1] = nir_imm_intN_t(b, 0, 8);
+            r->nm = 2;
+            return;
+        }
+    }
     if (starts(name, "air.gather_")) {
         bool is_cmp = starts(name, "air.gather_compare_");
         int dim = parse_tex_dim_suffix(name + (is_cmp ? 19 : 11));
@@ -3527,6 +3889,15 @@ static void emit_call(struct ctx *c, LLVMValueRef inst) {
             r->nm = 2;
             return;
         }
+    }
+    if (starts(name, "air.read_texture_buffer_1d")) {
+        nir_def *s = read_tex_buffer(c, inst, name);
+        if (!s) return;
+        struct aval *r = new_val(c, inst, AV_AGG);
+        r->m[0] = s;
+        r->m[1] = nir_imm_intN_t(b, 0, 8);
+        r->nm = 2;
+        return;
     }
     if (starts(name, "air.read_")) {
         int dim = parse_tex_dim_suffix(name + 9);
@@ -3573,6 +3944,11 @@ static void emit_call(struct ctx *c, LLVMValueRef inst) {
             set_def(c, inst, query_tex_size(c, inst, dim, comp));
             return;
         }
+    }
+    if (!strcmp(name, "air.get_num_samples.i32") && b->shader->info.stage == MESA_SHADER_FRAGMENT) {
+        /* the pipeline's rasterSampleCount: a constant once the function is in one (mfcs.c) */
+        set_def(c, inst, nir_load_rasterization_samples_amd(b));
+        return;
     }
     if (starts(name, "air.get_num_samples_")) {
         const int dim = parse_tex_dim_suffix(name + 20);
@@ -3644,6 +4020,10 @@ static void emit_call(struct ctx *c, LLVMValueRef inst) {
                     .memory_modes = nir_var_mem_shared | nir_var_mem_ssbo);
         return;
     }
+    /* texture.fence(): the thread's own writes are visible to its later reads. They already are: the
+     * back end reads a texture that the function writes with memory loads, in program order. The need
+     * for it was found by Jeff Geerling (Windfall PR 25). */
+    if (starts(name, "air.fence_texture_")) return;
     if (starts(name, "llvm.lifetime.") || starts(name, "llvm.assume") ||
         starts(name, "llvm.experimental.noalias.scope.decl"))
         return;
@@ -4356,12 +4736,26 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
             fail(c, "alloca of %llu bytes", (unsigned long long)size);
             break;
         }
-        nir_variable *var =
-            nir_local_variable_create(b->impl, glsl_array_type(glsl_uint_type(), words, 4), "priv");
+        struct hash_entry *ge = c->alloca_group ? _mesa_hash_table_search(c->alloca_group, inst) : NULL;
+        struct alloca_group *g = ge ? ge->data : NULL, *root = g ? group_find(g) : NULL;
+        if (root && root->total > 4096 * 4) {
+            fail(c, "thread arrays of %llu bytes that one pointer can point into",
+                 (unsigned long long)root->total);
+            break;
+        }
+        nir_variable *var = root ? root->var : NULL;
+        if (!var) {
+            const unsigned vw = root ? (unsigned)((root->total + 3) / 4) : words;
+            var = nir_local_variable_create(b->impl, glsl_array_type(glsl_uint_type(), vw, 4), "priv");
+        }
         struct aval *r = new_val(c, inst, AV_PTR_PRIV);
         r->priv = var;
         r->res = 0;
-        r->offset = nir_imm_int(b, 0);
+        r->offset = nir_imm_int(b, g ? (int)g->off : 0);
+        if (root) {
+            root->var = var;
+            priv_ptrs_of(c, r)->grouped = true;
+        }
         c->has_priv = true;
         break;
     }
@@ -4436,8 +4830,12 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         nir_def *x = OPD(0), *y = OPD(1);
         if (c->failed) break;
         const unsigned n = LLVMGetNumMaskElements(inst);
-        nir_def *comps[16];
-        for (unsigned i = 0; i < n && i < 16; i++) {
+        if (!nir_num_components_valid(n)) {
+            fail(c, "shufflevector to %u components", n);
+            break;
+        }
+        nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+        for (unsigned i = 0; i < n; i++) {
             int m = LLVMGetMaskValue(inst, i);
             if (m == LLVMGetUndefMaskElem())
                 comps[i] = nir_undef(b, 1, x->bit_size);
@@ -4520,6 +4918,7 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         r->nn = p->nn;
         r->cand = p->cand;
         r->which = p->which;
+        r->argbuf = p->argbuf;
         r->offset = nir_iadd(b, p->offset, gep_offset(c, inst));
         break;
     }
@@ -4527,6 +4926,10 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         struct aval *p = get(c, LLVMGetOperand(inst, 0));
         unsigned n, bits;
         bool f;
+        if (p && p->argbuf) {
+            argbuf_load(c, inst, p);
+            break;
+        }
         if (p && p->kind == AV_NULL_PTR && type_shape(LLVMTypeOf(inst), &n, &bits, &f) && bits >= 8) {
             set_def(c, inst, nir_imm_zero(b, n, bits));
             break;
@@ -4546,6 +4949,7 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
             }
             nir_def *w = load_ptr(c, p, 2, 32, 4);
             if (!w) break;
+            pp->loaded = true;
             struct aval *r = new_val(c, inst, pp->kind);
             r->offset = nir_channel(b, w, 0);
             nir_def *w1 = nir_channel(b, w, 1);
@@ -4587,7 +4991,7 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         if (pv && pd && pd->kind == AV_PTR_PRIV && pv->kind == AV_NULL_PTR &&
             LLVMGetTypeKind(LLVMTypeOf(LLVMGetOperand(inst, 0))) == LLVMPointerTypeKind) {
             /* a null pointer kept in thread memory: loads through it read 0 */
-            priv_ptrs_of(c, pd)->nn = true;
+            if (!priv_ptrs_add(c, priv_ptrs_of(c, pd), 0, true)) break;
             store_ptr(c, pd, nir_imm_ivec2(b, 0, 0), 4);
             break;
         }
@@ -4608,12 +5012,12 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
                 break;
             }
             pp->kind = pv->kind;
-            pp->cand |= pv->kind == AV_PTR_SHARED ? 0 : pv->cand ? pv->cand : 1ull << (pv->res & 63);
+            const uint64_t cand = pv->kind == AV_PTR_SHARED ? 0
+                                  : pv->cand                ? pv->cand
+                                                            : 1ull << (pv->res & 63);
+            if (!priv_ptrs_add(c, pp, cand, pv->nn != NULL)) break;
             nir_def *w1 = nir_ior_imm(b, ptr_which(b, pv), PRIV_PTR_NOT_NULL);
-            if (pv->nn) {
-                pp->nn = true;
-                w1 = nir_bcsel(b, pv->nn, w1, nir_imm_int(b, 0));
-            }
+            if (pv->nn) w1 = nir_bcsel(b, pv->nn, w1, nir_imm_int(b, 0));
             store_ptr(c, pd, nir_vec2(b, pv->offset, w1), 4);
             break;
         }
@@ -5402,7 +5806,8 @@ static void unroll_private_array_loops(nir_shader *s) {
         NIR_PASS(_, s, nir_opt_constant_folding);
         NIR_PASS(_, s, nir_opt_algebraic);
         NIR_PASS(_, s, nir_opt_constant_folding);
-        NIR_PASS(_, s, nir_opt_cse);
+        /* here texture reads are still nir_tex: merging two of them would skip a write in between */
+        if (!s->info.num_images) NIR_PASS(_, s, nir_opt_cse);
         NIR_PASS(_, s, nir_opt_dce);
         if (!mark_loops(&impl->body, false)) break;
         NIR_PASS(progress, s, nir_opt_loop_unroll);
@@ -5547,6 +5952,7 @@ struct nir_shader *mf_air_to_nir_linked(struct mf_device *dev, const void *bitco
     bind_args(&c, fn, md[2]);
     if (!c.failed && LLVMGetTypeKind(ret) != LLVMVoidTypeKind) make_outputs(&c, ret, md[1], &outs);
 
+    if (!c.failed) group_allocas(&c, fn);
     if (!c.failed) emit_cfg(&c, fn, &outs);
     if (!c.failed && c.info->imageblock_pixel_bytes && c.ib_base_const) {
         uint32_t base = (c.b.shader->info.shared_size + 15u) & ~15u;
@@ -5592,6 +5998,7 @@ struct nir_shader *mf_air_to_nir_linked(struct mf_device *dev, const void *bitco
     }
     _mesa_hash_table_destroy(c.vals, NULL);
     if (c.priv_ptrs) _mesa_hash_table_destroy(c.priv_ptrs, NULL);
+    if (c.alloca_group) _mesa_hash_table_destroy(c.alloca_group, NULL);
     LLVMDisposeTargetData(c.td);
     LLVMDisposeModule(c.mod);
     LLVMContextDispose(lctx);

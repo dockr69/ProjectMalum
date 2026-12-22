@@ -13,12 +13,15 @@
 
 #include "mfv3d.h"
 #include "mfv3d_iokit.h"
+#include "mip_level.h"
+#include "../switch_file.h"
 
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 
 #define VB_SIZE (512u << 10)    /* vertex ring per batch (13k verts; keeps cache sync small) */
-#define PARAM_SIZE (148u << 10) /* per-draw texture parameters (148 draws/batch) */
+#define PARAM_SIZE (148u << 10) /* per-draw texture parameters: 148 draws per buffer */
+#define PARAM_BUFFERS 2u        /* the second is made for the first batch that needs it */
 #define PARAM_STRIDE 1024u
 #define UPLOAD_SM_SIZE (1u << 20) /* whole small draws or individual small inputs */
 #define UPLOAD_SM_CUTOFF (256u << 10)
@@ -28,7 +31,13 @@
 #define VERTEX_STRIDE 40u /* pos2 + uv4 + colour4 floats */
 #define MAX_FOREIGN 40    /* textures + target per batch (job limit is 64 BOs) */
 #define MAX_PIPES 1024
-#define NSUB 4 /* quad-buffered submission slots for uAPI v2 cross-encoder async pipelining */
+#define CENSUS_KINDS 12
+#define MAX_FOLD_USES 128
+/* submission slots for uAPI v2 cross-encoder async pipelining: the jobs of a frame, about ten on the desktop.
+ * "deepqueue" in malum_off: 4 of them, so a frame waits for its own first jobs */
+#define NSUB 12
+#define NSUB_SHALLOW 4
+#define MAX_UPLOAD_LG 4 /* slots with a large upload buffer; the next one takes over the oldest */
 
 /* ---- state ------------------------------------------------------------------ */
 
@@ -56,8 +65,12 @@ struct upload_ent {
     uint32_t off, dst_pitch, alpha_off, alpha_dst_pitch;
 };
 
-static struct {
+/* A batch is one open render job. Two can be open at once (offreorder): a large target's, and one for
+ * the small offscreen target WindowServer draws in between. g_cur is the one draws go to. */
+struct batch {
     bool active;
+    int slot;    /* the submission slot whose buffers it fills */
+    uint64_t id; /* mfws_fold_finish */
     struct mfws_surface dst;
     struct mf_bo dst_bo;
     struct mf_surface surf;
@@ -65,7 +78,14 @@ static struct {
     struct mf_job job;
     struct mf_bo foreign[MAX_FOREIGN];
     uint64_t foreign_gen[MAX_FOREIGN]; /* 2z22b synctrack: content generation sampled (0 = unknown/mixed) */
+    uint32_t foreign_sid[MAX_FOREIGN];
     uint32_t nforeign;
+    /* airfold: memory the folded passes' draws use besides the target */
+    struct mfws_use reads[MAX_FOLD_USES];
+    uint32_t nreads;
+    uint32_t folds, fold_draws;
+    bool used_big;  /* samples g_big_cache */
+    bool used_snap; /* samples g_snap_bo */
     uint32_t vb_used, param_used;
     uint32_t upload_sm_used, upload_lg_used;
     struct upload_ent uploads[MAX_UPLOADS];
@@ -73,17 +93,43 @@ static struct {
     uint32_t draws;
     uint32_t ops;  /* perf: bit MFWS_OP_* of each kind of draw in the batch */
     char blur[80]; /* perf: the batch's first MFWS_OP_BLUR draw (taps, sym, source, area, reach) */
-} g_batch;
+    struct {
+        uint64_t key;
+        const struct mf_render_pipeline *p;
+        uint32_t draws;
+        uint64_t px;
+    } kinds[CENSUS_KINDS]; /* census: draws and pixels by pipeline */
+    uint32_t nkinds;
+};
+static struct batch g_batches[2];
+static struct batch *g_cur = g_batches;
+static struct batch g_snap_batch; /* tilesnap: g_cur only while its one job is built and submitted */
+static struct mf_bo *g_snap_bo;
+#define g_batch (*g_cur)
+static struct batch *other_batch(void) {
+    return &g_batches[g_cur == g_batches];
+}
+static uint64_t g_batch_ids;
+/* census: what ended the batch: T another target, C no room, L a clear, P the frame, F a flush, H a held clear */
+static char g_submit_why = '?';
+/* binwindow, for tests: 1 on, 0 off, -1 by malum_off */
+int mfws_force_bin_window = -1;
+/* the same for the ways jobs are merged: airfold, offreorder, copystore, bigbatch. 1 all, 0 none, 2 and up:
+ * only that one, in this order */
+int mfws_force_merge = -1;
 
 struct sub_slot {
     struct mf_job_pool pool;
     struct mf_bo *blur_uif; /* reused only after wait_slot_locked */
-    struct mf_bo *compact, *vb, *params, *upload_sm, *upload_lg;
+    struct mf_bo *compact, *vb, *params[PARAM_BUFFERS], *upload_sm, *upload_lg;
+    bool open;      /* an open batch is filling it */
+    uint64_t batch; /* id of the batch it runs or ran last */
     bool upload_sm_tried, upload_lg_tried;
     bool pending;
     uint64_t seqno;
     bool need_post_sync;
     struct mf_bo dst_bo;
+    uint32_t surface_id; /* the IOSurface behind dst_bo */
     bool used_big_cache;
     uint32_t draws, w, h, ops, ntex;
     uint64_t submit_ns; /* perf: when SUBMIT_CL2 returned */
@@ -93,7 +139,24 @@ struct sub_slot {
     bool user_sync;
 };
 static struct sub_slot g_slots[NSUB];
-static int g_cur_slot;
+static int g_next_slot;          /* the slot used longest ago */
+static uint64_t g_done_ids[128]; /* batches that ran to their end, by id */
+
+/* What mfws_wait_queued() needs of each pending slot. mfrp calls it with its own lock held, so it
+ * reads these without g_lock (relaxed atomics, written under g_lock). A thread sees its own jobs
+ * exactly; another thread's jobs are not ordered against the caller's anyway. seq 0: free. */
+static struct {
+    uint64_t seq;
+    uint32_t handle;
+    bool post_sync, no_post_sync;
+} g_pub[NSUB];
+
+static void pub_set(int idx, uint64_t seq, const struct sub_slot *sl) {
+    __atomic_store_n(&g_pub[idx].handle, sl ? sl->dst_bo.handle : 0u, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pub[idx].post_sync, sl ? sl->need_post_sync : false, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pub[idx].no_post_sync, sl ? sl->dst_bo.no_post_sync : false, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_pub[idx].seq, seq, __ATOMIC_RELEASE);
+}
 
 // Cache maintenance operates on whole buffer objects. Pack the beginning
 // of each stream into one page owned by the submission slot. Later records
@@ -111,14 +174,21 @@ struct draw_streams {
     uint32_t param_offset;
 };
 
+/* where the next parameter blocks go: they do not straddle two buffers */
+static uint32_t param_at(uint32_t bytes) {
+    const uint32_t at = g_batch.param_used, room = PARAM_SIZE - at % PARAM_SIZE;
+    return bytes > room ? at + room : at;
+}
+
 static struct draw_streams draw_streams(uint32_t vertex_bytes, uint32_t param_bytes) {
-    const struct sub_slot *slot = &g_slots[g_cur_slot];
+    const struct sub_slot *slot = &g_slots[g_batch.slot];
+    const uint32_t at = param_at(param_bytes);
     const bool vertices = g_batch.vb_used + vertex_bytes <= COMPACT_PARAMS;
-    const bool params = g_batch.param_used + param_bytes <= COMPACT_UPLOAD - COMPACT_PARAMS;
+    const bool params = at + param_bytes <= COMPACT_UPLOAD - COMPACT_PARAMS;
     return (struct draw_streams){
         .vertex = vertices ? slot->compact : slot->vb,
-        .params = params ? slot->compact : slot->params,
-        .param_offset = g_batch.param_used + (params ? COMPACT_PARAMS : 0),
+        .params = params ? slot->compact : slot->params[at / PARAM_SIZE],
+        .param_offset = at % PARAM_SIZE + (params ? COMPACT_PARAMS : 0),
     };
 }
 
@@ -140,7 +210,6 @@ static struct {
     struct mf_bo *bo;
     uint32_t cap;
     struct upload_ent snapshot;
-    bool used_in_batch;
 } g_big_cache;
 
 static uint32_t g_decline_logged;
@@ -193,10 +262,10 @@ static bool init_slots(void) {
     for (int i = 0; i < NSUB; i++) {
         g_slots[i].compact = mf_bo_create(&g_dev, COMPACT_BYTES, "draw_streams");
         g_slots[i].vb = mf_bo_create(&g_dev, VB_SIZE, "mfws_vb");
-        g_slots[i].params = mf_bo_create(&g_dev, PARAM_SIZE, "mfws_params");
-        if (!g_slots[i].compact || !g_slots[i].vb || !g_slots[i].params) return false;
+        g_slots[i].params[0] = mf_bo_create(&g_dev, PARAM_SIZE, "mfws_params");
+        if (!g_slots[i].compact || !g_slots[i].vb || !g_slots[i].params[0]) return false;
     }
-    g_cur_slot = 0;
+    g_next_slot = 0;
     return true;
 }
 
@@ -243,16 +312,25 @@ int mfws_init_backend(const struct mf_backend_ops *ops, void *backend, const cha
  *   tilecover  a pass that loads its target loads and stores its draws' whole bounding box again
  *   videofilter  a film's texels each read their own luma and chroma again
  *   onepass    the display's BGRA copy is made by a second job again
+ *   binwin     a job's tile lists cover the whole target again, not only the part it renders
  *   clearfold  a clear-only job is submitted on its own again instead of becoming the next pass's clear
- *   synctrack  a CPU-written texture is cache-synced for every job that samples it again */
+ *   synctrack  a CPU-written texture is cache-synced for every job that samples it again
+ *   airfold    a pass QuartzCore draws with its own shaders is a job of its own again, after a flush
+ *   offreorder a draw to a small offscreen target ends the display's open job again
+ *   copystore  tiles that only the display copy touches store the half-float picture again too
+ *   bigbatch   a job ends after 148 draws again
+ *   tilesnap   an offscreen copy of a part of the display's picture ends the picture's open job again
+ *   blurtfu    the tiled blur copies its source with a synchronous v1 TFU again, after waiting for
+ *              the source's producer, instead of queueing the copy (TFU2)
+ *   iconmips   an image drawn smaller than it is reads level 0 again, whatever its filter */
 static bool mfws_off(const char *word) {
     if (!MALUM_GRAPHICS_DIAGNOSTICS) return false;
-    static char s_buf[256];
+    static char s_buf[MALUM_SWITCH_BYTES];
     static uint64_t s_next;
     const uint64_t now = mf_perf_now_ns();
     if (now >= s_next) {
         s_next = now + 500000000ull;
-        char b[256];
+        char b[MALUM_SWITCH_BYTES];
         memset(b, 0, sizeof(b));
         FILE *f = fopen("/private/tmp/malum_off", "r");
         if (f) {
@@ -262,13 +340,14 @@ static bool mfws_off(const char *word) {
         }
         memcpy(s_buf, b, sizeof(s_buf));
     }
-    const size_t wl = strlen(word);
-    for (const char *q = s_buf; (q = strstr(q, word)) != NULL; q += wl) {
-        const bool lb = q == s_buf || q[-1] == ' ' || q[-1] == ',' || q[-1] == '\n' || q[-1] == '\t';
-        const char e = q[wl];
-        if (lb && (e == 0 || e == ' ' || e == ',' || e == '\n' || e == '\t' || e == '\r')) return true;
-    }
-    return false;
+    return malum_switch_word(s_buf, word);
+}
+
+static bool merging(const char *word) {
+    static const char *const one[] = {"airfold", "offreorder", "copystore", "bigbatch"};
+    if (mfws_force_merge < 0) return !mfws_off(word);
+    if (mfws_force_merge < 2) return mfws_force_merge;
+    return mfws_force_merge < 6 && !strcmp(word, one[mfws_force_merge - 2]);
 }
 
 /* A job that times out or cannot be submitted turns the GPU path off for a while, not for good.
@@ -384,7 +463,13 @@ struct draw_params {
     int32_t glass_cm_ok, pad_gcm;
     float ycc[2]
              [12]; /* MFWS_FMT_YCC422* / YCC_2P: per texture 3x4 map (Y', Cb, Cr, 1) -> RGB, rows R, G, B */
-    float ycc2p[2][4]; /* MFWS_FMT_YCC_2P: c_width / width, c_height / height, c_width - 1, c_height - 1 */
+    union {
+        float ycc2p[2]
+                   [4];  /* MFWS_FMT_YCC_2P: c_width / width, c_height / height, c_width - 1, c_height - 1 */
+        float mip[2][4]; /* KEY_MIP_BIT, never Y'CbCr: weight of the next level, its width / this width, the
+                            * same for height; or the spacing of the four samples in texels, u and v */
+    };
+    int32_t mip_next[2][4]; /* the next level's byte offset from this one, width, height, pitch */
 };
 #define POFF(f) ((int)offsetof(struct draw_params, f))
 /* The colour program of texture t: one more block of PARAM_STRIDE bytes per textured stage that has one */
@@ -418,6 +503,8 @@ enum { SB_HW = 0, SB_REPLACE, SB_SOVER, SB_STATE, SB_PLUSD, SB_VCM, SB_CDG, SB_S
 /* unbounded-range RGBA16F target (QuartzCore "Xhfcu"): no [0, 1] clamp of the destination read / output */
 #define KEY_UNB(k) ((unsigned)(((k) >> 44) & 1u))
 #define KEY_BLUR_TMU(k) ((unsigned)(((k) >> 46) & 1u))
+/* bits 43 and 45, 61 and 62: texture 0, 1 blends two levels; takes four samples */
+#define KEY_MIP_BIT(s, four) (1ull << ((s) ? ((four) ? 62 : 61) : ((four) ? 45 : 43)))
 /* bits 47-51, 52-56: colour program of texture 0, 1 (index + 1 into g_cprogs); 57, 58: saturate after it */
 #define KEY_CPROG(k, s) ((unsigned)(((k) >> ((s) ? 52 : 47)) & 31u))
 #define KEY_CCLAMP(k, s) ((unsigned)(((k) >> ((s) ? 58 : 57)) & 1u))
@@ -683,11 +770,13 @@ static nir_def *sample_ycc2p(nir_builder *b, unsigned t, bool ten, nir_def *s, n
 }
 
 /* One texel of texture t at integer (x, y), clamped to the edge, as RGBA. */
+static nir_def *g_fetch_base; /* byte offset of the level fetch() reads (NULL: the bound one); under g_lock */
 static nir_def *fetch(nir_builder *b, unsigned t, unsigned fmt, nir_def *x, nir_def *y, nir_def *w,
                       nir_def *h, nir_def *pitch) {
     x = nir_imin(b, nir_imax(b, x, nir_imm_int(b, 0)), nir_iadd_imm(b, w, -1));
     y = nir_imin(b, nir_imax(b, y, nir_imm_int(b, 0)), nir_iadd_imm(b, h, -1));
     nir_def *row = nir_imul(b, y, pitch);
+    if (g_fetch_base) row = nir_iadd(b, row, g_fetch_base);
     if (mfws_fmt_ycc_planes(fmt)) return fetch_ycc2p(b, t, fmt == MFWS_FMT_X420, x, y, row);
     if (mfws_fmt_is_ycc((int)fmt)) return fetch_ycc(b, t, fmt, x, row, w);
     if (fmt == MFWS_FMT_BGRA8 || fmt == MFWS_FMT_RGBA8) {
@@ -761,18 +850,13 @@ static nir_def *fetch(nir_builder *b, unsigned t, unsigned fmt, nir_def *x, nir_
 
 #define KEY_ONEPASS (1ull << 60) /* the whole key of the pipeline that copies RT0 to RT1 */
 static bool g_ycc_texels;        /* KEY_YCC_TEXELS of the shader being built (build_fs, under g_lock) */
-static nir_def *sample(nir_builder *b, unsigned t, unsigned fmt, bool linear, nir_def *uv) {
-    nir_def *pf = ubo_load(b, 4, 1, nir_imm_int(b, (int)(t * 32)));
-    nir_def *pi = ubo_load(b, 4, 1, nir_imm_int(b, (int)(t * 32 + 16)));
-    nir_def *w = nir_channel(b, pi, 0), *h = nir_channel(b, pi, 1), *pitch = nir_channel(b, pi, 2);
-    nir_def *s = nir_fmul(b, nir_channel(b, uv, 0), nir_channel(b, pf, 0));
-    nir_def *tt = nir_fmul(b, nir_channel(b, uv, 1), nir_channel(b, pf, 1));
-    if (!linear)
-        return fetch(b, t, fmt, nir_f2i32(b, nir_ffloor(b, s)), nir_f2i32(b, nir_ffloor(b, tt)), w, h, pitch);
+static uint64_t g_mip_key;       /* the KEY_MIP_BITs of the shader being built */
+
+/* bilinear, clamped to the edge, at texel coordinates (s, tt) */
+static nir_def *bilinear(nir_builder *b, unsigned t, unsigned fmt, nir_def *s, nir_def *tt, nir_def *w,
+                         nir_def *h, nir_def *pitch) {
     s = nir_fadd_imm(b, s, -0.5);
     tt = nir_fadd_imm(b, tt, -0.5);
-    if (mfws_fmt_ycc_planes(fmt) && !g_ycc_texels)
-        return sample_ycc2p(b, t, fmt == MFWS_FMT_X420, s, tt, pf, pi);
     nir_def *fs0 = nir_ffloor(b, s), *ft0 = nir_ffloor(b, tt);
     nir_def *fx = nir_fsub(b, s, fs0), *fy = nir_fsub(b, tt, ft0);
     nir_def *x0 = nir_f2i32(b, fs0), *y0 = nir_f2i32(b, ft0);
@@ -784,6 +868,46 @@ static nir_def *sample(nir_builder *b, unsigned t, unsigned fmt, bool linear, ni
     nir_def *top = nir_flrp(b, c00, c10, fx);
     nir_def *bot = nir_flrp(b, c01, c11, fx);
     return nir_flrp(b, top, bot, fy);
+}
+
+/* iconmips: the filters of mip_level.h. (s, tt) are texels of the bound level. */
+static nir_def *sample_mip(nir_builder *b, unsigned t, unsigned fmt, nir_def *s, nir_def *tt, nir_def *w,
+                           nir_def *h, nir_def *pitch) {
+    nir_def *m = ubo_load(b, 4, 1, nir_imm_int(b, POFF(mip) + (int)t * 16));
+    if (g_mip_key & KEY_MIP_BIT(t, 1)) {
+        static const float at[4][2] = {{-1.5f, 0.5f}, {-0.5f, -1.5f}, {0.5f, 1.5f}, {1.5f, -0.5f}};
+        nir_def *sum = NULL;
+        for (int k = 0; k < 4; k++) {
+            nir_def *c =
+                bilinear(b, t, fmt, nir_fadd(b, s, nir_fmul_imm(b, nir_channel(b, m, 0), at[k][0])),
+                         nir_fadd(b, tt, nir_fmul_imm(b, nir_channel(b, m, 1), at[k][1])), w, h, pitch);
+            sum = sum ? nir_fadd(b, sum, c) : c;
+        }
+        return nir_fmul_imm(b, sum, 0.25);
+    }
+    nir_def *n = ubo_load(b, 4, 1, nir_imm_int(b, POFF(mip_next) + (int)t * 16));
+    nir_def *c0 = bilinear(b, t, fmt, s, tt, w, h, pitch);
+    g_fetch_base = nir_channel(b, n, 0);
+    nir_def *c1 =
+        bilinear(b, t, fmt, nir_fmul(b, s, nir_channel(b, m, 1)), nir_fmul(b, tt, nir_channel(b, m, 2)),
+                 nir_channel(b, n, 1), nir_channel(b, n, 2), nir_channel(b, n, 3));
+    g_fetch_base = NULL;
+    return nir_flrp(b, c0, c1, nir_channel(b, m, 0));
+}
+
+static nir_def *sample(nir_builder *b, unsigned t, unsigned fmt, bool linear, nir_def *uv) {
+    nir_def *pf = ubo_load(b, 4, 1, nir_imm_int(b, (int)(t * 32)));
+    nir_def *pi = ubo_load(b, 4, 1, nir_imm_int(b, (int)(t * 32 + 16)));
+    nir_def *w = nir_channel(b, pi, 0), *h = nir_channel(b, pi, 1), *pitch = nir_channel(b, pi, 2);
+    nir_def *s = nir_fmul(b, nir_channel(b, uv, 0), nir_channel(b, pf, 0));
+    nir_def *tt = nir_fmul(b, nir_channel(b, uv, 1), nir_channel(b, pf, 1));
+    if (!linear)
+        return fetch(b, t, fmt, nir_f2i32(b, nir_ffloor(b, s)), nir_f2i32(b, nir_ffloor(b, tt)), w, h, pitch);
+    if (g_mip_key & (KEY_MIP_BIT(t, 0) | KEY_MIP_BIT(t, 1))) return sample_mip(b, t, fmt, s, tt, w, h, pitch);
+    if (mfws_fmt_ycc_planes(fmt) && !g_ycc_texels)
+        return sample_ycc2p(b, t, fmt == MFWS_FMT_X420, nir_fadd_imm(b, s, -0.5), nir_fadd_imm(b, tt, -0.5),
+                            pf, pi);
+    return bilinear(b, t, fmt, s, tt, w, h, pitch);
 }
 
 /* V3D samples tiled 2D textures. Convert coordinates to the copied
@@ -1089,17 +1213,20 @@ static nir_def *color_opcode(nir_builder *b, unsigned op, nir_def *c, int off) {
 #undef PX
 }
 
-/* Y'CbCr has alpha 1, so nothing has to be divided by it */
+/* The program works on colour without its alpha (UberShader divides by max(a, 0.0005)); Y'CbCr has alpha 1 */
 static nir_def *color_program(nir_builder *b, uint64_t key, unsigned s, nir_def *t) {
     const unsigned id = KEY_CPROG(key, s);
     if (!id) return t;
     const uint32_t prog = g_cprogs[id - 1];
     const int block = (int)PARAM_STRIDE * (s && KEY_CPROG(key, 0) ? 2 : 1);
-    nir_def *c = nir_channels(b, t, 0x7);
+    nir_def *c = nir_channels(b, t, 0x7), *a = nir_channel(b, t, 3);
+    const bool premultiplied = !mfws_fmt_is_ycc((int)KEY_FMT(key, s));
+    if (premultiplied) c = nir_fdiv(b, c, nir_fmax(b, a, nir_imm_float(b, 0.0005f)));
     for (int k = 0; k < MFWS_CPROG_OPS; k++)
         c = color_opcode(b, (prog >> (5 * k)) & 31u, c, block + k * 7 * 16);
     if (KEY_CCLAMP(key, s)) c = nir_fsat(b, c);
-    return with_alpha(b, c, nir_channel(b, t, 3));
+    if (premultiplied) c = nir_fmul(b, c, a);
+    return with_alpha(b, c, a);
 }
 
 static nir_def *stage_input(nir_builder *b, uint64_t key, unsigned s, nir_def *uv, nir_def *dst) {
@@ -1107,17 +1234,19 @@ static nir_def *stage_input(nir_builder *b, uint64_t key, unsigned s, nir_def *u
     nir_def *one = nir_imm_float(b, 1.0f), *zero = nir_imm_float(b, 0.0f);
     if (mfws_in_textured((int)in)) {
         nir_def *t = color_program(b, key, s, sample(b, s, KEY_FMT(key, s), KEY_LIN(key, s), uv));
+        /* fetch() returns RG8 as (r, r, r, g) */
+        const unsigned second = KEY_FMT(key, s) == MFWS_FMT_RG8 ? 3 : 1;
         switch (in) {
         case MFWS_IN_XRG:
             return nir_vec4(b, nir_channel(b, t, 0), nir_channel(b, t, 1), nir_channel(b, t, 2), one);
         case MFWS_IN_SXR:
-            return nir_vec4(b, nir_channel(b, t, 1), nir_channel(b, t, 0), nir_channel(b, t, 3), one);
+            return nir_vec4(b, nir_channel(b, t, second), nir_channel(b, t, 0), nir_channel(b, t, 3), one);
         case MFWS_IN_AAAA:
             return splat(b, nir_channel(b, t, 3));
         case MFWS_IN_RRRR:
             return splat(b, nir_channel(b, t, 0));
         case MFWS_IN_GGGG:
-            return splat(b, nir_channel(b, t, 1));
+            return splat(b, nir_channel(b, t, second));
         case MFWS_IN_BBBB:
             return splat(b, nir_channel(b, t, 2));
         case MFWS_IN_INV:
@@ -1132,7 +1261,7 @@ static nir_def *stage_input(nir_builder *b, uint64_t key, unsigned s, nir_def *u
         }
         case MFWS_IN_RRRG: {
             nir_def *r = nir_channel(b, t, 0);
-            return nir_vec4(b, r, r, r, nir_channel(b, t, 1));
+            return nir_vec4(b, r, r, r, nir_channel(b, t, second));
         }
         default:
             return t;
@@ -1521,6 +1650,7 @@ static nir_shader *build_fs(uint64_t key) {
         return b.shader;
     }
     g_ycc_texels = KEY_YCC_TEXELS(key);
+    g_mip_key = key;
     const bool xr = KEY_XR10(key);
     const bool xr2p = KEY_XR2P(key);
     const bool xr1p = KEY_XR1P(key);
@@ -2275,9 +2405,11 @@ static void wait_slot_locked(int idx) {
         else
             ok = mf_iokit_cache_sync(kio, &sl->dst_bo);
     }
+    pub_set(idx, 0, NULL);
     uint64_t dt = now_us() - t0;
     g_stats.submit_us += dt;
     g_stats.wait_us += dt;
+    if (ok) g_done_ids[sl->batch % 128] = sl->batch;
     if (!ok) {
         char why[96];
         snprintf(why, sizeof(why), "WAIT_SEQNO failed (kr 0x%x, %u draws, target %ux%u)", kio->last_kr,
@@ -2287,9 +2419,16 @@ static void wait_slot_locked(int idx) {
 }
 
 static void wait_all_locked(void) {
-    /* g_cur_slot holds the oldest inflight job (if any); wait in FIFO submission order */
+    MF_WAIT_SCOPE(MF_WAIT_WS_FLUSH);
+    /* g_next_slot holds the oldest inflight job (if any); wait in FIFO submission order */
     for (int k = 0; k < NSUB; k++)
-        wait_slot_locked((g_cur_slot + k) % NSUB);
+        wait_slot_locked((g_next_slot + k) % NSUB);
+}
+
+static void batch_close_locked(void) {
+    g_batch.active = false;
+    g_batch.used_big = g_batch.used_snap = false;
+    g_slots[g_batch.slot].open = false;
 }
 
 /* ---- 2z22b clearfold: a clear-only job becomes the clear of the next pass on its target ----
@@ -2311,6 +2450,11 @@ static bool same_surface(const struct mfws_surface *a, const struct mfws_surface
 static void synced_record_locked(void);
 static bool begin_locked(const struct mfws_surface *dst, enum mf_load_action load, const float clear_rgba[4]);
 
+/* the display's pictures, whose jobs are worth keeping open */
+static bool large_target(const struct mfws_surface *s) {
+    return s->fmt == MFWS_FMT_RGBA16F && s->width >= 1280 && s->height >= 720;
+}
+
 static void pclear_submit_locked(void) {
     if (!g_pclear.active || g_dead) return;
     g_pclear.active = false;
@@ -2318,8 +2462,16 @@ static void pclear_submit_locked(void) {
     float c[4];
     memcpy(c, g_pclear.color, sizeof(c));
     g_pclear_submitting = true; /* neither job below may be held back in turn */
-    if (g_batch.active) submit_batch_locked(false);
+    g_submit_why = 'H';
+    /* A large target's open job does not use the cleared memory (route_locked and the callers here made
+    * sure when the clear came in and at every draw since), so it can stay open and run later. */
+    struct batch *const cur = g_cur;
+    if (g_batch.active && !other_batch()->active && large_target(&g_batch.dst) && merging("offreorder"))
+        g_cur = other_batch();
+    else if (g_batch.active)
+        submit_batch_locked(false);
     if (!g_dead && begin_locked(&dst, MF_LOAD_CLEAR, c)) submit_batch_locked(false);
+    g_cur = cur;
     g_pclear_submitting = false;
 }
 
@@ -2338,6 +2490,54 @@ static void pclear_check_draw_locked(const struct mfws_surface *dst, const struc
  * (empty batch, clear folded into the held clear, encoding or submission failure) */
 static uint64_t g_submitted_seq;
 
+/* census: the job's draws by pipeline. px is the area of the triangles, cut to the draw's clip window
+ * only as a whole, so it is an upper bound. */
+static void census_draw(uint64_t key, const struct mf_render_pipeline *p, const struct mfws_draw *d,
+                        uint32_t ntri, uint64_t clip_px) {
+    double px = 0.0;
+    for (uint32_t t = 0; t < ntri; t++) {
+        const uint32_t s = d->strip ? t : t * 3;
+        if (d->vok && (!d->vok[s] || !d->vok[s + 1] || !d->vok[s + 2])) continue;
+        const struct mfws_vertex *v = &d->verts[s];
+        px += fabs(((double)v[1].x - v[0].x) * ((double)v[2].y - v[0].y) -
+                   ((double)v[2].x - v[0].x) * ((double)v[1].y - v[0].y)) *
+              0.5;
+    }
+    if (!(px <= (double)clip_px)) px = (double)clip_px;
+    uint32_t i = 0;
+    while (i < g_batch.nkinds && g_batch.kinds[i].key != key)
+        i++;
+    if (i == CENSUS_KINDS) i--; /* the last entry collects the rest */
+    if (i == g_batch.nkinds) {
+        g_batch.kinds[i].key = key;
+        g_batch.kinds[i].p = p;
+        g_batch.kinds[i].draws = 0;
+        g_batch.kinds[i].px = 0;
+        g_batch.nkinds++;
+    }
+    g_batch.kinds[i].draws++;
+    g_batch.kinds[i].px += (uint64_t)px;
+}
+
+/* K<pipeline key>/n<draws>/p<px>/q<fragment QPU instructions>/t<threads> */
+static void census_kinds(void) {
+    for (uint32_t i = 0; i < g_batch.nkinds; i++) {
+        const struct mf_render_pipeline *p = g_batch.kinds[i].p;
+        mf_perf_trace("K%llx/n%u/p%llu/q%u/t%u", (unsigned long long)g_batch.kinds[i].key,
+                      g_batch.kinds[i].draws, (unsigned long long)g_batch.kinds[i].px,
+                      p ? p->fs.qpu_count : 0, p ? mf_shader_threads(&p->fs) : 0);
+    }
+}
+
+/* submit the open batch that draws do not go to */
+static void submit_other_locked(char why) {
+    if (!other_batch()->active) return;
+    g_cur = other_batch();
+    g_submit_why = why;
+    submit_batch_locked(false);
+    g_cur = other_batch();
+}
+
 static bool submit_batch_locked(bool wait_all) {
     g_submitted_seq = 0;
     if (!wait_all && g_batch.active && g_batch.draws == 0 && g_batch.job.load == MF_LOAD_CLEAR &&
@@ -2345,14 +2545,17 @@ static bool submit_batch_locked(bool wait_all) {
         g_pclear.active = true;
         g_pclear.dst = g_batch.dst;
         memcpy(g_pclear.color, g_batch.job.clear_color, sizeof(g_pclear.color));
-        g_batch.active = false;
-        g_big_cache.used_in_batch = false;
+        batch_close_locked();
         mf_job_destroy(&g_batch.job);
         return false;
     }
     if (wait_all && g_pclear.active)
         pclear_submit_locked(); /* flushes: the held clear goes first, then everything is waited for */
     bool had_work = g_batch.active;
+    if (wait_all && other_batch()->active) {
+        submit_other_locked('F');
+        had_work = true;
+    }
     if (!had_work && wait_all) {
         for (int k = 0; k < NSUB; k++)
             if (g_slots[k].pending) {
@@ -2362,9 +2565,8 @@ static bool submit_batch_locked(bool wait_all) {
     }
     const uint64_t perf_t0 = had_work ? mf_perf_now_ns() : 0;
     if (g_batch.active) {
-        g_batch.active = false;
-        const bool used_big = g_big_cache.used_in_batch;
-        g_big_cache.used_in_batch = false;
+        const bool used_big = g_batch.used_big;
+        batch_close_locked();
         if (g_batch.draws == 0 && g_batch.job.load != MF_LOAD_CLEAR) {
             mf_job_destroy(&g_batch.job);
         } else {
@@ -2374,19 +2576,36 @@ static bool submit_batch_locked(bool wait_all) {
             const uint64_t render_px = mf_job_render_px(jb);
             const int job_load = (int)jb->load;
             mf_perf_record_job(target_px, render_px, job_load);
+            const bool traced = mf_perf_tracing();
+            const uint32_t bb[4] = {jb->bb_x0, jb->bb_y0, jb->bb_x1, jb->bb_y1};
+            uint32_t noload = 0; /* supertiles the draws overwrite, so they are not loaded */
+            for (unsigned i = 0; traced && i < 8; i++)
+                noload += (uint32_t)__builtin_popcount(jb->cover_touch[i] & jb->cover_full[i]);
+            uint32_t copied = 0; /* supertiles that keep RT0 */
+            for (unsigned i = 0; traced && jb->copy_only && i < 8; i++)
+                copied += (uint32_t)__builtin_popcount(jb->cover_touch[i] & ~jb->cover_drawn[i]);
+            const char ended = wait_all ? 'F' : g_submit_why;
+            g_submit_why = '?';
             if (!mf_job_end(&g_batch.job, &sub)) {
                 mf_job_destroy(&g_batch.job);
                 go_dead("job encoding overflowed");
             } else {
+                const uint32_t st[2] = {jb->perf_st_emit, jb->perf_st_grid};
+                const uint32_t win[4] = {jb->win_x, jb->win_y, jb->width, jb->height};
+                const uint32_t tile[2] = {jb->tile_w, jb->tile_h};
+                const char *rt1 = jb->color1_store ? "+S" : jb->color1_out ? "+t" : "";
                 mf_job_destroy(&g_batch.job);
                 if (has_async_v2()) {
                     struct mf_iokit *kio = (struct mf_iokit *)g_dev.backend;
                     /* Keep GPU-only producers pending until slot reuse or flush. */
                     for (int k = 0; k < NSUB; k++) {
-                        const int idx = (g_cur_slot + k) % NSUB;
+                        const int idx = (g_next_slot + k) % NSUB;
                         const struct sub_slot *slot = &g_slots[idx];
-                        if (slot->pending && mf_render_needs_wait(&sub, &slot->dst_bo, slot->need_post_sync))
+                        if (slot->pending &&
+                            mf_render_needs_wait(&sub, &slot->dst_bo, slot->need_post_sync)) {
+                            MF_WAIT_SCOPE(MF_WAIT_WS_DEP);
                             wait_slot_locked(idx);
+                        }
                     }
                     if (!g_dead) {
                         uint64_t t0 = now_us();
@@ -2403,12 +2622,14 @@ static bool submit_batch_locked(bool wait_all) {
                             go_dead(why);
                         } else {
                             synced_record_locked();
-                            struct sub_slot *sl = &g_slots[g_cur_slot];
+                            struct sub_slot *sl = &g_slots[g_batch.slot];
                             sl->pending = true;
+                            sl->batch = g_batch.id;
                             sl->seqno = seq;
                             g_submitted_seq = seq;
                             sl->need_post_sync = need_post;
                             sl->dst_bo = g_batch.dst_bo;
+                            sl->surface_id = g_batch.dst.surface_id;
                             sl->used_big_cache = used_big;
                             sl->draws = g_batch.draws;
                             sl->w = g_batch.dst.width;
@@ -2419,24 +2640,30 @@ static bool submit_batch_locked(bool wait_all) {
                             sl->upl_kb = (g_batch.upload_sm_used + g_batch.upload_lg_used) / 1024u;
                             sl->sync_kb = (uint32_t)(g_batch.job.perf_sync_bytes / 1024u);
                             sl->user_sync = sub.prefer_userspace_sync;
+                            pub_set(g_batch.slot, seq, sl);
                             sl->tex_kb = 0;
                             for (uint32_t i = 0; i < g_batch.nforeign; i++)
                                 if (g_batch.foreign[i].handle != g_batch.dst_bo.handle &&
                                     g_batch.foreign[i].size != ~0u)
                                     sl->tex_kb += g_batch.foreign[i].size / 1024u;
-                            const int idx = g_cur_slot;
-                            g_cur_slot = (g_cur_slot + 1) % NSUB;
-                            if (mf_perf_tracing()) {
-                                /* traced frame: the job runs alone, so the wait is its GPU time */
+                            const int idx = g_batch.slot;
+                            g_next_slot = (idx + 1) % NSUB;
+                            if (traced) {
+                                /* the job ran alone (mfv3d_iokit.c census_drain) */
                                 for (int k = 1; k <= NSUB; k++)
                                     wait_slot_locked((idx + k) % NSUB);
-                                const uint64_t tw = mf_perf_now_ns();
-                                mf_perf_trace("J%ux%u/h%u/d%u/L%d/r%llu/o%x/t%u/k%u/u%u%s/s%u%c%s:%llu",
+                                mf_perf_trace("J%ux%u/h%u/d%u/L%d/r%llu/o%x/t%u/k%u/u%u%s/s%u%c%s:%u/%u",
                                               sl->w, sl->h, sl->dst_bo.handle, sl->draws, job_load,
                                               (unsigned long long)render_px, sl->ops, sl->ntex, sl->tex_kb,
                                               sl->upl_kb, used_big ? "B" : "", sl->sync_kb,
-                                              sl->user_sync ? 'U' : 'K', g_batch.blur,
-                                              (unsigned long long)((tw - sl->submit_ns) / 1000u));
+                                              sl->user_sync ? 'U' : 'K', g_batch.blur, kio->census_us,
+                                              kio->census_bin_us);
+                                mf_perf_trace(
+                                    "W%c/f%d%s/b%u,%u,%u,%u/T%ux%u/s%u,%u,%u/w%u,%u,%ux%u/c%u/a%u,%u", ended,
+                                    g_batch.dst.fmt, rt1, bb[0], bb[1], bb[2], bb[3], tile[0], tile[1], st[0],
+                                    noload, st[1], win[0], win[1], win[2], win[3], copied, g_batch.folds,
+                                    g_batch.fold_draws);
+                                census_kinds();
                             }
                         }
                     }
@@ -2454,6 +2681,7 @@ static bool submit_batch_locked(bool wait_all) {
                         go_dead(why);
                     } else {
                         synced_record_locked();
+                        g_done_ids[g_batch.id % 128] = g_batch.id;
                     }
                 }
             }
@@ -2480,8 +2708,22 @@ static const struct mfws_surface *twin_of(const struct mfws_surface *dst) {
     return NULL;
 }
 
+static struct mfws_surface g_large[4]; /* airfold: the large targets drawn to last, to begin a job on one */
+static void remember_large(const struct mfws_surface *dst) {
+    static uint32_t next;
+    if (!large_target(dst)) return;
+    for (uint32_t i = 0; i < sizeof(g_large) / sizeof(g_large[0]); i++)
+        if (same_surface(&g_large[i], dst)) return;
+    g_large[next++ % (sizeof(g_large) / sizeof(g_large[0]))] = *dst;
+}
+
+static int ring_size(void) {
+    return mfws_off("deepqueue") ? NSUB_SHALLOW : NSUB;
+}
+
 static bool begin_locked(const struct mfws_surface *dst, enum mf_load_action load,
                          const float clear_rgba[4]) {
+    remember_large(dst);
     /* 2z22b clearfold: a pass on the held clear's surface starts with that clear (a load becomes it,
     * a new clear replaces it); a pass on another part of its BO lets it go first */
     float held[4];
@@ -2495,7 +2737,14 @@ static bool begin_locked(const struct mfws_surface *dst, enum mf_load_action loa
     } else if (g_pclear.active && dst->handle == g_pclear.dst.handle) {
         pclear_submit_locked();
     }
-    wait_slot_locked(g_cur_slot);
+    const int ring = ring_size();
+    g_batch.slot = g_next_slot % ring;
+    while (g_slots[g_batch.slot].open)
+        g_batch.slot = (g_batch.slot + 1) % ring;
+    {
+        MF_WAIT_SCOPE(MF_WAIT_WS_RING);
+        wait_slot_locked(g_batch.slot);
+    }
     if (g_dead) return false;
     memset(&g_batch.dst_bo, 0, sizeof(g_batch.dst_bo));
     g_batch.dst = *dst;
@@ -2532,7 +2781,7 @@ static bool begin_locked(const struct mfws_surface *dst, enum mf_load_action loa
     if (xr2p)
         mf_surface_init_raster(&surf1, &g_batch.dst_bo, dst->bo_offset + dst->alpha_off, dst->width,
                                dst->height, dst->alpha_pitch, MF_FORMAT_R8_UINT);
-    if (!mf_job_begin_pooled_mrt(&g_dev, &g_batch.job, &g_slots[g_cur_slot].pool, &g_batch.surf,
+    if (!mf_job_begin_pooled_mrt(&g_dev, &g_batch.job, &g_slots[g_batch.slot].pool, &g_batch.surf,
                                  xr2p || twin ? &surf1 : NULL, load, clear_rgba)) {
         mf_job_destroy(&g_batch.job);
         go_dead("job begin failed");
@@ -2541,7 +2790,13 @@ static bool begin_locked(const struct mfws_surface *dst, enum mf_load_action loa
     g_batch.job.color1_out = twin != NULL;
     g_batch.job.render_bbox_only = (load == MF_LOAD_LOAD);
     g_batch.job.tile_cover = load == MF_LOAD_LOAD && !mfws_off("tilecover");
+    g_batch.job.bin_window =
+        load == MF_LOAD_LOAD && (mfws_force_bin_window < 0 ? !mfws_off("binwin") : mfws_force_bin_window);
     g_batch.active = true;
+    g_slots[g_batch.slot].open = true;
+    g_batch.id = ++g_batch_ids;
+    g_batch.used_big = g_batch.used_snap = false;
+    g_batch.nreads = g_batch.folds = g_batch.fold_draws = 0;
     g_batch.nforeign = 0;
     g_batch.vb_used = g_batch.param_used = 0;
     g_batch.upload_sm_used = g_batch.upload_lg_used = 0;
@@ -2549,6 +2804,7 @@ static bool begin_locked(const struct mfws_surface *dst, enum mf_load_action loa
     g_batch.draws = 0;
     g_batch.ops = 0;
     g_batch.blur[0] = 0;
+    g_batch.nkinds = 0;
     return true;
 }
 
@@ -2576,8 +2832,15 @@ static void maybe_revive(void) {
         /* Jobs that were in flight were reset with the GPU, and a held clear never ran: drop them.
          * The CPU drew everything while the path was off, and CPU writes give textures new
          * generations, so forgetting the synced list only costs one extra cache clean each. */
-        for (int k = 0; k < NSUB; k++)
+        for (int k = 0; k < NSUB; k++) {
             g_slots[k].pending = false;
+            pub_set(k, 0, NULL);
+        }
+        for (int k = 0; k < 2; k++, g_cur = other_batch())
+            if (g_batch.active) {
+                mf_job_destroy(&g_batch.job);
+                batch_close_locked();
+            }
         g_pclear.active = false;
         memset(g_synced, 0, sizeof(g_synced));
         g_retry_at_us = 0;
@@ -2634,6 +2897,7 @@ static struct mf_bo *foreign_bo(const struct mfws_surface *s) {
         }
     if (g_batch.nforeign >= MAX_FOREIGN) return NULL;
     g_batch.foreign_gen[g_batch.nforeign] = s->gen;
+    g_batch.foreign_sid[g_batch.nforeign] = s->surface_id;
     struct mf_bo *b = &g_batch.foreign[g_batch.nforeign++];
     memset(b, 0, sizeof(*b));
     b->handle = s->handle;
@@ -2762,7 +3026,7 @@ static bool unchanged(const struct upload_ent *e, const struct mfws_surface *s) 
 static struct mf_bo *stage_big_cache(const struct mfws_surface *s, int fmt, bool miss, uint32_t *out_off,
                                      uint32_t *out_pitch, uint32_t *out_aoff, uint32_t *out_apitch) {
     if (!miss) {
-        g_big_cache.used_in_batch = true;
+        g_batch.used_big = true;
         *out_off = 0;
         *out_pitch = g_big_cache.snapshot.dst_pitch;
         *out_aoff = g_big_cache.snapshot.alpha_off;
@@ -2798,12 +3062,31 @@ static struct mf_bo *stage_big_cache(const struct mfws_surface *s, int fmt, bool
     if (g_dev.ops == &mf_iokit_ops && !mf_iokit_cache_sync((struct mf_iokit *)g_dev.backend, g_big_cache.bo))
         return NULL;
     g_big_cache.snapshot = snapshot(s, fmt, g_big_cache.bo, 0, dst_pitch, aoff, apitch);
-    g_big_cache.used_in_batch = true;
+    g_batch.used_big = true;
     *out_off = 0;
     *out_pitch = dst_pitch;
     *out_aoff = aoff;
     *out_apitch = apitch;
     return g_big_cache.bo;
+}
+
+/* The large upload buffer for a slot that has none, once as many exist as before there were more slots. */
+static struct mf_bo *take_upload_lg(void) {
+    unsigned n = 0;
+    for (int k = 0; k < NSUB; k++)
+        n += g_slots[k].upload_lg != NULL;
+    if (n < MAX_UPLOAD_LG) return NULL;
+    for (int k = 0; k < NSUB; k++) {
+        const int idx = (g_next_slot + k) % NSUB; /* oldest first */
+        struct sub_slot *sl = &g_slots[idx];
+        if (sl->open || !sl->upload_lg) continue;
+        wait_slot_locked(idx);
+        struct mf_bo *bo = sl->upload_lg;
+        sl->upload_lg = NULL;
+        sl->upload_lg_tried = false;
+        return bo;
+    }
+    return NULL;
 }
 
 static const struct upload_ent *find_upload(const struct mfws_surface *s, int fmt) {
@@ -2819,7 +3102,8 @@ static struct mf_bo *ensure_upload_bo(int slot, bool large) {
     if (large) {
         if (!sl->upload_lg_tried) {
             sl->upload_lg_tried = true;
-            sl->upload_lg = mf_bo_create(&g_dev, UPLOAD_LG_SIZE, "mfws_upload_lg");
+            sl->upload_lg = take_upload_lg();
+            if (!sl->upload_lg) sl->upload_lg = mf_bo_create(&g_dev, UPLOAD_LG_SIZE, "mfws_upload_lg");
             if (!sl->upload_lg) logf_("mfws: large upload BO (%u bytes) alloc failed", UPLOAD_LG_SIZE);
         }
         return sl->upload_lg;
@@ -2849,7 +3133,7 @@ static struct mf_bo *stage_upload(const struct mfws_surface *s, int fmt, bool pa
     const uint32_t cap = large ? UPLOAD_LG_SIZE : UPLOAD_SM_SIZE;
     if (!need || need > cap - *used) return NULL;
     const bool compact = !large && *used + need <= COMPACT_BYTES - COMPACT_UPLOAD;
-    struct mf_bo *bo = compact ? g_slots[g_cur_slot].compact : ensure_upload_bo(g_cur_slot, large);
+    struct mf_bo *bo = compact ? g_slots[g_batch.slot].compact : ensure_upload_bo(g_batch.slot, large);
     if (!bo || !bo->map) return NULL;
     const uint32_t off = *used + (compact ? COMPACT_UPLOAD : 0);
     copy_surface_planes((uint8_t *)bo->map + off, s, fmt, dst_pitch, aoff, apitch);
@@ -3130,7 +3414,266 @@ static void cover_locked(const struct mfws_draw *d, uint32_t ntri, bool opaque, 
     mf_job_cover(&g_batch.job, touch, nt, full, nf);
 }
 
+/* room for the next parameter blocks in this batch */
+static bool param_fits_locked(uint32_t bytes) {
+    const uint32_t at = param_at(bytes);
+    if (at + bytes <= PARAM_SIZE) return true;
+    if (at + bytes > PARAM_SIZE * PARAM_BUFFERS || !merging("bigbatch")) return false;
+    struct mf_bo **bo = &g_slots[g_batch.slot].params[at / PARAM_SIZE];
+    if (!*bo) *bo = mf_bo_create(&g_dev, PARAM_SIZE, "mfws_params");
+    return *bo != NULL;
+}
+
+/* ---- offreorder: two open batches ----
+ * WindowServer alternates between the display's picture and small offscreen targets (a shadow's mask, a
+ * mip, a group), and each switch used to end the display's job: the next draws there loaded and stored
+ * the same tiles again. The large target's batch now stays open while the offscreen ones are built and
+ * submitted. They run before it, so the order of the two may only change when neither uses what the other
+ * writes. An IOSurface can be imported under several handles: its ID counts as well. */
+static bool same_memory(uint32_t handle, uint32_t sid, uint32_t h, uint32_t s) {
+    return (handle && handle == h) || (sid && sid == s);
+}
+static bool batch_writes(const struct batch *b, uint32_t handle, uint32_t sid) {
+    return same_memory(b->dst.handle, b->dst.surface_id, handle, sid) ||
+           (b->job.color1_out && b->twin_bo.handle && b->twin_bo.handle == handle);
+}
+static bool batch_reads(const struct batch *b, uint32_t handle, uint32_t sid) {
+    for (uint32_t i = 0; i < b->nforeign; i++)
+        if (same_memory(b->foreign[i].handle, b->foreign_sid[i], handle, sid)) return true;
+    for (uint32_t i = 0; i < b->nreads; i++)
+        if (same_memory(b->reads[i].handle, b->reads[i].surface_id, handle, sid)) return true;
+    return false;
+}
+/* must the open batch run before a job that draws to 'dst' and samples tex[0..n)? */
+static bool batch_before(const struct batch *b, const struct mfws_surface *dst,
+                         const struct mfws_surface *tex, int n) {
+    if (batch_writes(b, dst->handle, dst->surface_id) || batch_reads(b, dst->handle, dst->surface_id))
+        return true;
+    for (int i = 0; i < n; i++)
+        if (batch_writes(b, tex[i].handle, tex[i].surface_id)) return true;
+    return false;
+}
+
+/* Make the batch for 'dst' the current one; it may be neither (the caller ends or begins one then). */
+static void route_locked(const struct mfws_surface *dst, const struct mfws_surface *tex, int n) {
+    struct batch *kept = other_batch();
+    if (kept->active) {
+        if (same_surface(&kept->dst, dst)) {
+            if (g_batch.active) {
+                g_submit_why = 'T';
+                submit_batch_locked(false); /* its result may be sampled now */
+            }
+            g_cur = kept;
+        } else if (batch_before(kept, dst, tex, n)) {
+            submit_other_locked('D');
+        }
+    } else if (g_batch.active && large_target(&g_batch.dst) && !same_surface(&g_batch.dst, dst) &&
+               !g_batch.job.color1_store && merging("offreorder") && !batch_before(&g_batch, dst, tex, n)) {
+        g_cur = kept;
+    }
+}
+
+/* ---- tilesnap: copy a part of the picture without ending its job ----
+ * QuartzCore copies small parts of the picture (what is under a window's corners, say) to an offscreen
+ * surface and goes on drawing the picture. The picture's job had to end there, and the next one loaded and
+ * stored the same tiles again. If the job has not drawn on those tiles, memory still has them and the
+ * copy can run first. Otherwise a small job repeats the draws for the tiles the copy reads and stores
+ * them in g_snap_bo, at the same pixel positions, and the copy reads them there. */
+#define SNAP_MAX_TRIANGLES 32
+#define SNAP_MAX_BYTES (12u << 20)
+/* binning the draws again costs about as much time as loading and storing this many pixels */
+#define SNAP_BIN_PX 130000u
+
+struct snap {
+    bool apart;       /* the draw need not wait for the picture's job */
+    struct mf_bo *bo; /* read the first texture here, NULL: where it is */
+    uint32_t pitch;
+};
+
+static bool snap_source(const struct batch *b, const struct mfws_surface *t) {
+    const struct mfws_surface *s = &b->dst;
+    return b->active && large_target(s) && s->handle == t->handle && s->va == t->va &&
+           s->bo_offset == t->bo_offset && s->pitch == t->pitch && s->width == t->width &&
+           s->height == t->height && (t->fmt == MFWS_FMT_RGBA16F || t->fmt == MFWS_FMT_RGBA16F_RAW);
+}
+
+/* the texels each triangle of a plain textured draw can read */
+static uint32_t snap_rects(const struct mfws_draw *d, struct mf_rect r[SNAP_MAX_TRIANGLES]) {
+    const struct mfws_surface *t = &d->tex[0];
+    const uint32_t ntri = d->count < 3 ? 0 : d->strip ? d->count - 2 : d->count / 3;
+    const float sx = t->normalized ? (float)t->width : 1.0f, sy = t->normalized ? (float)t->height : 1.0f;
+    uint32_t n = 0;
+    if (ntri > SNAP_MAX_TRIANGLES) return 0;
+    for (uint32_t i = 0; i < ntri; i++) {
+        const uint32_t s = d->strip ? i : i * 3;
+        if (d->vok && (!d->vok[s] || !d->vok[s + 1] || !d->vok[s + 2])) continue;
+        float x0 = INFINITY, y0 = INFINITY, x1 = -INFINITY, y1 = -INFINITY;
+        for (int k = 0; k < 3; k++) {
+            const float x = d->verts[s + k].u0 * sx, y = d->verts[s + k].v0 * sy;
+            if (!(fabsf(x) < 1e6f && fabsf(y) < 1e6f)) return 0;
+            x0 = fminf(x0, x), y0 = fminf(y0, y), x1 = fmaxf(x1, x), y1 = fmaxf(y1, y);
+        }
+        /* A filter reads a texel further. Coordinates outside are clamped to the edge. */
+        const int w = (int)t->width, h = (int)t->height;
+        struct mf_rect q = {(int)floorf(x0) - 2, (int)floorf(y0) - 2, (int)ceilf(x1) + 2, (int)ceilf(y1) + 2};
+        q.x0 = q.x0 < 0 ? 0 : q.x0 > w - 1 ? w - 1 : q.x0;
+        q.y0 = q.y0 < 0 ? 0 : q.y0 > h - 1 ? h - 1 : q.y0;
+        q.x1 = q.x1 > w ? w : q.x1 < 1 ? 1 : q.x1;
+        q.y1 = q.y1 > h ? h : q.y1 < 1 ? 1 : q.y1;
+        r[n++] = q;
+    }
+    return n;
+}
+
+static void snap_trace(const struct mf_snapshot *plan, const struct mf_rect *r, uint32_t n, char how) {
+    char s[200];
+    int at = 0;
+    for (uint32_t i = 0; i < n && at < (int)sizeof(s) - 28; i++) {
+        if (i && !memcmp(&r[i], &r[i - 1], sizeof(*r))) continue; /* a rectangle's second half */
+        at += snprintf(s + at, sizeof(s) - (size_t)at, "/%d,%d,%d,%d", r[i].x0, r[i].y0, r[i].x1, r[i].y1);
+    }
+    s[at] = 0;
+    mf_perf_trace("S%c/n%u/p%u%s", how, plan->supertiles, plan->pitch, s);
+}
+
+static struct snap snapshot_locked(const struct mfws_draw *d, const struct stage_draw *n) {
+    struct snap none = {0}, use = {0};
+    struct mf_rect r[SNAP_MAX_TRIANGLES];
+    struct mf_snapshot plan;
+    if (n->op != MFWS_OP_IMG || n->ntex != 1 || !n->used[0] || n->in[0] != MFWS_IN_TEX || !d->tex[0].handle ||
+        large_target(&d->dst))
+        return none;
+    struct batch *pic = snap_source(&g_batch, &d->tex[0]) ? g_cur : other_batch();
+    if (!snap_source(pic, &d->tex[0]) || !merging("offreorder") || !merging("tilesnap") ||
+        batch_writes(pic, d->dst.handle, d->dst.surface_id) ||
+        batch_reads(pic, d->dst.handle, d->dst.surface_id) || pic->job.color1_store ||
+        (g_pclear.active &&
+         same_memory(g_pclear.dst.handle, g_pclear.dst.surface_id, pic->dst.handle, pic->dst.surface_id)))
+        return none;
+    const uint32_t nr = snap_rects(d, r);
+    if (!nr || !mf_job_snapshot_plan(&pic->job, r, nr, &plan)) return none;
+    if (!plan.drawn) {
+        if (mf_perf_tracing()) snap_trace(&plan, r, nr, 'M');
+        use.apart = true;
+        return use;
+    }
+    const uint64_t cost = 4 * (plan.px + SNAP_BIN_PX);
+    if (!plan.pitch || plan.size > SNAP_MAX_BYTES ||
+        (mfws_force_merge < 0 && mf_job_render_px(&pic->job) < cost)) {
+        if (mf_perf_tracing()) snap_trace(&plan, r, nr, 'C');
+        return none;
+    }
+    /* one snapshot at a time: the draws that read the last one go first */
+    struct batch *const cur = g_cur;
+    for (int k = 0; k < 2; k++) {
+        g_cur = &g_batches[k];
+        if (g_batch.active && g_batch.used_snap) {
+            g_submit_why = 'S';
+            submit_batch_locked(false);
+        }
+    }
+    g_cur = cur;
+    if (g_dead) return none;
+    if (!g_snap_bo || g_snap_bo->size < plan.size) {
+        if (g_snap_bo) {
+            /* jobs in flight may read it */
+            for (int k = 0; k < NSUB; k++)
+                wait_slot_locked((g_next_slot + k) % NSUB);
+            mf_bo_destroy(&g_dev, g_snap_bo);
+        }
+        g_snap_bo = mf_bo_create_ex(&g_dev, plan.size, "mfws_snap", false);
+        if (!g_snap_bo) return none;
+        g_snap_bo->no_sync = g_snap_bo->no_post_sync = true;
+    }
+    struct mfws_surface dst = pic->dst;
+    dst.no_post_sync = 1; /* only read */
+    g_cur = &g_snap_batch;
+    if (g_dead || !begin_locked(&dst, MF_LOAD_LOAD, NULL)) {
+        g_cur = cur;
+        return none;
+    }
+    if (!mf_job_snapshot(&g_batch.job, &pic->job, &plan, g_snap_bo)) {
+        mf_job_destroy(&g_batch.job);
+        batch_close_locked();
+        g_cur = cur;
+        return none;
+    }
+    g_batch.used_big = pic->used_big;
+    g_batch.draws = pic->draws;
+    g_batch.ops = 1u << 31;
+    const int slot = g_batch.slot;
+    const uint64_t failures = g_stats.failures;
+    if (mf_perf_tracing()) snap_trace(&plan, r, nr, 'R');
+    g_submit_why = 'S';
+    submit_batch_locked(false);
+    g_cur = cur;
+    if (g_dead || g_stats.failures != failures) return none;
+    if (g_slots[slot].pending) {
+        /* what this job writes, for those who wait for a surface's writers */
+        g_slots[slot].dst_bo = *g_snap_bo;
+        g_slots[slot].surface_id = 0;
+        pub_set(slot, g_slots[slot].seqno, &g_slots[slot]);
+    }
+    use.apart = true;
+    use.bo = g_snap_bo;
+    use.pitch = plan.pitch;
+    return use;
+}
+
+/* The ops that read their textures only through sample() (the QuartzCore stage inputs) */
+static bool stage_op(int op) {
+    return op == MFWS_OP_IMG || op == MFWS_OP_MUA || op == MFWS_OP_M1A || op == MFWS_OP_SHADOW ||
+           op == MFWS_OP_PNC || op == MFWS_OP_BDS || op == MFWS_OP_BVC || op == MFWS_OP_VCM ||
+           op == MFWS_OP_LRP || op == MFWS_OP_ADD || op == MFWS_OP_SPL || op == MFWS_OP_S1A;
+}
+
+/* iconmips: point the textures of a draw at the levels it should read. Returns 'd', or 'e' when a level other
+ * than 0 or another filter is needed; 'pick' then says how to filter. */
+static const struct mfws_draw *pick_levels(const struct mfws_draw *d, struct mfws_draw *e,
+                                           struct mip_pick pick[2]) {
+    const struct mfws_draw *r = d;
+    memset(pick, 0, 2 * sizeof(*pick));
+    if (d->fs || !stage_op(d->op) || !d->verts) return d;
+    for (int t = 0; t < 2; t++) {
+        const struct mfws_surface *s = &d->tex[t];
+        float fu, fv;
+        if (s->mip == MFWS_MIP_NONE || s->levels < 2 || s->levels > MFWS_MAX_LEVELS || !s->handle ||
+            !s->normalized || !s->linear ||
+            !(s->fmt == MFWS_FMT_RGBA8 || s->fmt == MFWS_FMT_RGBA16F || s->fmt == MFWS_FMT_RGBA16F_RAW ||
+              (s->fmt == MFWS_FMT_BGRA8 && s->bpp == 4)))
+            continue;
+        if (mfws_off("iconmips") || !mip_footprint(d, t, &fu, &fv)) continue;
+        const struct mip_pick p = mip_pick(s->mip, s->levels, fu, fv);
+        bool ok = true;
+        for (unsigned l = p.level; l <= p.level + (p.frac > 0.0f); l++) {
+            const uint32_t h = s->height >> l ? s->height >> l : 1, w = s->width >> l ? s->width >> l : 1;
+            const uint64_t end = (uint64_t)s->bo_offset + (l ? s->level[l].offset : 0) +
+                                 (uint64_t)(l ? s->level[l].pitch : s->pitch) * h;
+            ok = ok && end <= s->len &&
+                 (!l || (!(s->level[l].offset & 3u) && s->level[l].pitch >= w * s->bpp));
+        }
+        if (!ok || (!p.level && p.frac == 0.0f && p.gu == 0.0f && p.gv == 0.0f)) continue;
+        if (r == d) {
+            *e = *d;
+            r = e;
+        }
+        pick[t] = p;
+        if (p.level) {
+            struct mfws_surface *o = &e->tex[t];
+            o->bo_offset += s->level[p.level].offset;
+            o->pitch = s->level[p.level].pitch;
+            o->width = s->width >> p.level ? s->width >> p.level : 1;
+            o->height = s->height >> p.level ? s->height >> p.level : 1;
+        }
+    }
+    return r;
+}
+
 static int draw_locked(const struct mfws_draw *d) {
+    struct mfws_draw at_level;
+    struct mip_pick pick[2];
+    const struct mfws_surface *level0 = d->tex;
+    d = pick_levels(d, &at_level, pick);
     struct stage_draw n;
     if (!normalise(d, &n) || d->blend < MFWS_BLEND_NONE || d->blend > MFWS_BLEND_ADC)
         return decline("normalise/blend", d);
@@ -3168,6 +3711,9 @@ static int draw_locked(const struct mfws_draw *d) {
                                                        (uint64_t)d->dst.alpha_pitch * d->dst.height >
                                                    d->dst.len)))
         return decline("dst-bounds", d);
+    const struct snap snap = snapshot_locked(d, &n);
+    if (g_dead) return 0;
+    route_locked(&d->dst, d->tex, snap.apart ? 0 : ntex);
     uint32_t need_sm = 0, need_lg = 0, draw_upload = 0;
     bool staged[2] = {false, false};
     bool use_big[2] = {false, false};
@@ -3184,12 +3730,7 @@ static int draw_locked(const struct mfws_draw *d) {
                 return decline("tex-fmt", d);
             /* Y'CbCr textures are converted only by sample() (the QuartzCore stage inputs); the blur, copy,
           * SDF and glass passes fetch raw texels and must not see them */
-            if (mfws_fmt_is_ycc(n.fmt[t]) &&
-                !(n.op == MFWS_OP_IMG || n.op == MFWS_OP_MUA || n.op == MFWS_OP_M1A ||
-                  n.op == MFWS_OP_SHADOW || n.op == MFWS_OP_PNC || n.op == MFWS_OP_BDS ||
-                  n.op == MFWS_OP_BVC || n.op == MFWS_OP_VCM || n.op == MFWS_OP_LRP || n.op == MFWS_OP_ADD ||
-                  n.op == MFWS_OP_SPL || n.op == MFWS_OP_S1A))
-                return decline("ycc-op", d);
+            if (mfws_fmt_is_ycc(n.fmt[t]) && !stage_op(n.op)) return decline("ycc-op", d);
         }
         if (!ts->width || !ts->height || ts->pitch < ts->width * fmt_bpp(n.fmt[t]))
             return decline("tex-dims", d);
@@ -3338,7 +3879,8 @@ static int draw_locked(const struct mfws_draw *d) {
     uint32_t cp_blocks = 0;
     for (int t = 0; t < ntex; t++) {
         const struct mfws_surface *s = &d->tex[t];
-        const unsigned id = n.used[t] && s->cparams && mfws_fmt_is_ycc(n.fmt[t]) ? cprog_id(s->cprog) : 0;
+        const bool managed = mfws_fmt_is_ycc(n.fmt[t]) || n.fmt[t] == MFWS_FMT_RGBA16F;
+        const unsigned id = n.used[t] && s->cparams && managed ? cprog_id(s->cprog) : 0;
         if (id) {
             cp_key |= (uint64_t)id << (t ? 52 : 47) | (uint64_t)(s->cclamp != 0) << (t ? 58 : 57);
             cp_blocks++;
@@ -3351,23 +3893,27 @@ static int draw_locked(const struct mfws_draw *d) {
              (s->pitch & 3u) || mfws_off("videofilter")))
             cp_key |= 1ull << 59;
     }
+    for (int t = 0; t < ntex; t++)
+        if (n.used[t] && (pick[t].frac > 0.0f || pick[t].gu > 0.0f || pick[t].gv > 0.0f))
+            cp_key |= KEY_MIP_BIT(t, pick[t].frac == 0.0f);
     const uint32_t param_need = PARAM_STRIDE * (1 + cp_blocks);
     const struct mf_render_pipeline *p =
         get_pipe(key | cp_key | (uint64_t)((f16 && d->unbounded) ? 1u : 0u) << 44 | (uint64_t)tiled << 46);
     if (!p) return decline("pipe-compile", d);
 
     /* batch: drain everything before overwriting big_cache; otherwise pipeline asynchronously on v2 */
-    bool big_in_use = g_big_cache.used_in_batch;
+    bool big_in_use = g_batch.used_big || other_batch()->used_big;
     for (int i = 0; i < NSUB; i++)
         big_in_use = big_in_use || g_slots[i].used_big_cache;
     if (big_miss && big_in_use) {
         submit_batch_locked(true);
     } else if (g_batch.active &&
                (!same_surface(&g_batch.dst, &d->dst) || g_batch.job.color1_store ||
-                g_batch.vb_used + vbytes > VB_SIZE || g_batch.param_used + param_need > PARAM_SIZE ||
+                g_batch.vb_used + vbytes > VB_SIZE || !param_fits_locked(param_need) ||
                 g_batch.upload_sm_used + need_sm > UPLOAD_SM_SIZE ||
                 g_batch.upload_lg_used + need_lg > UPLOAD_LG_SIZE || g_batch.nforeign + 2 > MAX_FOREIGN ||
                 !mf_job_has_room(&g_batch.job, 1024, 4096) || !draw_fits(vbytes, param_need))) {
+        g_submit_why = same_surface(&g_batch.dst, &d->dst) ? 'C' : 'T';
         submit_batch_locked(false);
     }
     if (g_dead) return 0;
@@ -3395,6 +3941,10 @@ static int draw_locked(const struct mfws_draw *d) {
         } else if (staged[t]) {
             tb[t] = stage_upload(&d->tex[t], n.fmt[t], pack_small, &tb_off[t], &tex_pitch[t], &tex_aoff[t],
                                  &tex_apitch[t]);
+        } else if (snap.bo) { /* the only texture */
+            tb[t] = snap.bo;
+            tex_pitch[t] = snap.pitch;
+            g_batch.used_snap = true;
         } else {
             tb[t] = foreign_bo(&d->tex[t]);
             tb_off[t] = d->tex[t].bo_offset;
@@ -3480,6 +4030,20 @@ static int draw_locked(const struct mfws_draw *d) {
         tp->w = (int32_t)tw;
         tp->h = (int32_t)th;
         tp->pitch = (int32_t)tex_pitch[t];
+        if (pick[t].frac > 0.0f) {
+            const unsigned l = pick[t].level + 1;
+            const struct mfws_surface *s0 = &level0[t];
+            const uint32_t nw = s0->width >> l ? s0->width >> l : 1,
+                           nh = s0->height >> l ? s0->height >> l : 1;
+            const float m[4] = {pick[t].frac, (float)nw / (float)tw, (float)nh / (float)th, 0.0f};
+            const int32_t next[4] = {(int32_t)(s0->level[l].offset - (l > 1 ? s0->level[l - 1].offset : 0)),
+                                     (int32_t)nw, (int32_t)nh, (int32_t)s0->level[l].pitch};
+            memcpy(dp->mip[t], m, sizeof(m));
+            memcpy(dp->mip_next[t], next, sizeof(next));
+        } else if (pick[t].gu > 0.0f || pick[t].gv > 0.0f) {
+            dp->mip[t][0] = pick[t].gu;
+            dp->mip[t][1] = pick[t].gv;
+        }
         dp->alpha_off[t] = (int32_t)tex_aoff[t];
         dp->alpha_pitch[t] = (int32_t)tex_apitch[t];
         if (mfws_fmt_is_ycc(n.fmt[t])) memcpy(dp->ycc[t], s->ycc, sizeof(dp->ycc[t]));
@@ -3553,13 +4117,19 @@ static int draw_locked(const struct mfws_draw *d) {
     memset(&md, 0, sizeof(md));
     struct mf_surface uif;
     if (tiled) {
-        /* v1 TFU is synchronous and independent of the v2 CL queue. Wait
-       * only for the producer of this source. begin_locked already retired
-       * the preceding user of this slot. */
-        for (int i = 0; i < NSUB; i++)
-            if (g_slots[i].pending && g_slots[i].dst_bo.handle == tb[0]->handle) wait_slot_locked(i);
+        /* The copy joins the kernel's queue (TFU2): it runs after every job queued before it,
+         * whoever wrote the source, and before this batch's job, which samples it. begin_locked
+         * already retired the preceding user of this slot's copy. "blurtfu" in malum_off: the
+         * synchronous v1 TFU as before, which overtakes the queue, so the producer of the
+         * source is waited for first (in mfws; render passes are drained by the caller). */
+        const bool queued = has_async_v2() && !mfws_off("blurtfu");
+        if (!queued) {
+            MF_WAIT_SCOPE(MF_WAIT_WS_DEP);
+            for (int i = 0; i < NSUB; i++)
+                if (g_slots[i].pending && g_slots[i].dst_bo.handle == tb[0]->handle) wait_slot_locked(i);
+        }
         if (g_dead) return 0;
-        struct mf_bo **bo = &g_slots[g_cur_slot].blur_uif;
+        struct mf_bo **bo = &g_slots[g_batch.slot].blur_uif;
         if (!*bo || (*bo)->size < crop.size) {
             if (*bo) mf_bo_destroy(&g_dev, *bo);
             *bo = mf_bo_create_ex(&g_dev, crop.size, "mfws_blur", false);
@@ -3571,8 +4141,11 @@ static int draw_locked(const struct mfws_draw *d) {
         uint32_t offset = tb_off[0] + crop.y * tex_pitch[0] + crop.x * 8;
         mf_surface_init_raster(&raster, tb[0], offset, crop.w, crop.h, tex_pitch[0], MF_FORMAT_RGBA16F);
         mf_surface_init_uif(&uif, *bo, 0, crop.w, crop.h, MF_FORMAT_RGBA16F);
-        if (!mf_tfu_raster_to_uif(&g_dev, &raster, &uif, &tfu) || !g_dev.ops->submit_tfu(g_dev.backend, &tfu))
+        if (!mf_tfu_raster_to_uif(&g_dev, &raster, &uif, &tfu)) return decline("blur-uif-copy", d);
+        if (queued ? !mf_iokit_submit_tfu_async((struct mf_iokit *)g_dev.backend, &tfu)
+                   : !g_dev.ops->submit_tfu(g_dev.backend, &tfu))
             return decline("blur-uif-copy", d);
+        mf_jobstat_add(MF_JOB_BLUR_COPY, (uint64_t)crop.w * crop.h, 0);
         dp->blur_crop[0] = crop.x;
         dp->blur_crop[1] = crop.y;
         dp->blur_crop[2] = 1.0f / crop.w;
@@ -3618,7 +4191,7 @@ static int draw_locked(const struct mfws_draw *d) {
     md.sc_y1 = (uint32_t)y1;
     if (!mf_job_draw(&g_batch.job, &md)) {
         go_dead("draw encoding failed");
-        g_batch.active = false;
+        batch_close_locked();
         mf_job_destroy(&g_batch.job);
         return 0; /* this draw goes to the CPU; earlier ones in the batch are lost */
     }
@@ -3628,8 +4201,9 @@ static int draw_locked(const struct mfws_draw *d) {
                      (n.op == MFWS_OP_COLOR || n.op == MFWS_OP_IMG || n.op == MFWS_OP_COPY_CLAMP) &&
                      n.in[0] != MFWS_IN_DST && n.in[1] != MFWS_IN_DST,
                  x0, y0, x1, y1);
+    if (mf_perf_tracing()) census_draw(key, p, d, ntri, (uint64_t)(uint32_t)(x1 - x0) * (uint32_t)(y1 - y0));
     g_batch.vb_used += nv * VERTEX_STRIDE;
-    g_batch.param_used += param_need;
+    g_batch.param_used = param_at(param_need) + param_need;
     g_batch.draws++;
     if (n.op == MFWS_OP_BLUR && !(g_batch.ops & (1u << MFWS_OP_BLUR))) {
         float reach = 0.0f;
@@ -3682,18 +4256,22 @@ void mfws_onepass_pair(const struct mfws_surface *src, const struct mfws_surface
 
 void mfws_onepass_forget(uint32_t bgra_handle) {
     pthread_mutex_lock(&g_lock);
-    if (g_inited && g_batch.active && g_batch.job.color1_out && g_batch.twin_bo.handle == bgra_handle)
-        flush_locked(); /* its job names the memory that is about to go */
+    for (int k = 0; k < 2; k++)
+        if (g_inited && g_batches[k].active && g_batches[k].job.color1_out &&
+            g_batches[k].twin_bo.handle == bgra_handle)
+            flush_locked(); /* its job names the memory that is about to go */
     for (uint32_t i = 0; i < sizeof(g_twins) / sizeof(g_twins[0]); i++)
         if (g_twins[i].bgra.handle == bgra_handle) memset(&g_twins[i], 0, sizeof(g_twins[i]));
     pthread_mutex_unlock(&g_lock);
 }
 
 static int onepass_locked(const struct mfws_surface *src, uint32_t bgra_handle, int (*rects)[4], int n) {
+    if (g_inited && !g_dead && other_batch()->active && same_surface(&other_batch()->dst, src))
+        route_locked(src, NULL, 0);
     if (!g_inited || g_dead || !g_batch.active || !g_batch.job.color1_out || g_batch.job.color1_store ||
         n <= 0 || n > 96 || !same_surface(&g_batch.dst, src) || g_batch.twin_bo.handle != bgra_handle ||
         mfws_off("onepass") || g_batch.vb_used + 6 * VERTEX_STRIDE > VB_SIZE ||
-        g_batch.param_used + PARAM_STRIDE > PARAM_SIZE || !mf_job_has_room(&g_batch.job, 1024, 4096) ||
+        !param_fits_locked(PARAM_STRIDE) || !mf_job_has_room(&g_batch.job, 1024, 4096) ||
         !draw_fits(6 * VERTEX_STRIDE, PARAM_STRIDE))
         return 0;
     const struct mf_render_pipeline *p = get_pipe(KEY_ONEPASS);
@@ -3725,17 +4303,21 @@ static int onepass_locked(const struct mfws_surface *src, uint32_t bgra_handle, 
     md.sc_y1 = src->height;
     if (!mf_job_draw(&g_batch.job, &md)) {
         go_dead("draw encoding failed");
-        g_batch.active = false;
+        batch_close_locked();
         mf_job_destroy(&g_batch.job);
         return 0;
     }
     struct mf_rect touch[96];
     for (int i = 0; i < n; i++)
         touch[i] = (struct mf_rect){rects[i][0], rects[i][1], rects[i][2], rects[i][3]};
+    if (merging("copystore")) {
+        g_batch.job.copy_only = true;
+        memcpy(g_batch.job.cover_drawn, g_batch.job.cover_touch, sizeof(g_batch.job.cover_drawn));
+    }
     mf_job_cover(&g_batch.job, touch, (uint32_t)n, NULL, 0);
     g_batch.job.color1_store = true;
     g_batch.vb_used += 6 * VERTEX_STRIDE;
-    g_batch.param_used += PARAM_STRIDE;
+    g_batch.param_used = param_at(PARAM_STRIDE) + PARAM_STRIDE;
     g_batch.draws++;
     g_batch.ops |= 1u << 31;
     g_stats.draws++;
@@ -3768,8 +4350,11 @@ int mfws_clear(uint32_t conn, const struct mfws_surface *dst, const float rgba[4
         (uint64_t)dst->bo_offset + (uint64_t)dst->pitch * dst->height <= dst->len) {
         pthread_mutex_lock(&g_lock);
         if (init_locked(conn)) {
-            if (g_batch.active && (!same_surface(&g_batch.dst, dst) || g_batch.draws > 0))
+            route_locked(dst, NULL, 0);
+            if (g_batch.active && (!same_surface(&g_batch.dst, dst) || g_batch.draws > 0)) {
+                g_submit_why = 'L';
                 submit_batch_locked(false);
+            }
             if (!g_dead && !g_batch.active && begin_locked(dst, MF_LOAD_CLEAR, c)) {
                 g_stats.draws++;
                 g_stats.hw_clears++;
@@ -3818,7 +4403,7 @@ int mfws_submit_async(void) {
     * draw_locked(), and CPU accesses / commit call mfws_flush(). */
     int pending = 0;
     if (!g_dead) {
-        if (g_batch.active) {
+        if (g_batch.active || other_batch()->active) {
             g_stats.fused_encs++;
             pending = 1;
         } else if (g_pclear.active) {
@@ -3839,9 +4424,11 @@ uint64_t mfws_submit_nowait(void) {
     uint64_t seq = 0;
     pthread_mutex_lock(&g_lock);
     if (!g_dead && has_async_v2() && g_batch.active && !g_pclear.active) {
+        submit_other_locked('P');
         /* Only the job this call queued may stand for the caller's picture. The previous slot
          * can hold an unrelated job when this batch was empty, folded into the held clear or
          * failed; 0 makes the caller flush synchronously instead. */
+        g_submit_why = 'P';
         submit_batch_locked(false);
         if (!g_dead && !g_pclear.active) seq = g_submitted_seq;
     }
@@ -3854,39 +4441,274 @@ int mfws_wait_job(uint64_t seq) {
     return mf_iokit_wait_seqno((struct mf_iokit *)g_dev.backend, seq);
 }
 
-void mfws_flush(void) {
+/* The open batches and a held clear, in the order mfws_flush would, without waiting. */
+static void submit_all_locked(char why) {
+    if (g_dead) return;
+    submit_other_locked(why);
+    g_submit_why = why;
+    submit_batch_locked(false); /* a batch that only clears becomes the held clear here */
+    if (!g_dead && g_pclear.active) pclear_submit_locked();
+}
+void mfws_submit_pending(void) {
     if (!g_inited) return;
+    pthread_mutex_lock(&g_lock);
+    submit_all_locked('F');
+    pthread_mutex_unlock(&g_lock);
+}
+
+void mfws_count_conversion(uint64_t px, uint64_t full_px) {
+    mf_jobstat_add(MF_JOB_CONVERT, px, full_px);
+}
+
+/* The open jobs and the held clear go out for a job that uses exactly 'uses', without waiting, except what
+ * that job has nothing to do with: a large target's job, a clear. True: something was submitted. */
+static bool submit_uses_locked(const struct mfws_use *uses, unsigned n) {
+    bool had_work = false;
+    for (int k = 0; k < 2; k++, g_cur = other_batch()) {
+        if (!g_batch.active) continue;
+        bool keep = large_target(&g_batch.dst) && g_batch.draws && merging("offreorder");
+        for (unsigned i = 0; i < n && keep; i++)
+            keep = !batch_writes(&g_batch, uses[i].handle, uses[i].surface_id) &&
+                   !batch_reads(&g_batch, uses[i].handle, uses[i].surface_id);
+        if (keep) continue;
+        g_submit_why = 'F';
+        had_work |= submit_batch_locked(false); /* a batch that only clears becomes the held clear */
+    }
+    bool hit = false;
+    for (unsigned i = 0; i < n && g_pclear.active && !hit; i++)
+        hit = same_memory(g_pclear.dst.handle, g_pclear.dst.surface_id, uses[i].handle, uses[i].surface_id);
+    if (hit) pclear_submit_locked();
+    return had_work || hit;
+}
+
+/* mfws_flush_for for a job queued behind this work: it is not waited for. "clearkeep" in malum_off: the
+ * held clear is submitted as well. */
+void mfws_submit_for(const struct mfws_use *uses, unsigned n) {
+    if (!g_inited) return;
+    if (mfws_off("clearkeep")) {
+        mfws_submit_pending();
+        return;
+    }
+    pthread_mutex_lock(&g_lock);
+    if (!g_dead) submit_uses_locked(uses, n);
+    pthread_mutex_unlock(&g_lock);
+}
+
+void mfws_wait_queued(const struct mf_submit_cl *next) {
+    if (!g_inited || !has_async_v2()) return;
+    uint64_t need = 0;
+    for (int k = 0; k < NSUB; k++) {
+        const uint64_t seq = __atomic_load_n(&g_pub[k].seq, __ATOMIC_ACQUIRE);
+        if (!seq || seq <= need) continue;
+        bool wait = !next;
+        if (!wait) {
+            struct mf_bo written;
+            memset(&written, 0, sizeof(written));
+            written.handle = __atomic_load_n(&g_pub[k].handle, __ATOMIC_RELAXED);
+            written.no_post_sync = __atomic_load_n(&g_pub[k].no_post_sync, __ATOMIC_RELAXED);
+            wait =
+                mf_render_needs_wait(next, &written, __atomic_load_n(&g_pub[k].post_sync, __ATOMIC_RELAXED));
+        }
+        if (wait) need = seq;
+    }
+    if (!need) return;
+    /* Jobs retire in submission order, so the newest one covers the others. The slots stay
+     * pending; their own wait (and post-job cache sync) happens as before, and returns at once. */
+    MF_WAIT_SCOPE(MF_WAIT_FOREIGN);
+    (void)mf_iokit_wait_seqno((struct mf_iokit *)g_dev.backend, need);
+}
+
+static void (*g_pre_flush)(void);
+void mfws_set_pre_flush(void (*fn)(void)) {
+    __atomic_store_n(&g_pre_flush, fn, __ATOMIC_RELEASE);
+}
+static void run_pre_flush(void) {
+    void (*fn)(void) = __atomic_load_n(&g_pre_flush, __ATOMIC_ACQUIRE);
+    if (fn) fn();
+}
+
+static void flush_from(uintptr_t caller) {
+    MF_WAIT_SCOPE(MF_WAIT_WS_FLUSH);
     const uint64_t t0 = mf_perf_now_ns();
     pthread_mutex_lock(&g_lock);
     const bool had_work = flush_locked();
     pthread_mutex_unlock(&g_lock);
-    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
-                         mf_perf_now_ns() - t0, had_work);
+    mf_perf_record_flush(caller, mf_perf_now_ns() - t0, had_work);
+}
+
+void mfws_flush(void) {
+    if (!g_inited) return;
+    run_pre_flush();
+    flush_from((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)));
+}
+
+/* No pre-flush hook: what follows is GPU work in the same queue, not CPU access. */
+void mfws_flush_before_pass(void) {
+    if (!g_inited) return;
+    MF_WAIT_SCOPE(MF_WAIT_AIR_FLUSH);
+    flush_from((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)));
 }
 
 /* Switch word in malum_off: "clearkeep" makes this an ordinary mfws_flush again. */
-void mfws_flush_for(const uint32_t *handles, unsigned n) {
+void mfws_flush_for(const struct mfws_use *uses, unsigned n) {
     if (!g_inited) return;
     if (mfws_off("clearkeep")) {
         mfws_flush();
         return;
     }
+    /* no pre-flush hook: the caller has waited for the passes the kernel depends on, and the hook would
+     * end the display's open job, which may stay open below */
+    MF_WAIT_SCOPE(MF_WAIT_WS_FLUSH);
     const uint64_t t0 = mf_perf_now_ns();
     pthread_mutex_lock(&g_lock);
-    bool had_work = submit_batch_locked(false); /* a batch that only clears becomes the held clear */
-    bool hit = false;
-    for (unsigned i = 0; i < n && g_pclear.active; i++)
-        hit = hit || handles[i] == g_pclear.dst.handle;
-    if (hit) {
-        pclear_submit_locked();
-        had_work = true;
-    }
+    bool had_work = submit_uses_locked(uses, n);
     for (int k = 0; k < NSUB; k++)
         had_work = had_work || g_slots[k].pending;
     wait_all_locked();
     pthread_mutex_unlock(&g_lock);
     mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
                          mf_perf_now_ns() - t0, had_work);
+}
+
+/* ---- airfold: an AIR pass's draws in the compositor's job ----
+ * QuartzCore draws the window shadows with its own shaders (mfrp passes), several times a frame between
+ * the draws handled here and on the same target. As jobs of their own each loaded and stored the tiles
+ * the jobs around it had just stored. Their draws now go into the open job, in order. */
+void mfws_flush_air(const struct mfws_use *dst, const struct mfws_use *reads, unsigned n, int how) {
+    if (!g_inited) return;
+    const bool folds = how & MFWS_AIR_FOLDS, queued = how & MFWS_AIR_QUEUED;
+    if (!merging("airfold")) {
+        mfws_flush_before_pass();
+        return;
+    }
+    const uint64_t t0 = mf_perf_now_ns();
+    pthread_mutex_lock(&g_lock);
+    bool had_work = false;
+    for (int k = 0; k < 2; k++, g_cur = other_batch()) {
+        if (!g_batch.active) continue;
+        bool keep = large_target(&g_batch.dst);
+        if (keep && !(folds && g_batch.dst.handle == dst->handle))
+            keep = merging("offreorder") && !batch_writes(&g_batch, dst->handle, dst->surface_id) &&
+                   !batch_reads(&g_batch, dst->handle, dst->surface_id);
+        for (unsigned i = 0; i < n && keep; i++)
+            keep = !batch_writes(&g_batch, reads[i].handle, reads[i].surface_id);
+        if (keep) continue;
+        g_submit_why = 'A';
+        had_work |= submit_batch_locked(false);
+    }
+    bool clear = g_pclear.active;
+    if (clear && queued) {
+        clear = same_memory(g_pclear.dst.handle, g_pclear.dst.surface_id, dst->handle, dst->surface_id);
+        for (unsigned i = 0; i < n && !clear; i++)
+            clear = same_memory(g_pclear.dst.handle, g_pclear.dst.surface_id, reads[i].handle,
+                                reads[i].surface_id);
+    }
+    if (clear) {
+        pclear_submit_locked();
+        had_work = true;
+    }
+    /* airqueue: a pass that will be folded runs in a later job of the same queue. Only what its texture copies
+     * read has to be finished now, because a copy overtakes the queue. Queued copies do not. */
+    const bool queue = queued || (folds && merging("airqueue"));
+    for (int k = 0; k < NSUB; k++) {
+        const int idx = (g_next_slot + k) % NSUB; /* oldest first */
+        const struct sub_slot *sl = &g_slots[idx];
+        if (!sl->pending) continue;
+        bool need = !queue;
+        for (unsigned i = 0; i < n && !need; i++)
+            need = (!queued || reads[i].done) &&
+                   same_memory(sl->dst_bo.handle, sl->surface_id, reads[i].handle, reads[i].surface_id);
+        if (!need) continue;
+        had_work = true;
+        wait_slot_locked(idx);
+    }
+    pthread_mutex_unlock(&g_lock);
+    mf_perf_record_flush((uintptr_t)__builtin_extract_return_addr(__builtin_return_address(0)),
+                         mf_perf_now_ns() - t0, had_work);
+}
+
+static bool on_target(const struct mfws_surface *d, const struct mf_surface *s) {
+    return d->fmt == MFWS_FMT_RGBA16F && d->handle == s->bo->handle && d->va == s->bo->offset &&
+           d->bo_offset == s->offset && d->width == s->width && d->height == s->height &&
+           d->pitch == s->stride;
+}
+
+static uint64_t fold_locked(const struct mf_job *src, const struct mfws_use *reads, unsigned n) {
+    if (g_dead || !merging("airfold") || src->nrt != 1 || !src->rt[0].surf.bo ||
+        src->rt[0].surf.format != MF_FORMAT_RGBA16F || !src->draw_count || n > MAX_FOLD_USES)
+        return 0;
+    const struct mf_surface *t = &src->rt[0].surf;
+    if (other_batch()->active && on_target(&other_batch()->dst, t)) {
+        if (g_batch.active) {
+            g_submit_why = 'T';
+            submit_batch_locked(false);
+        }
+        g_cur = other_batch();
+    }
+    bool open = g_batch.active && on_target(&g_batch.dst, t) && !g_batch.job.color1_store;
+    if (open) {
+        bool end = g_batch.nreads + n > MAX_FOLD_USES;
+        for (unsigned i = 0; i < n && !end; i++)
+            end = batch_writes(&g_batch, reads[i].handle, reads[i].surface_id);
+        if (end) {
+            g_submit_why = 'A';
+            submit_batch_locked(false);
+            open = false;
+        }
+    }
+    for (int tries = 0; tries < 2 && !g_dead; tries++) {
+        if (!open) {
+            const struct mfws_surface *known = NULL;
+            for (unsigned i = 0; i < sizeof(g_large) / sizeof(g_large[0]); i++)
+                if (g_large[i].handle && on_target(&g_large[i], t)) known = &g_large[i];
+            if (!known || other_batch()->active) return 0;
+            if (g_batch.active) { /* its scanout copy is the last thing drawn */
+                g_submit_why = 'A';
+                submit_batch_locked(false);
+            }
+            struct mfws_surface dst = *known;
+            dst.gpu_clean = t->bo->no_sync;
+            dst.surface_id = t->bo->surface_id ? t->bo->surface_id : dst.surface_id;
+            if (!begin_locked(&dst, MF_LOAD_LOAD, NULL)) return 0;
+        }
+        if (mf_job_append(&g_batch.job, src)) {
+            for (unsigned i = 0; i < n; i++)
+                g_batch.reads[g_batch.nreads++] = reads[i];
+            g_batch.draws += src->draw_count;
+            g_batch.folds++;
+            g_batch.fold_draws += src->draw_count;
+            g_batch.ops |= 1u << 30;
+            return g_batch.id;
+        }
+        g_submit_why = 'C';
+        submit_batch_locked(false);
+        if (!open) return 0; /* not even into an empty job */
+        open = false;
+    }
+    return 0;
+}
+
+uint64_t mfws_fold(const struct mf_job *src, const struct mfws_use *reads, unsigned n) {
+    if (!g_inited) return 0;
+    pthread_mutex_lock(&g_lock);
+    const uint64_t id = fold_locked(src, reads, n);
+    if (!id) submit_all_locked('F'); /* the pass runs on its own, after everything drawn before it */
+    pthread_mutex_unlock(&g_lock);
+    return id;
+}
+
+int mfws_fold_finish(uint64_t id) {
+    pthread_mutex_lock(&g_lock);
+    for (int k = 0; k < 2; k++, g_cur = other_batch())
+        if (g_batch.active && g_batch.id == id) {
+            g_submit_why = 'W';
+            submit_batch_locked(false);
+        }
+    for (int k = 0; k < NSUB; k++)
+        if (g_slots[k].pending && g_slots[k].batch == id) wait_slot_locked(k);
+    const int ok = g_done_ids[id % 128] == id;
+    pthread_mutex_unlock(&g_lock);
+    return ok;
 }
 
 const char *mfws_stats(void) {

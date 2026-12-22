@@ -1,5 +1,5 @@
 /* Clean-room USB Mass Storage (Bulk-Only Transport / SCSI-10 & SCSI-16) Block Storage
- * Driver (`RavynUSBStorage`) publishing attached USB flash drives and SSDs as native
+ * Driver (`MalumUSBStorage`) publishing attached USB flash drives and SSDs as native
  * macOS `IOBlockStorageDevice` instances on Raspberry Pi 5 RP1 xHCI.
  *
  * Hot-unplug Attachment state machine, BOT 1.0 framing/retry/reset recovery, GPT probing,
@@ -17,7 +17,7 @@
 #include "usb_bulk_storage.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::usb_stor {
+namespace malum::usb_stor {
 
 namespace {
 
@@ -115,7 +115,7 @@ void log_block_failure_locked(UsbDiskCtx &d, const bot::Result &report, bool is_
         report.failure == bot::Failure::residue) {
         sense_ok = command_locked(d, bot::sense, true, sense, sizeof(sense)).ok();
     }
-    klog("[RAVYN-USB] BLKFAIL #%u %s lba=%llu blks=%u try=%u phase=%u csw=%u residue=%u got=%u "
+    klog("[MALUM-USB] BLKFAIL #%u %s lba=%llu blks=%u try=%u phase=%u csw=%u residue=%u got=%u "
          "cswlen=%u cswsig=0x%08x cswtag=0x%x exptag=0x%x sense=%u key=0x%x asc=0x%02x ascq=0x%02x\n",
          d.fail_count, is_write ? "WRITE" : "READ", lba, blks, attempt, static_cast<uint32_t>(report.failure),
          static_cast<uint32_t>(report.status), report.residue, report.transferred, report.status_size,
@@ -141,7 +141,7 @@ bool rw_chunk_locked(UsbDiskCtx &d, bool is_write, uint64_t lba, uint32_t blks) 
         if (result.ok()) {
             if (attempt != 0u && d.retry_ok_logs < 48u) {
                 ++d.retry_ok_logs;
-                klog("[RAVYN-USB] BLKRETRY ok %s lba=%llu blks=%u try=%u\n", is_write ? "WRITE" : "READ", lba,
+                klog("[MALUM-USB] BLKRETRY ok %s lba=%llu blks=%u try=%u\n", is_write ? "WRITE" : "READ", lba,
                      blks, attempt);
             }
             return true;
@@ -149,6 +149,37 @@ bool rw_chunk_locked(UsbDiskCtx &d, bool is_write, uint64_t lba, uint32_t blks) 
         const bool transport_failure = result.failure != bot::Failure::device;
         log_block_failure_locked(d, result, is_write, lba, blks, attempt);
         if (transport_failure && d.cfg.reset_recovery) {
+            const bool reset_ok = d.cfg.reset_recovery(d.cfg);
+            udelay(kResetSettleUs);
+            if (!reset_ok) return false;
+        }
+    }
+    return false;
+}
+
+/* Have the disk write its cache to the medium. The answer matters: the file system takes success to mean that
+ * its journal is safe. A disk that does not know the command has no cache to write. */
+bool flush_locked(UsbDiskCtx &d) noexcept {
+    for (uint32_t attempt = 0u; attempt < kBlockIoAttempts; ++attempt) {
+        const auto result = command_locked(d, bot::flush, false);
+        if (result.ok()) return true;
+        bot::Sense why{};
+        bool in_sync = result.failure == bot::Failure::device && result.status == 1u;
+        if (in_sync) {
+            uint8_t bytes[18]{};
+            const auto reply = command_locked(d, bot::sense, true, bytes, sizeof(bytes));
+            in_sync = reply.ok();
+            if (in_sync) why = bot::Sense::current(bytes, reply.transferred);
+            constexpr uint8_t kRecovered = 1u, kIllegalRequest = 5u;
+            if (why.key == kIllegalRequest || why.key == kRecovered) return true;
+        }
+        ++d.fail_count;
+        if (d.fail_count <= 48u || (d.fail_count & 0xFFu) == 0u)
+            klog("[MALUM-USB] FLUSH failed try=%u phase=%u csw=%u key=0x%x asc=0x%02x ascq=0x%02x\n", attempt,
+                 static_cast<uint32_t>(result.failure), static_cast<uint32_t>(result.status),
+                 static_cast<uint32_t>(why.key), static_cast<uint32_t>(why.asc),
+                 static_cast<uint32_t>(why.ascq));
+        if (!in_sync && d.cfg.reset_recovery) {
             const bool reset_ok = d.cfg.reset_recovery(d.cfg);
             udelay(kResetSettleUs);
             if (!reset_ok) return false;
@@ -231,8 +262,7 @@ IOReturn usb_blk_doSynchronizeCache(void *self) noexcept {
     if (!d) return kIOReturnNotReady;
     platform::ScopedIoLock guard(d->lock);
     if (disk_from_self(self) != d) return kIOReturnNotReady;
-    (void)command_locked(*d, bot::flush, false);
-    return kIOReturnSuccess;
+    return flush_locked(*d) ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 IOReturn usb_blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64_t block, uint64_t nblks,
@@ -274,7 +304,7 @@ IOReturn usb_blk_doAsyncReadWrite(void *self, IOMemoryDescriptor *buffer, uint64
 bool ensure_meta() noexcept {
     if (g_meta_ready) return true;
     void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
-    const bool ok = g_blk_meta.init("RavynUSBStorage", &kpi_gMetaClass_IOBlockStorageDevice, kBlkInstanceSize,
+    const bool ok = g_blk_meta.init("MalumUSBStorage", &kpi_gMetaClass_IOBlockStorageDevice, kBlkInstanceSize,
                                     usb_blk_alloc);
     mod_load_end(mod);
     if (!ok) return false;
@@ -307,8 +337,8 @@ bool register_disk(UsbDiskCtx &slot) noexcept {
         return false;
     }
 
-    kpi_IORegistryEntry_setName(blk, "RavynUSBStorage", nullptr);
-    kpi_IORegistryEntry_setPropStr(blk, "IOClass", "RavynUSBStorage");
+    kpi_IORegistryEntry_setName(blk, "MalumUSBStorage", nullptr);
+    kpi_IORegistryEntry_setPropStr(blk, "IOClass", "MalumUSBStorage");
     kpi_IORegistryEntry_setPropStr(blk, "Vendor Name", slot.vendor);
     kpi_IORegistryEntry_setPropStr(blk, "Product Name", slot.product);
     const uint64_t max_blks = slot.max_chunk_bytes / slot.block_size;
@@ -325,7 +355,7 @@ bool register_disk(UsbDiskCtx &slot) noexcept {
     __atomic_store_n(&slot.blk_obj, obj, __ATOMIC_RELEASE);
     if (!slot.attachment.available(slot.attach_gen)) return false;
     kpi_IOService_registerService(blk, 0u);
-    klog("[RAVYN-USB] Attached Mass Storage '%s %s' (VID=%04x PID=%04x %s rw16=%u chunk=%uKiB) %llu "
+    klog("[MALUM-USB] Attached Mass Storage '%s %s' (VID=%04x PID=%04x %s rw16=%u chunk=%uKiB) %llu "
          "blks x %uB (%llu MiB)\n",
          slot.vendor, slot.product, slot.cfg.vid, slot.cfg.pid, slot.builtin ? "internal" : "external",
          slot.use_rw16 ? 1u : 0u, slot.max_chunk_bytes >> 10, slot.total_blocks, slot.block_size,
@@ -406,13 +436,13 @@ bool advance(UsbDiskCtx &slot, bot::Readiness &probe) noexcept {
             return command_locked(slot, cmd, true, data, size);
         });
         if (state == bot::Readiness::State::failed) {
-            klog("[RAVYN-USB] %04x:%04x readiness failed after %u checks, sense=%02x/%02x/%02x\n", cfg.vid,
+            klog("[MALUM-USB] %04x:%04x readiness failed after %u checks, sense=%02x/%02x/%02x\n", cfg.vid,
                  cfg.pid, probe.attempts, probe.last.key, probe.last.asc, probe.last.ascq);
             return false;
         }
         if (state == bot::Readiness::State::pending) return true;
         if (probe.attempts > 1)
-            klog("[RAVYN-USB] %04x:%04x ready after %llu ms (%u checks)\n", cfg.vid, cfg.pid,
+            klog("[MALUM-USB] %04x:%04x ready after %llu ms (%u checks)\n", cfg.vid, cfg.pid,
                  (now - probe.start_us) / 1000ULL, probe.attempts);
         if (!inspect_locked(slot, deferred)) return false;
     }
@@ -458,7 +488,7 @@ void bot::Probe::cancel() noexcept {
 void detach_slot(uint8_t host, uint8_t port) noexcept {
     for (auto &slot : g_disks) {
         if (slot.attachment.detach(host, port, [&] { retire_disk(slot); })) {
-            klog("[RAVYN-USB] Detached Mass Storage xHCI%u slot=%u\n", host, port);
+            klog("[MALUM-USB] Detached Mass Storage xHCI%u slot=%u\n", host, port);
         }
     }
 }
@@ -467,4 +497,4 @@ void root_device_resolved() noexcept {
     __atomic_store_n(&g_root_resolved, true, __ATOMIC_SEQ_CST);
 }
 
-} // namespace ravyn::usb_stor
+} // namespace malum::usb_stor

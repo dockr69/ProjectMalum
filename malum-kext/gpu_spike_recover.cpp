@@ -19,7 +19,7 @@
 #include "gpu_gpucc.hpp"
 #include "gpu_spike_state.hpp"
 
-namespace ravyn::gpu_spike {
+namespace malum::gpu_spike {
 
 namespace {
 
@@ -137,4 +137,4 @@ void force_off(State &s) noexcept {
               e.rd(e.ctx, Win::Gpucc, gpucc::kCxGdscStatus), 0);
 }
 
-} // namespace ravyn::gpu_spike
+} // namespace malum::gpu_spike

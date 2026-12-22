@@ -2,7 +2,7 @@
 
 #include "gpu_gmu.hpp"
 
-namespace ravyn::gmu {
+namespace malum::gmu {
 
 namespace {
 
@@ -103,4 +103,4 @@ int hfi_send(const HfiEnv &e, uint32_t *region, uint32_t &seq, uint32_t id, cons
     return (a0 & 0xffu) == id && a1 == hdr && err == 0 ? kOk : kIo;
 }
 
-} // namespace ravyn::gmu
+} // namespace malum::gmu

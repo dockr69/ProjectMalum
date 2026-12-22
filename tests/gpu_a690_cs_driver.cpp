@@ -7,7 +7,7 @@
 #include "gpu_a690_cs.hpp"
 #include "gpu_iota_cs.inc"
 
-using namespace ravyn::a690cs;
+using namespace malum::a690cs;
 
 namespace {
 
@@ -28,7 +28,7 @@ size_t emit(const Program &p, const Dispatch &d = kD, size_t cap = 1024) { retur
 } // namespace
 
 int main() {
-    const Program &good = ravyn::gpu_iota::kProgram;
+    const Program &good = malum::gpu_iota::kProgram;
     const size_t n = emit(good);
     CHECK(n > 0 && n < 1024);
     CHECK(emit(good, kD, n) == n);     /* exactly fits */

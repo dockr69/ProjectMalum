@@ -35,7 +35,7 @@ class TestQ8BUsbHost(unittest.TestCase):
         text = (KEXT / "xhci_rp1.cpp").read_text()
         self.assertIn("#ifdef MALUM_Q8B", text)
         self.assertIn("return host_pa | kRp1DmaHiMask;", text)
-        self.assertIn("ravyn::eth::rp1_bar1_phys()", text)
+        self.assertIn("malum::eth::rp1_bar1_phys()", text)
 
 
 if __name__ == "__main__":

@@ -6,10 +6,10 @@
 #include <memory>
 #include <vector>
 
-using namespace ravyn;
-using namespace ravyn::a690queue;
-namespace sm = ravyn::gpu_smmu;
-namespace vm = ravyn::a690vm;
+using namespace malum;
+using namespace malum::a690queue;
+namespace sm = malum::gpu_smmu;
+namespace vm = malum::a690vm;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

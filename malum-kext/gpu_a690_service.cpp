@@ -3,7 +3,7 @@
 
 #include "placement_new.hpp" /* placement new only */
 
-namespace ravyn::a690svc {
+namespace malum::a690svc {
 
 namespace {
 
@@ -282,4 +282,4 @@ void Service::shutdown() noexcept {
         if (c.live || c.zombie) destroy(c);
 }
 
-} // namespace ravyn::a690svc
+} // namespace malum::a690svc

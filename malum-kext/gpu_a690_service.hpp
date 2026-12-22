@@ -23,7 +23,7 @@
 #include "gpu_a690_queue.hpp"
 #include "gpu_a690_vm.hpp"
 
-namespace ravyn::a690svc {
+namespace malum::a690svc {
 
 enum : int {
     kOk = 0, kNoEnt = -2, kIo = -5, kNoMem = -12, kBusy = -16, kInval = -22, kNoSpc = -28, kAgain = -35,
@@ -157,4 +157,4 @@ private:
     uint32_t nlost_ = 0;
 };
 
-} // namespace ravyn::a690svc
+} // namespace malum::a690svc

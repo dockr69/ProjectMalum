@@ -18,6 +18,7 @@ pads are under the Active Cooler: [j2-under-cooler-guide.png](j2-under-cooler-gu
 | [`host/pico_pi5_bmc.py`](host/pico_pi5_bmc.py) | CLI over USB or Wi-Fi: power cycling, UART tailing, panic detection and automated `boot-test` runs. |
 | [`host/pi5_dhcp_server.py`](host/pi5_dhcp_server.py) | RFC 2131 DHCP server for netbooting a Pi 5 wired straight to the host. It only answers Raspberry Pi MAC OUIs. |
 | [`host/pi5_tftp_server.py`](host/pi5_tftp_server.py) | RFC 1350/2348/2349/7440 TFTP server that serves `kernel_2712.img` and `config.txt` to the Pi 5 EEPROM over gigabit. |
+| [`host/pi5_netdisk_server.py`](host/pi5_netdisk_server.py) | Serves a disk image to the Pi for `malum_netdisk`, with an optional copy-on-write overlay. It only binds to the direct cable's 192.168.77.x address. |
 | [`host/pi5_grab_screenshot.py`](host/pi5_grab_screenshot.py) / [`host/pi5_hid_send.py`](host/pi5_hid_send.py) | Framebuffer screenshots and UDP HID injection. |
 
 The experimental V3D 7.1.7 Vulkan ICD, the RCL/CSD hardware tests and the GPU clock/thermal tool are in
@@ -106,8 +107,8 @@ python host/pico_pi5_bmc.py --usb COM5 power cycle
 # Follow the Pi 5 kernel serial console
 python host/pico_pi5_bmc.py --usb COM5 uart tail --follow
 
-# copy the kernel into the TFTP root, hard reboot, wait for "RAVYN-" (bail on panic)
-python host/pico_pi5_bmc.py --usb COM5 boot-test --tftp-src kernel8.img --tftp-dst \\wsl$\Ubuntu\srv\tftp\kernel8.img --wait "RAVYN-" --stop-on-panic --log-out pi5-boot.log
+# copy the kernel into the TFTP root, hard reboot, wait for "MALUM-" (bail on panic)
+python host/pico_pi5_bmc.py --usb COM5 boot-test --tftp-src kernel_2712.img --tftp-dst \\wsl$\Ubuntu\srv\tftp\kernel_2712.img --wait "MALUM-" --stop-on-panic --log-out pi5-boot.log
 
 # Blink a Morse message on the Pico WH LED (USB or Wi-Fi HTTP)
 python host/pico_pi5_bmc.py --usb COM5 morse "OK"

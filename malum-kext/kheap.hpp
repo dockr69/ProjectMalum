@@ -7,7 +7,7 @@
 #include "placement_new.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::kheap {
+namespace malum::kheap {
 
 /* `n` value-initialized T in zeroed IOMallocData storage, never freed (drivers live as long as the kernel);
  * nullptr when the heap has no room. */
@@ -20,4 +20,4 @@ template <typename T> T *array(uint32_t n) noexcept {
     return a;
 }
 
-} // namespace ravyn::kheap
+} // namespace malum::kheap

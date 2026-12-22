@@ -13,7 +13,7 @@
 #include "q8b_devtree.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::display_q8b {
+namespace malum::display_q8b {
 
 namespace {
 
@@ -206,4 +206,4 @@ bool register_display() noexcept {
     return g_mfb != nullptr || g_boot_fb != nullptr;
 }
 
-} // namespace ravyn::display_q8b
+} // namespace malum::display_q8b

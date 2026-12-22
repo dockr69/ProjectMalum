@@ -20,7 +20,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::q8b_thermal {
+namespace malum::q8b_thermal {
 
 /* One tsens controller: TM and SROT physical bases, sensor count (sc8280xp.dtsi). */
 struct Block {
@@ -101,4 +101,4 @@ struct Domain {
 Domain read_domain(const Bus &b, uint32_t domain) noexcept;
 void report_cpu(const Bus &b) noexcept;
 
-} // namespace ravyn::q8b_thermal
+} // namespace malum::q8b_thermal

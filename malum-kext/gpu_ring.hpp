@@ -12,7 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::gpu_ring {
+namespace malum::gpu_ring {
 
 enum : int { kOk = 0, kIo = -5, kAgain = -35, kInval = -22, kTooBig = -7 };
 
@@ -95,4 +95,4 @@ inline constexpr uint32_t submit_words(uint32_t nib, bool sw) noexcept { return 
 int emit_submit(Ring &r, const Ib *ibs, uint32_t nib, uint32_t seqno, uint64_t fence_iova,
                 const VmSwitch *sw) noexcept;
 
-} // namespace ravyn::gpu_ring
+} // namespace malum::gpu_ring

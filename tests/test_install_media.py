@@ -10,6 +10,7 @@ import plistlib
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from pathlib import Path
@@ -68,6 +69,28 @@ class TestAeaHeader(unittest.TestCase):
             media.wkms.fetch_fcs_key("http://example.invalid/key.pem")
 
 
+class TestDecrypt(unittest.TestCase):
+    def test_a_full_disk_ends_the_run(self) -> None:
+        real = media.subprocess.Popen
+        out = mock.Mock()
+        out.write.side_effect = OSError(28, "No space left on device")
+        caught = []
+
+        def run() -> None:
+            try:
+                media.decrypt(io.BytesIO(bytes(32 << 20)), 32 << 20, b"k", out, "image")
+            except media.MediaError as error:
+                caught.append(str(error))
+
+        # cat stands in for /usr/bin/aea.
+        with mock.patch.object(media.subprocess, "Popen", lambda cmd, **kw: real(["cat"], **kw)):
+            thread = threading.Thread(target=run, daemon=True)
+            thread.start()
+            thread.join(30)
+        self.assertFalse(thread.is_alive(), "decrypt() hung")
+        self.assertIn("No space left", caught[0])
+
+
 class TestVerified(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -84,6 +107,13 @@ class TestVerified(unittest.TestCase):
             self.assertTrue(media.verified(self.path, self.digest, "file"))
         self.path.write_bytes(b"PAYLOAD")
         self.assertFalse(media.verified(self.path, self.digest, "file"))
+
+    def test_a_damaged_stamp_means_not_cached(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in media.DTBS:
+                Path(tmp, name).write_bytes(b"dtb")
+                Path(tmp, name + ".verified").write_text("{")
+            self.assertFalse(media.dtbs_cached(Path(tmp)))
 
     def test_wrong_digest_and_symlink(self) -> None:
         self.assertFalse(media.verified(self.path, "sha256:" + "0" * 64, "file"))

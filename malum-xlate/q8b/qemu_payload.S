@@ -41,7 +41,7 @@ _start:
     b       1b
 
 crumb:
-    ldr     x0, =0x77770003         /* RAVYN_HVC_BREADCRUMB */
+    ldr     x0, =0x77770003         /* MALUM_HVC_BREADCRUMB */
     hvc     #0
     ret
 

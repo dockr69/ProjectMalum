@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-namespace ravyn::usbdev_q8b {
+namespace malum::usbdev_q8b {
 
 struct UsbHw {
     bool (*activate)(uint8_t addr, uint8_t type, uint16_t mps) noexcept; /* type in USB numbering, 2 = bulk */
@@ -34,4 +34,4 @@ void on_setup(const uint8_t setup[8]) noexcept;
  * so a completion that raced an abort cannot end the request queued after it. */
 void on_complete(uint8_t addr, uint32_t actual, bool ok, uint32_t ticket) noexcept;
 
-} // namespace ravyn::usbdev_q8b
+} // namespace malum::usbdev_q8b

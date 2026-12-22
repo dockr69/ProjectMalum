@@ -5,7 +5,7 @@
 #include "gpu_gmu_boot.hpp"
 #include "gpu_spike_state.hpp"
 
-namespace ravyn::gpu_spike {
+namespace malum::gpu_spike {
 
 namespace {
 
@@ -189,4 +189,4 @@ int step_gmu(State &s) noexcept {
     return kOk;
 }
 
-} // namespace ravyn::gpu_spike
+} // namespace malum::gpu_spike

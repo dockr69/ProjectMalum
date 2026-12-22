@@ -1,7 +1,7 @@
 /* MT7925 Bluetooth patch image and WMT download framing; see mt7925_bt_fw.hpp. */
 #include "mt7925_bt_fw.hpp"
 
-namespace ravyn::mt7925bt {
+namespace malum::mt7925bt {
 
 namespace {
 
@@ -86,4 +86,4 @@ bool firmware_name(uint32_t dev_id, uint32_t fw_version, char *out, size_t cap) 
     return true;
 }
 
-}  // namespace ravyn::mt7925bt
+}  // namespace malum::mt7925bt

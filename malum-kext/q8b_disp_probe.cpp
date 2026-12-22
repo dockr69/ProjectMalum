@@ -4,11 +4,11 @@
 #include "q8b_regdump.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::q8b_disp_probe {
+namespace malum::q8b_disp_probe {
 
 namespace {
 
-using namespace ravyn::q8b_regdump;
+using namespace malum::q8b_regdump;
 
 MmioRegion g_win[kNumDisplay];
 
@@ -40,4 +40,4 @@ void run_if_requested(bool gop_found) noexcept {
     klog("[Q8B-DISP] probe done: %u rows\n", rows);
 }
 
-} // namespace ravyn::q8b_disp_probe
+} // namespace malum::q8b_disp_probe

@@ -3,7 +3,7 @@
 #include "gpu_gmu_boot.hpp"
 #include <cstdio>
 
-using namespace ravyn::gmu;
+using namespace malum::gmu;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

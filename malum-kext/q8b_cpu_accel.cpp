@@ -8,7 +8,7 @@
 #include "v3d_service_class.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::q8b_cpu_accel {
+namespace malum::q8b_cpu_accel {
 
 namespace {
 
@@ -142,7 +142,7 @@ bool define_classes(const OSMetaClass *base) noexcept {
     void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
     const bool ok = g_clients.type.init("IOAccelV3DUserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize,
                                         no_alloc) &&
-                    g_accel.type.init("RavynV3DAccelerator", base, kSvcInstanceSize, no_alloc);
+                    g_accel.type.init("MalumV3DAccelerator", base, kSvcInstanceSize, no_alloc);
     mod_load_end(mod);
     return ok && g_clients.prepare(kpi_vtable_IOUserClient, kpi::kVtableSlotsIOUserClient, [](uint64_t *m) {
         g_uc_base_dtor = reinterpret_cast<DtorFn>(m[kpi::kSlotDtorD1]);
@@ -156,12 +156,12 @@ bool define_classes(const OSMetaClass *base) noexcept {
 }
 
 void describe(IOService *svc) noexcept {
-    kpi_IORegistryEntry_setName(svc, "RavynV3DAccelerator", nullptr);
-    kpi_IORegistryEntry_setPropStr(svc, "IOClass", "RavynV3DAccelerator");
+    kpi_IORegistryEntry_setName(svc, "MalumV3DAccelerator", nullptr);
+    kpi_IORegistryEntry_setPropStr(svc, "IOClass", "MalumV3DAccelerator");
     kpi_IORegistryEntry_setPropStr(svc, "IOMatchCategory", "IOAccelerator");
     kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "IOAccelV3DUserClient");
-    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "RavynV3DMetal");
-    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "RavynV3DMTLDevice");
+    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginName", "MalumV3DMetal");
+    kpi_IORegistryEntry_setPropStr(svc, "MetalPluginClassName", "MalumV3DMTLDevice");
     kpi_IORegistryEntry_setPropStr(svc, "model", "Malum CPU compositor (Q8B)");
     kpi_IORegistryEntry_setPropU64(svc, "IOAccelRevision", 2ULL, 32u);
     kpi_IORegistryEntry_setPropU64(svc, "IOAcceleratorTypes", 1ULL, 32u);
@@ -200,9 +200,9 @@ bool start_if_requested(bool display) noexcept {
         return false;
     }
     kpi_IOService_registerService(svc, 0u);
-    klog("[Q8B-WSCPU] RavynV3DAccelerator (CPU only, %s) on the %ux%u GOP framebuffer\n",
+    klog("[Q8B-WSCPU] MalumV3DAccelerator (CPU only, %s) on the %ux%u GOP framebuffer\n",
          base.meta == &kpi_gMetaClass_IOGPU ? "IOGPU" : "IOAccelerator", g_fb.width, g_fb.height);
     return true;
 }
 
-}  // namespace ravyn::q8b_cpu_accel
+}  // namespace malum::q8b_cpu_accel

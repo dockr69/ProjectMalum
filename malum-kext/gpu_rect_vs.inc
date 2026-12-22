@@ -5,7 +5,7 @@
 
 #include "gpu_a690_draw.hpp"
 
-namespace ravyn::gpu_rect_vs {
+namespace malum::gpu_rect_vs {
 
 /* vs: position */
 
@@ -26,4 +26,4 @@ inline constexpr a690draw::Shader kShader{
     0, false, true,
     1, kImm, 1, 0x00, 0x01};
 
-} // namespace ravyn::gpu_rect_vs
+} // namespace malum::gpu_rect_vs

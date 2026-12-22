@@ -10,7 +10,7 @@
 #include <utility>
 #include <vector>
 
-using namespace ravyn;
+using namespace malum;
 
 #define CHECK(expr)                                                                                          \
     do {                                                                                                     \
@@ -38,7 +38,7 @@ std::vector<Write> g_writes;
 bool g_csftrst_sticks = false;
 bool g_never_halts = false; /* a core that keeps DEVCTRLHLT clear */
 uint32_t g_evt_pos = 0, g_evt_pending = 0;
-alignas(4096) uint8_t g_dma[ravyn::dwc3::kDmaBytes];
+alignas(4096) uint8_t g_dma[malum::dwc3::kDmaBytes];
 std::vector<std::string> g_calls;
 uint32_t g_last_ticket = 0;
 bool g_start_too_soon = false;
@@ -463,7 +463,7 @@ const Case kCases[] = {
 } // namespace
 
 /* usbdev_q8b's side, recorded. */
-namespace ravyn::usbdev_q8b {
+namespace malum::usbdev_q8b {
 void on_cable(bool attached) noexcept {
     g_calls.push_back(attached ? "cable 1" : "cable 0");
 }
@@ -483,7 +483,7 @@ void on_complete(uint8_t addr, uint32_t actual, bool ok, uint32_t ticket) noexce
     g_calls.push_back("complete " + std::to_string(addr) + " " + std::to_string(actual) +
                       (ok ? " ok" : " err"));
 }
-} // namespace ravyn::usbdev_q8b
+} // namespace malum::usbdev_q8b
 
 int main(int argc, char **argv) {
     if (argc != 2) return 2;

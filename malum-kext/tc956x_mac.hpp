@@ -5,7 +5,7 @@
 
 #include "tc956x_hw.hpp"
 
-namespace ravyn::tc956x {
+namespace malum::tc956x {
 
 inline constexpr uint32_t kRingDescs = 64, kBufBytes = 2048;
 /* TX ring, RX ring, then the TX and RX buffers; Env::dma for one Mac must be at least this large. */
@@ -62,4 +62,4 @@ private:
     bool xpcs_2500_ = false, rx_skip_ = false, running_ = false;
 };
 
-} // namespace ravyn::tc956x
+} // namespace malum::tc956x

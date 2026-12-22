@@ -11,7 +11,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::gmu {
+namespace malum::gmu {
 
 enum : int { kOk = 0, kIo = -5, kNoSpace = -28, kInval = -22, kTimeout = -60 };
 
@@ -74,4 +74,4 @@ inline constexpr uint32_t kHfiAckPollUs = 100, kHfiAckPolls = 10000;
 int hfi_send(const HfiEnv &e, uint32_t *region, uint32_t &seq, uint32_t id, const uint32_t *payload,
              uint32_t n) noexcept;
 
-} // namespace ravyn::gmu
+} // namespace malum::gmu

@@ -4,7 +4,7 @@
 #include <cstring>
 #include <vector>
 
-using namespace ravyn::gmu;
+using namespace malum::gmu;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

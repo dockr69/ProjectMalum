@@ -9,7 +9,7 @@
 #include "gpu_a690_pm4.hpp"
 #include "gpu_ring.hpp"
 
-namespace ravyn::a690draw {
+namespace malum::a690draw {
 
 namespace {
 
@@ -361,4 +361,4 @@ size_t emit_draw(uint32_t *ib, size_t cap, const Shader &vs, const Shader &fs, c
     return o.done();
 }
 
-} // namespace ravyn::a690draw
+} // namespace malum::a690draw

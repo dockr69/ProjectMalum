@@ -14,7 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::a690draw {
+namespace malum::a690draw {
 
 inline constexpr uint32_t kInvalidReg = 0xfc;
 inline constexpr uint32_t kMaxTargetDim = 16384;
@@ -52,4 +52,4 @@ struct Draw {
 /* Writes the IB into ib[0..cap); returns its length in dwords, 0 on invalid input or when it does not fit. */
 size_t emit_draw(uint32_t *ib, size_t cap, const Shader &vs, const Shader &fs, const Draw &d) noexcept;
 
-} // namespace ravyn::a690draw
+} // namespace malum::a690draw

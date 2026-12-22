@@ -61,11 +61,35 @@ static int rv_gpu_fmt(NSUInteger pf, int isDst) {
 /* Describe a stand-in texture for mfws; 0 if the GPU cannot use it as is.
  * For source textures (!isDst), buffer-backed BOs bind zero-copy via bo_offset
  * and CPU-only textures pass cpu != NULL for staging upload in mfws.c. */
+static int rv_gpu_surface_desc(struct mfws_surface *s, MalumV3DTexture *t, int isDst, uint32_t *why);
 static int rv_gpu_surface(struct mfws_surface *s, MalumV3DTexture *t, int isDst, uint32_t *why) {
+    const int usable = t && t->_contents && t->_width && t->_height && t->_pitch && t->_bytesLen;
+    if (!rv_ws_hand_queue()) {
+        if (usable) mfrp_wait_draw(t->_boHandle); /* folded passes are in order with mfws' own draws */
+        return rv_gpu_surface_desc(s, t, isDst, why);
+    }
+    const int ok = rv_gpu_surface_desc(s, t, isDst, why);
+    if (!usable) return ok;
+    MalumV3DTexture *root = rv_tex_root(t);
+    if (!ok || s->cpu) {
+        /* The CPU reads it (staging), or the draw falls back to the CPU: every queued render
+         * pass on it retires first, on any import of its IOSurface. */
+        if (root && root->_iosurface) mfrp_desktop_barrier();
+        mfrp_wait_resource(t->_boHandle);
+        return ok;
+    }
+    /* The compositor's job is queued behind the passes: wait only where its cache maintenance
+     * could race theirs (a BO that is not GPU-clean is cache-synced before the job is queued). */
+    const uint32_t sid = root && root->_iosurface ? IOSurfaceGetID(root->_iosurface) : 0u;
+    mfrp_wait_queued_access(s->handle, sid, !s->gpu_clean);
+    if (t->_boHandle && t->_boHandle != s->handle) mfrp_wait_queued_access(t->_boHandle, 0u, !s->gpu_clean);
+    return ok;
+}
+
+static int rv_gpu_surface_desc(struct mfws_surface *s, MalumV3DTexture *t, int isDst, uint32_t *why) {
     memset(s, 0, sizeof(*s));
     if (!t || !t->_contents) { if (why) *why = 1u; return 0; }
     if (!t->_width || !t->_height || !t->_pitch || !t->_bytesLen) { if (why) *why = 3u; return 0; }
-    mfrp_wait_resource(t->_boHandle);
     int fmt = rv_gpu_fmt(t->_pixelFormat, isDst);
     if (fmt < 0) { if (why) *why = 4u; return 0; }
     if (mfws_fmt_ycc_planes(fmt)) {
@@ -98,6 +122,12 @@ static int rv_gpu_surface(struct mfws_surface *s, MalumV3DTexture *t, int isDst,
     s->pitch = (uint32_t)t->_pitch;
     s->bpp = bpp;
     s->fmt = fmt;
+    {
+        MalumV3DTexture *root = rv_tex_root(t);
+        void *surf = root->_iosurface ? root->_iosurface : t->_iosurface;
+        if (!surf && t->_parentBuf) surf = t->_parentBuf->_iosurface;
+        if (surf) s->surface_id = IOSurfaceGetID(surf);
+    }
     if (t->_parentBuf) {
         if (isDst) { if (why) *why = 6u; return 0; }
         MalumV3DBuffer *pb = t->_parentBuf;
@@ -548,7 +578,17 @@ static BOOL rv_gpu_try(MalumV3DTexture *dstTex, const RvRaster *R, const RvVert 
             d.tex[s].fmt = MFWS_FMT_RGBA16F_RAW;
         d.tex[s].normalized = rt->normalized > 0;
         d.tex[s].linear = rt->linear != 0;
-        if (t->_rvYccOrder) {
+        /* iconmips: the smaller levels are in the image's own BO after level 0 */
+        if (rt->mip && t->_rvLevels > 1 && t->_rvLevels <= MFWS_MAX_LEVELS && d.tex[s].handle &&
+            !t->_iosurface && !t->_parentBuf) {
+            d.tex[s].mip = (uint8_t)rt->mip;
+            d.tex[s].levels = (uint8_t)t->_rvLevels;
+            for (NSUInteger l = 1; l < t->_rvLevels; ++l) {
+                d.tex[s].level[l].offset = (uint32_t)t->_rvLvlOff[l];
+                d.tex[s].level[l].pitch = (uint32_t)t->_rvLvlPitch[l];
+            }
+        }
+        if (t->_rvYccOrder || d.tex[s].fmt == MFWS_FMT_RGBA16F) {
             d.tex[s].cprog = R->cprog[s];
             d.tex[s].cparams = R->cparams[s];
             d.tex[s].cclamp = (uint8_t)R->cclamp;
@@ -716,27 +756,6 @@ static BOOL rv_gpu_blit_tex(MalumV3DTexture *src, NSUInteger sx, NSUInteger sy, 
 }
 
 __attribute__((unused))
-static int rv_gpu_cs_copy_base_mip(MalumV3DTexture *src, MalumV3DTexture *dst,
-                                   const uint8_t *u, NSUInteger ul) {
-    if (!mfws_enabled() || !gDev.conn || !src || !dst || !src->_contents || !dst->_contents ||
-        !u || ul < 28 || src->_contents == dst->_contents) return 0;
-    NSUInteger spf = src->_pixelFormat, dpf = dst->_pixelFormat;
-    if (!((spf == 80u || spf == 81u || spf == 115u) && (dpf == 80u || dpf == 81u || dpf == 115u))) return 0;
-    int16_t org[2], rc16[4]; uint16_t dsz[2]; uint8_t mode;
-    memcpy(org, u, 4); memcpy(rc16, u + 8, 8); memcpy(dsz, u + 16, 4); memcpy(&mode, u + 27, 1);
-    int x0 = rc16[0], y0 = rc16[1], x1 = rc16[2], y1 = rc16[3];
-    if (x1 < x0 || y1 < y0) { x0 = 0; y0 = 0; x1 = (int)src->_width - 1; y1 = (int)src->_height - 1; }
-    int W = (int)dst->_width, H = (int)dst->_height;
-    if (dsz[0] > 0 && (int)dsz[0] < W) W = (int)dsz[0];
-    if (dsz[1] > 0 && (int)dsz[1] < H) H = (int)dsz[1];
-    float rc[4] = { (float)x0, (float)y0, (float)x1, (float)y1 };
-    int edge = (mode == 0u) ? 0 : (mode == 2u) ? 2 : 1;
-    return rv_gpu_copy_quad(src, dst, 0, 0, W, H,
-                            (float)org[0], (float)org[1], (float)(org[0] + W), (float)(org[1] + H),
-                            rc, edge);
-}
-
-__attribute__((unused))
 static int rv_gpu_cs_capture_ex(MalumV3DTexture *src, MalumV3DTexture *dst,
                                 const uint8_t *u, NSUInteger ul, int blendOver) {
     if (!mfws_enabled() || !gDev.conn || !src || !dst || !src->_contents || !dst->_contents ||
@@ -771,12 +790,6 @@ static int rv_gpu_cs_capture_ex(MalumV3DTexture *src, MalumV3DTexture *dst,
     }
     return rv_gpu_copy_quad_ex(src, dst, x0, y0, x1 - x0, y1 - y0, u0, v0, u1, v1, rc, edge,
                                blendOver ? MFWS_BLEND_SOVER : MFWS_BLEND_NONE);
-}
-
-__attribute__((unused))
-static int rv_gpu_cs_capture(MalumV3DTexture *src, MalumV3DTexture *dst,
-                             const uint8_t *u, NSUInteger ul) {
-    return rv_gpu_cs_capture_ex(src, dst, u, ul, 0);
 }
 
 #include "hdr_backdrop_match.h"

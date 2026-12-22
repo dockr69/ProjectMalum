@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-using namespace ravyn::mt7925bt;
+using namespace malum::mt7925bt;
 
 namespace {
 

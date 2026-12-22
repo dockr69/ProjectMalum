@@ -7,7 +7,7 @@
 #include <cstring>
 #include <vector>
 
-using namespace ravyn::usbdev_q8b;
+using namespace malum::usbdev_q8b;
 
 #define CHECK(expr)                                                                                          \
     do {                                                                                                     \

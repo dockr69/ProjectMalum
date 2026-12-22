@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "gpu_a690_queue.hpp"
 
-namespace ravyn::a690queue {
+namespace malum::a690queue {
 
 namespace {
 
@@ -87,4 +87,4 @@ int Queue::wait(uint32_t seqno, uint32_t timeout_us, uint32_t poll_us) const noe
     return kOk;
 }
 
-} // namespace ravyn::a690queue
+} // namespace malum::a690queue

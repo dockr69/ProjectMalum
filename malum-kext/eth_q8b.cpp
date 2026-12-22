@@ -14,7 +14,7 @@
 #endif
 #include "vma2_kpi.hpp"
 
-namespace ravyn::eth_q8b {
+namespace malum::eth_q8b {
 
 namespace {
 
@@ -140,7 +140,7 @@ void f_log(const char *fmt, uint32_t a, uint32_t b) noexcept {
 }
 /* The pull model leaves Opkts/Obytes/Oerrors to the driver (QEMU showed Opkts 0 while frames went out). */
 void f_count_tx(void *, uint32_t port, uint32_t packets, uint32_t bytes, uint32_t errors) noexcept {
-    ravyn::ifnet_t ifp = g_ps[port].iface ? kpi_IONetworkInterface_getIfnet(g_ps[port].iface) : nullptr;
+    malum::ifnet_t ifp = g_ps[port].iface ? kpi_IONetworkInterface_getIfnet(g_ps[port].iface) : nullptr;
     if (ifp) kpi_ifnet_stat_increment_out(ifp, packets, bytes, errors);
 }
 
@@ -165,10 +165,10 @@ bool publish_media(void *self) noexcept {
             g_media[i] = kpi_IONetworkMedium_medium(type, uint64_t(m.mbps) * 1000000u, 0u, i, nullptr);
         }
         ok = ok && g_media[i] &&
-             kpi_IONetworkMedium_addMedium(reinterpret_cast<ravyn::OSDictionary *>(dict),
-                                           static_cast<const ravyn::IONetworkMedium *>(g_media[i]));
+             kpi_IONetworkMedium_addMedium(reinterpret_cast<malum::OSDictionary *>(dict),
+                                           static_cast<const malum::IONetworkMedium *>(g_media[i]));
     }
-    ok = ok && kpi_IONetworkController_publishMediumDictionary(self, reinterpret_cast<ravyn::OSDictionary *>(dict));
+    ok = ok && kpi_IONetworkController_publishMediumDictionary(self, reinterpret_cast<malum::OSDictionary *>(dict));
     release(dict);
     return ok;
 }
@@ -376,4 +376,4 @@ bool start(const eth::EthHw &hw) noexcept {
     return kpi_IOCreateThread(run, nullptr) != nullptr;
 }
 
-} // namespace ravyn::eth_q8b
+} // namespace malum::eth_q8b

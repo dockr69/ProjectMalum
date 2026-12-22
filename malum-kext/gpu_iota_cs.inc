@@ -5,7 +5,7 @@
 
 #include "gpu_a690_cs.hpp"
 
-namespace ravyn::gpu_iota {
+namespace malum::gpu_iota {
 
 /* UAV 0 = Metal buffer 0 (out) */
 
@@ -30,4 +30,4 @@ inline constexpr a690cs::Program kProgram{
     4, kImm, 2, 1,
     0, {}};
 
-} // namespace ravyn::gpu_iota
+} // namespace malum::gpu_iota

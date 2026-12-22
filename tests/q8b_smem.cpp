@@ -7,7 +7,7 @@
 #include <string>
 #include <vector>
 
-using namespace ravyn::q8b_smem;
+using namespace malum::q8b_smem;
 
 namespace {
 

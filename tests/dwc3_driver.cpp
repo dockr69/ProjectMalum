@@ -5,7 +5,7 @@
 #include <cstdio>
 #include <cstring>
 
-using namespace ravyn::dwc3;
+using namespace malum::dwc3;
 
 #define CHECK(expr)                                                                                          \
     do {                                                                                                     \
@@ -110,17 +110,17 @@ static bool zlp() {
 static bool mac() {
     uint8_t a[6], b[6], c[6];
     const uint8_t s1[] = {'S', '1', '2', '3'}, s2[] = {'S', '1', '2', '4'};
-    ravyn::usb_mac::derive(s1, sizeof(s1), a);
-    ravyn::usb_mac::derive(s1, sizeof(s1), b);
-    ravyn::usb_mac::derive(s2, sizeof(s2), c);
+    malum::usb_mac::derive(s1, sizeof(s1), a);
+    malum::usb_mac::derive(s1, sizeof(s1), b);
+    malum::usb_mac::derive(s2, sizeof(s2), c);
     CHECK(std::memcmp(a, b, 6) == 0);
     CHECK(std::memcmp(a, c, 6) != 0);
     CHECK((a[0] & 0x03u) == 0x02u);
-    ravyn::usb_mac::derive(nullptr, 0, a);
+    malum::usb_mac::derive(nullptr, 0, a);
     const uint8_t fallback[6] = {0x02, 0x00, 0x00, 0x00, 0x00, 0x01};
     CHECK(std::memcmp(a, fallback, 6) == 0);
     uint8_t host[6];
-    ravyn::usb_mac::host_of(a, host);
+    malum::usb_mac::host_of(a, host);
     CHECK(std::memcmp(a, host, 5) == 0 && host[5] == (a[5] ^ 1u));
     return true;
 }

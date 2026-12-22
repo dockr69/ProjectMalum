@@ -2,7 +2,7 @@
  * (236 bytes), magic cookie, then options. */
 #include "dhcp_responder.hpp"
 
-namespace ravyn::dhcp {
+namespace malum::dhcp {
 
 namespace {
 
@@ -99,4 +99,4 @@ bool uses_address(const uint8_t *f, uint32_t len, uint32_t addr) noexcept {
     return type == 0x0800 && (f[kEth] >> 4) == 4 && be32(f + kEth + 12) == addr;
 }
 
-}  // namespace ravyn::dhcp
+}  // namespace malum::dhcp

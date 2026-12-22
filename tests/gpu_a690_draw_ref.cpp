@@ -27,7 +27,7 @@ static inline uint32_t fui(float f) { /* util/u_math.h, needed by the float regi
 #include "gpu_rect_vs.inc"
 #include "gpu_ring.hpp"
 
-using namespace ravyn;
+using namespace malum;
 
 namespace {
 

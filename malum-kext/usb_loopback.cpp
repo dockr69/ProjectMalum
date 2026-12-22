@@ -7,7 +7,7 @@
 #include "usbdev_abi.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::usb_loopback {
+namespace malum::usb_loopback {
 
 namespace {
 
@@ -155,4 +155,4 @@ UsbHw backend() noexcept {
                  hw_set_address, hw_connect, hw_ep0_idle, hw_ready, hw_halt};
 }
 
-} // namespace ravyn::usb_loopback
+} // namespace malum::usb_loopback

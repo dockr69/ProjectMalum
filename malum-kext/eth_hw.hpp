@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::eth {
+namespace malum::eth {
 
 inline constexpr uint32_t kMaxFrame = 1518; /* without FCS: the MAC adds it on transmit and strips it on receive */
 
@@ -50,4 +50,4 @@ struct Family {
     void (*count_tx)(void *, uint32_t port, uint32_t packets, uint32_t bytes, uint32_t errors);
 };
 
-} // namespace ravyn::eth
+} // namespace malum::eth

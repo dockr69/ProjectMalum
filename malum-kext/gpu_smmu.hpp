@@ -14,7 +14,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::gpu_smmu {
+namespace malum::gpu_smmu {
 
 inline constexpr uint64_t kPage = 0x1000, kVaHalf = 1ull << 48, kDescAddr = 0x0000fffffffff000ull;
 inline constexpr uint64_t kDescTable = 0x3;   /* valid table descriptor, levels 0-2 */
@@ -88,4 +88,4 @@ inline constexpr size_t kBankWrites = 10;
 size_t bank_config(int bank, Walk walk, uint64_t ttbr0_table, uint64_t ttbr1_table, BankWrite *out,
                    size_t cap) noexcept;
 
-} // namespace ravyn::gpu_smmu
+} // namespace malum::gpu_smmu

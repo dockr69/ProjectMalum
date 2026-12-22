@@ -1,7 +1,7 @@
 /* Read-only register window dumps; see q8b_regdump.hpp. */
 #include "q8b_regdump.hpp"
 
-namespace ravyn::q8b_regdump {
+namespace malum::q8b_regdump {
 
 uint32_t dump(const Bus &b, const Window *wins, uint32_t n) noexcept {
     uint32_t rows = 0;
@@ -20,4 +20,4 @@ uint32_t dump(const Bus &b, const Window *wins, uint32_t n) noexcept {
     return rows;
 }
 
-} // namespace ravyn::q8b_regdump
+} // namespace malum::q8b_regdump

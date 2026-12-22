@@ -1,6 +1,6 @@
 /* Runtime pieces the Q8B kext links (build_malum_kext.py SOURCES_Q8B; the Pi 5 keeps its own copy in
  * malum_pi5_entry.cpp, as upstream has it): the libc
- * calls clang emits on its own, and the variadic trampoline behind ravyn::klog. */
+ * calls clang emits on its own, and the variadic trampoline behind malum::klog. */
 
 #include "vma2_kpi.hpp"
 
@@ -27,8 +27,8 @@ extern "C" void *memset(void *dst, int c, size_t n) {
 __asm__(
     ".text\n"
     ".balign 4\n"
-    ".global ravyn_darwin_iolog_tramp\n"
-    "ravyn_darwin_iolog_tramp:\n"
+    ".global malum_darwin_iolog_tramp\n"
+    "malum_darwin_iolog_tramp:\n"
     "  stp x29, x30, [sp, #-16]!\n"
     "  mov x29, sp\n"
     "  cbz x2, 2f\n"

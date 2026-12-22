@@ -4,7 +4,7 @@
 
 #include "vma2_kpi.hpp"
 
-namespace ravyn::q8b_devtree {
+namespace malum::q8b_devtree {
 
 /* Copies property `name` of node `path` (e.g. "/chosen/malum-nvme") into `out` if it is OSData of exactly
  * `size` bytes; false if the node or property is missing or has another type or size. */
@@ -19,4 +19,4 @@ inline bool read_property(const char *path, const char *name, void *out, uint32_
     return ok;
 }
 
-} // namespace ravyn::q8b_devtree
+} // namespace malum::q8b_devtree

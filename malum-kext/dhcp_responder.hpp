@@ -5,7 +5,7 @@
  * sends from the leased address: the proof that macOS's own DHCP client (IPConfiguration) took the lease. */
 #include <stdint.h>
 
-namespace ravyn::dhcp {
+namespace malum::dhcp {
 
 struct Lease {
     uint32_t client_ip, server_ip; /* host byte order */
@@ -21,4 +21,4 @@ uint32_t reply(const uint8_t *frame, uint32_t len, const Lease &lease, uint8_t *
 /* True when `frame` comes from `ip`: an ARP packet with it as sender address, or an IPv4 packet with it as source. */
 bool uses_address(const uint8_t *frame, uint32_t len, uint32_t ip) noexcept;
 
-}  // namespace ravyn::dhcp
+}  // namespace malum::dhcp

@@ -9,7 +9,57 @@ The list lives in one place: `IDLE_DAEMONS` (system LaunchDaemons) and `IDLE_AGE
 - **New images:** `build_nvme_image.py` writes the labels into launchd's disabled overrides when it builds the image: `disabled.plist` for daemons, `disabled.501.plist` for the first user's agents. Nothing else is needed.
 - **Running installs:** `scripts/malum-quiet.sh` reads the same two tuples out of `build_nvme_image.py` and runs `launchctl disable system/<label>` / `launchctl disable gui/<uid>/<label>`. Use it on an image built before the lists existed or changed, or with `--undo` to re-enable them for an A/B benchmark.
 
+`scripts/malum-polish.sh` brings the other first-boot settings of a new image to a running install: the daemons that
+can only fail on a Pi, no automatic macOS updates (XProtect data stays on), Setup Assistant's panes marked as seen,
+a DVFS job that stops retrying on kernels without the governor, and optionally the
+computer's name, the account's full name and leftover volumes hidden from Finder (`--undo` restores the old values).
+`scripts/malum-polish-check.sh` checks the result.
+
 To change what is disabled, edit `IDLE_DAEMONS` / `IDLE_AGENTS`; `tests/test_malum_quiet.py` checks that the script targets exactly those lists.
+
+## lskdd and protected video
+
+`com.apple.lskdd` belongs to FairPlay, Apple's copy protection for streamed video. On a Pi it exits with code 92 about
+300 ms after every start, and launchd starts it again 10 seconds later, over and over. geerlingguy found that each start makes
+a window drag hitch for 50 to 100 ms ([issue #45](https://github.com/Cam396/ProjectMalum/issues/45)). Malum turns the
+service off. It doesn't change it or try to make it work.
+
+Known:
+
+- It quits like this on two different Pis. With it off, five 30-second drags had no gap over 50 ms (geerlingguy).
+- Preview, Calculator and an ordinary web video in Safari work with it off (geerlingguy).
+- Safari's built-in HLS player asks for it even for an unprotected stream: with the service on, Apple's HLS test
+  stream never started playing.
+
+Not known:
+
+- Why it exits with 92.
+- How protected video fails. Nobody has tried any. It shouldn't play with the service on or off, because the service
+  quits before it can hand out a key.
+- Whether unprotected HLS in Safari behaves differently with the service off.
+
+New images have it off. On a running install (undo: add `--undo`; reboot after either):
+
+```sh
+sudo ./scripts/malum-quiet.sh --only com.apple.lskdd
+```
+
+`malum-polish.sh` turns it off too. If you ran an older version of that script, use the command above.
+
+## Labels launchd won't disable
+
+`/System/Library/LaunchDaemons/com.apple.jetsamproperties.Mac.plist` marks some labels `DisableAllowed = false`.
+launchd records an override for them (`launchctl print-disabled system` shows it) but loads the job anyway and logs
+"Ignoring disabled state because DisableAllowed=false". In 26B131 these are `mobileactivationd`, `DumpPanic`,
+`analyticsd`, `logd`, `logd_helper`, `logd_reporter`, `ReportCrash`, `ReportCrash.Root`, `osanalyticshelper`,
+`diagnosticextensionsd`, `symptomsd-diag`, `sysdiagnose`, `sysdiagnose_helper`, `pluginkit.pkd`,
+`mobile.obliteration` and `mobile.softwareupdated`. Don't add them to the lists.
+
+`mobileactivationd` doesn't need disabling. At startup it asks the kernel's BootPolicy service for an OS identity
+certificate. A Pi has none and Malum doesn't fake one, but the daemon only aborts if the service can't be reached. The
+service waits for `IONVRAM`, which macOS publishes once an NVRAM controller registers; the kext's `MalumNVRAM` does
+that. On a kernel without it, or with `malum_nvram=0`, the daemon aborts on every launch, and
+`malum-polish-check.sh` reports that as a failure.
 
 ## Usage
 

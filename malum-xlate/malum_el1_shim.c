@@ -1,5 +1,5 @@
 /*
- * ravyn_arm64e_el1_shim.c — Pure-EL1 arm64e (PAC/ARMv8.3+) Compatibility Shim for macOS 27.2.1 vma2
+ * malum_arm64e_el1_shim.c — Pure-EL1 arm64e (PAC/ARMv8.3+) Compatibility Shim for macOS 27.2.1 vma2
  *
  * Runs purely inside XNU at EL1 (HCR_EL2.VM = 0 — ZERO Stage-2 microKVM overhead!).
  * Hooked at sleh_synchronous ESR_EC == 0 (0xfffffe000a0a450c) so syscalls, page faults,
@@ -173,13 +173,25 @@ static int el0_store(arm_saved_state64_t *ss, uint64_t va, uint32_t n, uint64_t 
  * it those 36 pages stay pristine and every PAC instruction in them is emulated.
  * TRAP_ABI_FLAG_FLAGM_FAST and TRAP_ABI_FLAG_FLAGM_NOP: malum_flagm_patch bits 1 and 2. FAST is read only by
  * flagm_fast.S in the EL0 vector; NOP makes flagm_site_rewrite() below replace dead FlagM instructions. The
- * fourth word is then the kept-site table, TRAP_ABI_FLAGM_KEPT_SLOTS words that both of them read. */
+ * fourth word is then the kept-site table, TRAP_ABI_FLAGM_KEPT_SLOTS words that both of them read.
+ * Bits 15:8 (TRAP_ABI_ROSETTA_CPU_MASK): malum_rosetta_cpu + 1, the CPU bind_translated_thread() uses; 0 leaves
+ * TRANSLATED_CPU.
+ *
+ * Byte 64 is the interrupt relay switch: malum_el2.c writes 1 when no CPU uses the relay, so sleh_irq can skip
+ * the acknowledge call. Bytes 128 up are one interrupt counter per CPU, written by the shim. */
+#ifndef TRAP_ABI_VA /* tests/early_irq_qemu.c has its own */
 #define TRAP_ABI_VA 0xfffffe000ad1e000ULL
+#endif
+#define TRAP_ABI_NO_RELAY 8u /* word index */
+#define TRAP_ABI_IRQS 16u
+#define TRAP_ABI_IRQ_CPUS 4u
 #define TRAP_ABI_MAGIC 0x32534e4350415254ULL /* "TRAPCNS2" */
 #define TRAP_ABI_FLAG_CORECRYPTO_RW 1ULL
 #define TRAP_ABI_FLAG_FLAGM_FAST 2ULL
 #define TRAP_ABI_FLAG_FLAGM_NOP 4ULL
 #define TRAP_ABI_FLAGM_KEPT_SLOTS 16384u
+#define TRAP_ABI_ROSETTA_CPU_SHIFT 8u
+#define TRAP_ABI_ROSETTA_CPU_MASK 0xff00ULL
 #define TRAP_KEXT_RX_VA 0xfffffe0008d88000ULL
 #define TRAP_KEXT_RX_MAX 0x6f000ULL
 
@@ -505,6 +517,11 @@ static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note
  * instruction. (AST_PREEMPT alone goes through csw_check, which would keep it here.)
  * Offsets and addresses are vma2 26B131: thread_bind, thread->bound_processor, the translated flag tested by
  * the EL0 vectors, machine.CpuDatap, cpu_data.cpu_pending_ast and the packed CPU number.
+ *
+ * The CPU is TRANSLATED_CPU unless the boot-arg malum_rosetta_cpu names another (the kext passes it in the
+ * ABI flags). Machines that route a device's interrupt to CPU 3 can move x86 work off it. The kext caps it
+ * at the last CPU that exists: cpu_to_processor() does not check its index, and past the real CPUs
+ * CpuDataEntries can hold junk, so walking down from 63 on the Pi bound threads to a bad processor.
  */
 #define VMA2_THREAD_BIND_VA 0xfffffe0009f5fa5cULL
 #define VMA2_CPU_TO_PROCESSOR_VA 0xfffffe000a09b8d8ULL
@@ -513,7 +530,7 @@ static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note
 #define VMA2_THREAD_CPUDATAP_OFF 0x198u
 #define VMA2_CPU_PENDING_AST_OFF 0x4cu
 #define VMA2_AST_PREEMPT_URGENT 0x5u
-#define TRANSLATED_CPU 3 /* highest CPU present at or below this one; CPU 0 takes most interrupts */
+#define TRANSLATED_CPU 3 /* default; highest CPU present at or below this one; CPU 0 takes most interrupts */
 
 typedef uint64_t (*thread_bind_fn_t)(uint64_t processor);
 typedef uint64_t (*cpu_to_processor_fn_t)(int cpu);
@@ -525,7 +542,8 @@ static void bind_translated_thread(void) {
     if (*(const volatile uint64_t *)(th + VMA2_THREAD_BOUND_PROCESSOR_OFF) != 0ULL) return;
 
     uint64_t proc = 0;
-    int cpu = TRANSLATED_CPU;
+    const uint64_t pick = (abi_flags() & TRAP_ABI_ROSETTA_CPU_MASK) >> TRAP_ABI_ROSETTA_CPU_SHIFT;
+    int cpu = pick != 0ULL ? (int)pick - 1 : TRANSLATED_CPU;
     for (; cpu >= 0; cpu--) {
         proc = ((cpu_to_processor_fn_t)VMA2_CPU_TO_PROCESSOR_VA)(cpu);
         if (proc != 0ULL) break;
@@ -547,7 +565,7 @@ static void bind_translated_thread(void) {
  * Returns 0 if handled (sleh_synchronous returns immediately to EL0),
  * returns 1 if not handled (fall through to normal XNU SIGILL).
  */
-__attribute__((section(".text.entry"))) int ravyn_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
+__attribute__((section(".text.entry"))) int malum_arm64e_el1_shim(arm_saved_state64_t *ss, uint32_t esr) {
     (void)esr;
     /* Only handle 64-bit EL0 (flavor == 0x15 / ARM_SAVED_STATE64 and CPSR.M[3:0] == 0) */
     if (ss->flavor != 0x15u) return 1;
@@ -577,8 +595,14 @@ uint32_t flagm_fp_regs(uint32_t w, uint64_t v[2], uint32_t fpcr) {
  *   g_gicd_va @ 0xfffffe000ac7d8f8 (reg[0])
  *   g_gicc_va @ 0xfffffe000ac7d900 (reg[1] = GICC on GICv2, GICR on GICv3)
  */
+#ifndef VMA2_GICD_VA_PTR /* tests/early_irq_qemu.c has its own */
 #define VMA2_GICD_VA_PTR 0xfffffe000ac7d8f8ULL
 #define VMA2_GICC_VA_PTR 0xfffffe000ac7d900ULL
+#define VMA2_RTCLOCK_INTR 0xfffffe000a0b17e4ULL
+#define VMA2_G_INT_CTRL 0xfffffe000ac7d8d0ULL
+#endif
+/* Both groups on, FIQEn off, firmware's bypass-disable bits 5 and 6 kept. */
+#define GICC_CTLR_ON(gicc) (((gicc)[0] & 0x60u) | 7u)
 
 static inline void hvc_crumb(uint64_t id, uint64_t a0, uint64_t a1) {
     register uint64_t x0 __asm__("x0") = 0x77770003ULL;
@@ -597,8 +621,7 @@ static inline int has_gicv3_sysregs(void) {
 /* Called at 0xfffffe000a7f7b24 in pe_fiq_init.
  * Returns 1 if GICv2 handled (caller jumps straight to epilogue 0xfffffe000a7f7c88),
  * returns 0 if GICv3 (caller continues stock GICR/ICC setup). */
-__attribute__((section(".text.gicv2")))
-int ravyn_gicv2_pe_fiq_init(void) {
+__attribute__((section(".text.gicv2"))) int malum_gicv2_pe_fiq_init(void) {
     if (has_gicv3_sysregs()) return 0;
     volatile uint32_t *gicd = (volatile uint32_t *)(*(volatile uint64_t *)VMA2_GICD_VA_PTR);
     volatile uint32_t *gicc = (volatile uint32_t *)(*(volatile uint64_t *)VMA2_GICC_VA_PTR);
@@ -613,14 +636,13 @@ int ravyn_gicv2_pe_fiq_init(void) {
     gicd[0x100 / 4] = 0x0800ffffu;      /* GICD_ISENABLER0: SGIs 0..15 + PPI 27 (vtimer) */
     gicc[0x008 / 4] = 3u;               /* GICC_BPR */
     gicc[0x004 / 4] = 0xffu;            /* GICC_PMR = 0xff */
-    gicc[0x000 / 4] = 7u;               /* GICC_CTLR = EnableGrp0 | EnableGrp1 (FIQEn=0!) */
+    gicc[0x000 / 4] = GICC_CTLR_ON(gicc); /* GICC_CTLR = EnableGrp0 | EnableGrp1 (FIQEn=0!) */
     __asm__ volatile("dsb sy\nisb" ::: "memory");
     hvc_crumb(0x6100ULL, ((uint64_t)gicd[0] << 32) | gicd[0x100/4], ((uint64_t)gicc[0] << 32) | gicc[1]);
     return 1;
 }
 
-__attribute__((section(".text.gicv2")))
-uint64_t ravyn_gic_read_iar0(void) {
+__attribute__((section(".text.gicv2"))) uint64_t malum_gic_read_iar0(void) {
     if (has_gicv3_sysregs()) {
         uint64_t v = 0;
         __asm__ volatile("mrs %0, S3_0_C12_C8_0" : "=r"(v));
@@ -631,8 +653,7 @@ uint64_t ravyn_gic_read_iar0(void) {
     return (uint64_t)gicc[0x00c / 4]; /* GICC_IAR */
 }
 
-__attribute__((section(".text.gicv2")))
-void ravyn_gic_write_eoir0(uint64_t iar) {
+__attribute__((section(".text.gicv2"))) void malum_gic_write_eoir0(uint64_t iar) {
     if (has_gicv3_sysregs()) {
         __asm__ volatile("msr S3_0_C12_C8_1, %0\nisb" :: "r"(iar));
         return;
@@ -646,8 +667,7 @@ void ravyn_gic_write_eoir0(uint64_t iar) {
 
 /* Replaces AppleARMGICv2::initSharedInterface (0xfffffe0007fb06c8): its loops call
  * writeReg32() without the base, so they store to literal 0x408/0x808. */
-__attribute__((section(".text.gicv2")))
-void ravyn_gicv2_init_dist(uint8_t *self) {
+__attribute__((section(".text.gicv2"))) void malum_gicv2_init_dist(uint8_t *self) {
     uint32_t num_irqs = *(volatile uint32_t *)(self + 168);
     volatile uint32_t *gicd = *(volatile uint32_t * volatile *)(self + 208);
     if (!gicd) return;
@@ -666,8 +686,7 @@ void ravyn_gicv2_init_dist(uint8_t *self) {
 
 /* Replaces AppleARMGICv2::initBankedInterface (0xfffffe0007fb072c): same missing-base
  * writeReg32() calls, storing to literal 0x400/0x800. */
-__attribute__((section(".text.gicv2")))
-void ravyn_gicv2_init_cpu(uint8_t *self) {
+__attribute__((section(".text.gicv2"))) void malum_gicv2_init_cpu(uint8_t *self) {
     volatile uint32_t *gicd = *(volatile uint32_t * volatile *)(self + 208);
     volatile uint32_t *gicc = *(volatile uint32_t * volatile *)(self + 216);
     if (gicd) {
@@ -680,7 +699,7 @@ void ravyn_gicv2_init_cpu(uint8_t *self) {
     if (gicc) {
         gicc[0x008 / 4] = 3u;                 /* GICC_BPR */
         gicc[0x004 / 4] = 0xffu;              /* GICC_PMR */
-        gicc[0x000 / 4] = 7u;                 /* GICC_CTLR = EnableGrp0 | EnableGrp1 (FIQEn=0!) */
+        gicc[0x000 / 4] = GICC_CTLR_ON(gicc); /* GICC_CTLR = EnableGrp0 | EnableGrp1 (FIQEn=0!) */
     }
     __asm__ volatile("dsb sy\nisb" ::: "memory");
 }
@@ -689,19 +708,32 @@ void ravyn_gicv2_init_cpu(uint8_t *self) {
  * BOTH during early boot (before AppleARMGICv2 attaches) AND after IOKit starts.
  * Hooked at sleh_irq (0xfffffe000a0a7e38):
  *   Returns 0 if handled here (trampoline jumps to 0xfffffe000a0a7e64),
- *   Returns gInterruptController (in x0) to dispatch via handleInterrupt (0xfffffe000a0a7e40). */
-#define VMA2_RTCLOCK_INTR  0xfffffe000a0b17e4ULL
-#define VMA2_G_INT_CTRL    0xfffffe000ac7d8d0ULL
+ *   Returns gInterruptController (in x0) to dispatch via handleInterrupt (0xfffffe000a0a7e40).
+ *
+ * gInterruptController is a PassthruInterruptController. IOKit creates it before any driver matches, but it has
+ * no handler until AppleARMGIC::start registers one, and its externalInterrupt jumps through that pointer without
+ * a check. Stock vma2 cannot be interrupted in between because AppleARMGIC::start is what enables the GIC; here
+ * the GIC is on from the start, for the timer. An interrupt other than PPI 27 in that window (a spurious one is
+ * enough) made the kernel jump to 0. Until the handler exists, treat it like the time before the controller. */
+#define PASSTHRU_HANDLER_OFF 160u /* PassthruInterruptController: the child's handler */
 
-__attribute__((section(".text.gicv2")))
-uint64_t ravyn_gicv2_sleh_irq_hook(void) {
+__attribute__((section(".text.gicv2"))) uint64_t malum_gicv2_sleh_irq_hook(void) {
     uint64_t ic = *(volatile uint64_t *)VMA2_G_INT_CTRL;
     if (has_gicv3_sysregs()) {
         return ic;
     }
-    /* Clear any EL2 WFX virtual-IRQ relay pulse (HCR_EL2.IMO|VI) on entry to sleh_irq.
-     * Harmless no-op on QEMU; guarantees IMO|VI never leaks past sleh_irq on Pi 5. */
-    {
+    const uint64_t published = ic != 0ULL;
+    if (published && *(volatile uint64_t *)(ic + PASSTHRU_HANDLER_OFF) == 0ULL) ic = 0ULL;
+    volatile uint64_t *abi = (volatile uint64_t *)TRAP_ABI_VA;
+    const int have_abi = abi[0] == TRAP_ABI_MAGIC;
+    if (have_abi) {
+        uint64_t mp = 0;
+        __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mp));
+        abi[TRAP_ABI_IRQS + (mp & (TRAP_ABI_IRQ_CPUS - 1u))]++; /* own slot, IRQs masked */
+    }
+    /* Clear any EL2 WFX virtual-IRQ relay pulse (HCR_EL2.IMO|VI) on entry to sleh_irq, unless EL2 said that
+     * every CPU takes its interrupts natively. */
+    if (!have_abi || abi[TRAP_ABI_NO_RELAY] != 1ULL) {
         register uint64_t r0 __asm__("x0") = 0x77770007ULL;
         __asm__ volatile("hvc #0" : "+r"(r0) :: "memory");
     }
@@ -709,7 +741,10 @@ uint64_t ravyn_gicv2_sleh_irq_hook(void) {
     if (!gicc) return ic;
     uint32_t hppir = gicc[0x018 / 4] & 0x3ffu; /* Non-destructive peek (GICC_HPPIR) */
     if (ic == 0ULL && hppir != 27u) {
-        hvc_crumb(0x6200ULL, hppir, gicc[0x000 / 4]);
+        /* a1: GICC_CTLR, CNTV_CTL (4 = the timer condition still holds) << 32, controller exists << 40 */
+        uint64_t cntv = 0;
+        __asm__ volatile("mrs %0, cntv_ctl_el0" : "=r"(cntv));
+        hvc_crumb(0x6200ULL, hppir, gicc[0x000 / 4] | (cntv << 32) | (published << 40));
     }
     if (hppir == 27u || ic == 0ULL) {
         uint32_t iar = gicc[0x00c / 4]; /* GICC_IAR */
@@ -731,6 +766,12 @@ uint64_t ravyn_gicv2_sleh_irq_hook(void) {
         if (intid < 1020u) {       /* 1020..1023 are special/spurious IDs: never EOI them */
             gicc[0x010 / 4] = iar; /* GICC_EOIR */
             __asm__ volatile("dsb sy\nisb" ::: "memory");
+        }
+        /* Nobody can service a device interrupt yet. If the firmware left one enabled and its line is high, it
+         * would come straight back: turn it off. AppleARMGIC enables a vector when a driver registers it. */
+        if (ic == 0ULL && intid >= 16u && intid != 27u && intid < 1020u) {
+            volatile uint32_t *gicd = (volatile uint32_t *)(*(volatile uint64_t *)VMA2_GICD_VA_PTR);
+            if (gicd) gicd[(0x180u / 4u) + (intid / 32u)] = 1u << (intid % 32u); /* GICD_ICENABLER */
         }
         /* HPPIR is only a peek: an interrupt that became pending between the HPPIR read and
          * the IAR read can be the one IAR acknowledged. Once the controller exists, hand it

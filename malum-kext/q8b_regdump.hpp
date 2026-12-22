@@ -9,7 +9,7 @@
  */
 #include <stdint.h>
 
-namespace ravyn::q8b_regdump {
+namespace malum::q8b_regdump {
 
 struct Window {
     const char *name;
@@ -32,4 +32,4 @@ struct Bus {
 /* Logs every 16-byte row of each window that holds a non-zero word; returns the rows logged. */
 uint32_t dump(const Bus &b, const Window *wins, uint32_t n) noexcept;
 
-} // namespace ravyn::q8b_regdump
+} // namespace malum::q8b_regdump

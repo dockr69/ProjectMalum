@@ -34,8 +34,8 @@ the app are drawn by the Pi's GPU through our Metal driver.
   apps are hit and miss.
 - Real-time clock, fan control, the power button (hold it about 2.5 s for the shut-down dialog), and thermal
   sensors.
-- Opt-in, less tested: Wi-Fi (about 2 MB/s, or `malum_wifi=native` for the real Wi-Fi menu) and Bluetooth
-  (`malum_bt=1`).
+- Less tested: Wi-Fi in the macOS Wi-Fi menu, and Bluetooth. Both are on by default once the kernel carries their
+  firmware, which the installer downloads from Raspberry Pi's repositories.
 - Xcode and the iOS Simulator (iOS 27.3). A simulated iPhone boots and runs apps, including Settings and
   SwiftUI apps with Liquid Glass. It's slow, and it needs a lot of the simulated device's daemons turned off.
 - Experimental: Intel (x86_64) apps through Rosetta 2, on one CPU and 8 to 80 times slower than native. You supply
@@ -61,16 +61,25 @@ Below, About This Mac on the Pi next to Settings › About on the simulated iPho
 
 ## Known problems
 
-- No sound. HDMI audio was removed for now while it's reimplemented. Until it's back, videos with sound in
-  Safari (YouTube included) won't play unless there's some output device. The
-  [null output device](malum-audio/README.md#null-output-device) gives them one that discards the audio.
-- On the macOS desktop, glass and blur materials (menu bar, Dock, popovers) can draw in the wrong place or not
-  at all on the GPU path. In the iOS Simulator they draw correctly.
+- Sound is off by default. HDMI audio is back as a clean-room rewrite, but it's opt-in (`malum_hdmi_audio=1`)
+  until it's been tested on more TVs. Without an output device, videos with sound in Safari (YouTube
+  included) won't play; the [null output device](malum-audio/README.md#null-output-device) gives them one
+  that discards the audio.
+- In Safari, some icons and button backgrounds are missing (YouTube's player controls, for example). macOS
+  doesn't let Safari's graphics process load our Metal plug-in from where it's installed, so pages draw without
+  the GPU.
 - An "XProtect is damaged" alert shows up on the desktop. You can dismiss it.
 - The first boot after setup is slow on an SD card while Spotlight indexes and caches get built. Later boots are
   much faster. `sudo mdutil -a -i off` helps.
-- Setup Assistant can keep relaunching over a black screen. [Issue #1](https://github.com/Cam396/ProjectMalum/issues/1)
-  has the fix that worked.
+- On a system set up by hand, Setup Assistant can keep relaunching over a black screen.
+  [Issue #1](https://github.com/Cam396/ProjectMalum/issues/1) has the fix that worked; images built with an
+  account already include it.
+- Don't install macOS updates or Rapid Security Responses. They'd replace the kernel and system files Malum boots
+  with, so new images don't fetch them automatically; those fixes come with a new Malum image. XProtect and
+  Gatekeeper data still update by themselves.
+- Don't expect copy-protected (FairPlay) streaming video to play. The macOS service behind it, `lskdd`, quits
+  right after every start on a Pi, so new images turn it off.
+  [Details](docs/DAEMON-DIET.md#lskdd-and-protected-video), and how to do the same on a running install.
 - The App Store and Apple ID sign-in are untested and probably won't work.
 
 ## How it works
@@ -80,7 +89,8 @@ pile of custom system registers. The Cortex-A76 has none of that.
 
 - `malum-xlate` rewrites the stock kernelcache ahead of time. PAC instructions become plain ones, and the
   AIC/timer/UART code gets pointed at the Pi's GIC-400, ARM generic timers and PL011. A small EL2 stub
-  (about 8 KiB) traps WFI, PSCI calls and a few system registers. Stage-2 stays off (`HCR_EL2.VM = 0`).
+  (about 8 KiB) handles PSCI calls and a few system registers. The kernel takes its interrupts from the GIC
+  itself; EL2 only passes them on if a core fails the delivery check at boot. Stage-2 stays off (`HCR_EL2.VM = 0`).
 - `malum-kext` is a kernel extension with drivers for the SD controller, NVMe, Ethernet, USB, HDMI, the
   VideoCore mailbox, the clock, the fan and the GPU. It's freestanding C++20 built with `-Werror`.
 - `malum-metal` is a Metal driver plug-in for the V3D GPU, and `malum-air2v3d` compiles Apple's AIR shader
@@ -105,6 +115,25 @@ pile of custom system registers. The Cortex-A76 has none of that.
 ![The Metal 3D benchmark running on the Pi's V3D GPU](docs/assets/malum-v3d-3d-hw.png)
 
 That's `malum_v3d_3d_game.m`. Every frame is deterministic, so you can reproduce this one exactly.
+
+### Desktop frame rate
+
+Frames per second that WindowServer put together at 1080p, before and after its render jobs on the desktop
+picture were merged. All of it is from one boot on 2026-12-21, overclocked (`malum_perf_sustain=3100/1250`), with a
+diagnostics build of the Metal plug-in that switches the change on and off. Each number is one run of 8 seconds,
+old and new in turn.
+
+| Workload | Before | After |
+|---|---|---|
+| 200 moving Core Animation layers | 45.0, 53.4 | 58.7, 58.7, 57.2 |
+| The same under a blurred view | 30.0, 29.6 | 42.6, 45.1 |
+| Scrolling a long page in Safari | 45.2 | 41.4, 53.4 |
+| A window redrawn with Core Graphics | 59.2, 57.6 | 55.1, 59.8 |
+| Dragging a window | 26.8, 24.2 | 29.6, 29.6, 27.7 |
+
+Core Graphics shows no gain, and scrolling varies too much between runs to say how much it gained. The first scroll
+run (9.7 before the change) is left out because Safari was still starting. Dragging a window is the slowest case and
+doesn't reach 60.
 
 ## Getting started
 

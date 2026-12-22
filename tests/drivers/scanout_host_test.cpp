@@ -7,10 +7,10 @@
 #include <cstdio>
 #include <initializer_list>
 
-using namespace ravyn::display::scanout;
+using namespace malum::display::scanout;
 
 static void display_scaling() {
-    using namespace ravyn::display;
+    using namespace malum::display;
     constexpr Raster hd{1920, 1080, 7680}, qhd{2560, 1440, 10240};
     constexpr auto bytes = 1280 * 720 * 4;
     constexpr auto frame = Raster::for_copy(1280, 720, qhd, bytes);
@@ -59,8 +59,8 @@ static void display_scaling() {
 }
 
 static void cursor_scaling() {
-    using namespace ravyn::display::cursor;
-    using namespace ravyn::display::hvs;
+    using namespace malum::display::cursor;
+    using namespace malum::display::hvs;
     static_assert(banks * bank_bytes == 192 * 1024);
     // Replay the 26B131 cursor rectangles, including the letterboxed mode.
     for (unsigned n : {64, 85, 128, 192, 230, 256, 512}) {
@@ -84,7 +84,7 @@ static void cursor_scaling() {
     Snapshot image{nullptr, {25, 30, 192, 192}, 128, 128};
     for (unsigned port : {0, 1})
         for (unsigned control : {0x490cc007u, 0x4900c007u}) {
-            const ravyn::display::cursor::Plane plane(image, 1920, 1080, 0x12abc00000ull, control, port, 0x690);
+            const malum::display::cursor::Plane plane(image, 1920, 1080, 0x12abc00000ull, control, port, 0x690);
             assert(plane.size == 18 && plane.words[0] == 0x52004007u);
             assert(plane.words[1] == (30u << 16 | 25) && plane.words[2] == 0x2000fff0u);
             assert(plane.words[3] == 0x00bf00bfu && plane.words[4] == 0x007f007fu);
@@ -97,17 +97,17 @@ static void cursor_scaling() {
                 assert(plane.words[i] == 0x690);
         }
     image.rect = {-3, -7, 192, 192};
-    const ravyn::display::cursor::Plane clipped(image, 1920, 1080, 0, 0x490cc007, 0, 0x690);
+    const malum::display::cursor::Plane clipped(image, 1920, 1080, 0, 0x490cc007, 0, 0x690);
     assert(clipped.words[1] == 0 && clipped.words[3] == (184u << 16 | 188));
     assert(clipped.words[7] == 4 * 512 + 4);
     image.rect = {1919, 1079, 256, 64};
-    const ravyn::display::cursor::Plane mixed(image, 1920, 1080, 0, 0x490cc007, 0, 0x690);
+    const malum::display::cursor::Plane mixed(image, 1920, 1080, 0, 0x490cc007, 0, 0x690);
     assert(mixed.size == mixed.limit && mixed.words[3] == 0);
     assert(mixed.words[11] == 0x02000000 && mixed.words[12] == 32767);
 }
 
 static void cursor_plane() {
-    using namespace ravyn::display::cursor;
+    using namespace malum::display::cursor;
     uint32_t record[0x6e0 / 4]{};
     record[0x14c / 4] = mask;
     record[0xa0 / 4] = 37;
@@ -147,7 +147,7 @@ static void cursor_plane() {
     src.pitch = 16;
     assert(!frame.accepts(src, bgra));
     const auto place = [](Rect r) {
-        return ravyn::display::cursor::Plane({nullptr, r, r.width, r.height}, 10, 8, 0, 0x490cc007, 0, 0x690);
+        return malum::display::cursor::Plane({nullptr, r, r.width, r.height}, 10, 8, 0, 0x490cc007, 0, 0x690);
     };
     const auto pos = place(frame.destination);
     assert(pos.size == 9 && pos.words[0] == 0x4900c007);
@@ -228,21 +228,21 @@ static void compositing() {
 }
 
 static void receipts() {
-    using ravyn::display::SwapReceipts;
+    using malum::display::SwapReceipts;
     SwapReceipts client{};
     constexpr uint64_t poll = 0x80000001ULL;
     assert(!client.ready(0, 1) && !client.ready(0, poll));
     assert(client.begin() == 1 && !client.begin());
     assert(!client.claim(0) && !client.claim(2) && !client.claim(0x100000001ULL));
     assert(client.claim(1));
-    client.complete();
+    client.complete(1);
     assert(client.ready(1, 1) && !client.ready(0x100000001ULL, poll));
     assert(!client.ready(1, 0x100000001ULL));
     assert(!client.claim(1));
     assert(client.begin() == 2 && !client.claim(1) && client.claim(2)); // cancel
     assert(!client.ready(2, poll) && client.ready(1, poll));
     assert(client.begin() == 3 && client.claim(3));
-    client.complete();
+    client.complete(3);
     assert(!client.ready(1, 1) && client.ready(1, 0x80000000ULL));
     for (unsigned i = 4; i <= 18; ++i) {
         assert(client.begin() == i);
@@ -254,11 +254,41 @@ static void receipts() {
     assert(!client.ready(3, poll) && client.ready(3, 1));
     SwapReceipts wrap{UINT32_MAX, UINT32_MAX, 0xffff, false};
     assert(wrap.begin() == 1 && !wrap.ready(UINT32_MAX, poll) && !wrap.ready(1, poll));
+    wrap.complete(UINT32_MAX); // presented across the wrap
+    wrap.complete(0);
     assert(!wrap.accepted && !wrap.history);
+
+    // A pointer swap overtakes the desktop swap that is still being presented.
+    SwapReceipts overlap{};
+    assert(overlap.begin() == 1 && overlap.claim(1) && overlap.begin() == 2);
+    assert(!overlap.ready(1, poll) && !overlap.ready(2, poll));
+    assert(overlap.claim(2));
+    overlap.complete(2);
+    assert(overlap.ready(2, poll) && !overlap.ready(1, poll));
+    overlap.complete(1);
+    assert(overlap.ready(1, poll) && overlap.ready(2, poll) && overlap.accepted == 2);
+
+    // More pointer swaps than the history holds went by: no receipt, and none for another ticket.
+    SwapReceipts late{};
+    assert(late.begin() == 1 && late.claim(1));
+    for (unsigned i = 2; i <= 18; ++i) {
+        assert(late.begin() == i && late.claim(i));
+        late.complete(i);
+    }
+    const auto before = late.history;
+    late.complete(1);
+    assert(late.accepted == 18 && late.history == before && !late.ready(1, poll));
+}
+
+static void call_times() {
+    malum::display::CallTimes t{};
+    for (const uint64_t us : {0, 999, 1000, 7999, 8000, 45000})
+        t.add(us);
+    assert(t.calls == 6 && t.total_us == 62998 && t.over_1ms == 4 && t.over_8ms == 2);
 }
 
 static void conversion_history() {
-    ravyn::display::ConversionHistory history{};
+    malum::display::ConversionHistory history{};
     history.copy_attempt(true);
     assert(history.acquire());     // cold even after a rejection
     history.copy_attempt(true);
@@ -284,7 +314,7 @@ static void conversion_history() {
 }
 
 static void swap_timing() {
-    using namespace ravyn::display;
+    using namespace malum::display;
     ConversionHistory history{};
     history.acquire();
     history.held_swap(false);
@@ -358,7 +388,7 @@ static void software_frame() {
 }
 
 static void observations() {
-    ravyn::display::ScanoutStats counters{};
+    malum::display::ScanoutStats counters{};
     counters.settle(true);  // no pending primary change
     counters.arm();
     counters.settle(true);
@@ -383,7 +413,7 @@ static void observations() {
     counters.gap(7);
     counters.gap(UINT32_MAX);
     assert(counters.gaps[0] == 0 && counters.gaps[1] == 1 && counters.gaps[2] == 1 && counters.gaps[3] == 2);
-    using ravyn::display::scanout::plane_scans;
+    using malum::display::scanout::plane_scans;
     assert(plane_scans(0x12345000u, 0x412345000ull) && !plane_scans(0x12345000u, 0) &&
            !plane_scans(0x12346000u, 0x12345000u) && plane_scans(0xc2345000u, 0x2345000u));
 }
@@ -397,6 +427,7 @@ int main() {
     observations();
     conversion_history();
     receipts();
+    call_times();
     compositing();
     alignas(8) uint32_t framebuffer[16]{};
     const Canvas target{reinterpret_cast<uint8_t *>(framebuffer), 5, 2, 32};

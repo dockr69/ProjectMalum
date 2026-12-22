@@ -1,7 +1,7 @@
 /* SC8280XP thermal guard and EPSS report; see q8b_thermal.hpp for the registers and their sources. */
 #include "q8b_thermal.hpp"
 
-namespace ravyn::q8b_thermal {
+namespace malum::q8b_thermal {
 
 namespace {
 
@@ -157,4 +157,4 @@ void report_cpu(const Bus &b) noexcept {
     }
 }
 
-} // namespace ravyn::q8b_thermal
+} // namespace malum::q8b_thermal

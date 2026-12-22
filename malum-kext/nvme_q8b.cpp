@@ -11,7 +11,7 @@
 #include "q8b_devtree.hpp"
 #include "vma2_kpi.hpp"
 
-namespace ravyn::nvme_q8b {
+namespace malum::nvme_q8b {
 
 namespace {
 
@@ -83,4 +83,4 @@ bool register_nvme() noexcept {
     return true;
 }
 
-} // namespace ravyn::nvme_q8b
+} // namespace malum::nvme_q8b

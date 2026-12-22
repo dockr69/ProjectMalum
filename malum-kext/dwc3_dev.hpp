@@ -8,7 +8,7 @@
 
 #include <stdint.h>
 
-namespace ravyn::dwc3 {
+namespace malum::dwc3 {
 
 struct Mmio {
     uint32_t (*rd)(uint32_t off) noexcept;
@@ -42,4 +42,4 @@ usbdev_q8b::UsbHw dev_backend() noexcept;
 /* One pass over the pending events; reports them through usbdev_q8b::on_* with the lock released. */
 void dev_poll() noexcept;
 
-} // namespace ravyn::dwc3
+} // namespace malum::dwc3

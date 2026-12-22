@@ -3,7 +3,7 @@
 #include "cyw43455_station.hpp"
 #include "wifi_native_wcl_scan.hpp"
 
-namespace ravyn::wifi_native::native {
+namespace malum::wifi_native::native {
 namespace {
 
 constexpr unsigned kCandidateCount = 0x214, kCandidateFirst = 0x218, kCandidateStride = 18;
@@ -71,4 +71,27 @@ JoinRequestResult read_wcl_join_request(ByteView wire, WclJoinRequest &out) noex
     return JoinRequestResult::Valid;
 }
 
-} // namespace ravyn::wifi_native::native
+void plan_join_channels(const WclJoinRequest &request, const FirmwareScanChannels &allowed,
+                        JoinChannels &out) noexcept {
+    out.asked_count = out.listened_count = out.everywhere_count = 0;
+    for (unsigned index = 0; index < allowed.count && index < kFirmwareScanChannelMax; ++index) {
+        const auto channel = allowed.entries[index];
+        const bool ask = (channel.flags & kChannelActive) != 0;
+        if (ask) out.everywhere[out.everywhere_count++] = channel.chanspec;
+        for (unsigned item = 0; item < request.candidate_count; ++item) {
+            WclJoinCandidate candidate{};
+            if (!request.candidate_at(item, candidate)) continue;
+            const auto band = (candidate.chanspec & 0xc000u) == 0xc000u ? kChannel5Ghz : kChannel2Ghz;
+            if (primary_scan_chanspec(wcl_primary_channel(candidate.chanspec), band) != channel.chanspec)
+                continue;
+            // Each channel is visited once and a request has at most 10 candidates, so this fits.
+            if (ask)
+                out.asked[out.asked_count++] = channel.chanspec;
+            else
+                out.listened[out.listened_count++] = channel.chanspec;
+            break;
+        }
+    }
+}
+
+} // namespace malum::wifi_native::native

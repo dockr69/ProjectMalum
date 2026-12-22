@@ -20,7 +20,7 @@
 
 #include "gpu_a690_service.hpp"
 
-namespace ravyn::a690uc {
+namespace malum::a690uc {
 
 enum : uint32_t { kGetParam = 0, kGemNew = 1, kGemInfo = 2, kGemClose = 3, kSubmit = 4, kWait = 5, kSelectors = 6 };
 inline constexpr uint32_t kMaxWaitUs = 10u * 1000u * 1000u, kWaitPollUs = 50;
@@ -63,4 +63,4 @@ constexpr uint32_t to_ioreturn(int rc) noexcept {
 /* a690svc error codes; kInval for an unknown selector or a malformed call. */
 int dispatch(a690svc::Service &svc, uint32_t client, Call &call) noexcept;
 
-} // namespace ravyn::a690uc
+} // namespace malum::a690uc

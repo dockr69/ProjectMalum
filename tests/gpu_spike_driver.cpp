@@ -20,9 +20,9 @@
 #include <utility>
 #include <vector>
 
-using namespace ravyn::gpu_spike;
-namespace gpu_smmu = ravyn::gpu_smmu;
-namespace gmu = ravyn::gmu;
+using namespace malum::gpu_spike;
+namespace gpu_smmu = malum::gpu_smmu;
+namespace gmu = malum::gmu;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \
@@ -135,7 +135,7 @@ uint32_t gpu_word(uint64_t iova) {
 
 /* CP_EXEC_CS as cs_iota would run it: only when the shader, its descriptor and the IB came through the GPU's
  * tables with the page rights the hardware needs. A model of the plumbing, not of the shader cores. */
-bool code_is(uint64_t code, const ravyn::a690cs::Program &p) {
+bool code_is(uint64_t code, const malum::a690cs::Program &p) {
     for (uint32_t i = 0; i < p.code_dwords; ++i)
         if (gpu_word(code + 4 * i) != p.code[i]) return false;
     return true;
@@ -154,10 +154,10 @@ void exec_cs() {
     const uint64_t code = reg64(Win::Gpu, 0xa9b4), desc = reg64(Win::Gpu, 0xa9f2);
     const uint32_t global = reg(Win::Gpu, 0xb991 * 4);
     if (!g.cs_runs || !unpriv_readable(code)) return;
-    if (code_is(code, ravyn::gpu_iota::kProgram)) {
+    if (code_is(code, malum::gpu_iota::kProgram)) {
         for (uint32_t i = 0; i < global; ++i)
             if (uint32_t *o = uav_elem(desc, 0, i)) *o = i * 3 + 7;
-    } else if (code_is(code, ravyn::gpu_saxpy::kProgram)) {
+    } else if (code_is(code, malum::gpu_saxpy::kProgram)) {
         const uint64_t src = g.const_src[4]; /* alpha: c4.x, pushed from the constant buffer */
         float a = 0;
         if (src && unpriv_readable(src)) {
@@ -176,7 +176,7 @@ void exec_cs() {
     }
 }
 
-bool code_is(uint64_t code, const ravyn::a690draw::Shader &sh) {
+bool code_is(uint64_t code, const malum::a690draw::Shader &sh) {
     for (uint32_t i = 0; i < sh.code_dwords; ++i)
         if (gpu_word(code + 4 * i) != sh.code[i]) return false;
     return true;
@@ -190,10 +190,10 @@ void exec_draw(uint64_t iova, uint32_t at) {
     const uint64_t vs = reg64(Win::Gpu, 0xa81c), fs = reg64(Win::Gpu, 0xa983);
     const uint32_t w0 = gpu_word(iova + 4 * (at + 1)), verts = gpu_word(iova + 4 * (at + 3));
     if (!g.draw_runs || w0 != (8u | 2u << 6) || verts != 2 || !unpriv_readable(vs) || !unpriv_readable(fs)) return;
-    if (!code_is(vs, ravyn::gpu_rect_vs::kShader) || !code_is(fs, ravyn::gpu_green_fs::kShader)) return;
-    if ((reg(Win::Gpu, 0xa001 * 4) & 0xff) != ravyn::gpu_rect_vs::kShader.in_regid ||
-        (reg(Win::Gpu, 0xa803 * 4) & 0xff) != ravyn::gpu_rect_vs::kShader.out_regid ||
-        reg(Win::Gpu, 0xa98e * 4) != ravyn::gpu_green_fs::kShader.out_regid || !(reg(Win::Gpu, 0x8000 * 4) & 0x100) ||
+    if (!code_is(vs, malum::gpu_rect_vs::kShader) || !code_is(fs, malum::gpu_green_fs::kShader)) return;
+    if ((reg(Win::Gpu, 0xa001 * 4) & 0xff) != malum::gpu_rect_vs::kShader.in_regid ||
+        (reg(Win::Gpu, 0xa803 * 4) & 0xff) != malum::gpu_rect_vs::kShader.out_regid ||
+        reg(Win::Gpu, 0xa98e * 4) != malum::gpu_green_fs::kShader.out_regid || !(reg(Win::Gpu, 0x8000 * 4) & 0x100) ||
         (reg(Win::Gpu, 0x8822 * 4) & 0xff) != 48 || ((reg(Win::Gpu, 0x8800 * 4) >> 22) & 3) != 3 || g.npending == 4)
         return;
     const uint32_t br = reg(Win::Gpu, 0x80f1 * 4), sw = (br & 0xffff) + 1, sh = (br >> 16) + 1;
@@ -730,22 +730,22 @@ bool service_on_bringup() {
     const Env e2 = env();
     const Outcome o = run(e2, fw(), Request{9, true}, &g_h);
     CHECK(o.reached == 9 && g_h.ring && g_h.fence && g_h.user_table == bank0_ttbr0());
-    namespace aq = ravyn::a690queue;
-    namespace svc = ravyn::a690svc;
+    namespace aq = malum::a690queue;
+    namespace svc = malum::a690svc;
     const gpu_smmu::Env smmu{nullptr, svc_alloc_table, svc_free_table, table_va, svc_flush, barrier};
     aq::Queue q(*g_h.ring, g_h.fence, g_h.fence_iova, g_h.info_iova, g_h.user_table,
                 aq::Env{nullptr, svc_kick, svc_now, svc_delay, svc_set_ttbr0});
-    svc::Service s(q, smmu, ravyn::a690vm::MemEnv{nullptr, svc_mem_alloc, svc_mem_free, svc_mem_phys},
+    svc::Service s(q, smmu, malum::a690vm::MemEnv{nullptr, svc_mem_alloc, svc_mem_free, svc_mem_phys},
                    svc::ObjEnv{nullptr, svc_obj_alloc, svc_obj_free});
     uint32_t c = 0, ib = 0, dst = 0;
     uint64_t ib_iova = 0, dst_iova = 0;
     CHECK(s.open(c) == svc::kOk);
     CHECK(s.gem_new(c, 0x1000, svc::kMsmBoGpuReadOnly, ib, ib_iova) == svc::kOk);
     CHECK(s.gem_new(c, 0x1000, 0, dst, dst_iova) == svc::kOk);
-    ravyn::a690vm::BoInfo bi{};
+    malum::a690vm::BoInfo bi{};
     CHECK(s.gem_info(c, ib, bi) == svc::kOk);
     auto *words = reinterpret_cast<uint32_t *>(table_va(nullptr, bi.cookie)); /* the CPU view of the buffer */
-    namespace ring = ravyn::gpu_ring;
+    namespace ring = malum::gpu_ring;
     const uint32_t prog[] = {ring::pkt7(ring::CP_MEM_WRITE, 3), uint32_t(dst_iova), uint32_t(dst_iova >> 32),
                              0x600dcafe,
                              ring::pkt7(ring::CP_MEM_WRITE, 3), uint32_t(ib_iova), uint32_t(ib_iova >> 32),
@@ -783,19 +783,19 @@ bool recovery_after_hang() {
     reg(Win::Smmu, 0x800 + 4) = 0x80000000u | 0x7u; /* a firmware stream match at SMR 1: ours are 0, 2 and 3 */
     g_h = Handoff{};
     CHECK(run(e, fw(), Request{9, true}, &g_h).reached == 9 && g_h.recover);
-    namespace aq = ravyn::a690queue;
-    namespace svc = ravyn::a690svc;
-    namespace ring = ravyn::gpu_ring;
+    namespace aq = malum::a690queue;
+    namespace svc = malum::a690svc;
+    namespace ring = malum::gpu_ring;
     const gpu_smmu::Env smmu{nullptr, svc_alloc_table, svc_free_table, table_va, svc_flush, barrier};
     aq::Queue q(*g_h.ring, g_h.fence, g_h.fence_iova, g_h.info_iova, g_h.user_table,
                 aq::Env{nullptr, svc_kick, svc_now, svc_delay, svc_set_ttbr0});
-    svc::Service s(q, smmu, ravyn::a690vm::MemEnv{nullptr, svc_mem_alloc, svc_mem_free, svc_mem_phys},
+    svc::Service s(q, smmu, malum::a690vm::MemEnv{nullptr, svc_mem_alloc, svc_mem_free, svc_mem_phys},
                    svc::ObjEnv{nullptr, svc_obj_alloc, svc_obj_free});
     uint32_t c = 0, ib = 0, dst = 0, fence = 0;
     uint64_t ib_iova = 0, dst_iova = 0;
     CHECK(s.open(c) == svc::kOk && s.gem_new(c, 0x1000, svc::kMsmBoGpuReadOnly, ib, ib_iova) == svc::kOk);
     CHECK(s.gem_new(c, 0x1000, 0, dst, dst_iova) == svc::kOk);
-    ravyn::a690vm::BoInfo bi{};
+    malum::a690vm::BoInfo bi{};
     CHECK(s.gem_info(c, ib, bi) == svc::kOk);
     auto *words = reinterpret_cast<uint32_t *>(table_va(nullptr, bi.cookie));
     const uint32_t prog[] = {ring::pkt7(ring::CP_MEM_WRITE, 3), uint32_t(dst_iova), uint32_t(dst_iova >> 32),
@@ -978,22 +978,22 @@ bool real_firmware(const char *sqe_path, const char *gmu_path) {
     CHECK(sqe.size() >= 8 && gmu_img.size() >= 16);
     const Env e = env();
     const Firmware f{sqe.data(), sqe.size(), gmu_img.data(), gmu_img.size()};
-    ravyn::gmu::Block b[64];
+    malum::gmu::Block b[64];
     size_t n = 0;
-    CHECK(ravyn::gmu::parse_image(gmu_img.data(), gmu_img.size(), b, 64, &n) == ravyn::gmu::kOk);
+    CHECK(malum::gmu::parse_image(gmu_img.data(), gmu_img.size(), b, 64, &n) == malum::gmu::kOk);
     for (size_t i = 0; i < n; ++i)
-        if (b[i].dest == ravyn::gmu::Dest::Itcm && b[i].va == 0)
+        if (b[i].dest == malum::gmu::Dest::Itcm && b[i].va == 0)
             g.itcm0 = uint32_t(gmu_img[b[i].payload]) | uint32_t(gmu_img[b[i].payload + 1]) << 8 |
                       uint32_t(gmu_img[b[i].payload + 2]) << 16 | uint32_t(gmu_img[b[i].payload + 3]) << 24;
     const Outcome o = run(e, f, Request{12, true});
     CHECK(o.reached == 12 && o.err == kOk);
     for (size_t i = 0; i < n; ++i) { /* every loadable block where the GMU will look for it */
-        const ravyn::gmu::Block &blk = b[i];
-        if (blk.dest == ravyn::gmu::Dest::Memory) {
+        const malum::gmu::Block &blk = b[i];
+        if (blk.dest == malum::gmu::Dest::Memory) {
             const uint8_t *m = translate(1, 0, blk.va);
             CHECK(m && std::memcmp(m, gmu_img.data() + blk.payload, blk.size) == 0);
-        } else if (blk.dest == ravyn::gmu::Dest::Dtcm) {
-            CHECK(reg(Win::Gmu, 0x7000 + (blk.va - ravyn::gmu::kDtcmBase)) ==
+        } else if (blk.dest == malum::gmu::Dest::Dtcm) {
+            CHECK(reg(Win::Gmu, 0x7000 + (blk.va - malum::gmu::kDtcmBase)) ==
                   (uint32_t(gmu_img[blk.payload]) | uint32_t(gmu_img[blk.payload + 1]) << 8 |
                    uint32_t(gmu_img[blk.payload + 2]) << 16 | uint32_t(gmu_img[blk.payload + 3]) << 24));
         }

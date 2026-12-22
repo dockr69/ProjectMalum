@@ -21,7 +21,7 @@
 #include "gpu_ring.hpp"
 #include "gpu_smmu.hpp"
 
-namespace ravyn::a690vm {
+namespace malum::a690vm {
 
 enum : int { kOk = 0, kNoEnt = -2, kNoMem = -12, kBusy = -16, kInval = -22, kNoSpc = -28, kTimeout = -60 };
 
@@ -112,4 +112,4 @@ private:
     Slot slots_[kMaxBos]{};
 };
 
-} // namespace ravyn::a690vm
+} // namespace malum::a690vm

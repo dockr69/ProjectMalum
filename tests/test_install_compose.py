@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -184,6 +185,18 @@ class TestCompose(Base):
         self.assertEqual(roles["xART"], [apfs_xart.XART_ROLE])
         self.assertLess(os.stat(out).st_blocks * 512, 70 * MIB)  # sparse
 
+    def test_short_writes_leave_no_holes(self) -> None:
+        real = os.pwrite
+
+        def short(fd, data, offset):
+            return real(fd, data[: max(1, len(data) // 2)], offset)
+
+        with mock.patch.object(compose.os, "pwrite", short):
+            out = self.compose()[0]
+        with out.open("rb") as f:
+            f.seek(self.info["payload_at"])
+            self.assertEqual(f.read(len(self.info["payload"])), self.info["payload"])
+
     def test_two_drives_get_different_guids_unless_kept(self) -> None:
         a = self.compose(96 * MIB)[1]
         b = self.compose(100 * MIB)[1]
@@ -223,6 +236,11 @@ class TestCompose(Base):
     def test_boot_files_must_not_bring_cmdline(self) -> None:
         with self.assertRaises(compose.ComposeError):
             compose.boot_partition_files(dict(fx.BOOT_FILES, **{"cmdline.txt": b"x"}), "0" * 32, None)
+
+    def test_boot_gets_no_nvram_store(self) -> None:
+        """With the file there, the kext writes to BOOT. Saving has not run on a Pi yet, so it is asked for."""
+        files = compose.boot_partition_files(dict(fx.BOOT_FILES), "0" * 32, {})
+        self.assertNotIn("PI5NVRAM.BIN", files)
 
 
 if __name__ == "__main__":

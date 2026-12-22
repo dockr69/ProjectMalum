@@ -5,7 +5,7 @@
 #include <cstdio>
 
 using namespace fake;
-using namespace ravyn::a690uc;
+using namespace malum::a690uc;
 
 #define CHECK(e)                                                                                             \
     do {                                                                                                     \

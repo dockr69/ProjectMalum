@@ -10,6 +10,7 @@ trees and base images also download on Linux, with urllib.
 from __future__ import annotations
 
 import base64
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -28,6 +29,7 @@ from pathlib import Path
 
 import fetch_macos27_rootfs as wkms
 import install_events as events
+import radio_firmware
 
 BUILD = "26B131"
 VERSION = "27.2.1"
@@ -361,10 +363,16 @@ def decrypt(src, total: int, key: bytes, out, label: str) -> str:
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     plain = hashlib.sha256()
 
+    failed = []
+
     def drain() -> None:
-        for chunk in iter(lambda: proc.stdout.read(CHUNK), b""):
-            plain.update(chunk)
-            out.write(chunk)
+        try:
+            for chunk in iter(lambda: proc.stdout.read(CHUNK), b""):
+                plain.update(chunk)
+                out.write(chunk)
+        except OSError as error:
+            failed.append(error)
+            proc.kill()  # or aea, and with it the writer below, waits for a reader that is gone
 
     reader = threading.Thread(target=drain)
     reader.start()
@@ -373,9 +381,12 @@ def decrypt(src, total: int, key: bytes, out, label: str) -> str:
     except BrokenPipeError:
         pass
     finally:
-        proc.stdin.close()
+        with contextlib.suppress(BrokenPipeError):
+            proc.stdin.close()
         code = proc.wait()
         reader.join()
+    if failed:
+        raise MediaError(f"writing the decrypted {label} failed: {failed[0]}")
     if code:
         raise MediaError(f"aea decrypt failed for {label} (exit {code}). Run again; the IPSW is kept")
     return "sha256:" + plain.hexdigest()
@@ -394,8 +405,7 @@ def extract_images(ipsw: Path, images: Path) -> dict:
             if pinned and verified(out, want, name):
                 result[name] = want
                 continue
-            if not pinned and out.is_file() and _stamp(out).is_file() and \
-                    json.loads(_stamp(out).read_text()) == _identity(out, want):
+            if not pinned and stamped(out, want):
                 result[name] = want
                 continue
             free = shutil.disk_usage(images).free
@@ -438,10 +448,27 @@ def fetch_dtbs(directory: Path) -> list:
     return sorted(DTBS)
 
 
+def fetch_radio(directory: Path) -> Path:
+    """The pinned Wi-Fi and Bluetooth firmware from Raspberry Pi's repositories, cached in directory."""
+    directory.mkdir(parents=True, exist_ok=True)
+    for name, (url, sha) in radio_firmware.SOURCES.items():
+        out, part = directory / name, directory / (name + ".part")
+        if verified(out, "sha256:" + sha, name):
+            continue
+        part.unlink(missing_ok=True)
+        try:
+            fetch(url, part, None, name)
+            if not verified(part, "sha256:" + sha, name):
+                raise MediaError("it doesn't match its pinned SHA-256")
+        except MediaError as error:
+            part.unlink(missing_ok=True)
+            raise MediaError(f"could not fetch {name}: {error}") from None
+        publish(part, out, "sha256:" + sha)
+    return directory
+
+
 def dtbs_cached(directory: Path) -> bool:
-    return all(_stamp(directory / name).is_file() and (directory / name).is_file() and
-               json.loads(_stamp(directory / name).read_text()) ==
-               _identity(directory / name, "sha256:" + sha) for name, sha in DTBS.items())
+    return all(stamped(directory / name, "sha256:" + sha) for name, sha in DTBS.items())
 
 
 def stamped(path: Path, digest: str) -> bool:

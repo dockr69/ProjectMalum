@@ -8,7 +8,7 @@
 #include "gpu_a690_pm4.hpp"
 #include "gpu_ring.hpp"
 
-namespace ravyn::a690cs {
+namespace malum::a690cs {
 
 namespace {
 
@@ -189,4 +189,4 @@ size_t emit_dispatch(uint32_t *ib, size_t cap, const Program &p, const Dispatch 
     return o.done();
 }
 
-} // namespace ravyn::a690cs
+} // namespace malum::a690cs

@@ -5,7 +5,7 @@
 
 #include "usb_hw.hpp"
 
-namespace ravyn::usbdev_q8b {
+namespace malum::usbdev_q8b {
 
 /* Registers the controller's OSMetaClass (idempotent; start calls it again). */
 bool register_classes() noexcept;
@@ -17,4 +17,4 @@ bool start(const UsbHw &hw) noexcept;
 /* Before power goes away (shutdown_q8b): off the bus and the controller halted; later goOnBus calls fail. */
 void quiesce() noexcept;
 
-} // namespace ravyn::usbdev_q8b
+} // namespace malum::usbdev_q8b

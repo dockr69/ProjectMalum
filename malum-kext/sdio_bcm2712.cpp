@@ -17,7 +17,7 @@
 #include "vma2_kpi.hpp"
 #include "wifi_sdio_perf.hpp"
 
-namespace ravyn::sdio {
+namespace malum::sdio {
 
 namespace {
 
@@ -643,11 +643,6 @@ bool is_ready() noexcept {
     return g_host && g_host->ready;
 }
 
-const CardInfo &card_info() noexcept {
-    static const CardInfo kEmpty{};
-    return g_host ? g_host->info : kEmpty;
-}
-
 bool cmd52_read(uint8_t func, uint32_t addr, uint8_t &out_val) noexcept {
     if (!g_host || !g_host->ready) return false;
     kpi_IOLockLock(g_host->lock);
@@ -681,17 +676,9 @@ bool set_func_enable(uint8_t func, bool enable, uint32_t timeout_ms) noexcept {
     return ok;
 }
 
-bool set_func_block_size(uint8_t func, uint16_t block_size) noexcept {
-    if (!g_host || !g_host->ready) return false;
-    kpi_IOLockLock(g_host->lock);
-    const bool ok = set_func_block_size_locked(func, block_size);
-    kpi_IOLockUnlock(g_host->lock);
-    return ok;
-}
-
 bool card_irq_pending() noexcept {
     if (!g_host || !g_host->ready) return false;
     return (g_host->mmio.rd32(kRegIntStatus) & 0x00000100u) != 0u;
 }
 
-} // namespace ravyn::sdio
+} // namespace malum::sdio

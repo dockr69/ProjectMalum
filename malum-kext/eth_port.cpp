@@ -2,7 +2,7 @@
 #include "eth_port.hpp"
 #include "usb_mac.hpp"
 
-namespace ravyn::eth {
+namespace malum::eth {
 
 void derive_mac(const uint8_t *serial, size_t n, uint32_t port, uint8_t out[6]) noexcept {
     uint8_t buf[64 + 5];
@@ -119,4 +119,4 @@ uint32_t bring_up_all(const EthHw &hw, const Family &fam, Port *ports, const uin
     return mask;
 }
 
-} // namespace ravyn::eth
+} // namespace malum::eth

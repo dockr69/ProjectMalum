@@ -29,14 +29,14 @@ uint32_t sleep_cb(void *, uint32_t us) {
 uint32_t call(void *ctx, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t *nout,
               const void *sin, size_t sin_size) {
     Conn &c = *static_cast<Conn *>(ctx);
-    ravyn::a690uc::Call k{sel, in, nin, out, nout ? *nout : 0, sin, sin_size, nullptr, sleep_cb};
-    const int rc = ravyn::a690uc::dispatch(*g_fx->svc, c.client, k);
+    malum::a690uc::Call k{sel, in, nin, out, nout ? *nout : 0, sin, sin_size, nullptr, sleep_cb};
+    const int rc = malum::a690uc::dispatch(*g_fx->svc, c.client, k);
     if (nout) *nout = k.nout;
-    return ravyn::a690uc::to_ioreturn(rc);
+    return malum::a690uc::to_ioreturn(rc);
 }
 void *map(void *ctx, uint32_t handle, uint64_t *size) {
     Conn &c = *static_cast<Conn *>(ctx);
-    ravyn::a690vm::BoInfo bi{};
+    malum::a690vm::BoInfo bi{};
     if (g_fx->svc->gem_info(c.client, handle, bi) != kOk) return nullptr;
     auto &m = c.mem[handle];
     m.assign(bi.size, 0);

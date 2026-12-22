@@ -115,7 +115,8 @@ On Linux:
   write one. Image files need neither.
 - Free space for one composed image's data, about 18 GB, plus the unpacked base if it came packed
   or by URL.
-- Network access for the five device trees, unless they're cached or you pass `--boot-from-base`.
+- Network access for the five device trees and the radio firmware, unless they're cached or you pass
+  `--boot-from-base`.
 
 Both:
 
@@ -131,7 +132,7 @@ they are built on Linux (a Raspberry Pi running Raspberry Pi OS works). Follow
 
 ```bash
 python3 malum-xlate/malum_pack.py --trustcaches "$(ls build/macos27-rootfs/*.trustcache | paste -sd, -)" \
-  --extra-args "ravyn_pi5=1"
+  --extra-args "malum_pi5=1"
 ```
 
 Add `pi5_pcie_gen=3` to `--extra-args` for an NVMe drive. For the graphics desktop, add the Metal
@@ -163,7 +164,9 @@ On the Mac without `--base-image`:
 3. Fetches the five Pi 5 device trees from raspberrypi/firmware at a pinned commit and checks
    their SHA-256.
 4. Stages BOOT: the kernel as `kernel_2712.img`, the armstub and its notices, `config.txt` from
-   `config/pi5-usb.txt` (change it with `--config`) and the device trees.
+   `config/pi5-usb.txt` (change it with `--config`) and the device trees. It downloads the Wi-Fi and
+   Bluetooth firmware that Raspberry Pi OS uses (0.7 MB, pinned commits and SHA-256s) and writes it
+   into the staged kernel. See [Wi-Fi and Bluetooth](#wi-fi-and-bluetooth).
 5. Builds the disk image with `sudo` and `malum-xlate/build_nvme_image.py` (log in
    `<cache>/logs/`). This sets the xART volume role and the System+Data volume group on the Mac, so
    the Pi needs no single-user pass. It formats the first partition as FAT32 `BOOT`, copies the
@@ -174,6 +177,21 @@ On the Mac without `--base-image`:
 
 With `--base-image` (Linux, or a Mac that skips the build): check the base (size, SHA-256 once,
 layout, xART role, System+Data group), fetch the device trees, stage BOOT, compose, then steps 6 to 8.
+
+## Wi-Fi and Bluetooth
+
+Both work from macOS itself: join a network from the Wi-Fi menu or System Settings, pair a device in
+Bluetooth settings. They need firmware that isn't part of this project, so the installer fetches it:
+
+- By default from Raspberry Pi's `firmware-nonfree` and `bluez-firmware` repositories. If that fails,
+  the installer says so and goes on. The Pi then starts normally with Wi-Fi and Bluetooth off, and
+  running the same command again adds them.
+- `--radio-firmware DIR` takes the files from a directory: `brcmfmac43455-sdio.bin`, `.txt`,
+  `.clm_blob` and `BCM4345C0.hcd`. They must be the same versions.
+- `--no-radio-firmware` leaves them out.
+
+With `--boot-from-base` the kernel comes from the base image, with the firmware that was put in when it was
+built. The files keep their vendor's licence, see [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
 
 ## Accounts and SSH
 
@@ -331,11 +349,34 @@ the console means repacking the kernel; `cmdline.txt` does not select it, but `q
 the macOS serial log off. To capture a boot log,
 see [UART debugging](uart.md).
 
+Some older installs also run a root shell on the serial console (`com.ravyn.serialconsole`). It delays every
+shutdown by several seconds. On the Pi, `sudo ./scripts/malum-serial-shell.sh` fixes that and keeps the shell;
+`--undo` puts the old file back.
+
 ## Changing BOOT later
 
 BOOT is a FAT32 partition. Mount it on a Mac or Linux machine to replace the kernel or edit
 `config.txt`. Keep `root=PARTUUID=...` in `cmdline.txt` unchanged. `malum-install.json` records the
 hashes of the files as they were written.
+
+## NVRAM
+
+The Pi has no NVRAM chip for macOS, so variables (`nvram`, startup sound and volume, and what macOS itself
+stores there) last until the restart. The kext can keep them in `PI5NVRAM.BIN` on BOOT, a 64 KiB file.
+**Saving has only been tested on a computer so far, not on a Pi**, so `malum-install` does not create the file.
+To try it, back up BOOT, then run `sudo scripts/malum-nvram-store.sh` on the Pi, or
+`scripts/malum-nvram-store.sh <BOOT folder>` with the drive in another computer. `--status` shows whether
+the running kernel uses it and `--reset` empties it. Without the file the kext writes nothing to BOOT.
+
+- A change is on the drive about five seconds later, and at shutdown. While BOOT is mounted or open in
+  another program the kext does not write to it: the change waits until it is unmounted, or for the shutdown.
+- `boot-args`, `csr-active-config` and other variables that change security or how macOS starts are never
+  restored. They come from the kernel image and `cmdline.txt`.
+- The kext only overwrites the blocks of this file. If the file is deleted, moved or replaced while macOS
+  runs, it stops saving until the next restart.
+- The file must be on the drive macOS runs from. With the kernel loaded over the network that still works;
+  with root on the network, variables last until the restart.
+- `malum_nvram_store=0` in `cmdline.txt` turns this off.
 
 ## When something fails
 

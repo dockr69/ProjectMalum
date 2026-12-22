@@ -82,7 +82,7 @@ AREAS = (
     Area("USB gadget (NCM)", re.compile(r"^\[Q8B-USB\]"),
          ok=_rx(r"network interface .* attached", r"configured \(configuration 1\)"),
          bad=_rx(r"(?i)failed|timed out")),
-    Area("USB host", re.compile(r"^\[(Q8B-USBH|RAVYN-USB)\]"),
+    Area("USB host", re.compile(r"^\[(Q8B-USBH|MALUM-USB)\]"),
          ok=_rx(r"xHCI\d ONLINE!"),
          bad=_rx(r"not powered/clocked", r"mapping GCC or apps_smmu failed", r"(?i)(?<!no )timeout|failed"),
          keep=_rx(r"GDSCR", r"stream 0x", r"VID", r"Published native IOHIDDevice", r"first HID report",

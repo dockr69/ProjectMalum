@@ -10,7 +10,7 @@
 #include <string>
 #include <vector>
 
-using namespace ravyn::dhcp;
+using namespace malum::dhcp;
 
 static std::vector<uint8_t> unhex(const char *s) {
     std::vector<uint8_t> out;

@@ -6,7 +6,7 @@
 
 #include "malum_platform.hpp"
 
-namespace ravyn::nvme_core {
+namespace malum::nvme_core {
 
 struct SmartHealth {
     bool valid;
@@ -88,4 +88,4 @@ bool shutdown_notify(uint32_t max_ms) noexcept;
 void query_info(ControllerInfo &out) noexcept;
 bool trim_range(uint64_t start_lba, uint32_t block_count) noexcept;
 
-} // namespace ravyn::nvme_core
+} // namespace malum::nvme_core

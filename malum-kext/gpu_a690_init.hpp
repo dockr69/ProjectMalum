@@ -13,7 +13,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-namespace ravyn::a690 {
+namespace malum::a690 {
 
 enum class Win : uint8_t { Gpu, Gmu };
 
@@ -56,4 +56,4 @@ inline constexpr uint32_t protect_slot(size_t i) noexcept {
 size_t hw_init_sequence(RegWrite *out, size_t cap) noexcept;
 inline constexpr size_t kHwInitWrites = 148;
 
-} // namespace ravyn::a690
+} // namespace malum::a690

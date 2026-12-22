@@ -6,7 +6,7 @@
 
 #include <stdint.h>
 
-namespace ravyn::usbdev::abi {
+namespace malum::usbdev::abi {
 
 /* _IOUSBDeviceIORequestTag, filled by IOUSBDeviceController::io() and handed to the ioGated hook. */
 inline constexpr uint32_t kReqEndpoint = 0;   /* u32 endpoint address, bit 7 = IN; io: str w25, [x0] */
@@ -56,4 +56,4 @@ inline constexpr char kInterfacesKey[] = "Interfaces";
 inline constexpr char kNcmControlFunction[] = "AppleUSBNCMControl";
 inline constexpr char kNcmDataFunction[] = "AppleUSBNCMData";
 
-} // namespace ravyn::usbdev::abi
+} // namespace malum::usbdev::abi

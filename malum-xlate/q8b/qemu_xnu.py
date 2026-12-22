@@ -101,7 +101,7 @@ class HidKick:
 
     def feed(self, text: str) -> None:
         self.buf += text
-        if not self.kicked and self.buf.count("[RAVYN-USB] Published native IOHIDDevice") >= 2:
+        if not self.kicked and self.buf.count("[MALUM-USB] Published native IOHIDDevice") >= 2:
             self.kicked = True
             time.sleep(1.0)  # the interrupt-IN transfers are armed right after publishing
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as mon:
@@ -208,10 +208,10 @@ def usb_host_checks(log: str) -> list[tuple[bool, str]]:
     The hold-back line comes only after the capacity was read."""
     return [
         ("[Q8B-USBH] test build: qemu-xhci at" in log, "qemu-xhci found on the ECAM"),
-        (re.search(r"\[RAVYN-USB\] xHCI0 ONLINE!", log) is not None, "xHCI controller running"),
+        (re.search(r"\[MALUM-USB\] xHCI0 ONLINE!", log) is not None, "xHCI controller running"),
         (len(re.findall(r"VID:PID=0627:0001 class=0", log)) >= 2, "keyboard and mouse enumerated"),
-        (log.count("[RAVYN-USB] Published native IOHIDDevice") >= 2, "both published as IOHIDDevices"),
-        (re.search(r"\[RAVYN-USB\] Hub xHCI0 slot=\d+: \d+ downstream port\(s\), 1 device\(s\) enumerated", log)
+        (log.count("[MALUM-USB] Published native IOHIDDevice") >= 2, "both published as IOHIDDevices"),
+        (re.search(r"\[MALUM-USB\] Hub xHCI0 slot=\d+: \d+ downstream port\(s\), 1 device\(s\) enumerated", log)
          is not None, "the mouse enumerated behind the hub"),
         (log.count("first HID report") >= 2, "key press and mouse move arrived as HID reports"),
         ("[Q8B-BOOT] QEMU HARDDISK: published after root is chosen (root is the NVMe)" in log,

@@ -3,7 +3,7 @@
 
 #include "../malum-xlate/q8b/q8b_smmu500.h"
 
-namespace ravyn::q8b_usb_host {
+namespace malum::q8b_usb_host {
 
 uint32_t power_problems(uint32_t gdscr, uint32_t master, uint32_t cfg_noc, uint32_t aggre) noexcept {
     uint32_t p = 0;
@@ -43,4 +43,4 @@ const char *dma_text(Dma d) noexcept {
     return "?";
 }
 
-} // namespace ravyn::q8b_usb_host
+} // namespace malum::q8b_usb_host

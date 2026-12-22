@@ -18,8 +18,8 @@
 #include <string_view>
 #include <vector>
 
-using namespace ravyn::wifi_native::sdio;
-using namespace ravyn::wifi_native;
+using namespace malum::wifi_native::sdio;
+using namespace malum::wifi_native;
 
 #define CHECK(condition) do { \
     if (!(condition)) { \
@@ -56,6 +56,8 @@ void native_availability_and_card_capabilities() {
     };
     CHECK(std::memcmp(caps, expected, sizeof(expected)) == 0);
     CHECK(caps[native::kCardCapabilityBytes] == 0x5a);
+    CHECK(native::write_card_capabilities(caps, native::kCardCapabilityBytes, true));
+    CHECK(caps[13] == (expected[13] | 8) && caps[16] == (expected[16] | 8) && caps[12] == expected[12]);
 }
 
 void native_rssi_response() {
@@ -126,7 +128,8 @@ void station_frames() {
     pack_station_join(join, {ssid, sizeof(ssid)}, bss);
     CHECK(load_le32(join) == sizeof(ssid) && std::memcmp(join + 4, ssid, sizeof(ssid)) == 0);
     CHECK(join[36] == 255 && join[37] == 0 && join[38] == 0 && join[39] == 0);
-    for (unsigned i = 40; i < 56; ++i) CHECK(join[i] == 255);
+    CHECK(load_le32(join + 40) == 3 && load_le32(join + 44) == 150 && load_le32(join + 48) == 250);
+    CHECK(load_le32(join + 52) == 0xffffffff);
     CHECK(std::memcmp(join + 56, bss.bssid, 6) == 0 && join[62] == 0 && join[63] == 0);
     CHECK(load_le32(join + 64) == 1 && load_le16(join + 68) == bss.chanspec);
     bss.chanspec = 0xe16a; // 80 MHz, center 106, control channel 104.
@@ -422,7 +425,7 @@ void descriptor_and_crc() {
 }
 
 void bluetooth_handoff() {
-    using namespace ravyn::boot;
+    using namespace malum::boot;
     std::array<uint8_t, kBluetoothHcdDescriptorBytes> data{};
     store_le32(data.data(), kBluetoothHcdPa);
     store_le32(data.data() + 8, kBluetoothHcdBytes);
@@ -538,6 +541,7 @@ void firmware_scan_frames() {
           load_le16(request + 6) == 0x1234 && request[50] == 2 && request[51] == 1);
     CHECK(load_le32(request + 52) == 0xffffffff && load_le32(request + 68) == 0);
     for (unsigned i = 44; i < 50; ++i) CHECK(request[i] == 0xff);
+    CHECK(abort_escan(request, false, 0x1235) == 72 && load_le16(request + 4) == 3 && load_le16(request + 6) == 0x1235);
     CHECK(passive_escan(request, true, 0x4321) == 80);
     CHECK(load_le32(request) == 2 && load_le16(request + 6) == 0x4321);
     CHECK(load_le16(request + 8) == 2 && load_le16(request + 10) == 72 &&
@@ -675,8 +679,8 @@ void nvram(const char *path) {
 
 
 void wpa2_supplicant() {
-    using ravyn::wifi_native::native::Wpa2Supplicant;
-    using ravyn::wifi_native::native::aes128_decrypt_block;
+    using malum::wifi_native::native::Wpa2Supplicant;
+    using malum::wifi_native::native::aes128_decrypt_block;
 
     // 1. NIST SHA-1 ("abc")
     uint8_t digest[20]{};
@@ -779,9 +783,33 @@ void wpa2_supplicant() {
     CHECK(std::memcmp(res.reply + 6, spa, 6) == 0);
 }
 
+void rate_and_power() {
+    using namespace malum::wifi_native::native;
+    RateDetails rate{};
+    CHECK(decode_rate_word(0x02030018u, rate) && rate.vht && rate.mcs == 8 && rate.streams == 1 &&
+          rate.mhz == 80 && rate.guard_ns == 800);
+    CHECK(decode_rate_word(0x02830019u, rate) && rate.mcs == 9 && rate.guard_ns == 400);
+    CHECK(decode_rate_word(0x01010007u, rate) && !rate.vht && rate.mcs == 7 && rate.streams == 1 && rate.mhz == 20);
+    CHECK(!decode_rate_word(0, rate) && !decode_rate_word(0x0001000cu, rate)); // nothing sent yet, legacy rate
+    CHECK(!decode_rate_word(0x0203001au, rate) && !decode_rate_word(0x02000018u, rate));
+
+    CHECK(quarter_dbm_to_mw(80) == 100 && quarter_dbm_to_mw(82) == 112 && quarter_dbm_to_mw(0) == 1);
+    CHECK(quarter_dbm_to_mw(127) == 1496); // what a Mac reports for "no user limit"
+    // Never above the board's calibrated limit, and nothing at all if that is unknown.
+    CHECK(reported_tx_power_mw(127, 82) == 112 && reported_tx_power_mw(60, 82) == 32);
+    CHECK(!reported_tx_power_mw(127, 0) && !reported_tx_power_mw(0, 82));
+
+    constexpr char text[] = "xmaxp5ga0=1\nmaxp5ga0=82,80,84\r\nmaxp2ga0=80\nempty=\nlast=7";
+    const auto *t = reinterpret_cast<const uint8_t *>(text);
+    CHECK(nvram_smallest(t, sizeof(text) - 1, "maxp5ga0") == 80);
+    CHECK(nvram_smallest(t, sizeof(text) - 1, "maxp2ga0") == 80 && nvram_smallest(t, sizeof(text) - 1, "last") == 7);
+    CHECK(!nvram_smallest(t, sizeof(text) - 1, "empty") && !nvram_smallest(t, sizeof(text) - 1, "maxp5g"));
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
+    rate_and_power();
     cmd5_ocr();
     command_fields();
     cis_tuples();

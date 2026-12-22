@@ -52,6 +52,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_PE_boot_args", "_PE_boot_args"),
     ("kpi_PE_parse_boot_argn", "_PE_parse_boot_argn"),
     ("kpi_clock_get_uptime", "_clock_get_uptime"),
+    ("kpi_read_random", "_read_random"),
     ("kpi_absolutetime_to_nanoseconds", "_absolutetime_to_nanoseconds"),
     ("kpi_mach_absolute_time", "_mach_absolute_time"),
     ("kpi_IOCreateThread", "_IOCreateThread"),
@@ -110,6 +111,11 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IORTC_ctor", "__ZN5IORTCC2EPK11OSMetaClass"),
     ("kpi_gMetaClass_IORTC", "__ZN5IORTC10gMetaClassE"),
     ("kpi_vtable_IORTC", "__ZTV5IORTC"),
+    # IONVRAMController (nvram_controller.cpp)
+    ("kpi_IONVRAMController_ctor", "__ZN17IONVRAMControllerC2EPK11OSMetaClass"),
+    ("kpi_IONVRAMController_registerService", "__ZN17IONVRAMController15registerServiceEj"),
+    ("kpi_gMetaClass_IONVRAMController", "__ZN17IONVRAMController10gMetaClassE"),
+    ("kpi_vtable_IONVRAMController", "__ZTV17IONVRAMController"),
     ("kpi_IOService_terminate", "__ZN9IOService9terminateEj"),
     ("kpi_IORegistryEntry_alloc", "__ZNK15IORegistryEntry9MetaClass5allocEv"),
     ("kpi_IORegistryEntry_init", "__ZN15IORegistryEntry4initEP12OSDictionary"),
@@ -135,6 +141,12 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     # IOBlockStorageDevice
     ("kpi_IOBlockStorageDevice_ctor", "__ZN20IOBlockStorageDeviceC2EPK11OSMetaClass"),
     ("kpi_IOBlockStorageDevice_init", "__ZN20IOBlockStorageDevice4initEP12OSDictionary"),
+    # IOBlockStorageDriver of the startup disk (apple_block_raw.cpp)
+    ("kpi_IOStorage_read", "__ZN9IOStorage4readEP9IOServiceyP18IOMemoryDescriptorP19IOStorageAttributesPy"),
+    ("kpi_IOStorage_write", "__ZN9IOStorage5writeEP9IOServiceyP18IOMemoryDescriptorP19IOStorageAttributesPy"),
+    ("kpi_IOBlockStorageDriver_synchronize", "__ZN20IOBlockStorageDriver11synchronizeEP9IOServiceyyj"),
+    ("kpi_IOService_isInactive", "__ZNK9IOService10isInactiveEv"),
+    ("kpi_OSNumber_unsigned64BitValue", "__ZNK8OSNumber18unsigned64BitValueEv"),
     # IOUserClient, IOAccelerator, IOGPU, IOMobileFramebuffer, IOEthernetInterface
     ("kpi_IOUserClient_ctor", "__ZN12IOUserClientC2EPK11OSMetaClass"),
     ("kpi_IOUserClient_initWithTask4", "__ZN12IOUserClient12initWithTaskEP4taskPvjP12OSDictionary"),
@@ -190,6 +202,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_ifnet_set_eflags", "_ifnet_set_eflags"),
     ("kpi_ifnet_set_offload", "_ifnet_set_offload"),
     ("kpi_ifnet_set_mtu", "_ifnet_set_mtu"),
+    ("kpi_ifnet_set_tso_mtu", "_ifnet_set_tso_mtu"),
     ("kpi_ifnet_set_addrlen", "_ifnet_set_addrlen"),
     ("kpi_ifnet_set_hdrlen", "_ifnet_set_hdrlen"),
     ("kpi_ifnet_set_baudrate", "_ifnet_set_baudrate"),
@@ -217,6 +230,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_mbuf_pkthdr_setheader", "_mbuf_pkthdr_setheader"),
     ("kpi_mbuf_set_csum_performed", "_mbuf_set_csum_performed"),
     ("kpi_mbuf_copydata", "_mbuf_copydata"),
+    ("kpi_mbuf_get_tso_requested", "_mbuf_get_tso_requested"),
     ("kpi_bpfattach", "_bpfattach"),
     ("kpi_bpf_tap_in", "_bpf_tap_in"),
     ("kpi_bpf_tap_out", "_bpf_tap_out"),
@@ -278,6 +292,7 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_AppleUSBHostDMABufferMemoryDescriptor_inTaskWithOptions",
      "__ZN37AppleUSBHostDMABufferMemoryDescriptor17inTaskWithOptionsEP4taskjmmjP8IOMapper"),
     ("kpi_AppleUSBXHCIPCI_start", "__ZN15AppleUSBXHCIPCI5startEP9IOService"),
+    ("kpi_AppleUSBXHCI_interruptOccurred", "__ZN12AppleUSBXHCI17interruptOccurredEP22IOInterruptEventSourcei"),
     ("kpi_AppleUSBHostDMABufferMemoryDescriptor_getPhysicalSegment",
      "__ZN37AppleUSBHostDMABufferMemoryDescriptor18getPhysicalSegmentEyPyj"),
     ("kpi_AppleVirtualPlatformPCIEInterruptResolver_setDeviceInterrupts",
@@ -331,6 +346,12 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOAudioEngine_startClient", "__ZN13IOAudioEngine11startClientEP23IOAudioEngineUserClient"),
     ("kpi_IOAudioEngine_setSampleRate", "__ZN13IOAudioEngine13setSampleRateEPK18_IOAudioSampleRate"),
     ("kpi_IOAudioEngine_addAudioStream", "__ZN13IOAudioEngine14addAudioStreamEP13IOAudioStream"),
+    ("kpi_IOAudioEngine_hardwareSampleRateChanged",
+     "__ZN13IOAudioEngine25hardwareSampleRateChangedEPK18_IOAudioSampleRate"),
+    ("kpi_IOAudioEngine_pauseAudioEngine", "__ZN13IOAudioEngine16pauseAudioEngineEv"),
+    ("kpi_IOAudioEngine_resumeAudioEngine", "__ZN13IOAudioEngine17resumeAudioEngineEv"),
+    ("kpi_IOAudioEngine_beginConfigurationChange", "__ZN13IOAudioEngine24beginConfigurationChangeEv"),
+    ("kpi_IOAudioEngine_completeConfigurationChange", "__ZN13IOAudioEngine27completeConfigurationChangeEv"),
     ("kpi_IOAudioEngine_setDescription", "__ZN13IOAudioEngine14setDescriptionEPKc"),
     ("kpi_IOAudioEngine_setSampleOffset", "__ZN13IOAudioEngine15setSampleOffsetEj"),
     ("kpi_IOAudioEngine_setNumSampleFramesPerBuffer", "__ZN13IOAudioEngine27setNumSampleFramesPerBufferEj"),
@@ -343,7 +364,16 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOAudioStream_setSampleBuffer", "__ZN13IOAudioStream15setSampleBufferEPvj"),
     ("kpi_IOAudioStream_addAvailableFormat",
      "__ZN13IOAudioStream18addAvailableFormatEPK20_IOAudioStreamFormatPK18_IOAudioSampleRateS5_PKPFiPKvPvjjS2_PS_Ej"),
+    ("kpi_IOAudioStream_clearAvailableFormats", "__ZN13IOAudioStream21clearAvailableFormatsEv"),
+    ("kpi_IOAudioStream_hardwareFormatChanged",
+     "__ZN13IOAudioStream21hardwareFormatChangedEPK20_IOAudioStreamFormat"),
     ("kpi_IOAudioStream_setFormat", "__ZN13IOAudioStream9setFormatEPK20_IOAudioStreamFormatb"),
+    # IOAudioFamily controls (HDMI audio software volume / mute)
+    ("kpi_IOAudioLevelControl_createVolumeControl", "__ZN19IOAudioLevelControl19createVolumeControlEiiiiijPKcjj"),
+    ("kpi_IOAudioToggleControl_createMuteControl", "__ZN20IOAudioToggleControl17createMuteControlEbjPKcjj"),
+    ("kpi_IOAudioControl_setValueChangeHandler", "__ZN14IOAudioControl21setValueChangeHandlerEPFiP8OSObjectPS_iiES1_"),
+    ("kpi_IOAudioControl_getIntValue", "__ZN14IOAudioControl11getIntValueEv"),
+    ("kpi_IOAudioEngine_addDefaultAudioControl", "__ZN13IOAudioEngine22addDefaultAudioControlEP14IOAudioControl"),
     # IO80211 / IOSkywalk / CoreCapture (native macOS Wi-Fi menu)
     ("kpi_IO80211Controller_ctor", "__ZN17IO80211ControllerC2EPK11OSMetaClass"),
     ("kpi_IO80211Controller_alloc", "__ZN17IO80211ControllernwEm"),
@@ -1009,6 +1039,32 @@ def find_sysctl_hv_vmm_present(raw: bytes, syms: dict[str, int]) -> int:
     return candidates.pop()
 
 
+def find_nvram_dirty_flag(raw: bytes, syms: dict[str, int]) -> tuple[int, int]:
+    """Offsets of IODTNVRAM's format handler pointer and of that handler's "changed since the last sync" byte.
+
+    registerNVRAMController, IODTNVRAM's first own virtual method, starts by loading the handler: the first
+    LDR Xt, [X0, #imm]. The CHRP handler, the one malum_pack.py's bank selects, begins a sync with:
+    LDR X, [this, #controller]; CBZ X; LDRB W, [this, #dirty]; TBZ W, #0. The V3 handler does not.
+    """
+    ios = vtable_slots(raw, syms["__ZTV9IOService"])
+    register = vtable_slots(raw, syms["__ZTV9IODTNVRAM"])[len(ios)] - VIRT_BASE
+    words = struct.unpack_from("<8I", raw, register)
+    handler = [((w >> 10) & 0xFFF) * 8 for w in words if w & 0xFFC003E0 == 0xF9400000]
+    if not handler:
+        raise RuntimeError("IODTNVRAM::registerNVRAMController does not load its format handler")
+    found = []
+    code = struct.unpack_from("<16384I", raw, register)
+    for i in range(len(code) - 3):
+        a, b, c, d = code[i:i + 4]
+        if (a & 0xFFC00000 == 0xF9400000 and b & 0xFF00001F == 0xB4000000 | a & 0x1F and
+                c & 0xFFC00000 == 0x39400000 and c & 0x3E0 == a & 0x3E0 and c & 0x3E0 != 0x3E0 and
+                d & 0xFFF8001F == 0x36000000 | c & 0x1F):
+            found.append(c >> 10 & 0xFFF)
+    if len(found) != 1:
+        raise RuntimeError(f"expected one NVRAM sync preamble, found dirty flag offsets {found}")
+    return handler[0], found[0]
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--kc", type=Path, default=Path(os.environ.get("MALUM_KC_REF", "build/work/vma2_arm64.img")))
@@ -1076,6 +1132,9 @@ def main() -> None:
             ("kSlotHidSvcGetPrimaryUsage", 304), ("kSlotHidSvcCopyEvent", 305),
             ("kSlotHidSvcGetWorkLoop", 215),
             ("kVtableSlotsIORTC", 288),
+            ("kVtableSlotsIONVRAMController", 277), ("kSlotNvramSync", 272),
+            ("kSlotNvramRead", 275), ("kSlotNvramWrite", 276),
+            ("kNvramFormatOffset", 152), ("kNvramDirtyOffset", 20),
             ("kSlotRtcGetGMTTimeOfDay", 272), ("kSlotRtcSetGMTTimeOfDay", 273),
             ("kSlotRtcGetUTCTimeOfDay", 274), ("kSlotRtcSetUTCTimeOfDay", 275),
             ("kSlotRtcSetAlarmEnable", 276),
@@ -1158,12 +1217,12 @@ def main() -> None:
             "/* MALUM_SYNTHETIC_KPI_DO_NOT_DEPLOY — CI/host -Werror verification only */",
             "#include <stdint.h>",
             "",
-            "namespace ravyn::kpi {",
+            "namespace malum::kpi {",
             "inline constexpr bool kMalumSyntheticKpiBuild = true;",
         ]
         for name, val in synth_slots:
             hpp_lines.append(f"inline constexpr uint32_t {name} = {val}u;")
-        hpp_lines.append("}  // namespace ravyn::kpi")
+        hpp_lines.append("}  // namespace malum::kpi")
         (args.out_dir / "vma2_kpi_slots.hpp").write_text("\n".join(hpp_lines) + "\n")
         print(f"[KPI-GEN] Generated {len(REQUIRED_KPIS)} synthetic KPIs & {len(synth_slots)} vtable slots")
         return
@@ -1218,6 +1277,9 @@ def main() -> None:
             raise RuntimeError(f"IOHIDEventService vtable slot {idx} is not {name}")
     vt_rtc = vtable_slots(raw, syms["__ZTV5IORTC"])
     vt_vrtc = vtable_slots(raw, syms["__ZTV23AppleVirtualPlatformRTC"])
+    nv_format, nv_dirty = find_nvram_dirty_flag(raw, syms)
+    vt_nvc = vtable_slots(raw, syms["__ZTV17IONVRAMController"])
+    vt_vnvc = vtable_slots(raw, syms["__ZTV16AppleVirtIONVRAM"])  # read and write are pure virtual in the base
     vt_ser = vtable_slots(raw, syms["__ZTV23IORS232SerialStreamSync"])
     vt_aud_dev = vtable_slots(raw, syms["__ZTV13IOAudioDevice"])
     vt_aud_eng = vtable_slots(raw, syms["__ZTV13IOAudioEngine"])
@@ -1352,6 +1414,12 @@ def main() -> None:
         ("kSlotMfbGetFramebufferId", find_slot(vt_mfbl, addr2sym, "18get_framebuffer_idEv")),
         # IORTC (Raspberry Pi 5 DA9091 PMIC hardware RTC)
         ("kVtableSlotsIORTC", len(vt_rtc)),
+        ("kVtableSlotsIONVRAMController", len(vt_nvc)),
+        ("kSlotNvramSync", find_slot(vt_nvc, addr2sym, "17IONVRAMController4syncEv")),
+        ("kSlotNvramRead", find_slot(vt_vnvc, addr2sym, "16AppleVirtIONVRAM4readEyPhy")),
+        ("kSlotNvramWrite", find_slot(vt_vnvc, addr2sym, "16AppleVirtIONVRAM5writeEyPhy")),
+        ("kNvramFormatOffset", nv_format),
+        ("kNvramDirtyOffset", nv_dirty),
         ("kSlotRtcGetGMTTimeOfDay", find_slot(vt_vrtc, addr2sym, "15getGMTTimeOfDayEv")),
         ("kSlotRtcSetGMTTimeOfDay", find_slot(vt_vrtc, addr2sym, "15setGMTTimeOfDayEl")),
         ("kSlotRtcGetUTCTimeOfDay", find_slot(vt_rtc, addr2sym, "15getUTCTimeOfDayEPmPj")),
@@ -1501,12 +1569,12 @@ def main() -> None:
         "/* Auto-generated by gen_vma2_kpi.py from vma2_arm64.img -- DO NOT EDIT */",
         "#include <stdint.h>",
         "",
-        "namespace ravyn::kpi {",
+        "namespace malum::kpi {",
         "inline constexpr bool kMalumSyntheticKpiBuild = false;",
     ]
     for cname, val in slot_constants:
         hpp_lines.append(f"inline constexpr uint32_t {cname} = {val}u;")
-    hpp_lines.append("}  // namespace ravyn::kpi")
+    hpp_lines.append("}  // namespace malum::kpi")
     (args.out_dir / "vma2_kpi_slots.hpp").write_text("\n".join(hpp_lines) + "\n")
 
     print(

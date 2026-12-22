@@ -8,7 +8,7 @@
 
 #include "gpu_ring.hpp"
 
-namespace ravyn::a690pm4 {
+namespace malum::a690pm4 {
 
 /* Bounded writer: once it overflows every later write is dropped and overflow stays set. */
 struct Writer {
@@ -65,4 +65,4 @@ inline constexpr uint32_t CP_WAIT_FOR_IDLE = 0x26, CP_SET_MARKER = 0x65;
 inline constexpr uint32_t SP_MODE_CNTL = 0xab00, ISAMMODE_GL = 2;
 inline constexpr uint32_t kSpModeCntl = 1u /* constant demotion */ | ISAMMODE_GL << 1;
 
-} // namespace ravyn::a690pm4
+} // namespace malum::a690pm4

@@ -5,7 +5,7 @@
 
 #include "gpu_a690_draw.hpp"
 
-namespace ravyn::gpu_green_fs {
+namespace malum::gpu_green_fs {
 
 /* fs: color0 */
 
@@ -24,4 +24,4 @@ inline constexpr a690draw::Shader kShader{
     0, true, true,
     0, kImm, 0, 0xfc, 0x00};
 
-} // namespace ravyn::gpu_green_fs
+} // namespace malum::gpu_green_fs

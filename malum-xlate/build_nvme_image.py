@@ -40,13 +40,30 @@ APFS_TYPE = "7C3457EF-0000-11AA-AA11-00306543ECAC"
 EFI_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 CMDLINE_TEMPLATE = Path(__file__).resolve().parents[1] / "config/cmdline.txt"
 RECEIPT_NAME = "malum-install.json"
+# Where the kext keeps NVRAM variables (malum-kext/nvram_store.hpp); zeros are an empty store.
+NVRAM_STORE = "PI5NVRAM.BIN"
+# Where the Metal bundle goes on the System volume. Metal looks in /Library/GPUBundles first and then here,
+# but the sandbox of Safari's GPU process (com.apple.WebKit.GPU) lets it read /Library/GPUBundles and not map
+# code from it. The bundle is found there, fails to load, and Metal doesn't try the next directory: Safari has
+# no GPU, and CoreGraphics without one drops drop-shadowed icons and clipped button backgrounds.
+# From here Safari does load the plug-in, so the bundle must fold QuartzCore's shader configuration in
+# (mfrp_pipeline_config). Builds up to 174c422f don't: their first accelerated page compiles a shader for longer
+# than WebKit waits and stays blank, which is worse than the missing icons.
+METAL_BUNDLE_DIR = "System/Library/Extensions"
+METAL_OVERRIDE_DIR = "Library/GPUBundles"  # on Data; a copy here hides the one above
 DISABLED_SERVICES = {"com.apple.WindowServer": True, "com.apple.DumpPanic": True}  # crash-loop without the GPU bundle
-# Background daemons that keep the Pi's load average high and starve malum_gpud; coreduetd and dasd also
-# flood the serial console with AppleVPKeyStore failures (no device keybag). mobileactivationd can never work
-# here: with no SEP there is no OS identity certificate, so it aborts on every XPC request that launches it
-# (a crash report each time, 20+ per boot). Disabled, its clients get an immediate error instead.
+# Background daemons that keep the Pi's load average high and slow the desktop; coreduetd and dasd also
+# flood the serial console with AppleVPKeyStore failures (no device keybag). mobileactivationd can't
+# be listed: launchd ignores an override for the labels com.apple.jetsamproperties.Mac.plist marks
+# DisableAllowed=false. It aborts on every launch only if the kext's NVRAM controller is off (docs/DAEMON-DIET.md).
+# peakpowermanagerd (battery peak power) exits 1 without an ApplePPM service and launchd retries it every 30
+# minutes; iomfb_fdr_loader (factory calibration of built-in Apple panels) exits 1 when it can't open one.
+# lskdd (FairPlay streaming keys) exits 92 about 300 ms after every start and launchd starts it again 10 seconds
+# later for as long as the system runs; each start makes a window drag hitch (issue #45, geerlingguy). It never gets
+# as far as doing its job, so turning it off takes nothing away that worked. docs/DAEMON-DIET.md has the details.
 IDLE_DAEMONS = ("com.apple.rapportd", "com.apple.icloud.searchpartyd", "com.apple.backupd", "com.apple.coreduetd",
-                "com.apple.dasd", "com.apple.mobileactivationd")
+                "com.apple.dasd", "com.apple.peakpowermanagerd", "com.apple.iomfb_fdr_loader",
+                "com.apple.lskdd")
 # The same for per-user agents, disabled for the first account (uid 501) before it's created. WallpaperAgent's
 # extensions time out without a user keybag, so it only ever shows the fallback still. intelligenceplatformd
 # runs into its own per-process memory limit during first-boot indexing and gets jetsammed.
@@ -63,6 +80,15 @@ IDLE_AGENTS = ("com.apple.rapportd", "com.apple.duetexpertd", "com.apple.parsecd
 # Kept out of IDLE_* on purpose: malum-quiet.sh refuses authentication services.
 COREAUTH_DAEMONS = ("com.apple.CoreAuthentication.daemon",)
 COREAUTH_AGENTS = ("com.apple.CoreAuthentication.agent",)
+
+# A macOS update or a Rapid Security Response (SplatEnabled) replaces the kernel and cryptexes Malum boots with,
+# so neither may download or install itself, and System Settings gets no badge for them. The periodic check stays
+# on: XProtect and Gatekeeper data (ConfigDataInstall) only arrive through it. AutomaticCheckEnabled isn't an
+# option anyway, macOS 27 deletes it as a legacy default. DisableSoftwareUpdateNotifications only counts from a
+# configuration profile, so an "update available" notification can still appear.
+SOFTWARE_UPDATE = {"AutomaticDownload": False, "AutomaticallyInstallMacOSUpdates": False,
+                   "CriticalUpdateInstall": False, "SplatEnabled": False,
+                   "ConfigDataInstall": True, "DisableSoftwareUpdateBadging": True}
 
 
 def run(*cmd: str) -> str:
@@ -193,8 +219,9 @@ def fill_boot(boot_dev: str, boot_dir: Path, root_guid: str, receipt: dict | Non
     names = sorted(p.name for p in boot_dir.iterdir())
     if not {"kernel_2712.img", "config.txt"} <= set(names) or any(not (boot_dir / n).is_file() for n in names):
         sys.exit(f"{boot_dir} must hold regular files including kernel_2712.img and config.txt")
-    if "cmdline.txt" in names or RECEIPT_NAME in names:
-        sys.exit(f"{boot_dir} must not contain cmdline.txt or {RECEIPT_NAME}; they are written here")
+    if {"cmdline.txt", RECEIPT_NAME, NVRAM_STORE} & set(names):
+        sys.exit(f"{boot_dir} must not contain cmdline.txt, {RECEIPT_NAME} or {NVRAM_STORE}; "
+                 "they are written here")
     run("newfs_msdos", "-F", "32", "-v", "BOOT", raw(boot_dev))
     mnt = Path(tempfile.mkdtemp(prefix="malum-boot."))
     try:
@@ -218,13 +245,25 @@ def fill_boot(boot_dev: str, boot_dir: Path, root_guid: str, receipt: dict | Non
     return files
 
 
-GPU_BUNDLES = "Library/GPUBundles"
 HAL_PLUGINS = "Library/Audio/Plug-Ins/HAL"  # coreaudiod loads AudioServerPlugIns from here
 
 
-def install_bundle(bundle: Path, data: Path, under: str = GPU_BUNDLES) -> None:
-    dest = data / under / bundle.name
-    if dest.exists():
+def install_hal_plugin(bundle: Path, data: Path) -> None:
+    """Copy an AudioServerPlugIn bundle to Data/Library/Audio/Plug-Ins/HAL, where coreaudiod loads it."""
+    _copy_signed_bundle(bundle, data / HAL_PLUGINS / bundle.name)
+
+
+def install_bundle(bundle: Path, system: Path, data: Path) -> None:
+    """Copy the Metal bundle to the System volume (mounted read-write), where sandboxed processes can load it."""
+    dest = system / METAL_BUNDLE_DIR / bundle.name
+    for path in (dest, data / METAL_OVERRIDE_DIR / bundle.name):
+        if path.exists() or path.is_symlink():
+            sys.exit(f"{path} already exists")
+    _copy_signed_bundle(bundle, dest)
+
+
+def _copy_signed_bundle(bundle: Path, dest: Path) -> None:
+    if dest.exists() or dest.is_symlink():
         sys.exit(f"{dest} already exists")
     dest.parent.mkdir(parents=True, exist_ok=True)
     run("ditto", str(bundle), str(dest))
@@ -323,6 +362,7 @@ def provision_data(data: Path, ssh_key: str | None, ip: ipaddress.IPv4Interface 
         ssh_dir.chmod(0o700)
         root_file(ssh_dir / "authorized_keys", f"{ssh_key}\n".encode(), 0o600)
     root_file(disabled_path, plistlib.dumps(disabled))
+    root_file(data / "Library/Preferences/com.apple.SoftwareUpdate.plist", plistlib.dumps(SOFTWARE_UPDATE))
     # Creates the en0 network service (DHCP) on first boot, as Setup Assistant would; a no-op once it exists
     script = "/usr/sbin/networksetup -detectnewhardware"
     if hostname:
@@ -364,7 +404,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--out", type=Path, default=Path("build/work/malum-nvme.img"))
     ap.add_argument("--size", default="48g", help="image size (mkfile syntax); the SSD can be larger")
     ap.add_argument("--root-ssh-key", type=Path, help="OpenSSH public key for root login (enables sshd)")
-    ap.add_argument("--hostname", help="computer, local (Bonjour) and host name, e.g. malum")
+    ap.add_argument("--hostname", default="malum", help="computer, local (Bonjour) and host name (default: malum)")
     ap.add_argument("--timezone", help="time zone, e.g. America/Chicago (default: Pacific)")
     ap.add_argument("--ntp-server", default=DEFAULT_NTP_SERVER,
                     help=f"NTP server for timed (default: {DEFAULT_NTP_SERVER})")
@@ -380,7 +420,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--account", type=Path, help="account record from malum_install.py (0600 plist)")
     ap.add_argument("--kcpassword", type=Path, help="automatic login for --account (from malum_install.py)")
     ap.add_argument("--user-ssh-key", type=Path, help="OpenSSH public key for --account (enables sshd)")
-    ap.add_argument("--metal-bundle", type=Path, help="signed Metal bundle for Data/Library/GPUBundles")
+    ap.add_argument("--metal-bundle", type=Path, help="signed Metal bundle for /System/Library/Extensions")
     ap.add_argument("--audio-driver", type=Path,
                     help="signed HAL plug-in, e.g. MalumNullAudio.driver, for Data/Library/Audio/Plug-Ins/HAL "
                          "(its executable's CDHash must be in the boot TrustCache: --extra-bins)")
@@ -435,6 +475,7 @@ def main() -> None:
     # Block-copy the OS image's container (sealed System volume intact) into an APFS partition of the
     # same size followed by free space, which resizeContainer then grows into.
     os_ents = attach(args.rootfs_dir / OS_DMG, "-readonly", "-nomount")
+    disk = None
     try:
         src = apfs_partition(whole_disk(os_ents))
         src_bytes = plist("diskutil", "info", "-plist", src)["TotalSize"]
@@ -449,15 +490,16 @@ def main() -> None:
         run("diskutil", "unmountDisk", "force", disk)
         subprocess.run(["dd", f"if={raw(src)}", f"of={raw(target)}", "bs=4m", "status=progress"], check=True)
     finally:
+        if disk:
+            run("hdiutil", "detach", disk)
         run("hdiutil", "detach", whole_disk(os_ents))
-    run("hdiutil", "detach", disk)
     with args.out.open("r+b") as f:  # apfs_boot_util aborts mount-phase-1 without an iSC container
         isc_first, isc_last = gpt.add_partition(f, ISC_BYTES, ISC_TYPE, "iSC")
 
     ents = attach(args.out, "-imagekey", "diskimage-class=CRawDiskImage", "-nomount")
     disk = whole_disk(ents)
-    store = apfs_partition(disk)
     try:
+        store = apfs_partition(disk)
         run("diskutil", "apfs", "resizeContainer", store, "0")
         xart_volume = make_isc(disk)
         c = container_for_store(store)
@@ -480,14 +522,14 @@ def main() -> None:
         if args.account:
             name = macos_account.install(data_mnt, sys_mnt, args.account, args.kcpassword, user_key)
             print(f"[NVME-IMG] created administrator {name} (uid {macos_account.UID})", flush=True)
-        if args.metal_bundle:
-            install_bundle(args.metal_bundle, data_mnt)
         if args.airplay_on_vm:
             airplay_on_vm(data_mnt, name if args.account else None)
         if args.audio_driver:
-            install_bundle(args.audio_driver, data_mnt, under=HAL_PLUGINS)
+            install_hal_plugin(args.audio_driver, data_mnt)
         # Malum's PAC rewriting fails cc_fips_test's integrity check, and launchd panics on that.
         run("mount", "-uw", str(sys_mnt))
+        if args.metal_bundle:
+            install_bundle(args.metal_bundle, sys_mnt, data_mnt)
         fips = sys_mnt / "usr/libexec/cc_fips_test"
         run("mv", str(fips), f"{fips}.orig")
         run("cp", str(sys_mnt / "usr/bin/true"), str(fips))

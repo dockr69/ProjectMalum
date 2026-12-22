@@ -1,6 +1,6 @@
 #include "dwc3_proto.hpp"
 
-namespace ravyn::dwc3 {
+namespace malum::dwc3 {
 namespace {
 
 constexpr uint32_t kTrbHwo = 1u << 0, kTrbLst = 1u << 1, kTrbChn = 1u << 2, kTrbIoc = 1u << 11;
@@ -111,4 +111,4 @@ bool zlp_needed(uint32_t len, uint16_t mps) noexcept {
     return mps != 0 && len != 0 && len % mps == 0;
 }
 
-} // namespace ravyn::dwc3
+} // namespace malum::dwc3
