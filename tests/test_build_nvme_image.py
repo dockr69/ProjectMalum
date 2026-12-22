@@ -91,6 +91,23 @@ class TestProvisionDataHost(unittest.TestCase):
         self.assertEqual(plistlib.loads(prefs.read_bytes()), {"other": "kept", "useWiFiAndAWDLOnVirtualMachine": 1})
         self.assertIs(type(plistlib.loads(prefs.read_bytes())[bni.AIRPLAY_VM_KEY]), int)  # APSSettingsGetInt64
         chown.assert_called_with(prefs, 0, 0)
+        self.assertFalse((self.data / "Users").exists())
+
+    def test_airplay_on_vm_lets_everyone_mirror_to_the_account(self) -> None:
+        # A macOS 27.2.1 VM advertised _airplay._tcp only with both keys; with the default, Current User, an
+        # iPhone or Mac without the account's Apple Account never sees the receiver.
+        cc = self.data / "Users/malum/Library/Preferences/com.apple.controlcenter.plist"
+        cc.parent.mkdir(parents=True)
+        cc.write_bytes(plistlib.dumps({"other": "kept"}, fmt=plistlib.FMT_BINARY))
+        with mock.patch("os.chown") as chown:
+            bni.airplay_on_vm(self.data, "malum")
+        prefs = plistlib.loads(cc.read_bytes())
+        self.assertEqual(prefs, {"other": "kept", "AirplayReceiverAdvertising": 3})
+        self.assertIs(type(prefs["AirplayReceiverAdvertising"]), int)
+        chown.assert_any_call(cc, 501, 20)
+        self.assertEqual(cc.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(plistlib.loads((self.data / "Library/Preferences/com.apple.airplay.plist").read_bytes()),
+                         {"useWiFiAndAWDLOnVirtualMachine": 1})
 
     def test_coreauth_is_opt_in(self) -> None:
         user = self.data / "private/var/db/com.apple.xpc.launchd/disabled.501.plist"

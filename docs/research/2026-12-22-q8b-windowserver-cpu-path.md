@@ -61,7 +61,28 @@ on the SC8280XP's Cortex-X1/A78 cores at 1080p (the decoded AirPlay video is the
   `useWiFiAndAWDLOnVirtualMachine` (`APSSettingsGetInt64`, CFPreferences domain `com.apple.airplay`, with
   `com.apple.coremedia` for some keys) is non-zero**, which clears it.
 - Malum runs as a VirtualMac and AirPlay already logs `Ignoring known network profile monitoring on
-  VirtualMachine` in QEMU, so the receiver is off as shipped (no internal build). Apple's own switch should turn
-  it on without touching macOS: `useWiFiAndAWDLOnVirtualMachine = 1` in `/Library/Preferences/com.apple.airplay.plist`
-  (written into the image by `build_nvme_image.py`). Unproven until a run shows `isAirPlayReceiverSupported: yes`
-  in the `AirPlayReceiverKit` log category; the alternative is a DT/sysctl change so `kern.hv_vmm_present` reads 0.
+  VirtualMachine` in QEMU, so the receiver is off as shipped (no internal build).
+- `APSSettingsCopyValueEx` does not read the setting in the calling process: outside the three menu-bar keys it
+  asks `com.apple.AirPlayXPCHelper` (`CopySetting`), which runs as root. A value in the user's own
+  `com.apple.airplay` domain is therefore ignored; it has to be in `/Library/Preferences/com.apple.airplay.plist`.
+
+## Proven in a macOS VM (2026-12-22)
+
+A macOS 27.2.1 (26B131, the build Malum runs) guest in UTM on Apple silicon (Virtualization.framework,
+`hw.model VirtualMac2,1`, `kern.hv_vmm_present 1`), bridged to the LAN, one logged-in user:
+
+| `/Library/Preferences/com.apple.airplay` `useWiFiAndAWDLOnVirtualMachine` | `com.apple.controlcenter` `AirplayReceiverAdvertising` | ControlCenter on TCP 7000, `_airplay._tcp` advertised |
+|---|---|---|
+| absent | 3 | no |
+| 1 | absent (default, Current User) | no |
+| 1 | 3 (Allow AirPlay for: Everyone) | yes |
+
+With both set, an iPhone and a Mac mirrored to the VM with picture and sound (ControlCenter held the sessions,
+`fairplaydeviceidentityd` ran). Each row was switched back and forth with only AirPlayXPCHelper and ControlCenter
+restarted. The advertising key works from the user's plain domain as well as the ByHost one that System Settings
+writes, so an image can set it before the board's hardware UUID is known.
+
+`build_nvme_image.py --airplay-on-vm` writes the first key and, with `--account`, the second for that user.
+
+Differences that remain between this VM and Malum on the Q8B: the VM has Apple's paravirtual Metal GPU, Malum's
+WindowServer composites on the CPU; and the VM's network is Virtualization.framework's, Malum's the TC956x.

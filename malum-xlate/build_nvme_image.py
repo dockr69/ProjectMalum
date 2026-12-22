@@ -255,16 +255,32 @@ def root_file(path: Path, content: bytes, mode: int = 0o644) -> None:
 
 
 # AirPlay's receiver is off in a virtual machine (kern.hv_vmm_present) unless this com.apple.airplay setting is
-# non-zero (APSIsVirtualMachine, read through APSSettingsGetInt64; docs/research/2026-12-22-q8b-windowserver-cpu-path.md).
-# For QEMU test images: whether the receiver then runs is what such a run has to show.
+# non-zero (APSIsVirtualMachine, read through APSSettingsGetInt64 from AirPlayXPCHelper, which runs as root, so only
+# /Library/Preferences counts). It then listens only for the user's own Apple Account until "Allow AirPlay for" is
+# Everyone (AirplayReceiverAdvertising 3, com.apple.controlcenter). In a macOS 27.2.1 (26B131) VM on Apple silicon,
+# an iPhone and a Mac mirrored picture and sound with both set and the receiver was not advertised without either
+# (docs/research/2026-12-22-q8b-windowserver-cpu-path.md).
 AIRPLAY_VM_KEY = "useWiFiAndAWDLOnVirtualMachine"
+AIRPLAY_ADVERTISING_KEY = "AirplayReceiverAdvertising"
+AIRPLAY_EVERYONE = 3
 
 
-def airplay_on_vm(data: Path) -> None:
-    path = data / "Library/Preferences/com.apple.airplay.plist"
+def _merge_plist(path: Path, values: dict) -> bytes:
     prefs = plistlib.loads(path.read_bytes()) if path.exists() else {}
-    prefs[AIRPLAY_VM_KEY] = 1
-    root_file(path, plistlib.dumps(prefs))
+    prefs.update(values)
+    return plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY)
+
+
+def airplay_on_vm(data: Path, user: str | None = None) -> None:
+    """Turn on the AirPlay receiver in a VM; with user, let everyone on the network mirror to that account."""
+    path = data / "Library/Preferences/com.apple.airplay.plist"
+    root_file(path, _merge_plist(path, {AIRPLAY_VM_KEY: 1}))
+    if user:
+        cc = data / "Users" / macos_account.check_name(user) / "Library/Preferences/com.apple.controlcenter.plist"
+        cc.parent.mkdir(parents=True, exist_ok=True)
+        cc.write_bytes(_merge_plist(cc, {AIRPLAY_ADVERTISING_KEY: AIRPLAY_EVERYONE}))
+        os.chown(cc, macos_account.UID, macos_account.GID)
+        cc.chmod(0o600)
 
 
 DEFAULT_NTP_SERVER = "time.apple.com"
@@ -372,7 +388,8 @@ def build_parser() -> argparse.ArgumentParser:
                     help="also disable CoreAuthentication (coreauthd); the desktop then can't ask for an "
                          "administrator password, sudo and SSH still work")
     ap.add_argument("--airplay-on-vm", action="store_true",
-                    help=f"set com.apple.airplay {AIRPLAY_VM_KEY}=1 (AirPlay receiver in a VM such as QEMU)")
+                    help=f"set com.apple.airplay {AIRPLAY_VM_KEY}=1 (AirPlay receiver in a VM such as Malum) and, with "
+                         "--account, Allow AirPlay for: Everyone")
     ap.add_argument("--receipt", type=Path, help="JSON object to complete with the layout and copy to BOOT")
     return ap
 
@@ -466,7 +483,7 @@ def main() -> None:
         if args.metal_bundle:
             install_bundle(args.metal_bundle, data_mnt)
         if args.airplay_on_vm:
-            airplay_on_vm(data_mnt)
+            airplay_on_vm(data_mnt, name if args.account else None)
         if args.audio_driver:
             install_bundle(args.audio_driver, data_mnt, under=HAL_PLUGINS)
         # Malum's PAC rewriting fails cc_fips_test's integrity check, and launchd panics on that.
