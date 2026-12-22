@@ -182,6 +182,33 @@ static int gem_new(struct malum_msm *d, struct drm_msm_gem_new *a) {
     return 0;
 }
 
+int malum_msm_import_surface(struct malum_msm *d, uint32_t surface, uint32_t *handle) {
+    if (!d || !surface || !handle) return -EINVAL;
+    const uint64_t in = surface;
+    uint64_t out[3] = {0, 0, 0};
+    int rc = kcall(d, kMalumGemImport, &in, 1, out, 3, NULL, 0);
+    if (rc) return rc;
+    const uint64_t h = out[0];
+    /* the kernel knows the memory again, whatever its id: an open buffer keeps its mapping and fence */
+    if (!bo_find(d, (uint32_t)h)) {
+        const struct bo b = {(uint32_t)h, MSM_BO_CACHED, out[2], out[1], 0, 0, NULL, 0};
+        rc = bo_insert(d, &b);
+        if (rc) {
+            (void)kcall(d, kMalumGemClose, &h, 1, NULL, 0, NULL, 0);
+            return rc;
+        }
+    }
+    *handle = (uint32_t)h;
+    return 0;
+}
+
+int malum_msm_bo_size(struct malum_msm *d, uint32_t handle, uint64_t *size) {
+    const struct bo *b = d ? bo_find(d, handle) : NULL;
+    if (!b || !size) return -ENOENT;
+    *size = b->size;
+    return 0;
+}
+
 static int gem_info(struct malum_msm *d, struct drm_msm_gem_info *a) {
     struct bo *b = bo_find(d, a->handle);
     if (!b) return -ENOENT;

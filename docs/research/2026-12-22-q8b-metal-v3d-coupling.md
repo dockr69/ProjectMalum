@@ -90,7 +90,97 @@ Our own PM4 code stays for what it is good at: first contact on the board and te
    a system process is untested.
 3. **Both GPUs in one bundle.** Both use the same Mesa version now, but whether one binary can hold V3D and Turnip or
    the Q8B gets its own bundle is open. A separate bundle keeps the Pi 5 output untouched.
-4. **IOSurfaces** as Vulkan memory: the kernel has the import call now; the way through `malum-vk` into Turnip is missing.
+4. **IOSurfaces** as Vulkan memory: answered on the host, see "IOSurfaces as Vulkan memory" below.
+
+## IOSurfaces as Vulkan memory
+
+State: host-tested against the fake GPU, with Turnip from the Mesa pin and from 26.3.2. Mesa line numbers are those of
+26.3.2 without our patches.
+
+### The route
+
+1. `drmMalumSurfaceFD(IOSurfaceGetID(s))` (`malum-vk/libdrm_malum.h`) returns a descriptor that stands for the surface.
+2. `vkAllocateMemory` with `VkImportMemoryFdInfoKHR` (`DMA_BUF`) and the surface's allocation size. On success Turnip
+   closes the descriptor, on failure the caller does.
+3. `vkCreateImage` with `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT`, `DRM_FORMAT_MOD_LINEAR` and the surface's bytes per row
+   (and the plane's offset) as explicit layout, then `vkBindImageMemory`.
+
+Turnip's dma-buf import does the rest, including its reference counts. The descriptor is `/dev/null` with the surface id in
+its file offset, so it needs no temporary file, no table and no right that Turnip does not need anyway. It has no size
+to `lseek` to. That is the only Mesa change (`0003-turnip-import-iosurfaces.patch`): Turnip asks for the size after the
+import instead of before.
+
+- **Rights:** the kernel looks the surface up for the task that opened the connection. A descriptor alone gives nothing.
+- **The same surface twice** is one buffer with one handle; Turnip counts its users and closes it once. The kernel
+  compares the memory, not the id: an import keeps the memory but not the surface, so an id can go to a new surface
+  while the old memory is still imported.
+- **Lifetime:** the memory stays wired until the last `vkFreeMemory` and the last submission that may use it. The plug-in
+  still has to hold its `IOSurfaceRef` and use count, or other processes will consider the surface free.
+- **Each `VkDevice`** has its own connection, so its own buffer and address.
+
+### Caches
+
+The CPU mapping is cached and the GPU does not snoop. Nobody orders this automatically after the import:
+
+| When | Who | How |
+|---|---|---|
+| At every import call | kernel (`open_surface`) | cleans and invalidates the whole surface once |
+| CPU wrote, GPU will read or write | plug-in, before the submission | `vkFlushMappedMemoryRanges` |
+| GPU wrote, before memory is read by anyone | plug-in, in the command buffer | barrier from the GPU's writes to `HOST` |
+| GPU wrote, CPU will read | plug-in, after the fence | `vkInvalidateMappedMemoryRanges` |
+
+- Use the memory type that is `HOST_CACHED` without `HOST_COHERENT`. Turnip accepts every type for an import and
+  maps the surface cached all the same, so the coherent type would promise something false.
+- Turnip marks imports as cached and non-coherent itself (`tu_knl.cc` 109), but that causes no maintenance. Its flush and
+  invalidate calls work on the mapping by address (`tu_device.cc` 4020), so the memory must be mapped. Invalidate is
+  clean and invalidate: a line the CPU made dirty while the GPU was writing overwrites the GPU's result.
+- CPU writes by other processes need the same clean. Whether `IOSurfaceLock` and `IOSurfaceUnlock` do it on this board
+  is unknown; until that is measured the plug-in has to clean before each use of a surface that others write.
+
+### Bytes per row
+
+`fdl6_layout_image` (`fdl/fd6_layout.c` 183-223) refuses an explicit pitch that is not a multiple of:
+
+| Bytes per pixel | Alignment |
+|---|---|
+| 1, 2, 4 | 64 |
+| 8 (`RGBA16Float`) | 128 |
+| 16 | 256 |
+
+- 64 is therefore not enough for `RGBA16Float`. `vkCreateImage` then returns
+  `VK_ERROR_INVALID_DRM_FORMAT_MODIFIER_PLANE_LAYOUT_EXT`, and the plug-in needs a copy. Mesa's comment gives its GMEM
+  store as the reason, so this is Mesa's limit and not necessarily the hardware's.
+- An explicit pitch works only for one mip level and depth 1 (`tu_image.cc` 770). Offsets must be multiples of 64
+  (`base_align`); Turnip does not check that.
+- The layout rounds the height up to 4 rows because the GPU reads that far. **The plug-in must compare the image's
+  memory requirement with the surface's size**: Turnip does not, and a surface with, say, 1082 rows can be too small.
+
+### Address space and buffer size
+
+| Limit | Now | Asked for |
+|---|---|---|
+| Buffer (`kMaxBoBytes`) | 256 MB | Turnip reports 4 GB (`tu_device.cc` 1021, 1198); Vulkan requires at least 1 GB; the plug-in reports 512 MB or 1 GB as `maxBufferLength` |
+| Addresses per client (`kVaSize`) | 4 GB | Turnip reports a share of the memory as its heap, without knowing the 4 GB |
+| Page tables, all clients | 4096, so at most 8 GB mapped | grows with the two above |
+
+Every desktop surface fits today: 5120 x 2880 at 4 bytes per pixel is 56 MB, 7680 x 4320 at 8 bytes is 253 MB. A
+16384 x 16384 texture (1 GB) and large application buffers do not.
+
+**Recommendation: 1 GB per buffer and 16 GB per client, before applications run on it; the desktop can start with today's
+limits.** They are unchanged for now because three things belong to it:
+
+1. No buffer may cross a 4 GB boundary. Turnip asks for that for command streams (firmware bug, `tu_device.h`
+   `tu_bo_ib_flags`), but with addresses from the kernel the request gets lost. Today's range has no such boundary inside.
+2. The table pool (`kMaxChunks`) has to grow with it, and clearing a 1 GB buffer must not hold the user client's lock.
+3. Turnip's heap must be limited to the range. Until then, the plug-in should report 256 MB as `maxBufferLength` on the
+   A690 and stay below 4 GB in all.
+
+### What only the board can show
+
+`turnip_surface` without `--no-gpu` runs the same steps on a real IOSurface and reads the pixels back. Open until then:
+the lookup and mapping of real surfaces, that a surface's memory descriptor stays the same object (otherwise a
+second import is a second buffer, which is correct but uses more addresses), the cache rules above, and what bytes per
+row macOS picks on this machine.
 
 ## What follows for the tasks
 

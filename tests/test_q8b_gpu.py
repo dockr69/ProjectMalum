@@ -76,7 +76,7 @@ class TestA690Vm(unittest.TestCase):
                             KEXT / "gpu_smmu.cpp", "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 12, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 13, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
@@ -436,7 +436,7 @@ class TestMalumMsm(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 7, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 8, r.stdout)
 
     def test_iokit_backend_builds(self) -> None:
         cc = shutil.which("clang")
@@ -476,7 +476,7 @@ class TestLibdrmMalum(unittest.TestCase):
                             *(KEXT / s for s in TestA690UserClient.SOURCES), "-o", t / "x"], check=True)
             r = subprocess.run([t / "x"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 3, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 4, r.stdout)
 
     def test_turnip_smoke(self) -> None:
         out = TURNIP_WORK / "out-fake"
@@ -490,3 +490,14 @@ class TestLibdrmMalum(unittest.TestCase):
         self.assertIn("PASS fill_fence", r.stdout)
         m = re.search(r"malum fake CP: (\d+) IBs", r.stderr)
         self.assertTrue(m and int(m.group(1)) > 0, r.stderr)  # the fill's command buffer reached the ring
+
+    def test_turnip_surface(self) -> None:
+        """An IOSurface as VkDeviceMemory: import, refusals, pitch limits, a clear to its address, close order."""
+        out = TURNIP_WORK / "out-fake"
+        if not (out / "turnip_surface").exists():
+            self.skipTest("no fake Turnip build with surfaces: malum-vk/turnip/build_turnip_macos.sh --fake")
+        r = subprocess.run([out / "turnip_surface", out / "libvulkan_freedreno.dylib", "--no-gpu"],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for step in ("pitch_alignment", "import_again", "clear_targets_surface", "nothing_left", "turnip_surface"):
+            self.assertIn(f"PASS {step}\n", r.stdout)

@@ -44,15 +44,26 @@ uint64_t mem_alloc(void *, uint64_t bytes) {
     ++g_mem_live;
     return base;
 }
-void mem_free(void *, uint64_t) { --g_mem_live; }
+/* surfaces have their own physical range, so that a returned reference is told from a returned buffer */
+constexpr uint64_t kSurfaceBase = 0x300000000ull;
+int g_surface_refs;
+void mem_free(void *, uint64_t cookie) {
+    --g_mem_live;
+    if (cookie >= kSurfaceBase) --g_surface_refs;
+}
 uint64_t mem_phys(void *, uint64_t cookie, uint64_t off) { return cookie + off; }
-/* surfaces: id 7 belongs to the client in g_surface_owner, 3 pages; everything else is unknown */
+/* surfaces: id 7 belongs to the client in g_surface_owner (kAnyClient: to all), 3 pages; everything else is unknown.
+ * Every open takes a reference on the same memory; g_surface_memory moves on when the id is given to a new surface. */
+constexpr uint32_t kAnyClient = 0xffffffffu;
 uint32_t g_surface_owner;
+uint64_t g_surface_memory = kSurfaceBase;
 int64_t g_surface_bytes = 3 * kPage;
 uint64_t open_surface(void *, uint32_t client, uint32_t surface, uint64_t *size) {
-    if (surface != 7 || client != g_surface_owner) return 0;
+    if (surface != 7 || (client != g_surface_owner && g_surface_owner != kAnyClient)) return 0;
     *size = uint64_t(g_surface_bytes);
-    return mem_alloc(nullptr, 3 * kPage);
+    ++g_mem_live;
+    ++g_surface_refs;
+    return g_surface_memory;
 }
 int g_obj_live, g_obj_left;
 void *obj_alloc(void *, size_t bytes) {
@@ -127,6 +138,8 @@ struct Fixture {
         g_mem_live = g_obj_live = 0;
         g_obj_left = -1;
         g_surface_owner = 0;
+        g_surface_refs = 0;
+        g_surface_memory = kSurfaceBase;
         g_surface_bytes = 3 * kPage;
         std::memset(g_ring, 0, sizeof g_ring);
         std::memset(g_memptrs, 0, sizeof g_memptrs);

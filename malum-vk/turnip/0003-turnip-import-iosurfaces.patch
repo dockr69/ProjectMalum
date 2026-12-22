@@ -1,0 +1,46 @@
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -30,6 +30,8 @@
+ #ifdef __APPLE__
+ /* Malum (macOS on the A690 accelerator): buffers map through libdrm_malum, whose descriptors have no pages. */
+ extern "C" void *drmMalumMap(int fd, uint64_t offset, uint64_t size);
++/* The size of an imported IOSurface: the descriptor that names it (drmMalumSurfaceFD) has none to seek to. */
++extern "C" uint64_t drmMalumBoSize(int fd, uint32_t handle);
+ #endif
+ 
+ static int
+@@ -750,6 +752,7 @@
+ {
+    flags = static_cast<enum tu_bo_alloc_flags>(flags | TU_BO_ALLOC_DMABUF);
+ 
++#ifndef __APPLE__ /* Malum: known once it is imported, see below */
+    /* lseek() to get the real size */
+    off_t real_size = lseek(prime_fd, 0, SEEK_END);
+    lseek(prime_fd, 0, SEEK_SET);
+@@ -758,6 +761,7 @@
+ 
+    /* iova allocation needs to consider the object's *real* size: */
+    size = real_size;
++#endif
+ 
+    /* Importing the same dmabuf several times would yield the same
+     * gem_handle. Thus there could be a race when destroying
+@@ -779,6 +783,18 @@
+ 
+    struct tu_bo* bo = tu_device_lookup_bo(dev, gem_handle);
+ 
++#ifdef __APPLE__
++   /* tu_bo_init_dmabuf rounded the requested size up to pages, so the surface may end inside the last one */
++   uint64_t real_size = drmMalumBoSize(dev->fd, gem_handle);
++   if (real_size == 0 || align64(real_size, os_page_size) < size) {
++      if (bo->refcnt == 0)
++         msm_common_gem_close(dev->fd, gem_handle);
++      u_rwlock_wrunlock(&dev->dma_bo_lock);
++      return vk_error(dev, VK_ERROR_INVALID_EXTERNAL_HANDLE);
++   }
++   size = real_size;
++#endif
++
+    if (bo->refcnt != 0) {
+       p_atomic_inc(&bo->refcnt);
+       u_rwlock_wrunlock(&dev->dma_bo_lock);
