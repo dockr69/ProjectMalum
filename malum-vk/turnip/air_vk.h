@@ -10,6 +10,7 @@ extern "C" {
 #endif
 struct nir_shader;
 struct nir_shader_compiler_options;
+struct mf_air_info;
 /* Bindings within a stage's set: Metal slot n of a kind is binding base + n. */
 enum {
     AIR_VK_UBO = 0,
@@ -18,11 +19,13 @@ enum {
     AIR_VK_SAMPLER = 96, /* 16 argument samplers, then the function's constexpr ones */
     AIR_VK_IMAGE = 128,
     AIR_VK_COLOR = 160, /* [[color(n)]] inputs: input attachments */
-    AIR_VK_BINDINGS = 168
+    AIR_VK_BINDINGS = 168,
+    AIR_VK_LEVELS = 16 /* descriptors of an image binding whose function chooses the mip level */
 };
 struct air_vk_layout {
-    uint8_t used[AIR_VK_BINDINGS];
+    uint8_t used[AIR_VK_BINDINGS]; /* descriptors in the binding: 0, 1 or AIR_VK_LEVELS */
     VkDescriptorType type[AIR_VK_BINDINGS];
+    uint8_t simd; /* a kernel with SIMD-group functions: it only works with subgroups of exactly this size */
     uint32_t color_reads;    /* render targets read: the pass needs local read or a self-dependency */
     const char *unsupported; /* set when air_vk_lower returns false */
 };
@@ -32,6 +35,17 @@ struct air_vk_layout {
  * run time, or reads past maxUniformBufferRange (64 KiB), become storage buffers without being asked for. */
 bool air_vk_lower(struct nir_shader *s, uint32_t set, uint32_t samples, uint32_t storage,
                   struct air_vk_layout *out);
+/* One size and shape of a kernel's dispatch: a pipeline each */
+struct air_vk_dispatch {
+    uint32_t local[3];               /* threads per threadgroup */
+    uint32_t imageblock[2];          /* setImageblockWidth:height:, 0: as large as the threadgroup */
+    uint32_t threadgroup_length[31]; /* setThreadgroupMemoryLength:atIndex: */
+    bool uneven; /* dispatchThreads: with a grid that is no multiple of 'local'. The caller dispatches the number of
+                  * groups rounded up and pushes the grid (3 x uint32_t) as push constant 0. */
+};
+/* For a kernel, before air_vk_lower. */
+bool air_vk_lower_compute(struct nir_shader *s, const struct mf_air_info *info,
+                          const struct air_vk_dispatch *d, const char **why);
 /* Fills 'b' (AIR_VK_BINDINGS entries) with the layout's bindings; returns how many. */
 uint32_t air_vk_bindings(const struct air_vk_layout *l, VkShaderStageFlags stage,
                          VkDescriptorSetLayoutBinding *b);

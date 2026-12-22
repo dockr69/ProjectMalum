@@ -7,6 +7,7 @@
 
 struct ctx {
     uint32_t set, samples, storage;
+    uint32_t levels; /* image slots written at a mip level that is not constantly 0 */
     struct air_vk_layout *out;
 };
 static bool take(struct ctx *c, unsigned base, unsigned slot, unsigned count, VkDescriptorType t) {
@@ -14,7 +15,7 @@ static bool take(struct ctx *c, unsigned base, unsigned slot, unsigned count, Vk
         c->out->unsupported = "resource slot out of range";
         return false;
     }
-    c->out->used[base + slot] = 1;
+    c->out->used[base + slot] = base == AIR_VK_IMAGE && c->levels >> slot & 1 ? AIR_VK_LEVELS : 1;
     c->out->type[base + slot] = t;
     return true;
 }
@@ -43,7 +44,11 @@ static nir_def *resource(struct ctx *c, nir_builder *b, unsigned binding, const 
     return &nir_build_deref_var(b, v)->def;
 }
 static bool image(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i, nir_intrinsic_op op,
-                  nir_alu_type t) {
+                  nir_alu_type t, unsigned level) {
+    if (nir_intrinsic_image_dim(i) == GLSL_SAMPLER_DIM_SUBPASS) {
+        c->out->unsupported = "imageblock slice: air_vk_lower_compute comes first";
+        return false;
+    }
     if (!nir_src_is_const(i->src[0])) {
         c->out->unsupported = "image slot not constant";
         return false;
@@ -52,15 +57,33 @@ static bool image(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i, nir_int
     if (!take(c, AIR_VK_IMAGE, slot, 32, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)) return false;
     const struct glsl_type *ty = glsl_image_type(nir_intrinsic_image_dim(i), nir_intrinsic_image_array(i),
                                                  nir_get_glsl_base_type_for_nir_type(t));
-    nir_def *d = resource(c, b, AIR_VK_IMAGE + slot, ty, nir_var_image, 0);
+    /* A Vulkan image descriptor is one mip level. */
+    const bool levels = c->levels >> slot & 1;
+    nir_def *d = resource(c, b, AIR_VK_IMAGE + slot, levels ? glsl_array_type(ty, AIR_VK_LEVELS, 0) : ty,
+                          nir_var_image, 0);
+    if (levels) {
+        nir_def *n = nir_umin_imm(b, i->src[level].ssa, AIR_VK_LEVELS - 1);
+        d = &nir_build_deref_array(b, nir_instr_as_deref(nir_def_instr(d)), n)->def;
+        nir_src_rewrite(&i->src[level], nir_imm_int(b, 0));
+    }
     i->intrinsic = op;
     nir_src_rewrite(&i->src[0], d);
     return true;
 }
-/* Vulkan ends a uniform buffer at 64 KiB, Metal does not: what may be read beyond that is a storage buffer. */
-static bool find_storage(nir_builder *b, nir_intrinsic_instr *i, void *data) {
+/* Vulkan ends a uniform buffer at 64 KiB, Metal does not: what may be read beyond that is a storage buffer.
+ * Also finds the images that need a descriptor per mip level, and SIMD-group functions. */
+static bool survey(nir_builder *b, nir_intrinsic_instr *i, void *data) {
     struct ctx *c = data;
-    (void)b;
+    if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
+        const char *n = nir_intrinsic_infos[i->intrinsic].name;
+        if (strstr(n, "subgroup") || strstr(n, "shuffle") || strstr(n, "ballot") || strstr(n, "vote") ||
+            strstr(n, "elect") || strstr(n, "read_invocation") ||
+            strstr(n, "read_first_invocation"))
+            c->out->simd = 16; /* air2nir.c lowers them to 16 lanes, the V3D's */
+    }
+    if (i->intrinsic == nir_intrinsic_image_store && nir_src_is_const(i->src[0]) &&
+        nir_src_as_uint(i->src[0]) < 32 && !(nir_src_is_const(i->src[4]) && !nir_src_as_uint(i->src[4])))
+        c->levels |= 1u << nir_src_as_uint(i->src[0]);
     if (i->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(i->src[0])) return false;
     const uint64_t slot = nir_src_as_uint(i->src[0]), size = i->def.num_components * i->def.bit_size / 8;
     if (slot < 32 && (!nir_src_is_const(i->src[1]) || nir_src_as_uint(i->src[1]) + size > UNIFORM_RANGE))
@@ -79,6 +102,11 @@ static bool intrinsic(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i) {
         return true;
     }
     case nir_intrinsic_load_ubo:
+        if (b->shader->info.stage == MESA_SHADER_COMPUTE && nir_src_is_const(i->src[0]) &&
+            nir_src_as_uint(i->src[0]) == 31) {
+            c->out->unsupported = "compute parameter: air_vk_lower_compute comes first";
+            return false;
+        }
         if (nir_src_is_const(i->src[0]) && nir_src_as_uint(i->src[0]) < 32 &&
             c->storage >> nir_src_as_uint(i->src[0]) & 1) {
             if (!buffer(c, b, &i->src[0], AIR_VK_UBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) return false;
@@ -98,9 +126,9 @@ static bool intrinsic(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i) {
     case nir_intrinsic_ssbo_atomic_swap:
         return buffer(c, b, &i->src[0], AIR_VK_SSBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
     case nir_intrinsic_image_store:
-        return image(c, b, i, nir_intrinsic_image_deref_store, nir_type_float32);
+        return image(c, b, i, nir_intrinsic_image_deref_store, nir_intrinsic_src_type(i), 4);
     case nir_intrinsic_image_load:
-        return image(c, b, i, nir_intrinsic_image_deref_load, nir_type_float32);
+        return image(c, b, i, nir_intrinsic_image_deref_load, nir_intrinsic_dest_type(i), 3);
     case nir_intrinsic_load_rasterization_samples_amd:
         nir_def_replace(&i->def, nir_imm_intN_t(b, c->samples, i->def.bit_size));
         return true;
@@ -148,14 +176,14 @@ static bool lower(nir_builder *b, nir_instr *in, void *data) {
 }
 bool air_vk_lower(nir_shader *s, uint32_t set, uint32_t samples, uint32_t storage,
                   struct air_vk_layout *out) {
-    struct ctx c = {set, samples ? samples : 1, storage, out};
+    struct ctx c = {set, samples ? samples : 1, storage, 0, out};
     memset(out, 0, sizeof *out);
     if (!s->info.shared_memory_explicit_layout)
         NIR_PASS(_, s, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                  glsl_get_natural_size_align_bytes);
     NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
     NIR_PASS(_, s, nir_opt_constant_folding);
-    nir_shader_intrinsics_pass(s, find_storage, nir_metadata_all, &c);
+    nir_shader_intrinsics_pass(s, survey, nir_metadata_all, &c);
     nir_shader_instructions_pass(s, lower, nir_metadata_control_flow, &c);
     NIR_PASS(_, s, nir_opt_dce); /* the derefs of a replaced position input */
     NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_in, NULL);
@@ -167,6 +195,6 @@ uint32_t air_vk_bindings(const struct air_vk_layout *l, VkShaderStageFlags stage
                          VkDescriptorSetLayoutBinding *b) {
     uint32_t n = 0;
     for (uint32_t i = 0; i < AIR_VK_BINDINGS; i++)
-        if (l->used[i]) b[n++] = (VkDescriptorSetLayoutBinding){i, l->type[i], 1, stage, NULL};
+        if (l->used[i]) b[n++] = (VkDescriptorSetLayoutBinding){i, l->type[i], l->used[i], stage, NULL};
     return n;
 }
