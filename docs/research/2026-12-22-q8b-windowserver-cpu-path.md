@@ -87,6 +87,21 @@ plays that part; if Ethernet does not come up, WindowServer would stall the same
 
 The stall is inside `WSInitialize`; in these runs no process opened the accelerator.
 
+## AirPlay receiver under Malum in QEMU (2026-12-22, run 5)
+
+With the crossover Ethernet (`--eth-crossover`), the `AppleFairplayTextCrypter::start` stub, the plug-in built
+with `MALUM_CPU_COMPOSITOR=1` (820c0fa), auto-login `malum` and both AirPlay keys (`airplay_on_vm(data, "malum")`):
+
+- WindowServer opened the accelerator, mapped the GOP framebuffer and ran for more than 10 minutes without exiting
+  (the run before, without the placeholder, aborted after 5 minutes in MPSLibrary). It asked for
+  `sum_rgba_columns` and `sum_rgba_rows` and got placeholder pipelines.
+- The session came up: Dock, Finder and ControlCenter ran, user-session processes (uid 501) opened the accelerator.
+- ControlCenter logged `[AirPlayReceiverKit] isAirPlayReceiverSupported: yes`, `Starting receiver server` and
+  listened on TCP 7000.
+
+Not tested in QEMU: a sender connecting (QEMU's network here is the crossover link between the two TC956x ports,
+not the LAN). Selectors 2, 8, 10 and 19 are still answered `kIOReturnUnsupported` without visible harm.
+
 ## Proven in a macOS VM (2026-12-22)
 
 A macOS 27.2.1 (26B131, the build Malum runs) guest in UTM on Apple silicon (Virtualization.framework,
