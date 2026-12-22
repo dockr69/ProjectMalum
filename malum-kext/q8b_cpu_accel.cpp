@@ -38,6 +38,8 @@ bool read_gop(cpu_accel::Framebuffer &fb) noexcept {
     return true;
 }
 
+bool g_screen_handed_over = false; /* the EL2 screen console was switched off */
+
 /* WindowServer (uid 88) or root may map the framebuffer, as on the Pi 5 */
 bool may_scan_out() noexcept {
     const uint32_t uid = kpi_kauth_getuid();
@@ -80,6 +82,12 @@ IOReturn uc_clientMemoryForType(void *, uint32_t type, IOOptionBits *options, IO
     }
     if (rc != cpu_accel::kSuccess) return IOReturn(rc);
     if (!g_fb_md) return kIOReturnNoMemory;
+    if (!g_screen_handed_over && cpu_accel::desktop_takes_screen(type, rc, kpi_kauth_getuid())) {
+        g_screen_handed_over = true;
+        register uint64_t x0 __asm__("x0") = cpu_accel::kHvcScreenConsoleOff;
+        __asm__ volatile("hvc #0" : "+r"(x0) : : "memory");
+        klog("[Q8B-WSCPU] screen console off: WindowServer owns the framebuffer\n");
+    }
     kpi_OSObject_retain(reinterpret_cast<const OSObject *>(g_fb_md));
     *memory = g_fb_md;
     if (options) *options = kIOMapWriteCombineCache; /* CPU-written frames reach memory without cache upkeep */

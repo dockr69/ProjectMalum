@@ -62,3 +62,7 @@ void mq8b_fbcon_putc(struct mq8b_fbcon *c, char ch) {
             fill(c, x0 + gx * s, y0 + gy * s, s, s, (glyph[gy] >> gx) & 1U ? MQ8B_FBCON_FG : MQ8B_FBCON_BG);
     ++c->col;
 }
+
+void mq8b_fbcon_off(struct mq8b_fbcon *c) {
+    c->base = 0;
+}

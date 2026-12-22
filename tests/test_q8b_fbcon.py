@@ -77,6 +77,13 @@ class TestFbcon(unittest.TestCase):
         self.assertEqual(state[3:], ["2", "1", "0"])
         self.assertEqual(self.cell(screen, 0, 0), GLYPH_A)
 
+    def test_off_leaves_the_screen_to_the_desktop(self) -> None:
+        state, screen = self.render(32, 16, 128, "A\\oA\nA")  # \o: mq8b_fbcon_off
+        self.assertEqual(state[0], "off")
+        self.assertEqual(self.cell(screen, 0, 0), GLYPH_A)  # drawn before: stays
+        self.assertEqual(self.cell(screen, 1, 0), ["." * 8] * 8)  # nothing after, not even the cleared row
+        self.assertEqual(self.cell(screen, 0, 1), ["." * 8] * 8)
+
     def test_unprintable_bytes_show_as_question_mark(self) -> None:
         _, a = self.render(8, 8, 32, "\x01")
         _, b = self.render(8, 8, 32, "?")

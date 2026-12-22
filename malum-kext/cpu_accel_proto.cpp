@@ -59,4 +59,8 @@ uint32_t memory_for_type(uint32_t type, bool may_scan_out, const Framebuffer &fb
     return kSuccess;
 }
 
+bool desktop_takes_screen(uint32_t type, uint32_t rc, uint32_t uid) noexcept {
+    return type == MALUM_FB_PRIMARY && rc == kSuccess && uid == 88u;
+}
+
 }  // namespace malum::cpu_accel

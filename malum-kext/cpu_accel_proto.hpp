@@ -48,4 +48,11 @@ uint32_t dispatch(Call &c, const Framebuffer &fb) noexcept;
 uint32_t memory_for_type(uint32_t type, bool may_scan_out, const Framebuffer &fb, uint64_t &phys,
                          uint64_t &size) noexcept;
 
+/* The EL2 stub's hypercall that stops its console on the GOP framebuffer (malum_el2.c
+ * MALUM_HVC_SCREEN_CONSOLE_OFF); otherwise every kernel log line lands on the desktop. */
+inline constexpr uint64_t kHvcScreenConsoleOff = 0x7777000aull;
+
+/* True when this mapping hands the screen to the desktop: WindowServer (uid 88) got the primary framebuffer. */
+bool desktop_takes_screen(uint32_t type, uint32_t rc, uint32_t uid) noexcept;
+
 }  // namespace malum::cpu_accel

@@ -31,5 +31,7 @@ struct mq8b_fbcon {
 void mq8b_fbcon_init(struct mq8b_fbcon *c, uint64_t base, uint32_t stride, uint32_t width, uint32_t height);
 /* '\n' starts a new row, '\r' returns to column 0, other bytes outside U+0020..U+007E print as '?'. */
 void mq8b_fbcon_putc(struct mq8b_fbcon *c, char ch);
+/* Stops drawing for good and leaves the screen as it is: the desktop owns the framebuffer now. */
+void mq8b_fbcon_off(struct mq8b_fbcon *c);
 
 #endif

@@ -94,6 +94,7 @@ uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
 #define MALUM_HVC_IRQ_STATS 0x77770020ULL /* x1 = cpu -> x0 = 0, x1 = mode, x2 = relayed, x3 = WFI traps */
 #define MALUM_HVC_CONSOLE_PUTC 0x77770008ULL /* Q8B: XNU serial_putc relay, x1 = character */
 #define MALUM_HVC_CONSOLE_GETC 0x77770009ULL /* Q8B: XNU serial_getc relay, returns character or -1 */
+#define MALUM_HVC_SCREEN_CONSOLE_OFF 0x7777000aULL /* Q8B: the kext's desktop took the GOP framebuffer */
 
 static volatile uint64_t g_cpu_entry[MAX_CPUS];
 static volatile uint64_t g_cpu_ctx[MAX_CPUS];
@@ -853,6 +854,13 @@ void el2_handle_sync(TrapFrame *tf) {
             tf->x[0] = 0ULL;
         } else if (fid == MALUM_HVC_CONSOLE_GETC) {
             tf->x[0] = (uint64_t)(int64_t)uart_getc();
+        } else if (fid == MALUM_HVC_SCREEN_CONSOLE_OFF) {
+            con_lock();
+            const int was_on = g_fbcon.base != 0;
+            mq8b_fbcon_off(&g_fbcon);
+            con_unlock();
+            if (was_on) uart_puts("[Q8B-EL2] screen console off: the desktop owns the framebuffer\n");
+            tf->x[0] = 0ULL;
         } else if (ec == 0x17u && q8b_scm_allowed(tf->x)) {
             /* the GPU SMMU aperture SCM call and its availability query, passed on to TrustZone */
             q8b_scm_forward(tf->x);

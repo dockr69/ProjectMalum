@@ -1,7 +1,7 @@
 /* Host driver for malum-xlate/q8b/q8b_fbcon.c, used by tests/test_q8b_fbcon.py.
  *
  *   render WIDTH HEIGHT STRIDE TEXT   init on a buffer pre-filled with 0xdeadbeef, print TEXT (C escapes
- *                                     \n and \r are decoded), then print "on|off scale cols rows col row"
+ *                                     \n and \r are decoded, \o calls mq8b_fbcon_off), then print "on|off scale cols rows col row"
  *                                     and the screen as one line per scanline: '#' foreground, '.'
  *                                     background, 'x' untouched (stride padding must stay 'x')
  */
@@ -28,6 +28,11 @@ int main(int argc, char **argv) {
     mq8b_fbcon_init(&c, (uint64_t)(uintptr_t)fb, stride, w, h);
     for (const char *s = argv[5]; *s; ++s) {
         char ch = *s;
+        if (ch == '\\' && s[1] == 'o') {
+            ++s;
+            mq8b_fbcon_off(&c);
+            continue;
+        }
         if (ch == '\\' && (s[1] == 'n' || s[1] == 'r')) ch = *++s == 'n' ? '\n' : '\r';
         mq8b_fbcon_putc(&c, ch);
     }

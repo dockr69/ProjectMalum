@@ -101,6 +101,15 @@ void waits_only_for_nothing() {
 
 }  // namespace
 
+void desktop_takes_the_screen() {
+    CHECK(desktop_takes_screen(0xFB00u, kSuccess, 88u));   // WindowServer mapped the primary framebuffer
+    CHECK(!desktop_takes_screen(0xFB00u, kSuccess, 0u));   // root (a tool) leaves the console on
+    CHECK(!desktop_takes_screen(0xFB00u, kNotPrivileged, 88u));
+    CHECK(!desktop_takes_screen(0xFB01u, kSuccess, 88u));  // only the primary buffer is the screen
+    CHECK(kHvcScreenConsoleOff == 0x7777000aull);
+    if (!g_fail) std::puts("desktop_takes_the_screen PASS");
+}
+
 int main(int argc, char **argv) {
     if (argc < 2) return 2;
     const std::string s = argv[1];
@@ -108,6 +117,7 @@ int main(int argc, char **argv) {
     else if (s == "describes_the_framebuffer") describes_the_framebuffer();
     else if (s == "refuses_gpu_work") refuses_gpu_work();
     else if (s == "waits_only_for_nothing") waits_only_for_nothing();
+    else if (s == "desktop_takes_the_screen") desktop_takes_the_screen();
     else return 2;
     if (g_fail) return 1;
     std::printf("%s PASS\n", s.c_str());
