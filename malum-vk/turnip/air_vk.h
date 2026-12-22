@@ -26,8 +26,12 @@ struct air_vk_layout {
     uint32_t color_reads;    /* render targets read: the pass needs local read or a self-dependency */
     const char *unsupported; /* set when air_vk_lower returns false */
 };
-/* 'set': the descriptor set of this stage. 'samples': the pass's sample count, compiled in. */
-bool air_vk_lower(struct nir_shader *s, uint32_t set, uint32_t samples, struct air_vk_layout *out);
+/* 'set': the descriptor set of this stage. 'samples': the pass's sample count, compiled in.
+ * 'storage': the constant buffer slots to read as storage buffers. The caller sets a slot whose buffer is bound
+ * at an offset that is not a multiple of minUniformBufferOffsetAlignment (64). Slots that the function indexes at
+ * run time, or reads past maxUniformBufferRange (64 KiB), become storage buffers without being asked for. */
+bool air_vk_lower(struct nir_shader *s, uint32_t set, uint32_t samples, uint32_t storage,
+                  struct air_vk_layout *out);
 /* Fills 'b' (AIR_VK_BINDINGS entries) with the layout's bindings; returns how many. */
 uint32_t air_vk_bindings(const struct air_vk_layout *l, VkShaderStageFlags stage,
                          VkDescriptorSetLayoutBinding *b);

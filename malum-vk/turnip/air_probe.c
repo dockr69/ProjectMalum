@@ -105,7 +105,7 @@ static void vk_open(void) {
 static void turnip(nir_shader *s, const char *name) {
     double t0 = now();
     struct air_vk_layout l;
-    if (!air_vk_lower(s, 0, 1, &l)) {
+    if (!air_vk_lower(s, 0, 1, 0, &l)) {
         printf("turnip %-24s FAILED: %s\n", name, l.unsupported);
         failures++;
         return;

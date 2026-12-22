@@ -3,8 +3,10 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 
+#define UNIFORM_RANGE 65536 /* Turnip's maxUniformBufferRange */
+
 struct ctx {
-    uint32_t set, samples;
+    uint32_t set, samples, storage;
     struct air_vk_layout *out;
 };
 static bool take(struct ctx *c, unsigned base, unsigned slot, unsigned count, VkDescriptorType t) {
@@ -55,6 +57,16 @@ static bool image(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i, nir_int
     nir_src_rewrite(&i->src[0], d);
     return true;
 }
+/* Vulkan ends a uniform buffer at 64 KiB, Metal does not: what may be read beyond that is a storage buffer. */
+static bool find_storage(nir_builder *b, nir_intrinsic_instr *i, void *data) {
+    struct ctx *c = data;
+    (void)b;
+    if (i->intrinsic != nir_intrinsic_load_ubo || !nir_src_is_const(i->src[0])) return false;
+    const uint64_t slot = nir_src_as_uint(i->src[0]), size = i->def.num_components * i->def.bit_size / 8;
+    if (slot < 32 && (!nir_src_is_const(i->src[1]) || nir_src_as_uint(i->src[1]) + size > UNIFORM_RANGE))
+        c->storage |= 1u << slot;
+    return false;
+}
 static bool intrinsic(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i) {
     switch (i->intrinsic) {
     case nir_intrinsic_load_deref: {
@@ -67,6 +79,16 @@ static bool intrinsic(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i) {
         return true;
     }
     case nir_intrinsic_load_ubo:
+        if (nir_src_is_const(i->src[0]) && nir_src_as_uint(i->src[0]) < 32 &&
+            c->storage >> nir_src_as_uint(i->src[0]) & 1) {
+            if (!buffer(c, b, &i->src[0], AIR_VK_UBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)) return false;
+            nir_def *v = nir_load_ssbo(b, i->def.num_components, i->def.bit_size, i->src[0].ssa,
+                                       i->src[1].ssa, .access = ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER,
+                                       .align_mul = nir_intrinsic_align_mul(i),
+                                       .align_offset = nir_intrinsic_align_offset(i));
+            nir_def_replace(&i->def, v);
+            return true;
+        }
         return buffer(c, b, &i->src[0], AIR_VK_UBO, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
     case nir_intrinsic_store_ssbo:
         return buffer(c, b, &i->src[1], AIR_VK_SSBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
@@ -124,13 +146,16 @@ static bool lower(nir_builder *b, nir_instr *in, void *data) {
     t->texture_index = t->sampler_index = 0;
     return true;
 }
-bool air_vk_lower(nir_shader *s, uint32_t set, uint32_t samples, struct air_vk_layout *out) {
-    struct ctx c = {set, samples ? samples : 1, out};
+bool air_vk_lower(nir_shader *s, uint32_t set, uint32_t samples, uint32_t storage,
+                  struct air_vk_layout *out) {
+    struct ctx c = {set, samples ? samples : 1, storage, out};
     memset(out, 0, sizeof *out);
     if (!s->info.shared_memory_explicit_layout)
         NIR_PASS(_, s, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                  glsl_get_natural_size_align_bytes);
     NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+    NIR_PASS(_, s, nir_opt_constant_folding);
+    nir_shader_intrinsics_pass(s, find_storage, nir_metadata_all, &c);
     nir_shader_instructions_pass(s, lower, nir_metadata_control_flow, &c);
     NIR_PASS(_, s, nir_opt_dce); /* the derefs of a replaced position input */
     NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_in, NULL);

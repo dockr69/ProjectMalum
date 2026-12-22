@@ -125,5 +125,8 @@ What `air_vk.c` changes, and what the back end must do for it:
 | `[[position]]` as an input variable | `load_frag_coord` | - |
 | `load_rasterization_samples_amd` | a constant | build one pipeline per sample count |
 
-Open: `constant` buffers become uniform buffers, whose Vulkan range ends at `maxUniformBufferRange`; Metal has no
-such limit, so a larger one needs the storage-buffer path.
+Metal's `constant` buffers may be larger than 64 KiB and start at almost any offset. Turnip's uniform buffers end
+at 64 KiB and start at multiples of 64 bytes, its storage buffers at multiples of 4. `air_vk.c` therefore reads a
+slot as a storage buffer when the function indexes it at run time or reads past 64 KiB, and when the back end asks for
+it because the buffer is bound at another offset. Everything else stays a uniform buffer, which ir3 can preload into
+constant registers. Both libraries compile either way.
