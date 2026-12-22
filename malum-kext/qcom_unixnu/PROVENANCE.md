@@ -8,6 +8,7 @@ Copied from https://github.com/UniXNU/UniXNU-sheng, commit `2b4662bca3615c412d73
 | `QcomGlink.c`, `QcomGlink.h` | GLINK over a pair of SMEM FIFOs: version handshake, channels, intents, data |
 | `QcomSmem.c`, `QcomSmem.h` | SMEM partitions: find items, allocate the ones the apps side owns |
 | `QcomSmp2p.c`, `QcomSmp2p.h` | SMP2P items: outbound entries, inbound checks |
+| `ShengAudioReach.c`, `ShengAudioReach.h` | APM, PRM and shared memory endpoint packets, answer parsing (its sheng graphs are not used here) |
 | `ShengGpr.c`, `ShengGpr.h` | GPR packet codec and the APM readiness query |
 
 Kept as close to UniXNU as possible so later fixes can be compared and taken. Local changes, all against a remote

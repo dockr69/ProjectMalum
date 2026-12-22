@@ -414,16 +414,17 @@ static uint32_t read_apps_smmu(uint64_t base, uint32_t *scr0, uint32_t smr[128],
 }
 
 static void report_apps_smmu(uint64_t base) {
-    static const uint16_t usb_sids[] = {0x800, 0x820, 0x860}; /* usb@a400000, a600000, a800000 (fw DTB) */
+    /* usb@a400000, a600000, a800000 (fw DTB); 0xc01: the audio DSP's sample buffers (Linux sc8280xp.dtsi) */
+    static const uint16_t sids[] = {0x800, 0x820, 0x860, 0xc01};
     uint32_t smr[128], s2cr[128], scr0;
     uint32_t count = read_apps_smmu(base, &scr0, smr, s2cr);
-    for (uint32_t k = 0; k < sizeof(usb_sids) / sizeof(usb_sids[0]); ++k) {
+    for (uint32_t k = 0; k < sizeof(sids) / sizeof(sids[0]); ++k) {
         uint32_t kind;
         int32_t index;
-        const char *err = mq8b_smmu500_route(scr0, smr, s2cr, count, usb_sids[k], &kind, &index);
+        const char *err = mq8b_smmu500_route(scr0, smr, s2cr, count, sids[k], &kind, &index);
         out_kv("[Q8B] G9 apps_smmu sCR0=", scr0);
         out(" SID ");
-        out_hex(usb_sids[k]);
+        out_hex(sids[k]);
         if (err) {
             out(" ");
             out(err);

@@ -33,11 +33,11 @@ part, so the DP audio registers and the graph for `DISPLAY_PORT_RX_2` come from 
 Plan: ADSP start + SMEM/SMP2P/GLINK + GPR/APM from sheng, the macOS side from upstream's `hdmi_audio_engine.cpp`
 (IOAudioFamily, hardware-independent), the DP-RX graph and DP audio registers from the Radxa Linux capture.
 
-Taken so far (`malum-kext/qcom_unixnu/`, host-tested in `tests/test_qcom_unixnu.py`, not yet in the kext build):
-`QcomSmem`, `QcomSmp2p`, `QcomGlink`, `ShengGpr`, with two hardening changes against an ADSP that rewrites shared
-memory (GLINK keeps its own FIFO index privately; SMEM bounds the free marks each time). Next, after the board
-shows the ADSP alive (gate G1a): the kext glue (map SMEM at 0x80900000, the hardware mutex, the IPCC doorbell),
-then `ShengAudioReach` for the graph, cross-checked against caihong's `PadAudioReach.c`.
+Taken so far (`malum-kext/qcom_unixnu/`, host-tested in `tests/test_qcom_unixnu.py`): `QcomSmem`, `QcomSmp2p`,
+`QcomGlink`, `ShengGpr`, with hardening changes against an ADSP that rewrites shared memory (see `PROVENANCE.md`), and
+`ShengAudioReach` unchanged. Our glue on top is `q8b_adsp_link` (up to "APM ready") and `q8b_dp_play` (the HDMI graph,
+from the board's topology file instead of the golden capture); state and open points in
+`2026-12-22-q8b-hdmi-audio-stack.md`.
 
 ## Other pieces
 

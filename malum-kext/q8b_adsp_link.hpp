@@ -67,6 +67,9 @@ struct Link {
     int last_rc = 0;           // the last SMEM or GLINK error code
     uint32_t doorbells = 0;
     uint8_t channel_up = 0;
+    /* Every packet on adsp_apps once the APM is ready; data is valid during the call only. */
+    void (*packet)(void *ctx, const uint8_t *data, uint32_t length) = nullptr;
+    void *packet_ctx = nullptr;
     uint8_t *intents = nullptr;  // kIntentBytesTotal of receive buffers, set by the owner before start (data only)
 };
 
@@ -78,6 +81,10 @@ Stage start(Link &l, const Hw &hw) noexcept;
 Stage poll(Link &l) noexcept;
 /* The APM answer timer ran out: ask again or give up. */
 Stage apm_timeout(Link &l) noexcept;
+/* After kReady: runs GLINK once and hands packets to l.packet. kReady, or kLinkCorrupt when the link stopped. */
+Stage service(Link &l) noexcept;
+/* After kReady: queues one GPR packet; QcomGlinkOk, QcomGlinkAgain (retry after service) or another error. */
+int send(Link &l, const uint8_t *data, uint32_t length) noexcept;
 const char *stage_name(Stage s) noexcept;
 /* Ended: no further poll changes the stage. */
 bool finished(Stage s) noexcept;

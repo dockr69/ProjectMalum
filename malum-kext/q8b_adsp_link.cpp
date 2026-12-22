@@ -54,6 +54,10 @@ void on_state(void *ctx, QcomGlinkChannel *, int up) { static_cast<Link *>(ctx)-
 
 void on_receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t length) {
     Link &l = *static_cast<Link *>(ctx);
+    if (l.stage == Stage::kReady) {
+        if (l.packet) l.packet(l.packet_ctx, data, length);
+        return;
+    }
     switch (gpr_spf_receive(&l.spf, data, length)) {
     case SpfIsReady:
         l.stage = Stage::kReady;
@@ -128,6 +132,21 @@ Stage poll(Link &l) noexcept {
     return l.stage = Stage::kWaitApm;
 }
 
+Stage service(Link &l) noexcept {
+    if (l.stage != Stage::kReady) return l.stage;
+    const int rc = qcom_glink_poll(&l.glink);
+    if (rc == QcomGlinkCorrupt || !l.channel_up) {
+        l.last_rc = rc;
+        l.stage = Stage::kLinkCorrupt;
+    }
+    return l.stage;
+}
+
+int send(Link &l, const uint8_t *data, uint32_t length) noexcept {
+    if (l.stage != Stage::kReady || !l.channel_up) return QcomGlinkNotOpen;
+    return qcom_glink_send(&l.glink, l.gpr, data, length);
+}
+
 Stage apm_timeout(Link &l) noexcept {
     if (l.stage != Stage::kWaitApm) return l.stage;
     if (gpr_spf_timeout(&l.spf) == SpfDone) l.stage = Stage::kApmGaveUp;
@@ -146,7 +165,7 @@ const char *stage_name(Stage s) noexcept {
     case Stage::kReady: return "APM ready";
     case Stage::kApmRefused: return "APM refused the query";
     case Stage::kApmGaveUp: return "APM never ready";
-    case Stage::kLinkCorrupt: return "GLINK receive FIFO corrupt, link stopped";
+    case Stage::kLinkCorrupt: return "GLINK FIFO corrupt or channel closed, link stopped";
     }
     return "?";
 }

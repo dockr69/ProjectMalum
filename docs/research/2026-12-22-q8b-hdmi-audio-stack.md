@@ -20,6 +20,32 @@ Line counts are Linux's (mainline in `recherche-2/work/linux`), as a size guide 
 
 Estimated own code: 4,000-5,000 lines, most of it host-testable against a scripted ADSP before the board answers.
 
+## State (2026-12-22, evening): layers 2-4 and 6 written, host-tested only
+
+- `malum-kext/q8b_adsp_link.*`: SMEM items, GLINK, GPR, APM readiness. Wired to `malum_adsp_link=1`.
+- `malum-kext/q8b_dp_play.*`: opens, configures, maps, prepares and starts the graph, feeds a ring of buffers and
+  takes everything down again. Compiled into the kext, **not called from anywhere yet**. No board has run it.
+- Layer 5 is not needed for HDMI: in Linux only the analogue codec macros request PRM clocks
+  (`sc8280xp.dtsi`, users of `q6prmcc`); the DisplayPort route has none.
+
+The route in Radxa's topology file (facts read from it; the file is not in this repo):
+
+| Subgraph / container | Direction | Capability | Modules (instance) |
+|---|---|---|---|
+| `0x4004` MultiMedia4 | 2 | 2 | shared memory `0x6030`, PCM decoder `0x6031`, PCM converter `0x6032`, volume `0x6033`, MFC `0x6034`, logger `0x6035` |
+| `0x4014` DISPLAY_PORT_RX_2 | 1 | 3 | logger `0x6140`, DisplayPort sink `0x6141` (module `0x07001069`) |
+
+`q8b_dp_play` leaves out volume, MFC and loggers and connects the converter straight to the sink. If the DSP
+refuses that on the board, add them back in this order; the golden capture shows Linux's full version.
+
+Open before the first sound:
+
+1. **SMMU route of the audio stream.** The DSP reads the ring as `apps_smmu` stream `0xc01`. The EL2 stub only
+   opens the USB gadget's stream. The loader now logs the route of `0xc01` in its G9 lines; if it says `translate`
+   or `fault`, the stub needs a bypass for it as well. Do not start the graph before that is known.
+2. **Layer 7**, the DP controller's audio packets. Without them the DSP plays and the TV stays silent.
+3. **Layer 8**, the macOS audio engine; the ring's `fill` callback is its hook.
+
 ## Shortcuts worth taking
 
 - **Golden capture.** Radxa's own Linux image (`~/Downloads/radxa-work/image.img`, kernel 7.0.11) plays HDMI
