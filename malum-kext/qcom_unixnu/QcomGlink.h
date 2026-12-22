@@ -34,11 +34,13 @@ enum {
     QcomGlinkArgument = -6,
 };
 
-/* One direction's FIFO in SMEM: indices are byte offsets into data. */
+/* One direction's FIFO in SMEM: indices are byte offsets into data. own is the index this side owns (TX: head, RX:
+ * tail), kept here and only published to SMEM, never read back: the remote can rewrite SMEM at any time. */
 typedef struct {
     volatile uint32_t *head, *tail;
     volatile uint8_t *data;
     uint32_t length;
+    uint32_t own;
 } QcomGlinkFifo;
 
 typedef struct QcomGlinkChannel QcomGlinkChannel;

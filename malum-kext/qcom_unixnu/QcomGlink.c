@@ -20,14 +20,14 @@ static size_t name_length(const char *s) {size_t n = 0; while (n < QCOM_GLINK_NA
 uint32_t qcom_glink_rx_avail(const QcomGlinkFifo *f)
 {
     if (!f->data || !f->length) return 0;
-    const uint32_t head = *f->head, tail = *f->tail;
+    const uint32_t head = *f->head, tail = f->own;
     if (head >= f->length || tail >= f->length) return 0;
     return head >= tail ? head - tail : f->length - tail + head;
 }
 
 uint32_t qcom_glink_tx_avail(const QcomGlinkFifo *f)
 {
-    const uint32_t head = *f->head, tail = *f->tail;
+    const uint32_t head = f->own, tail = *f->tail;
     if (head >= f->length || tail >= f->length) return 0;
     const uint32_t avail = tail <= head ? f->length - head + tail : tail - head;
     return avail < FULL_RESERVE + BLOCKED_RESERVE ? 0 : avail - FULL_RESERVE - BLOCKED_RESERVE;
@@ -35,18 +35,19 @@ uint32_t qcom_glink_tx_avail(const QcomGlinkFifo *f)
 
 static void rx_peek(const QcomGlinkFifo *f, uint32_t offset, uint8_t *to, uint32_t count)
 {
-    uint32_t at = *f->tail + offset;
+    uint32_t at = f->own + offset;
     if (at >= f->length) at -= f->length;
     for (uint32_t i = 0; i < count; ++i) {
         to[i] = f->data[at];
-        if (++at == f->length) at = 0;
+        if (++at >= f->length) at = 0;
     }
 }
 
 static void rx_advance(QcomGlinkFifo *f, uint32_t count)
 {
-    uint32_t tail = *f->tail + count;
+    uint32_t tail = f->own + count;
     if (tail >= f->length) tail -= f->length;
+    f->own = tail;
     barrier();
     *f->tail = tail;
 }
@@ -55,11 +56,12 @@ static void rx_advance(QcomGlinkFifo *f, uint32_t count)
 static void tx_write(QcomGlink *g, const uint8_t *header, uint32_t header_length, const uint8_t *data, uint32_t data_length)
 {
     QcomGlinkFifo *f = &g->tx;
-    uint32_t head = *f->head;
-    for (uint32_t i = 0; i < header_length; ++i) {f->data[head] = header[i]; if (++head == f->length) head = 0;}
-    for (uint32_t i = 0; i < data_length; ++i) {f->data[head] = data[i]; if (++head == f->length) head = 0;}
+    uint32_t head = f->own;
+    for (uint32_t i = 0; i < header_length; ++i) {f->data[head] = header[i]; if (++head >= f->length) head = 0;}
+    for (uint32_t i = 0; i < data_length; ++i) {f->data[head] = data[i]; if (++head >= f->length) head = 0;}
     head = align8(head);
     if (head >= f->length) head -= f->length;
+    f->own = head;
     barrier();
     *f->head = head;
     g->tx_messages++;
@@ -90,6 +92,8 @@ void qcom_glink_init(QcomGlink *g, QcomGlinkFifo txf, QcomGlinkFifo rxf, void (*
     g->kick_context = kick_context;
     g->features = QCOM_GLINK_FEATURE_INTENT_REUSE;
     g->next_lcid = 1;
+    g->tx.own = 0;
+    g->rx.own = 0;
     *g->tx.head = 0;
     *g->rx.tail = 0;
     barrier();
@@ -438,7 +442,7 @@ int qcom_glink_send(QcomGlink *g, QcomGlinkChannel *c, const void *data, uint32_
     put32(h + 12, 0);
     if (tx(g, h, 16, (const uint8_t *)data, length)) {
         /* Ask the remote to ring us once it has read, so the owner retries then. */
-        const uint32_t head = *g->tx.head, tail = *g->tx.tail;
+        const uint32_t head = g->tx.own, tail = *g->tx.tail;
         if (!g->notify_sent && head < g->tx.length && tail < g->tx.length) {
             uint8_t m[8] = {QCOM_GLINK_READ_NOTIF, 0, 0, 0, 0, 0, 0, 0};
             const uint32_t raw = tail <= head ? g->tx.length - head + tail : tail - head;

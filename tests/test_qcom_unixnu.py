@@ -44,6 +44,9 @@ class TestQcomUnixnu(unittest.TestCase):
     def test_glink_corrupt_fifo_stops(self) -> None:
         self.scenario("glink_corrupt_fifo_stops")
 
+    def test_glink_owns_its_indices(self) -> None:
+        self.scenario("glink_owns_its_indices")
+
     def test_gpr_layout(self) -> None:
         self.scenario("gpr_layout")
 

@@ -47,7 +47,7 @@ static void glink_loopback(void) {
     static QcomGlink a, b;
     static int side_a = 0, side_b = 1;
     static uint8_t store_a[4 * 128], store_b[4 * 128];
-    QcomGlinkFifo ab = {&g_ab_head, &g_ab_tail, g_ab, FIFO_BYTES}, ba = {&g_ba_head, &g_ba_tail, g_ba, FIFO_BYTES};
+    QcomGlinkFifo ab = {&g_ab_head, &g_ab_tail, g_ab, FIFO_BYTES, 0}, ba = {&g_ba_head, &g_ba_tail, g_ba, FIFO_BYTES, 0};
     qcom_glink_init(&a, ab, ba, kick, &side_a);
     qcom_glink_init(&b, ba, ab, kick, &side_b);
     const QcomGlinkClient client = {on_state, on_receive};
@@ -97,7 +97,7 @@ static void glink_corrupt_fifo_stops(void) {
     static uint8_t rx[64];
     static volatile uint32_t h, t, h2, t2;
     static uint8_t tx[256];
-    QcomGlinkFifo txf = {&h2, &t2, tx, sizeof(tx)}, rxf = {&h, &t, rx, sizeof(rx)};
+    QcomGlinkFifo txf = {&h2, &t2, tx, sizeof(tx), 0}, rxf = {&h, &t, rx, sizeof(rx), 0};
     static int side = 0;
     qcom_glink_init(&a, txf, rxf, kick, &side);
     memset(rx, 0xff, sizeof(rx)); /* command 0xffff, an unknown one with a huge size */
@@ -107,6 +107,52 @@ static void glink_corrupt_fifo_stops(void) {
     CHECK(rc != QcomGlinkCorrupt || a.broken);
     CHECK(t <= sizeof(rx));
     if (!g_fail) puts("glink_corrupt_fifo_stops PASS");
+}
+
+/* The ADSP shares the FIFO indices: a garbage value in the index we own (our TX head) must neither block us nor
+ * steer our writes, because we keep that index privately and only publish it. */
+static void glink_owns_its_indices(void) {
+    static QcomGlink a, b;
+    static int side_a = 0, side_b = 1;
+    static uint8_t store_a[4 * 128], store_b[4 * 128];
+    memset(g_ab, 0, sizeof(g_ab));
+    memset(g_ba, 0, sizeof(g_ba));
+    memset(g_got, 0, sizeof(g_got));
+    g_got_len[0] = g_got_len[1] = 0;
+    g_up[0] = g_up[1] = 0;
+    g_ab_head = g_ab_tail = g_ba_head = g_ba_tail = 0;
+    QcomGlinkFifo ab = {&g_ab_head, &g_ab_tail, g_ab, FIFO_BYTES, 0}, ba = {&g_ba_head, &g_ba_tail, g_ba, FIFO_BYTES, 0};
+    qcom_glink_init(&a, ab, ba, kick, &side_a);
+    qcom_glink_init(&b, ba, ab, kick, &side_b);
+    const QcomGlinkClient client = {on_state, on_receive};
+    QcomGlinkChannel *ca = qcom_glink_channel(&a, "adsp_apps", 128, 4, store_a, &client, &side_a, 1);
+    CHECK(qcom_glink_channel(&b, "adsp_apps", 128, 4, store_b, &client, &side_b, 0) != 0);
+    for (int i = 0; i < 20 && !(g_up[0] && g_up[1]); ++i) {
+        qcom_glink_poll(&a);
+        qcom_glink_poll(&b);
+    }
+    CHECK(g_up[0] && g_up[1]);
+    for (int i = 0; i < 10; ++i) { /* let the intents settle */
+        qcom_glink_poll(&b);
+        qcom_glink_poll(&a);
+    }
+    const uint32_t published = g_ab_head;
+    g_ab_head = 0x7ffffff0u; /* the remote scribbles over our TX head */
+    int rc = QcomGlinkAgain;
+    for (int i = 0; i < 20 && rc == QcomGlinkAgain; ++i) {
+        rc = qcom_glink_send(&a, ca, "still here", 10);
+        qcom_glink_poll(&b);
+        qcom_glink_poll(&a);
+    }
+    CHECK(rc == QcomGlinkOk);
+    CHECK(g_ab_head < FIFO_BYTES && g_ab_head != published); /* republished from our own copy */
+    for (int i = 0; i < 10 && !g_got_len[1]; ++i) {
+        qcom_glink_poll(&b);
+        qcom_glink_poll(&a);
+    }
+    CHECK(g_got_len[1] == 10 && !memcmp(g_got[1], "still here", 10));
+    CHECK(!a.broken && !b.broken);
+    if (!g_fail) puts("glink_owns_its_indices PASS");
 }
 
 /* ---- GPR: the 24-byte header as Linux lays it out (struct gpr_hdr: version:4, hdr_size:4, pkt_size:24 in word 0) ---- */
@@ -171,6 +217,7 @@ int main(int argc, char **argv) {
     const char *s = argv[1];
     if (!strcmp(s, "glink_loopback")) glink_loopback();
     else if (!strcmp(s, "glink_corrupt_fifo_stops")) glink_corrupt_fifo_stops();
+    else if (!strcmp(s, "glink_owns_its_indices")) glink_owns_its_indices();
     else if (!strcmp(s, "gpr_layout")) gpr_layout();
     else if (!strcmp(s, "gpr_spf_ready")) gpr_spf_ready();
     else if (!strcmp(s, "smp2p_layout")) smp2p_layout();
