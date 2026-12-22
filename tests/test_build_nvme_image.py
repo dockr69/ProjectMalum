@@ -117,7 +117,7 @@ class TestProvisionDataHost(unittest.TestCase):
             bni.airplay_on_vm(self.data)
         self.assertEqual(plistlib.loads(prefs.read_bytes()), {"other": "kept", "useWiFiAndAWDLOnVirtualMachine": 1})
         self.assertIs(type(plistlib.loads(prefs.read_bytes())[bni.AIRPLAY_VM_KEY]), int)  # APSSettingsGetInt64
-        chown.assert_called_with(prefs, 0, 0)
+        chown.assert_any_call(prefs, 0, 0)
         self.assertFalse((self.data / "Users").exists())
 
     def test_airplay_on_vm_lets_everyone_mirror_to_the_account(self) -> None:
@@ -135,6 +135,18 @@ class TestProvisionDataHost(unittest.TestCase):
         self.assertEqual(cc.stat().st_mode & 0o777, 0o600)
         self.assertEqual(plistlib.loads((self.data / "Library/Preferences/com.apple.airplay.plist").read_bytes()),
                          {"useWiFiAndAWDLOnVirtualMachine": 1})
+
+    def test_airplay_on_vm_keeps_rapportd_running(self) -> None:
+        # The receiver was only proven (macOS 27.2.1 VM, iPhone and Mac mirroring) with rapportd running, and
+        # IDLE_DAEMONS / IDLE_AGENTS turn it off; an AirPlay image keeps the tested set.
+        user = self.data / "private/var/db/com.apple.xpc.launchd/disabled.501.plist"
+        with mock.patch("os.chown"):
+            bni.provision_data(self.data, None, None, ntp_server=None)
+            self.assertTrue(self.disabled()["com.apple.rapportd"])
+            bni.airplay_on_vm(self.data)
+        self.assertIs(self.disabled()["com.apple.rapportd"], False)
+        self.assertIs(plistlib.loads(user.read_bytes())["com.apple.rapportd"], False)
+        self.assertTrue(self.disabled()["com.apple.backupd"])  # the rest of the diet stays
 
     def test_coreauth_is_opt_in(self) -> None:
         user = self.data / "private/var/db/com.apple.xpc.launchd/disabled.501.plist"

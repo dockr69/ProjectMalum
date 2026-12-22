@@ -310,10 +310,20 @@ def _merge_plist(path: Path, values: dict) -> bytes:
     return plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY)
 
 
+# Not disabled in an AirPlay image (IDLE_DAEMONS / IDLE_AGENTS list it): Apple's device-to-device discovery. The
+# receiver was proven only with it running; whether mirroring needs it is untested.
+AIRPLAY_KEEP = ("com.apple.rapportd",)
+
+
 def airplay_on_vm(data: Path, user: str | None = None) -> None:
-    """Turn on the AirPlay receiver in a VM; with user, let everyone on the network mirror to that account."""
+    """Turn on the AirPlay receiver in a VM; with user, let everyone on the network mirror to that account.
+    Runs after provision_data: rapportd stays on (system and uid 501), as in the VM that proved the receiver."""
     path = data / "Library/Preferences/com.apple.airplay.plist"
     root_file(path, _merge_plist(path, {AIRPLAY_VM_KEY: 1}))
+    launchd_db = data / "private/var/db/com.apple.xpc.launchd"
+    for name in ("disabled.plist", "disabled.501.plist"):
+        plist = launchd_db / name
+        root_file(plist, _merge_plist(plist, {label: False for label in AIRPLAY_KEEP}))
     if user:
         cc = data / "Users" / macos_account.check_name(user) / "Library/Preferences/com.apple.controlcenter.plist"
         cc.parent.mkdir(parents=True, exist_ok=True)
