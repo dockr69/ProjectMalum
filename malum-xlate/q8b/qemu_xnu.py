@@ -235,6 +235,18 @@ def eth_checks(log: str) -> list[tuple[bool, str]]:
     ]
 
 
+def dhcp_checks(log: str) -> list[tuple[bool, str]]:
+    """(passed, description) for a userland boot on the crossover backend (--eth-crossover --nvme): on each port
+    macOS's DHCP client got the test server's ACK and then sent from the leased address (eth_crossover.cpp)."""
+    checks = []
+    for port in (0, 1):
+        ip = f"10.77.{port}.10"
+        checks += [(f"[Q8B-ETH] dhcp: eMAC{port} REQUEST -> ACK {ip}" in log, f"eMAC{port}: DHCP lease {ip} acked"),
+                   (f"[Q8B-ETH] dhcp: eMAC{port} network stack sends from {ip}" in log,
+                    f"eMAC{port}: macOS sends from {ip} (lease in use)")]
+    return checks
+
+
 def smmu_checks(log: str, abort_test: bool) -> list[tuple[bool, str]]:
     """(passed, description) for the stub's PCIe SMMUv3 line and, in the abort control, the NVMe timeout."""
     want = "-> abort (test build)" if abort_test else "-> bypass"
@@ -398,6 +410,7 @@ def main() -> int:
         checks += display_checks(log, not args.no_gop) if args.kext else []
         checks += usb_checks(log) if args.usb_loopback else []
         checks += eth_checks(log) if args.eth_crossover else []
+        checks += dhcp_checks(log) if args.eth_crossover and args.nvme and args.root_dev else []
         checks += usb_host_checks(log) if args.usb_host else []
         checks += quiesce_checks(log) if args.quiesce_test else []
         for passed, what in checks:

@@ -439,6 +439,7 @@ def main() -> None:
         sources.insert(-1, "usb_loopback.cpp")
     if args.eth_crossover:
         cflags.append("-DMALUM_ETH_CROSSOVER=1")
+        sources.insert(-1, "dhcp_responder.cpp")
         sources.insert(-1, "eth_crossover.cpp")
     for src_name in sources:
         obj = build / (Path(src_name).stem + ".o")
