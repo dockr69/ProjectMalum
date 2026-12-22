@@ -80,6 +80,18 @@ class TestProvisionDataHost(unittest.TestCase):
         self.assertFalse((self.data / "private/var/root/.ssh").exists())
         self.assertEqual((self.data / "private/etc/ssh/sshd_config.d/000-malum.conf").read_text(), "UsePAM no\n")
 
+    def test_airplay_on_vm_writes_the_preference_and_keeps_other_keys(self) -> None:
+        prefs = self.data / "Library/Preferences/com.apple.airplay.plist"
+        self.assertFalse(bni.build_parser().parse_args([]).airplay_on_vm)
+        self.assertTrue(bni.build_parser().parse_args(["--airplay-on-vm"]).airplay_on_vm)
+        prefs.parent.mkdir(parents=True)
+        prefs.write_bytes(plistlib.dumps({"other": "kept", bni.AIRPLAY_VM_KEY: 0}))
+        with mock.patch("os.chown") as chown:
+            bni.airplay_on_vm(self.data)
+        self.assertEqual(plistlib.loads(prefs.read_bytes()), {"other": "kept", "useWiFiAndAWDLOnVirtualMachine": 1})
+        self.assertIs(type(plistlib.loads(prefs.read_bytes())[bni.AIRPLAY_VM_KEY]), int)  # APSSettingsGetInt64
+        chown.assert_called_with(prefs, 0, 0)
+
     def test_coreauth_is_opt_in(self) -> None:
         user = self.data / "private/var/db/com.apple.xpc.launchd/disabled.501.plist"
         with mock.patch("os.chown"):

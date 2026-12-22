@@ -254,6 +254,19 @@ def root_file(path: Path, content: bytes, mode: int = 0o644) -> None:
     path.chmod(mode)
 
 
+# AirPlay's receiver is off in a virtual machine (kern.hv_vmm_present) unless this com.apple.airplay setting is
+# non-zero (APSIsVirtualMachine, read through APSSettingsGetInt64; docs/research/2026-12-22-q8b-windowserver-cpu-path.md).
+# For QEMU test images: whether the receiver then runs is what such a run has to show.
+AIRPLAY_VM_KEY = "useWiFiAndAWDLOnVirtualMachine"
+
+
+def airplay_on_vm(data: Path) -> None:
+    path = data / "Library/Preferences/com.apple.airplay.plist"
+    prefs = plistlib.loads(path.read_bytes()) if path.exists() else {}
+    prefs[AIRPLAY_VM_KEY] = 1
+    root_file(path, plistlib.dumps(prefs))
+
+
 DEFAULT_NTP_SERVER = "time.apple.com"
 
 
@@ -358,6 +371,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--disable-coreauth", action="store_true",
                     help="also disable CoreAuthentication (coreauthd); the desktop then can't ask for an "
                          "administrator password, sudo and SSH still work")
+    ap.add_argument("--airplay-on-vm", action="store_true",
+                    help=f"set com.apple.airplay {AIRPLAY_VM_KEY}=1 (AirPlay receiver in a VM such as QEMU)")
     ap.add_argument("--receipt", type=Path, help="JSON object to complete with the layout and copy to BOOT")
     return ap
 
@@ -450,6 +465,8 @@ def main() -> None:
             print(f"[NVME-IMG] created administrator {name} (uid {macos_account.UID})", flush=True)
         if args.metal_bundle:
             install_bundle(args.metal_bundle, data_mnt)
+        if args.airplay_on_vm:
+            airplay_on_vm(data_mnt)
         if args.audio_driver:
             install_bundle(args.audio_driver, data_mnt, under=HAL_PLUGINS)
         # Malum's PAC rewriting fails cc_fips_test's integrity check, and launchd panics on that.
