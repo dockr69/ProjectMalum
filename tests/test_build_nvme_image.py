@@ -120,6 +120,44 @@ class TestBootCommand(unittest.TestCase):
                                                                               None, None))
         self.assertFalse(args.no_xart_role)
         self.assertFalse(args.require_group)
+        self.assertIsNone(args.audio_driver)
+
+
+class TestInstallBundle(unittest.TestCase):
+    """install_bundle copies with ditto, makes root:wheel and read-only for others, and verifies the signature."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.data = Path(self.tmp.name) / "data"
+        self.data.mkdir()
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def calls(self, bundle: Path, **kw: str) -> list[tuple[str, ...]]:
+        with mock.patch.object(bni, "run") as run:
+            bni.install_bundle(bundle, self.data, **kw)
+        return [c.args for c in run.call_args_list]
+
+    def test_metal_bundle_goes_to_gpu_bundles(self) -> None:
+        dest = self.data / "Library/GPUBundles/RavynV3DMetal.bundle"
+        calls = self.calls(Path("/x/RavynV3DMetal.bundle"))
+        self.assertEqual(calls[0], ("ditto", "/x/RavynV3DMetal.bundle", str(dest)))
+        self.assertIn(("chown", "-R", "0:0", str(dest)), calls)
+        self.assertEqual(calls[-1][:2], ("codesign", "--verify"))
+
+    def test_audio_driver_goes_to_hal_plug_ins(self) -> None:
+        calls = self.calls(Path("/x/MalumNullAudio.driver"), under=bni.HAL_PLUGINS)
+        dest = self.data / "Library/Audio/Plug-Ins/HAL/MalumNullAudio.driver"
+        self.assertTrue(dest.parent.is_dir())
+        self.assertEqual(calls[0], ("ditto", "/x/MalumNullAudio.driver", str(dest)))
+        self.assertIn(("chmod", "-R", "u+rwX,go+rX,go-w", str(dest)), calls)
+
+    def test_refuses_to_overwrite(self) -> None:
+        (self.data / "Library/Audio/Plug-Ins/HAL/MalumNullAudio.driver").mkdir(parents=True)
+        with mock.patch.object(bni, "run") as run, self.assertRaises(SystemExit):
+            bni.install_bundle(Path("/x/MalumNullAudio.driver"), self.data, under=bni.HAL_PLUGINS)
+        run.assert_not_called()
 
 
 # The attach and partition cases are from Sven Guenther's PR #33 (github.com/Cam396/ProjectMalum/pull/33,

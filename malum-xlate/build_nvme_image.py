@@ -218,8 +218,12 @@ def fill_boot(boot_dev: str, boot_dir: Path, root_guid: str, receipt: dict | Non
     return files
 
 
-def install_bundle(bundle: Path, data: Path) -> None:
-    dest = data / "Library/GPUBundles" / bundle.name
+GPU_BUNDLES = "Library/GPUBundles"
+HAL_PLUGINS = "Library/Audio/Plug-Ins/HAL"  # coreaudiod loads AudioServerPlugIns from here
+
+
+def install_bundle(bundle: Path, data: Path, under: str = GPU_BUNDLES) -> None:
+    dest = data / under / bundle.name
     if dest.exists():
         sys.exit(f"{dest} already exists")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -348,6 +352,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kcpassword", type=Path, help="automatic login for --account (from malum_install.py)")
     ap.add_argument("--user-ssh-key", type=Path, help="OpenSSH public key for --account (enables sshd)")
     ap.add_argument("--metal-bundle", type=Path, help="signed Metal bundle for Data/Library/GPUBundles")
+    ap.add_argument("--audio-driver", type=Path,
+                    help="signed HAL plug-in, e.g. MalumNullAudio.driver, for Data/Library/Audio/Plug-Ins/HAL "
+                         "(its executable's CDHash must be in the boot TrustCache: --extra-bins)")
     ap.add_argument("--disable-coreauth", action="store_true",
                     help="also disable CoreAuthentication (coreauthd); the desktop then can't ask for an "
                          "administrator password, sudo and SSH still work")
@@ -366,8 +373,9 @@ def main() -> None:
         sys.exit("--kcpassword and --user-ssh-key need --account")
     if args.account:
         macos_account.load_record(args.account)
-    if args.metal_bundle and not (args.metal_bundle / "Contents/MacOS").is_dir():
-        sys.exit(f"{args.metal_bundle} is not a bundle")
+    for bundle in (args.metal_bundle, args.audio_driver):
+        if bundle and not (bundle / "Contents/MacOS").is_dir():
+            sys.exit(f"{bundle} is not a bundle")
     if args.hostname and not re.fullmatch(r"[A-Za-z0-9-]{1,63}", args.hostname):
         sys.exit("--hostname must be letters, digits and hyphens")
     if args.timezone and not re.fullmatch(r"[A-Za-z0-9_+-]+(/[A-Za-z0-9_+-]+)*", args.timezone):
@@ -442,6 +450,8 @@ def main() -> None:
             print(f"[NVME-IMG] created administrator {name} (uid {macos_account.UID})", flush=True)
         if args.metal_bundle:
             install_bundle(args.metal_bundle, data_mnt)
+        if args.audio_driver:
+            install_bundle(args.audio_driver, data_mnt, under=HAL_PLUGINS)
         # Malum's PAC rewriting fails cc_fips_test's integrity check, and launchd panics on that.
         run("mount", "-uw", str(sys_mnt))
         fips = sys_mnt / "usr/libexec/cc_fips_test"

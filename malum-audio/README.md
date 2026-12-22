@@ -65,6 +65,27 @@ to build somewhere else.
 
 To remove it, delete `/Library/Audio/Plug-Ins/HAL/MalumNullAudio.driver` and run `sudo killall coreaudiod`.
 
+### On the Radxa Dragon Q8B
+
+The Q8B has no sound path yet. Its headphone jack and HDMI audio both need the ADSP (research R11). The null
+device gives coreaudiod an output, so apps play normally, and AirPlay can carry the sound to another device: every
+Mac since macOS 12 can be an AirPlay receiver. Whether AirPlay works on Malum is untested.
+
+1. Build once with `bash malum-audio/null/build.sh`, then use that same build for both of the steps below. A
+   rebuild changes the CDHash.
+2. Add the CDHashes to the boot TrustCache by passing both binaries to the bundle:
+   `make_bundle.py ... --extra-bins <apfs_grow> <apfs_grow_xart>
+   build/malum-audio/MalumNullAudio.driver/Contents/MacOS/MalumNullAudio build/malum-audio/malum-null-audio-probe`.
+3. Put the driver on the image with
+   `sudo python3 malum-xlate/build_nvme_image.py ... --audio-driver build/malum-audio/MalumNullAudio.driver`.
+   This installs it into `Data/Library/Audio/Plug-Ins/HAL` as root:wheel, not writable by others, and verifies
+   the signature.
+4. On the board, once the desktop runs: check it with
+   `system_profiler SPAudioDataType | grep -A6 "Malum Null Audio"`, then play
+   `afplay /System/Library/Sounds/Ping.aiff`. Turn on the receiving Mac's AirPlay receiver (System Settings,
+   General, AirDrop & Handoff). Then pick that Mac as the output in Control Center on the Q8B, and play the
+   sound again.
+
 ### How it works
 
 [MalumNullAudio.c](null/MalumNullAudio.c) is a single CFPlugIn. `Info.plist` maps the
