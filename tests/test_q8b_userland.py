@@ -25,14 +25,27 @@ def module(version: int, uuid: bytes, entries: list[bytes]) -> bytes:
     return struct.pack("<I", version) + uuid + struct.pack("<I", len(entries)) + b"".join(entries)
 
 
-def macho(code_directory: bytes) -> bytes:
-    """A 64-bit Mach-O with one LC_CODE_SIGNATURE whose SuperBlob holds code_directory."""
+def code_directory(hash_type: int, tag: int = 0) -> bytes:
+    """A CodeDirectory blob: hashType is byte 37, `tag` makes two of them differ."""
+    cd = bytearray(struct.pack(">II", 0xFADE0C02, 64) + bytes(56))
+    cd[37], cd[63] = hash_type, tag
+    return bytes(cd)
+
+
+def macho(*code_directories: bytes) -> bytes:
+    """A 64-bit Mach-O with one LC_CODE_SIGNATURE whose SuperBlob holds the code directories, the first in slot 0
+    and the others in the alternate slots 0x1000.. as codesign writes them."""
     cs_off = 0x100
-    blob = struct.pack(">III", 0xFADE0CC0, 12 + 8 + len(code_directory), 1) + struct.pack(">II", 0, 20)
+    count = len(code_directories)
+    index, off = b"", 12 + 8 * count
+    for i, cd in enumerate(code_directories):
+        index += struct.pack(">II", 0 if i == 0 else 0x1000 + i - 1, off)
+        off += len(cd)
+    blob = struct.pack(">III", 0xFADE0CC0, off, count) + index + b"".join(code_directories)
     header = struct.pack("<IIIIIIII", 0xFEEDFACF, 0x0100000C, 0, 2, 1, 16, 0, 0)
-    lc = struct.pack("<IIII", 0x1D, 16, cs_off, len(blob) + len(code_directory))
+    lc = struct.pack("<IIII", 0x1D, 16, cs_off, len(blob))
     body = header + lc
-    return body + bytes(cs_off - len(body)) + blob + code_directory
+    return body + bytes(cs_off - len(body)) + blob
 
 
 class TestTrustCache(unittest.TestCase):
@@ -61,11 +74,20 @@ class TestTrustCache(unittest.TestCase):
             trustcache.merged_blob([module(3, UUID_A, [])])
 
     def test_macho_cdhash_is_the_truncated_sha256_of_the_code_directory(self) -> None:
-        cd = struct.pack(">II", 0xFADE0C02, 64) + bytes(56)
+        cd = code_directory(2)
         self.assertEqual(trustcache.macho_cdhashes(macho(cd)), [hashlib.sha256(cd).digest()[:20]])
         fat = struct.pack(">II", 0xCAFEBABE, 1) + struct.pack(">IIIII", 0x0100000C, 0, 0x1000, len(macho(cd)), 14)
         fat += bytes(0x1000 - len(fat)) + macho(cd)
         self.assertEqual(trustcache.macho_cdhashes(fat), [hashlib.sha256(cd).digest()[:20]])
+
+    def test_the_sha256_code_directory_counts_when_there_is_also_a_sha1_one(self) -> None:
+        sha1, sha256 = code_directory(1, tag=1), code_directory(2, tag=2)
+        self.assertEqual(trustcache.macho_cdhashes(macho(sha1, sha256)), [hashlib.sha256(sha256).digest()[:20]])
+
+    def test_without_a_sha256_code_directory_it_is_refused(self) -> None:
+        # the merged TrustCache only holds SHA-256 entries; a SHA-1 signature would never match
+        with self.assertRaisesRegex(ValueError, "SHA-256"):
+            trustcache.macho_cdhashes(macho(code_directory(1)))
 
     def test_unsigned_macho_is_rejected(self) -> None:
         with self.assertRaises(ValueError):

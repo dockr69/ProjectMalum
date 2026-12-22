@@ -279,6 +279,10 @@ static int overlaps(uint64_t a, uint64_t a_size, uint64_t b, uint64_t b_size) {
     return a < b + b_size && b < a + a_size;
 }
 
+int mq8b_fb_for_macos(uint32_t pixel_format) {
+    return pixel_format == 1u; /* EFI_PIXEL_BGRX_8BPC */
+}
+
 const char *mq8b_fb_usable(const struct mq8b_runtime *rt, uint64_t mem_size, uint64_t stub_pa,
                            uint64_t stub_bytes) {
     if (rt->fb_base == 0) return "no framebuffer";

@@ -85,6 +85,11 @@ const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest, c
 const char *mq8b_fb_usable(const struct mq8b_runtime *rt, uint64_t mem_size, uint64_t stub_pa,
                            uint64_t stub_bytes);
 
+/* 1 if a GOP framebuffer of this EFI pixel format may become the macOS display: only BGRX
+ * (PixelBlueGreenRedReserved8BitPerColor), because the kext and WindowServer write BGRA. An RGBX buffer would
+ * show red and blue swapped; the loader keeps it for the stub's grey screen console only. */
+int mq8b_fb_for_macos(uint32_t pixel_format);
+
 /* Finds the first node compatible with `compatible` and not with `exclude` (NULL: no exclusion) in a
  * flattened device tree of `size` bytes and stores the CPU physical address of its first reg entry. Every
  * ancestor's ranges must be empty or identity, so the reg address is the physical one. Returns NULL on

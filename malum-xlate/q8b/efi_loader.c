@@ -237,6 +237,7 @@ static void save_log(efi_file *root, const char16 *name) {
 
 struct framebuffer {
     uint64_t base, size, stride, width, height, depth;
+    uint32_t pixel_format; /* EFI_PIXEL_RGBX_8BPC or EFI_PIXEL_BGRX_8BPC when base != 0 */
 };
 
 static void query_gop(struct framebuffer *fb) {
@@ -269,6 +270,7 @@ static void query_gop(struct framebuffer *fb) {
     fb->width = info->horizontal_resolution;
     fb->height = info->vertical_resolution;
     fb->depth = 32;
+    fb->pixel_format = info->pixel_format;
 }
 
 /* The firmware's DTB configuration table, or NULL (*why says which) if there is none or it is no FDT. */
@@ -769,12 +771,16 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     }
 
     rt.timebase = ids->cntfrq;
-    rt.fb_base = fb.base;
-    rt.fb_size = fb.size;
-    rt.fb_stride = fb.stride;
-    rt.fb_width = fb.width;
-    rt.fb_height = fb.height;
-    rt.fb_depth = fb.depth;
+    /* The device tree (macOS's display) gets the framebuffer only in BGRX; the stub's console takes either. */
+    const int fb_macos = fb.base && mq8b_fb_for_macos(fb.pixel_format);
+    if (fb.base && !fb_macos)
+        out("[Q8B] GOP is RGBX: macOS would show red and blue swapped, so it gets no display; screen console only\n");
+    rt.fb_base = fb_macos ? fb.base : 0;
+    rt.fb_size = fb_macos ? fb.size : 0;
+    rt.fb_stride = fb_macos ? fb.stride : 0;
+    rt.fb_width = fb_macos ? fb.width : 0;
+    rt.fb_height = fb_macos ? fb.height : 0;
+    rt.fb_depth = fb_macos ? fb.depth : 0;
     mq8b_rt_set_nvme(&rt, nvme_count ? &nvme[0] : 0);
     mq8b_rt_set_eth(&rt, eth_present & 1u ? &eth[0] : 0, eth_present & 2u ? &eth[1] : 0);
     uint64_t apps_smmu = 0;
@@ -792,6 +798,12 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         goto fail;
     }
 
+    rt.fb_base = fb.base; /* the stub's screen console: any 32-bpp GOP */
+    rt.fb_size = fb.size;
+    rt.fb_stride = fb.stride;
+    rt.fb_width = fb.width;
+    rt.fb_height = fb.height;
+    rt.fb_depth = fb.depth;
     const char *fb_err = mq8b_fb_usable(&rt, h.mem_size, stub_pa, stub_bytes);
     struct mq8b_handoff *ho = (struct mq8b_handoff *)(uintptr_t)handoff_pa;
     *ho = (struct mq8b_handoff){

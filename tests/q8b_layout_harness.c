@@ -7,6 +7,7 @@
  *                               validate, copy segments, apply fixups, print each segment as hex
  *   fb BASE SIZE STRIDE WIDTH HEIGHT DEPTH PHYS MEM STUB STUB_BYTES
  *                               print mq8b_fb_usable's "OK" or "ERR <reason>"
+ *   fbmacos FORMAT              print "yes" if mq8b_fb_for_macos takes the EFI pixel format, else "no"
  *   gic FILE                    print the FDT's GICv3 distributor address or "ERR <reason>"
  *   findreg FILE COMPAT [EXCL]  print mq8b_fdt_find_reg's address or "ERR <reason>"
  *   smmu500 SCR0 SID SMR:S2CR.. print "<bypass|translate|fault> <SMR index or -1>" or "ERR <reason>"
@@ -169,6 +170,10 @@ int main(int argc, char **argv) {
         if (!b) return 2;
         printf("%s\n", mq8b_fdt_root_compatible(b, size, argv[3]) ? "yes" : "no");
         free(b);
+        return 0;
+    }
+    if (argc == 3 && !strcmp(argv[1], "fbmacos")) {
+        printf("%s\n", mq8b_fb_for_macos((uint32_t)num(argv[2])) ? "yes" : "no");
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "elgate")) {

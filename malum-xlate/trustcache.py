@@ -13,6 +13,8 @@ import struct
 LC_CODE_SIGNATURE = 0x1D
 CSMAGIC_EMBEDDED_SIGNATURE = 0xFADE0CC0
 CSMAGIC_CODEDIRECTORY = 0xFADE0C02
+CD_HASH_TYPE_OFFSET = 37  # CS_CodeDirectory.hashType
+CS_HASHTYPE_SHA256 = 2
 
 
 def _entries(module: bytes) -> list[bytes]:
@@ -77,12 +79,19 @@ def macho_cdhashes(data: bytes) -> list[bytes]:
         sb_magic, _length, count = struct.unpack_from(">III", s, cs)
         if sb_magic != CSMAGIC_EMBEDDED_SIGNATURE:
             raise ValueError("code signature is not an embedded SuperBlob")
+        found = False
         for i in range(count):
             _type, blob_off = struct.unpack_from(">II", s, cs + 12 + 8 * i)
             cd_magic, cd_len = struct.unpack_from(">II", s, cs + blob_off)
-            if cd_magic == CSMAGIC_CODEDIRECTORY:
+            if cd_magic != CSMAGIC_CODEDIRECTORY:
+                continue
+            found = True
+            # codesign may write a SHA-1 CodeDirectory in slot 0 and the SHA-256 one in an alternate slot; the
+            # merged TrustCache holds SHA-256 entries, so the SHA-256 CodeDirectory is the one AMFI must match.
+            if s[cs + blob_off + CD_HASH_TYPE_OFFSET] == CS_HASHTYPE_SHA256:
                 hashes.append(hashlib.sha256(s[cs + blob_off:cs + blob_off + cd_len]).digest()[:20])
                 break
         else:
-            raise ValueError("code signature has no CodeDirectory")
+            raise ValueError("code signature has no SHA-256 CodeDirectory" if found
+                             else "code signature has no CodeDirectory")
     return hashes

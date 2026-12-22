@@ -461,6 +461,21 @@ class TestFramebufferCheck(HarnessTestCase):
                 self.assertEqual(self.fb(**change), f"ERR {reason}")
 
 
+class TestFramebufferForMacos(HarnessTestCase):
+    """mq8b_fb_for_macos: the kext and WindowServer write BGRA, so only a BGRX GOP becomes the macOS display.
+    An RGBX one would show red and blue swapped; it stays the stub's (grey) screen console only."""
+
+    def test_only_bgrx_reaches_macos(self) -> None:
+        self.assertEqual(self.run_harness("fbmacos", "1"), "yes")  # PixelBlueGreenRedReserved8BitPerColor
+        for fmt in ("0", "2", "3"):  # RGBX, bit mask, BLT only
+            with self.subTest(fmt):
+                self.assertEqual(self.run_harness("fbmacos", fmt), "no")
+
+    def test_loader_keeps_rgbx_from_the_device_tree(self) -> None:
+        src = (REPO_ROOT / "malum-xlate/q8b/efi_loader.c").read_text()
+        self.assertIn("mq8b_fb_for_macos(fb.pixel_format)", src)
+
+
 class TestValidate(HarnessTestCase):
     def test_packed_bundle_is_accepted(self) -> None:
         self.assertEqual(self.validate(sample_bundle()), "OK")
