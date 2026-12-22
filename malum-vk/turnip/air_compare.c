@@ -1,9 +1,9 @@
-/* Runs the fragment functions of a system shader library on the CPU, through the same translation Turnip gets
+/* Runs the vertex and fragment functions of a system shader library on the CPU, through the same translation Turnip gets
  * (air2nir.c, air_vk.c), and compares the pixels with Apple's Metal on the same input. This tests everything above
  * Turnip's compiler; only an A690 can test what is below it.
  *
- * Usage: air_compare [-v] [-p I/N] LIBRARY.metallib AIRDIR [FUNCTION...]     Exit status 1 if any picture differs.
- * -p: only every Nth function, from the Ith on. */
+ * Usage: air_compare [-v] [-s] [-p I/N] LIBRARY.metallib AIRDIR [FUNCTION...]     Exit status 1 if any picture differs.
+ * -s: constant buffers as storage buffers. -p: only every Nth function, from the Ith on. */
 #include "air_compare.h"
 #include <dirent.h>
 #include <math.h>
@@ -25,6 +25,7 @@ static VkQueue queue;
 static VkCommandPool pool;
 static PFN_vkGetDeviceProcAddr gdpa;
 static bool verbose;
+static uint32_t storage;
 PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
 #define I(n) PFN_##n n = (PFN_##n)vk_icdGetInstanceProcAddr(inst, #n)
 #define D(n) PFN_##n n = (PFN_##n)gdpa(dev, #n)
@@ -99,7 +100,8 @@ static VkBuffer buffer(const void *data) {
     MUST(vkCreateBuffer(dev,
                         &(VkBufferCreateInfo){VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = CMP_BUF,
                                               .usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-                                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT},
+                                                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                                                       VK_BUFFER_USAGE_VERTEX_BUFFER_BIT},
                         NULL, &b));
     vkGetBufferMemoryRequirements(dev, b, &mr);
     MUST(vkAllocateMemory(
@@ -227,7 +229,51 @@ static nir_shader *vertex(nir_shader *fs) {
     nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
     return b.shader;
 }
-static bool vulkan(struct cmp_case *c, nir_shader *fs, const struct mf_air_info *info, float *out) {
+/* The counterpart of show_function */
+static nir_shader *show(const struct cmp_case *c, nir_shader *vs) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_FRAGMENT, vs->options, "show");
+    nir_def *v[4 * CMP_TARGETS];
+    unsigned n[CMP_VARYINGS] = {0};
+    for (unsigned i = 0; i < ARRAY_SIZE(v); i++)
+        v[i] = nir_imm_float(&b, 2);
+    nir_def *pos = nir_load_frag_coord(&b);
+    v[4 * CMP_TARGETS - 4] = nir_channel(&b, pos, 2);
+    v[4 * CMP_TARGETS - 3] = nir_channel(&b, pos, 3);
+    for (unsigned i = 0; i < c->varyings;
+         i++) /* the declared types: an output nobody writes has no variable */
+        n[i] = cmp_components(c->varying[i]);
+    nir_foreach_variable_with_modes(o, vs, nir_var_shader_out) {
+        if (o->data.location < VARYING_SLOT_VAR0) continue;
+        nir_variable *in = nir_variable_create(b.shader, nir_var_shader_in, o->type, o->name);
+        in->data.location = o->data.location;
+        in->data.interpolation = o->data.interpolation;
+        nir_def *x = nir_f2f32(&b, nir_load_var(&b, in));
+        for (unsigned k = 0; k < x->num_components; k++) {
+            const int at = cmp_place(c, n, o->data.location - VARYING_SLOT_VAR0, k);
+            if (at >= 0) v[at] = nir_channel(&b, x, k);
+        }
+    }
+    for (unsigned i = 0; i < CMP_TARGETS; i++) {
+        nir_variable *o = nir_variable_create(b.shader, nir_var_shader_out, glsl_vec4_type(), "target");
+        o->data.location = FRAG_RESULT_DATA0 + i;
+        nir_store_var(&b, o, nir_vec(&b, v + 4 * i, 4), 0xf);
+    }
+    nir_shader_gather_info(b.shader, nir_shader_get_entrypoint(b.shader));
+    return b.shader;
+}
+/* Lavapipe's vertex stage mixes 16- and 32-bit masks in control flow, which LLVM's AArch64 back end cannot compile.
+ * Only here: 16-bit arithmetic of vertex functions is done in 32 bits. Turnip gets the function as it is. */
+static unsigned widen(const nir_instr *in, void *data) {
+    (void)data;
+    if (in->type == nir_instr_type_phi) return nir_instr_as_phi(in)->def.bit_size == 16 ? 32 : 0;
+    if (in->type != nir_instr_type_alu) return 0;
+    const nir_alu_instr *a = nir_instr_as_alu(in);
+    if (nir_op_infos[a->op].is_conversion || nir_op_is_vec_or_mov(a->op)) return 0;
+    return a->def.bit_size == 16 || nir_src_bit_size(a->src[nir_op_infos[a->op].num_inputs - 1].src) == 16
+               ? 32
+               : 0;
+}
+static bool vulkan(struct cmp_case *c, nir_shader *own, const struct mf_air_info *info, float *out) {
     D(vkCreateDescriptorSetLayout);
     D(vkCreatePipelineLayout);
     D(vkCreateGraphicsPipelines);
@@ -245,9 +291,23 @@ static bool vulkan(struct cmp_case *c, nir_shader *fs, const struct mf_air_info 
     D(vkQueueSubmit);
     D(vkQueueWaitIdle);
     D(vkCopyImageToMemoryEXT);
-    nir_shader *vs = vertex(fs);
+    D(vkCmdBindVertexBuffers);
+    nir_shader *other = c->vertex ? show(c, own) : vertex(own);
+    if (c->vertex) {
+        NIR_PASS(_, own, nir_lower_vars_to_ssa);
+        NIR_PASS(_, own, nir_lower_bit_size, widen, NULL);
+    }
+    VkVertexInputAttributeDescription ad[CMP_ATTRIBUTES];
+    uint32_t na = 0;
+    if (c->vertex) nir_foreach_variable_with_modes(v, own, nir_var_shader_in) {
+            const uint32_t at = v->data.location - VERT_ATTRIB_GENERIC0;
+            static const VkFormat f[5] = {0, VK_FORMAT_R32_SFLOAT, VK_FORMAT_R32G32_SFLOAT,
+                                          VK_FORMAT_R32G32B32_SFLOAT, VK_FORMAT_R32G32B32A32_SFLOAT};
+            ad[na++] =
+                (VkVertexInputAttributeDescription){at, 0, f[glsl_get_vector_elements(v->type)], at * 16};
+        }
     struct air_vk_layout l;
-    if (!air_vk_lower(fs, 0, 1, 0, &l)) {
+    if (!air_vk_lower(own, 0, 1, storage, &l)) {
         snprintf(c->why, sizeof c->why, "%s", l.unsupported);
         return false;
     }
@@ -267,7 +327,8 @@ static bool vulkan(struct cmp_case *c, nir_shader *fs, const struct mf_air_info 
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, px);
     }
     VkDescriptorSetLayoutBinding bi[AIR_VK_BINDINGS];
-    const uint32_t n = air_vk_bindings(&l, VK_SHADER_STAGE_FRAGMENT_BIT, bi);
+    const uint32_t n =
+        air_vk_bindings(&l, c->vertex ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT, bi);
     VkDescriptorSetLayout dl;
     VkPipelineLayout pl;
     VkPipeline p;
@@ -318,16 +379,24 @@ static bool vulkan(struct cmp_case *c, nir_shader *fs, const struct mf_air_info 
         vkUpdateDescriptorSets(dev, 1, &w, 0, NULL);
     }
     VkPipelineShaderStageNirCreateInfoMESA nc[2] = {
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA, NULL, vs},
-        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA, NULL, fs}};
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA, NULL, c->vertex ? own : other},
+        {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA, NULL, c->vertex ? other : own}};
     VkPipelineShaderStageCreateInfo st[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &nc[0], 0,
                                               VK_SHADER_STAGE_VERTEX_BIT, VK_NULL_HANDLE, "main"},
                                              {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, &nc[1], 0,
                                               VK_SHADER_STAGE_FRAGMENT_BIT, VK_NULL_HANDLE, "main"}};
-    VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    VkPipelineVertexInputStateCreateInfo vi = {
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        NULL,
+        0,
+        na > 0,
+        &(VkVertexInputBindingDescription){0, CMP_ATTRIBUTES * 16, VK_VERTEX_INPUT_RATE_VERTEX},
+        na,
+        ad};
     VkPipelineInputAssemblyStateCreateInfo ia = {VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
                                                  .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
-    const VkViewport vp = {0, 0, CMP_SIZE, CMP_SIZE, 0, 1};
+    /* Metal's y points up in clip space, Vulkan's down: a viewport of negative height for Metal's positions */
+    const VkViewport vp = {0, c->vertex ? CMP_SIZE : 0, CMP_SIZE, c->vertex ? -CMP_SIZE : CMP_SIZE, 0, 1};
     const VkRect2D area = {{0, 0}, {CMP_SIZE, CMP_SIZE}};
     VkPipelineViewportStateCreateInfo vs_ = {
         VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, &vp, 1, &area};
@@ -365,7 +434,7 @@ static bool vulkan(struct cmp_case *c, nir_shader *fs, const struct mf_air_info 
                                        .pColorBlendState = &bs,
                                        .layout = pl};
     MUST(vkCreateGraphicsPipelines(dev, VK_NULL_HANDLE, 1, &gi, NULL, &p));
-    ralloc_free(vs);
+    ralloc_free(other);
     VkCommandBuffer cb;
     MUST(vkAllocateCommandBuffers(
         dev, &(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, pool, 0, 1},
@@ -376,7 +445,12 @@ static bool vulkan(struct cmp_case *c, nir_shader *fs, const struct mf_air_info 
                                                .pColorAttachments = at});
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pl, 0, 1, &ds, 0, NULL);
-    vkCmdDraw(cb, 3, 1, 0, 0);
+    if (na) {
+        static uint8_t data[CMP_BUF];
+        memcpy(data, c->vertices, CMP_VERTICES * CMP_ATTRIBUTES * 16);
+        vkCmdBindVertexBuffers(cb, 0, 1, (VkBuffer[]){buffer(data)}, (VkDeviceSize[]){0});
+    }
+    vkCmdDraw(cb, c->vertex ? CMP_VERTICES : 3, c->vertex ? 2 : 1, 0, 0);
     vkCmdEndRendering(cb);
     MUST(vkEndCommandBuffer(cb));
     MUST(vkQueueSubmit(
@@ -399,11 +473,12 @@ static bool vulkan(struct cmp_case *c, nir_shader *fs, const struct mf_air_info 
     }
     return true;
 }
-enum outcome { SAME, DIFFERENT, SKIPPED, OTHER_STAGE };
-static enum outcome one(const char *dir, const char *name, uint32_t value) {
+enum outcome { SAME, DIFFERENT, SKIPPED, EMPTY, OTHER_STAGE, OUTCOMES };
+static enum outcome one(const char *dir, const char *name, uint32_t value, uint32_t *sets, unsigned *count) {
     static float mtl[CMP_TARGETS * CMP_SIZE * CMP_SIZE * 4], vk[CMP_TARGETS * CMP_SIZE * CMP_SIZE * 4];
     static uint8_t data[CMP_SLOTS][CMP_BUF];
     static struct cmp_case c;
+    static float vertices[CMP_VERTICES * CMP_ATTRIBUTES * 4];
     char path[2048];
     snprintf(path, sizeof path, "%s/%s.bc", dir, name);
     FILE *f = fopen(path, "rb");
@@ -419,6 +494,7 @@ static enum outcome one(const char *dir, const char *name, uint32_t value) {
     for (unsigned i = 0; i < CMP_SLOTS; i++)
         c.buffer[i] = data[i];
     c.name = name;
+    c.vertices = vertices;
     c.value = value;
     struct mf_air_info info;
     enum outcome r = SKIPPED;
@@ -430,21 +506,23 @@ static enum outcome one(const char *dir, const char *name, uint32_t value) {
             if (c.constant_size[i]) mf_air_constant_set(&fc, i, c.constant[i], c.constant_size[i]);
         nir_shader *s = mf_air_to_nir(NULL, bc, size, name, &fc, &vary, &info, c.why, sizeof c.why);
         if (!s) goto out;
-        if (info.stage != MESA_SHADER_FRAGMENT) {
+        if (info.stage != MESA_SHADER_FRAGMENT && info.stage != MESA_SHADER_VERTEX) {
             ralloc_free(s);
             free(bc);
             return OTHER_STAGE;
         }
-        c.varyings = vary.count;
+        c.vertex = info.stage == MESA_SHADER_VERTEX;
+        if (c.vertex) *sets = 12;
+        c.varyings = MIN2(vary.count, CMP_VARYINGS);
         for (unsigned i = 0; i < vary.count && i < CMP_VARYINGS; i++)
             snprintf(c.varying[i], sizeof c.varying[i], "%s", vary.names[i]);
         c.textures = info.texture_mask;
         c.samplers = info.sampler_mask;
-        c.targets = info.render_target_mask;
+        c.targets = c.vertex ? (1u << CMP_TARGETS) - 1 : info.render_target_mask;
         memset(c.components, 0, sizeof c.components);
         nir_foreach_variable_with_modes(o, s, nir_var_shader_out) {
             const int i = o->data.location - FRAG_RESULT_DATA0;
-            if (i < 0) continue; /* depth, stencil */
+            if (c.vertex || i < 0) continue; /* depth, stencil */
             if (i >= CMP_TARGETS || !glsl_type_is_float_16_32(o->type)) {
                 snprintf(c.why, sizeof c.why, "target %d of a type not covered", i);
                 ralloc_free(s);
@@ -465,7 +543,7 @@ static enum outcome one(const char *dir, const char *name, uint32_t value) {
         }
         ralloc_free(s);
     }
-    unsigned bad = 0, changed = 0, first = 0;
+    unsigned bad = 0, changed = 0, first = 0, edge = 0, overflow = 0;
     float worst = 0;
     for (unsigned i = 0; i < ARRAY_SIZE(vk); i++) {
         const unsigned rt = i / (4 * CMP_SIZE * CMP_SIZE), nc = target_components(&c, rt),
@@ -473,7 +551,19 @@ static enum outcome one(const char *dir, const char *name, uint32_t value) {
         if (k >= nc * CMP_SIZE * CMP_SIZE) continue;
         changed += mtl[i] != cmp_target(rt, k / nc % CMP_SIZE, k / nc / CMP_SIZE, k % nc);
         if (isnan(vk[i]) && isnan(mtl[i])) continue;
+        /* stroke_arc_instanced_vert passes FLT_MAX on: Lavapipe's interpolation overflows, Metal's does not. */
+        if (c.vertex && fabsf(mtl[i]) > 1e30f && !isfinite(vk[i])) {
+            overflow++;
+            continue;
+        }
         if (vk[i] == mtl[i]) continue;
+        /* A vertex function's triangles have edges, where the two rasterisers may disagree: up to
+         * 5% of what is drawn, or two pixels of 16 values each. */
+        const float before = cmp_target(rt, k / nc % CMP_SIZE, k / nc / CMP_SIZE, k % nc);
+        if (c.vertex && (vk[i] == before) != (mtl[i] == before)) {
+            edge++;
+            continue;
+        }
         const float d = fabsf(vk[i] - mtl[i]);
         if (d <= 0.01f + 0.01f * fabsf(mtl[i])) {
             worst = MAX2(worst, d);
@@ -482,19 +572,23 @@ static enum outcome one(const char *dir, const char *name, uint32_t value) {
         if (!bad++) first = i;
         worst = isnan(d) ? INFINITY : MAX2(worst, d);
     }
-    r = bad ? DIFFERENT : SAME;
-    if (bad) {
+    r = bad || edge > MAX2(changed / 20, 32) ? DIFFERENT : changed ? SAME : EMPTY;
+    if (!bad && r == DIFFERENT)
+        printf("  DIFFERENT  %-40s set %u: %u of %u values are drawn by one side only\n", name, value, edge,
+               changed);
+    else if (bad) {
         const unsigned rt = first / (4 * CMP_SIZE * CMP_SIZE), nc = target_components(&c, rt),
                        k = first % (4 * CMP_SIZE * CMP_SIZE);
         printf("  DIFFERENT  %-40s set %u: %u of %u values, worst %g; target %u (%u, %u).%c is %g, Metal has "
                "%g\n",
                name, value, bad, changed, worst, rt, k / nc % CMP_SIZE, k / nc / CMP_SIZE, "rgba"[k % nc],
                vk[first], mtl[first]);
-    } else if (verbose || !changed)
-        printf("  same       %-40s set %u: worst %g, %u values drawn%s\n", name, value, worst, changed,
-               changed ? "" : " (NOTHING DRAWN: no evidence)");
+    } else if (verbose)
+        printf("  same       %-40s set %u: worst %g, %u values drawn, %u overflowed%s\n", name, value, worst,
+               changed, overflow, changed ? "" : " (NOTHING DRAWN: no evidence)");
 out:
     free(bc);
+    count[r]++;
     if (r == SKIPPED) printf("  skipped    %-40s set %u: %s\n", name, value, c.why);
     return r;
 }
@@ -504,6 +598,7 @@ static int by_name(const void *a, const void *b) {
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc > 1 && !strcmp(argv[1], "-v")) verbose = true, argc--, argv++;
+    if (argc > 1 && !strcmp(argv[1], "-s")) storage = ~0u, argc--, argv++;
     unsigned part = 0, parts = 1;
     if (argc > 2 && !strcmp(argv[1], "-p")) {
         if (sscanf(argv[2], "%u/%u", &part, &parts) != 2 || !parts) return 2;
@@ -513,7 +608,7 @@ int main(int argc, char **argv) {
     glsl_type_singleton_init_or_ref();
     vk_open();
     char *names[1024];
-    unsigned n = 0, count[4] = {0};
+    unsigned n = 0, count[OUTCOMES] = {0};
     for (int i = 3; i < argc; i++)
         names[n++] = argv[i];
     DIR *d = n ? NULL : opendir(argv[2]);
@@ -522,9 +617,15 @@ int main(int argc, char **argv) {
         if (len > 3 && !strcmp(e->d_name + len - 3, ".bc")) names[n++] = strndup(e->d_name, len - 3);
     }
     qsort(names, n, sizeof *names, by_name);
-    for (unsigned i = part; i < n; i += parts)
-        for (uint32_t v = 0; v < 3; v++)
-            count[one(argv[2], names[i], v)]++;
-    printf("%s: %u same, %u different, %u skipped\n", argv[1], count[SAME], count[DIFFERENT], count[SKIPPED]);
+    for (unsigned i = part; i < n; i += parts) {
+        const unsigned before = count[SAME] + count[DIFFERENT] + count[SKIPPED], empty = count[EMPTY];
+        uint32_t sets = 3; /* 12 for a vertex function: its triangles may miss the target */
+        for (uint32_t v = 0; v < sets; v++)
+            if (one(argv[2], names[i], v, &sets, count) == OTHER_STAGE) break;
+        if (count[EMPTY] != empty && count[SAME] + count[DIFFERENT] + count[SKIPPED] == before)
+            printf("  no evidence  %-40s nothing drawn with any set\n", names[i]);
+    }
+    printf("%s: %u same, %u different, %u skipped, %u drew nothing\n", argv[1], count[SAME], count[DIFFERENT],
+           count[SKIPPED], count[EMPTY]);
     return count[DIFFERENT] || !count[SAME];
 }

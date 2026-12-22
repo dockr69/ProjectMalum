@@ -1,13 +1,25 @@
-/* One fragment function with everything it reads, drawn twice: by this Mac's Metal and through air2nir, air_vk and a
+/* One vertex or fragment function with everything it reads, drawn twice: by this Mac's Metal and through air2nir, air_vk and a
  * Vulkan device that executes shaders on the CPU (Lavapipe). */
 #ifndef MALUM_AIR_COMPARE_H
 #define MALUM_AIR_COMPARE_H
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
-enum { CMP_SIZE = 32, CMP_TEX = 16, CMP_BUF = 65536, CMP_SLOTS = 31, CMP_VARYINGS = 16, CMP_TARGETS = 4 };
+enum {
+    CMP_SIZE = 32,
+    CMP_TEX = 16,
+    CMP_BUF = 65536,
+    CMP_SLOTS = 31,
+    CMP_VARYINGS = 16,
+    CMP_TARGETS = 4,
+    CMP_VERTICES = 6,
+    CMP_VERTEX_SLOT = 30,
+    CMP_ATTRIBUTES = 16
+};
 struct cmp_case {
     const char *name;
+    bool vertex;     /* the function is a vertex function; a fixed fragment stage shows its outputs */
+    float *vertices; /* CMP_VERTICES x CMP_ATTRIBUTES x 4 floats */
     /* What the translated function reads */
     unsigned varyings;
     char varying[CMP_VARYINGS][128]; /* "generated(3texDv2_f)" */
@@ -26,6 +38,23 @@ static inline void cmp_varying(unsigned var, unsigned comp, float *base, float *
     *base = 0.10f + 0.05f * (float)((var * 3 + comp) % 4);
     *du = comp & 1 ? 0.10f : 0.60f;
     *dv = comp & 1 ? 0.60f : 0.05f;
+}
+/* The number of components of a varying, from its name's type: "...Dv2_f)" has 2, "...f)" 1 */
+static inline unsigned cmp_components(const char *varying) {
+    unsigned n = 1;
+    for (const char *p = varying; *p; p++)
+        if (p[0] == 'D' && p[1] == 'v' && p[2] >= '2' && p[2] <= '4' && p[3] == '_')
+            n = (unsigned)(p[2] - '0');
+    return n;
+}
+/* Where component 'comp' of varying 'var' of a vertex function shows: four times the target plus the channel. The
+ * last target shows depth and 1/w. */
+static inline int cmp_place(const struct cmp_case *c, const unsigned *n, unsigned var, unsigned comp) {
+    unsigned at = comp;
+    (void)c;
+    for (unsigned i = 0; i < var; i++)
+        at += n[i];
+    return at < 4 * (CMP_TARGETS - 1) ? (int)at : -1;
 }
 /* A smooth texture, so that small differences in filtering stay small. (x, y) of layer z, component c. */
 float cmp_texel(unsigned slot, unsigned x, unsigned y, unsigned z, unsigned c);

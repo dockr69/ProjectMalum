@@ -53,7 +53,7 @@ PY
 compare() { # LIBRARY AIRDIR
     local pids=() bad=0
     for i in 0 1 2 3 4 5 6 7; do
-        "$O/air_compare" -p $i/8 "$1" "$2" > "$O/$(basename "$2").$i.log" 2>&1 &
+        "$O/air_compare" $STORAGE -p $i/8 "$1" "$2" > "$O/$(basename "$2").$i.log" 2>&1 &
         pids+=($!)
     done
     for p in "${pids[@]}"; do wait "$p" || bad=1; done
@@ -62,6 +62,8 @@ compare() { # LIBRARY AIRDIR
 }
 S=/System/Library
 rc=0
+for STORAGE in "" -s; do # once with uniform buffers, once with storage buffers
 compare "$S/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib" "$WORK/air/skylight" || rc=1
 compare "$S/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib" "$WORK/air/quartzcore" || rc=1
+done
 exit $rc

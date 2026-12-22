@@ -281,3 +281,34 @@ small values. In SkyLight 10 functions have constants, in QuartzCore 9.
 All 213 fail with "unsupported constant of type ptr": the variant uses a buffer or texture that another constant
 switched off. They are in `fixed_frag_*` (201) and `backdrop_capture_compute_tile_*` (12), and the Pi 5 has the same
 limit. Whether the system ever asks for such a set is not known.
+
+## Picture comparison with Apple's Metal
+
+`malum-vk/turnip/build_air_compare.sh` draws the system's own vertex and fragment functions twice, with Apple's Metal
+on the Mac's GPU and with `air2nir` -> `air_vk` -> Lavapipe, from the same inputs, and compares every value
+(tolerance 0.01 + 1 %). Each library runs with uniform buffers and again with all constant buffers as storage buffers.
+Fragment functions run with 3 sets of values, vertex functions with 12.
+
+| Library | Same | Different | Skipped | Drew nothing |
+|---|---|---|---|---|
+| SkyLight | 332 | 0 | 4 | 6 |
+| QuartzCore | 1674 | 0 | 36 | 108 |
+
+These are runs (function x set x buffer path), not functions. Without any evidence, because nothing is drawn with any
+set: `InPlaceColorOrClampEDR`, `fixed_vert_lpf_gen`, `fixed_vert_lph_gen`, `stroke_line_vert_lpf`,
+`stroke_line_vert_lph`. Skipped are target types the harness lacks, functions that write an image, and texture type 2.
+
+Exceptions the comparison makes for vertex functions, all in `air_compare.c`:
+
+- Pixels only one side draws are allowed up to 5 % of what is drawn, or 32 values: the rasterisers differ at edges.
+- `stroke_arc_instanced_vert_*` passes FLT_MAX on; where Metal shows more than 1e30, inf or NaN is accepted.
+- 16-bit arithmetic of vertex functions is widened to 32 bits, because LLVM's AArch64 back end crashes on Lavapipe's
+  code for it. Turnip is given the function unchanged, so 16-bit vertex arithmetic is not covered.
+
+Changing the translation on purpose is found: swapped framebuffer channels, a position off by one, and a storage
+offset off by 4 (1031 runs differ).
+
+**For the back end:** Metal's clip space has y up. A Metal vertex function needs a Vulkan viewport of negative height.
+
+Not covered: compute functions, function variants other than the ones the harness picks, the code Turnip's compiler
+makes, and the A690.
