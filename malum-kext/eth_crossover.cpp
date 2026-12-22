@@ -2,6 +2,7 @@
  * one producer (the peer's output, serialised by its lock) and one consumer (the poll thread), so the indices
  * are published with release/acquire. */
 #include "eth_crossover.hpp"
+#include "dhcp_responder.hpp"
 #include "vma2_kpi.hpp"
 
 namespace ravyn::eth_crossover {
@@ -18,6 +19,13 @@ struct Queue {
 };
 
 Queue g_q[2]{};
+/* DHCP: each port's cable end also has a server (dhcp_responder) with its own lease, 10.77.<port>.10 from
+ * 10.77.<port>.1. Its replies go to a per-port queue whose only producer is that port's tx (under its lock). */
+Queue g_reply[2]{};
+bool g_acked[2]{}, g_used[2]{};
+dhcp::Lease lease_of(uint32_t port) noexcept {
+    return dhcp::Lease{0x0a4d000au | (port << 8), 0x0a4d0001u | (port << 8)};
+}
 uint32_t g_sent[2]{}, g_reclaimed[2]{}, g_rx[2]{}, g_test_rx[2]{};
 bool g_stack_seen[2]{};
 
@@ -43,6 +51,26 @@ bool init(void *, uint32_t port, const uint8_t *) noexcept {
 eth::Link link(void *, uint32_t) noexcept {
     return eth::Link{true, 2500, true};
 }
+void serve_dhcp(uint32_t port, const uint8_t *f, uint32_t len) noexcept {
+    const dhcp::Lease l = lease_of(port);
+    if (g_acked[port] && !g_used[port] && dhcp::uses_address(f, len, l.client_ip)) {
+        g_used[port] = true;
+        klog("[Q8B-ETH] dhcp: eMAC%u network stack sends from 10.77.%u.10 (ethertype 0x%02x%02x): lease in use\n",
+             port, port, f[12], f[13]);
+    }
+    Queue &q = g_reply[port];
+    if (kSlots - 1u - (q.head - load(q.tail)) % kSlots == 0) return;
+    const uint32_t slot = q.head % kSlots;
+    const uint32_t n = dhcp::reply(f, len, l, q.buf + slot * kSlotBytes, kSlotBytes);
+    if (!n) return;
+    const bool ack = q.buf[slot * kSlotBytes + dhcp::kReplyTypeOffset] == 5;
+    q.len[slot] = n;
+    store(q.head, q.head + 1u);
+    if (ack) g_acked[port] = true;
+    klog("[Q8B-ETH] dhcp: eMAC%u %s -> %s 10.77.%u.10\n", port, ack ? "REQUEST" : "DISCOVER", ack ? "ACK" : "OFFER",
+         port);
+}
+
 uint32_t tx_room(void *, uint32_t port) noexcept {
     const Queue &q = g_q[port ^ 1u];
     return kSlots - 1u - (q.head - load(q.tail)) % kSlots;
@@ -61,6 +89,7 @@ int tx(void *, uint32_t port, const uint8_t *f, uint32_t len) noexcept {
              port, len, len >= 14 ? f[12] : 0u, len >= 14 ? f[13] : 0u);
     }
     ++g_sent[port];
+    serve_dhcp(port, f, len);
     return 0;
 }
 uint32_t reclaim(void *, uint32_t port) noexcept {
@@ -70,8 +99,15 @@ uint32_t reclaim(void *, uint32_t port) noexcept {
 }
 uint32_t rx(void *, uint32_t port, void (*deliver)(void *, const uint8_t *, uint32_t), void *arg,
             uint32_t budget) noexcept {
-    Queue &q = g_q[port];
     uint32_t n = 0;
+    Queue &r = g_reply[port];
+    while (n < budget && r.tail != load(r.head)) { /* the DHCP server's answers first */
+        const uint32_t slot = r.tail % kSlots;
+        deliver(arg, r.buf + slot * kSlotBytes, r.len[slot]);
+        store(r.tail, r.tail + 1u);
+        ++n;
+    }
+    Queue &q = g_q[port];
     while (n < budget && q.tail != load(q.head)) {
         const uint32_t slot = q.tail % kSlots;
         const uint8_t *f = q.buf + slot * kSlotBytes;
@@ -89,10 +125,12 @@ void filter(void *, uint32_t, bool, bool, uint32_t) noexcept {}
 } // namespace
 
 bool backend(eth::EthHw &out) noexcept {
-    for (Queue &q : g_q) {
-        q.buf = static_cast<uint8_t *>(kpi_IOMallocData(kSlots * kSlotBytes));
-        if (!q.buf) return false;
-    }
+    Queue *const sets[2] = {g_q, g_reply};
+    for (Queue *set : sets)
+        for (uint32_t i = 0; i < 2; ++i) {
+            set[i].buf = static_cast<uint8_t *>(kpi_IOMallocData(kSlots * kSlotBytes));
+            if (!set[i].buf) return false;
+        }
     klog("[Q8B-ETH] crossover test backend (QEMU): eMAC0 <-> eMAC1\n");
     out = eth::EthHw{nullptr, 2, present, read_mac, init, link, tx_room, tx, reclaim, rx, filter};
     return true;

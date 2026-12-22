@@ -654,6 +654,22 @@ class TestQemuXnuKext(unittest.TestCase):
         pending = log.replace("network interface en1 attached", "network interface (BSD name pending) attached")
         self.assertTrue(all(ok for ok, _ in qemu_xnu.usb_checks(pending)))
 
+    def test_dhcp_checks(self) -> None:
+        import qemu_xnu
+        log = ("[Q8B-ETH] dhcp: eMAC0 DISCOVER -> OFFER 10.77.0.10\n"
+               "[Q8B-ETH] dhcp: eMAC0 REQUEST -> ACK 10.77.0.10\n"
+               "[Q8B-ETH] dhcp: eMAC0 network stack sends from 10.77.0.10 (ethertype 0x0806): lease in use\n"
+               "[Q8B-ETH] dhcp: eMAC1 DISCOVER -> OFFER 10.77.1.10\n"
+               "[Q8B-ETH] dhcp: eMAC1 REQUEST -> ACK 10.77.1.10\n"
+               "[Q8B-ETH] dhcp: eMAC1 network stack sends from 10.77.1.10 (ethertype 0x0800): lease in use\n")
+        self.assertTrue(all(ok for ok, _ in qemu_xnu.dhcp_checks(log)))
+        for line in log.splitlines():
+            if "OFFER" in line:
+                continue  # implied by the ACK
+            with self.subTest(line=line[:50]):
+                self.assertFalse(all(ok for ok, _ in qemu_xnu.dhcp_checks(log.replace(line, ""))))
+        self.assertEqual(len(qemu_xnu.dhcp_checks(log)), 4)
+
     def test_eth_checks(self) -> None:
         import qemu_xnu
         log = ("[Q8B-ETH] crossover test backend (QEMU): eMAC0 <-> eMAC1\n"
