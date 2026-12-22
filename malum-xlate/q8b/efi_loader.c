@@ -272,7 +272,17 @@ static void query_gop(struct framebuffer *fb) {
 }
 
 /* The firmware's DTB configuration table, or NULL (*why says which) if there is none or it is no FDT. */
+/* The firmware's own DTB, remembered at its first lookup: a DTB installed later for qebspil (\malum\dsp.dtb)
+ * replaces the table entry, but G5 and the census keep reading the firmware's. */
+static const uint8_t *g_fw_dtb;
+static uint32_t g_fw_dtb_size;
+static const char *g_fw_dtb_why; /* why the first lookup found none; set once that lookup is done */
+static const uint8_t *g_dsp_dtb; /* \malum\dsp.dtb once installed */
+static uint32_t g_dsp_dtb_size;
+
 static const uint8_t *firmware_dtb(uint32_t *size, const char **why) {
+    if (g_fw_dtb) return *size = g_fw_dtb_size, g_fw_dtb;
+    if (g_fw_dtb_why) return *why = g_fw_dtb_why, NULL;
     for (uint64_t i = 0; i < g_st->number_of_table_entries; ++i) {
         const efi_configuration_table *t = &g_st->configuration_table[i];
         if (!guid_eq(&t->vendor_guid, &kDtbTableGuid)) continue;
@@ -280,12 +290,13 @@ static const uint8_t *firmware_dtb(uint32_t *size, const char **why) {
         uint32_t magic = (uint32_t)fdt[0] << 24 | (uint32_t)fdt[1] << 16 | (uint32_t)fdt[2] << 8 | fdt[3];
         *size = (uint32_t)fdt[4] << 24 | (uint32_t)fdt[5] << 16 | (uint32_t)fdt[6] << 8 | fdt[7];
         if (magic != 0xd00dfeedU || *size < 40 || *size > MAX_DTB_BYTES) {
-            *why = "firmware DTB table entry is not a valid FDT";
+            *why = g_fw_dtb_why = "firmware DTB table entry is not a valid FDT";
             return NULL;
         }
-        return fdt;
+        g_fw_dtb_size = *size;
+        return g_fw_dtb = fdt;
     }
-    *why = "firmware provides no DTB configuration table";
+    *why = g_fw_dtb_why = "firmware provides no DTB configuration table";
     return NULL;
 }
 
@@ -610,6 +621,12 @@ static size_t exclude_reserved(size_t n) {
     const uint8_t *fdt = firmware_dtb(&size, &why);
     const char *err = fdt ? mq8b_fdt_reserved_memory(fdt, size, holes, MAX_RESERVED, &nh) : 0;
     if (!err) n = mq8b_subtract_regions(g_regions, n, MAX_REGIONS, holes, nh);
+    /* the DSP carve-outs qebspil loads into come from the DTB it was given */
+    size_t nd = 0;
+    if (!err && n != (size_t)-1 && g_dsp_dtb) {
+        err = mq8b_fdt_reserved_memory(g_dsp_dtb, g_dsp_dtb_size, holes, MAX_RESERVED, &nd);
+        if (!err) n = mq8b_subtract_regions(g_regions, n, MAX_REGIONS, holes, nd);
+    }
     if (err || n == (size_t)-1) {
         out("[Q8B] G5 FAIL: firmware DTB /reserved-memory: ");
         out(err ? err : "too many regions after excluding it");
@@ -618,8 +635,54 @@ static size_t exclude_reserved(size_t n) {
     }
     out("[Q8B] G5 ");
     out_dec(nh);
-    out(" /reserved-memory regions excluded\n");
+    out(" /reserved-memory regions excluded");
+    if (g_dsp_dtb) {
+        out(", plus ");
+        out_dec(nd);
+        out(" from \\malum\\dsp.dtb");
+    }
+    out("\n");
     return n;
+}
+
+/* Gate G1a: qebspil starts the remoteprocs of the installed DTB. When the stick carries \malum\dsp.dtb (the
+ * board's Linux DTB, which names the remoteprocs and their firmware), it is installed in the firmware's place
+ * before qebspil loads, as GRUB's devicetree command did in the setup that preloads the Q8B's DSPs at EL2.
+ * The firmware's own DTB (or its absence) stays what G5 reads. */
+static void install_dsp_dtb(efi_file *root) {
+    uint32_t fw_size;
+    const char *why;
+    const uint8_t *fw = firmware_dtb(&fw_size, &why);
+    uint8_t *dtb;
+    uint64_t size;
+    efi_status st = read_file(root, u"\\malum\\dsp.dtb", &dtb, &size);
+    if (st == EFI_NOT_FOUND) return;
+    if (st) return out_status("reading \\malum\\dsp.dtb", st), (void)0;
+    uint64_t adsp;
+    const char *err = size < 40 || size > MAX_DTB_BYTES || ((uint32_t)dtb[0] << 24 | (uint32_t)dtb[1] << 16 | (uint32_t)dtb[2] << 8 | dtb[3]) != 0xd00dfeedU
+                          ? "not an FDT"
+                          : mq8b_fdt_find_reg(dtb, size, "qcom,sc8280xp-adsp-pas", NULL, &adsp);
+    if (err) {
+        out("[Q8B] G1a ignoring \\malum\\dsp.dtb: ");
+        out(err);
+        out("\n");
+        g_bs->free_pool(dtb);
+        return;
+    }
+    /* the old table may be freed once its entry is replaced: G5 reads a copy */
+    uint8_t *copy = 0;
+    if (fw && g_bs->allocate_pool(EFI_LOADER_DATA, fw_size, (void **)&copy)) {
+        out("[Q8B] G1a ignoring \\malum\\dsp.dtb: no memory to keep the firmware DTB\n");
+        g_bs->free_pool(dtb);
+        return;
+    }
+    if (fw) g_fw_dtb = memcpy(copy, fw, fw_size);
+    st = g_bs->install_configuration_table(&kDtbTableGuid, dtb);
+    if (st) return g_bs->free_pool(dtb), out_status("installing \\malum\\dsp.dtb", st), (void)0;
+    g_dsp_dtb = dtb, g_dsp_dtb_size = (uint32_t)size;
+    out("[Q8B] G1a installed \\malum\\dsp.dtb for qebspil (ADSP node reg ");
+    out_hex(adsp);
+    out(")\n");
 }
 
 static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, uint64_t bundle_size,
@@ -651,7 +714,10 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     efi_status drv_st = read_file(root, u"\\malum\\qebspilaa64.efi", &drv, &drv_size);
     if (drv_st == EFI_NOT_FOUND) out("[Q8B] G1a skipped: no \\malum\\qebspilaa64.efi, the DSPs stay off\n");
     else if (drv_st) out_status("reading \\malum\\qebspilaa64.efi", drv_st);
-    else mq8b_start_qebspil(image, drv, drv_size);
+    else {
+        install_dsp_dtb(root);
+        mq8b_start_qebspil(image, drv, drv_size);
+    }
 
     efi_memory_descriptor *map;
     uint64_t map_size, capacity, key, desc_size;

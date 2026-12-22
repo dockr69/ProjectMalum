@@ -108,6 +108,17 @@ class TestSections(unittest.TestCase):
         bad = "[Q8B-USBH] controller not powered/clocked by the firmware (mask 0x3): left alone\n"
         self.assertEqual(self.section(bad, "USB host").status, "fail")
 
+    def test_adsp_probe(self) -> None:
+        """The CDSP has no firmware in linux-firmware, so only the ADSP decides the area."""
+        ok = ("[Q8B-ADSP] adsp at 0 ms: no SMP2P item (not booted) (slave-kernel 0x00000000)\n"
+              "[Q8B-ADSP] adsp at 1500 ms: ready (slave-kernel 0x00000006 ready handover)\n"
+              "[Q8B-ADSP] probe done: adsp alive, cdsp not up\n")
+        self.assertEqual(self.section(ok, "DSPs (audio)").status, "ok")
+        down = "[Q8B-ADSP] probe done: adsp NOT up, cdsp not up\n"
+        self.assertEqual(self.section(down, "DSPs (audio)").status, "fail")
+        fatal = "[Q8B-ADSP] adsp at 0 ms: FATAL bit set (slave-kernel 0x00000001)\n"
+        self.assertEqual(self.section(fatal, "DSPs (audio)").status, "fail")
+
     def test_panic_and_last_line(self) -> None:
         text = THERMAL_OK + "panic(cpu 0 caller 0xfffffe0008000000): Kernel data abort.\nlast words\n"
         r = lc.check(text)

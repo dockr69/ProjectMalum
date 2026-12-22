@@ -11,6 +11,7 @@
 #include "eth_crossover.hpp"
 #endif
 #include "nvme_q8b.hpp"
+#include "q8b_adsp_probe.hpp"
 #include "shutdown_q8b.hpp"
 #include "q8b_disp_probe.hpp"
 #include "q8b_thermal_kext.hpp"
@@ -33,6 +34,7 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             ravyn::klog("[MALUM-Q8B] SC8280XP driver suite starting\n");
             /* The thermal guard first: the board may run passively cooled, and nothing else in the suite watches heat */
             const bool thermal = ravyn::q8b_thermal_kext::start();
+            ravyn::q8b_adsp_probe::run_if_requested(); /* silent without malum_adsp_probe=1 */
             /* Every OSMetaClass first, so a failure shows before any stage has registered a service */
             const bool classes = ravyn::nvme_q8b::register_classes() &&
                                  ravyn::display_q8b::register_classes() &&
