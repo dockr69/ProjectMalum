@@ -225,7 +225,7 @@ constant registers. Both libraries compile either way.
 ### Function constants (D5)
 
 `air_gfx_probe -c` sets every declared constant to 1, alone and with each other one, and adds 32 fixed random sets of
-small values. In SkyLight 10 functions have constants, in QuartzCore 10.
+small values. In SkyLight 10 functions have constants, in QuartzCore 9.
 
 | Library | Variants translated | Refused by the translator | Compiled by Turnip |
 |---|---|---|---|
