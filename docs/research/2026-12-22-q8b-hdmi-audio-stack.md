@@ -20,7 +20,7 @@ Line counts are Linux's (mainline in `recherche-2/work/linux`), as a size guide 
 
 Estimated own code: 4,000-5,000 lines, most of it host-testable against a scripted ADSP before the board answers.
 
-## State (2026-12-22, evening): layers 2-4 and 6 written, host-tested only
+## State (2026-12-22, evening): layers 2-4, 6 and 7 written, host-tested only
 
 - `malum-kext/q8b_adsp_link.*`: SMEM items, GLINK, GPR, APM readiness. Wired to `malum_adsp_link=1`.
 - `malum-kext/q8b_dp_play.*`: opens, configures, maps, prepares and starts the graph, feeds a ring of buffers and
@@ -38,12 +38,35 @@ The route in Radxa's topology file (facts read from it; the file is not in this 
 `q8b_dp_play` leaves out volume, MFC and loggers and connects the converter straight to the sink. If the DSP
 refuses that on the board, add them back in this order; the golden capture shows Linux's full version.
 
+### Layer 7: `malum-kext/q8b_dp_audio.*`
+
+`enable(bus, channels, lane_mbps)` sets up the five audio packet types (stream, timestamp, infoframe, copy
+management, ISRC), the ACR rate select and the safe-to-exit level, then sets the audio enable bit; `disable(bus)`
+clears that bit. Compiled into the kext, **not called from anywhere yet**. Offsets, values and order are Linux's
+(`dp_reg.h`, `dp_audio.c`, `dp_utils.*`); the link region `0x0ae9a400` is the third `reg` entry of
+`displayport-controller@ae9a000`. It writes nothing unless the main link is enabled, out of reset and ready for
+video.
+
+- **Lane count:** read from the controller (`CONFIGURATION_CTRL` 0x008, bits 5:4 = lanes - 1).
+- **Link rate:** a parameter. No register in `dp_reg.h` states it; MVID/NVID (0x010/0x018) is the pixel clock divided
+  by the link clock, so it gives the rate only once the pixel clock is known. Possible sources for the caller: the
+  sink's DPCD `LINK_BW_SET` (0x100) over AUX, or MVID/NVID with a measured frame rate and `TOTAL_HOR_VER`.
+- **Differs from Linux:** `MAINLINK_LEVELS` keeps its bits 31:12, which Linux clears; an unknown rate or three lanes
+  is refused, where Linux falls back to a default.
+
+Only the board can show: whether UEFI leaves `MAINLINK_READY` bit 0 set while it scans out (otherwise `enable`
+refuses), whether the lane field and the link clock are as Linux would leave them, whether audio also needs the
+`MAINLINK_CTRL` flush mode (bits 24:23) that Linux sets with the video stream and this code leaves alone, and
+whether the bridge and the TV then report a PCM stream. The `malum_disp_probe=1` dump of `dp2.link` shows
+the registers in question.
+
 Open before the first sound:
 
 1. **SMMU route of the audio stream.** The DSP reads the ring as `apps_smmu` stream `0xc01`. The EL2 stub only
    opens the USB gadget's stream. The loader now logs the route of `0xc01` in its G9 lines; if it says `translate`
    or `fault`, the stub needs a bypass for it as well. Do not start the graph before that is known.
-2. **Layer 7**, the DP controller's audio packets. Without them the DSP plays and the TV stays silent.
+2. **Layer 7**, the DP controller's audio packets: written, but nothing calls it and the link rate is still unknown
+   (above). Without these packets the DSP plays and the TV stays silent.
 3. **Layer 8**, the macOS audio engine; the ring's `fill` callback is its hook.
 
 ## Shortcuts worth taking
