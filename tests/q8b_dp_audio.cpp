@@ -185,6 +185,34 @@ void enable_bit_not_held() {
     CHECK(dp::disable(bus(m)) == Result::kNotHeld);
 }
 
+/* Pixel clock / link clock as MVID / NVID, totals as vertical << 16 | horizontal. */
+void rate_from_video() {
+    struct Case { uint32_t pixel_khz, h, v, mbps; };
+    static const Case cases[] = {
+        {594000, 4400, 2250, 5400}, {594000, 4400, 2250, 8100},  // 4K at 60 Hz
+        {148500, 2200, 1125, 2700}, {148500, 2200, 1125, 1620},  // 1080p at 60 Hz
+        {148352, 2200, 1125, 2700},                              // 59.94 Hz
+        {533250, 4000, 2222, 5400},                              // 4K at 60 Hz, reduced blanking
+    };
+    for (const Case &c : cases) {
+        Model m = running();
+        m.at(0x010) = static_cast<uint32_t>(uint64_t{c.pixel_khz} * 0x8000 / (c.mbps * 100));
+        m.at(0x018) = 0x8000;
+        m.at(0x01c) = c.v << 16 | c.h;
+        CHECK(dp::rate_at_60hz(bus(m)) == c.mbps);
+        CHECK(m.writes.empty());
+    }
+    /* nothing to go by, or no rate that gives 60 Hz */
+    static const uint32_t none[][3] = {{0, 0, 0}, {0x1000, 0, 2250u << 16 | 4400}, {0x1000, 0x8000, 0},
+                                       {~0u, ~0u, ~0u}, {0x100, 0x8000, 2250u << 16 | 4400},
+                                       {0x8000 * 2475 / 5400 * 2 / 3, 0x8000, 2250u << 16 | 4400}};
+    for (const auto &n : none) {
+        Model m = running();
+        m.at(0x010) = n[0], m.at(0x018) = n[1], m.at(0x01c) = n[2];
+        CHECK(dp::rate_at_60hz(bus(m)) == 0);
+    }
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -195,6 +223,7 @@ int main(int argc, char **argv) {
         {"untouched_bits_survive", untouched_bits_survive},
         {"refusals_write_nothing", refusals_write_nothing},
         {"disable", disable},
+        {"rate_from_video", rate_from_video},
         {"enable_bit_not_held", enable_bit_not_held},
     };
     for (const auto &s : scenarios)
