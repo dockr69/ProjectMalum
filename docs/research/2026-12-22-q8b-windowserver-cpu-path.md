@@ -103,5 +103,13 @@ Further runs in the same VM:
   roughly 2 to 2.5 times slower, so decode should fit in under one of the Q8B's eight cores. CPU compositing in
   WindowServer is the larger unknown.
 
+- **No GPU, no WindowServer.** With the VM's display device removed, `MTLCopyAllDevices()` returned no device
+  and WindowServer aborted at start, every time launchd restarted it: `abort()` in SkyLight
+  `__WSSystemCanCompositeWithMetal_block_invoke` <- `activate_compositor_default` <- `WSCompositorActivateDefault`
+  <- `WSInitialize`. No login, no ControlCenter, no receiver. macOS 27 has no software compositor of its own, so a
+  Metal device (on the Q8B, the upstream plug-in over `q8b_cpu_accel`) is required, not optional. In the first Malum QEMU
+  run with `malum_ws_cpu=1` WindowServer neither aborted nor logged anything, so it stalled before or at this
+  check rather than failing it.
+
 Differences that remain between this VM and Malum on the Q8B: the VM has Apple's paravirtual Metal GPU, Malum's
 WindowServer composites on the CPU; and the VM's network is Virtualization.framework's, Malum's the TC956x.
