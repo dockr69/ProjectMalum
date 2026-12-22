@@ -57,6 +57,13 @@ macOS or Xcode update.
 (copyright 2023-2026 The ggml authors, [MIT](tests/pi/ggml_mma.LICENSE)), cut down to compile on its own by
 Jeff Geerling. It is a test input and is not part of any Malum binary.
 
+## UniXNU GLINK, SMP2P and GPR
+
+`malum-kext/qcom_unixnu/` (`QcomGlink.c/.h`, `QcomSmp2p.c/.h`, `ShengGpr.c/.h`) is copied unchanged from
+UniXNU-sheng (https://github.com/UniXNU/UniXNU-sheng, commit `2b4662bca3615c412d73f565cc78d0d57639986e`,
+`package/`). Copyright (c) 2026, UniXNU contributors. All rights reserved. License: `BSD-2-Clause-Patent`, full
+text in `malum-kext/qcom_unixnu/LICENSE`. Provenance and the build note: `malum-kext/qcom_unixnu/PROVENANCE.md`.
+
 ## Pectin installer
 
 The guided installer (`malum-install`, `malum-xlate/malum_install.py`, `install_drive.py`,
