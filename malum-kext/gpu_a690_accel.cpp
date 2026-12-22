@@ -21,7 +21,9 @@ inline constexpr IOOptionBits kIOMapWriteCombineCache = 0x400u;
 struct UcState {
     uint32_t client;
     uint32_t open;
+    task_t task; /* whose surfaces it may import; the client is closed before its task goes */
 };
+static_assert(kUcStateOffset + sizeof(UcState) <= kUcInstanceSize);
 UcState &uc_state(void *self) noexcept {
     return *reinterpret_cast<UcState *>(static_cast<uint8_t *>(self) + kUcStateOffset);
 }
@@ -139,6 +141,45 @@ void mem_free(void *, uint64_t cookie) noexcept {
 uint64_t mem_phys(void *, uint64_t cookie, uint64_t off) noexcept {
     IOByteCount len = 0;
     return kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md_of(cookie), off, &len, 0u);
+}
+
+/* The task of the call being served (set and used under the lock). */
+task_t g_call_task;
+
+IOSurfaceRoot *surface_root() noexcept {
+    static IOSurfaceRoot *root = nullptr;
+    if (root) return root;
+    OSDictionary *match = kpi_IOService_serviceMatching("IOSurfaceRoot", nullptr);
+    if (!match) return nullptr;
+    root = reinterpret_cast<IOSurfaceRoot *>(kpi_IOService_copyMatchingService(match));
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(match));
+    return root;
+}
+
+/* The surface's memory descriptor, wired and retained, so mem_free gives it back like one of ours. The lookup checks
+ * that the task may use the surface. Dirty lines go out once; from then on the client orders the caches. */
+uint64_t open_surface(void *, uint32_t, uint32_t surface, uint64_t *size) noexcept {
+    IOSurfaceRoot *root = g_call_task ? surface_root() : nullptr;
+    IOSurface *s = root ? kpi_IOSurfaceRoot_lookupSurface(root, surface, g_call_task) : nullptr;
+    if (!s) return 0;
+    IOMemoryDescriptor *md = kpi_IOSurface_getMemoryDescriptor(s);
+    const uint64_t bytes = md ? kpi_IOMemoryDescriptor_getLength(md) : 0;
+    uint64_t cookie = 0;
+    if (bytes != 0 && bytes <= a690vm::kMaxBoBytes &&
+        kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) == kIOReturnSuccess) {
+        if (IOMemoryMap *map = kpi_IOMemoryDescriptor_map(md, 0u)) {
+            if (void *va = reinterpret_cast<void *>(kpi_IOMemoryMap_getVirtualAddress(map))) {
+                cpu_cache_clean_inv(va, size_t(bytes));
+                kpi_OSObject_retain(reinterpret_cast<const OSObject *>(md));
+                cookie = reinterpret_cast<uint64_t>(md);
+                *size = bytes;
+            }
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+        }
+        if (cookie == 0) kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
+    }
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(s));
+    return cookie;
 }
 
 void *obj_alloc(void *, size_t n) noexcept {
@@ -278,6 +319,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
     kpi_IOLockLock(g_lock);
     tick();
     const UcState &st = uc_state(self);
+    g_call_task = st.task; /* an import does not sleep, so no other call replaces it before its use */
     const int rc = st.open ? a690uc::dispatch(*g_svc, st.client, c) : a690svc::kNoEnt;
     kpi_IOLockUnlock(g_lock);
     args->scalarOutputCount = c.nout;
@@ -306,7 +348,7 @@ IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t ty
         /* no new client on a GPU whose reset failed (it stays stopped until a reboot) */
         const int orc = proc_banned(proc) || g_reset_failed ? a690svc::kIo : g_svc->open(client);
         if (orc == a690svc::kOk) {
-            uc_state(mem) = UcState{client, 1u};
+            uc_state(mem) = UcState{client, 1u, task};
             owner_of(client) = SlotOwner{client, proc};
         }
         kpi_IOLockUnlock(g_lock);
@@ -369,7 +411,7 @@ bool build_service(bool cp_switch) noexcept {
                                                          cp_switch ? nullptr : q_set_ttbr0});
     g_svc = new (smem) a690svc::Service(*g_queue,
                                         gpu_smmu::Env{nullptr, table_alloc, table_free, table_va, smmu_flush, barrier},
-                                        a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys},
+                                        a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys, open_surface},
                                         a690svc::ObjEnv{nullptr, obj_alloc, obj_free});
     return true;
 }

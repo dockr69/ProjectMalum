@@ -66,7 +66,7 @@ byte-identical throughout.
 | D5 | Function constants: the 33 compile only with constants folded to defaults; cover the variants WindowServer asks for, QuartzCore's `fixed_*_lph` first | host | D4 | a list of variants, each compiled or named as failing |
 | D6 | The plug-in's own fixed programs (copy, fill, mipmaps, conversions) for ir3 | host | D4 | all build; count and names listed |
 | D7 | Persistent shader cache keyed by GPU and compiler version | host | D4 | second start compiles nothing; an old cache is ignored |
-| D8 | A690 user client: compare its 6 calls with what the plug-in needs, add the missing ones (surface import, scanout, queue state) | host | D1 | host tests per call, including malformed input |
+| D8 | A690 user client: **partly done:** IOSurface import (selector 6) and 4096 buffers per client instead of 256, host-tested, glue compiled only. Left: scanout and display swaps, queue state, import through `malum-vk` for Turnip, more than 4 GB of addresses | host | D1 | host tests per call, including malformed input |
 | D9 | `MalumA690Accelerator` publishes `MetalPluginName`/`MetalPluginClassName`, off by default behind a boot-arg | host | D3, D8 | the plug-in loads against the fake service and reports a device |
 
 ## E. Metal on the A690, headless

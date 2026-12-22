@@ -44,9 +44,9 @@ Line numbers count code only, without comments.
 Creating, syncing and importing buffers, blits, display swaps and surface registration go straight to the V3D user
 client: `buffers.inc` 36-313, `textures.inc` 33-382, `surfaces.inc` 461-472, `blit_encoder.inc` 108-239,
 `command_buffer.inc` 534-1048, `desktop_encoder.inc` 1748, 2480, `desktop_air.inc` 709, `compute_encoder.inc` 46, 70,
-`device.inc` 146, 729, `objects.inc` 356, `runtime.inc` 65-70. **Abstract** each one. The A690 user client has six calls
-(parameter, new, info, close, submit, wait); import of surfaces and everything about the display are missing. That is
-task D8.
+`device.inc` 146, 729, `objects.inc` 356, `runtime.inc` 65-70. **Abstract** each one. The A690 user client had six calls
+(parameter, new, info, close, submit, wait) and now also imports surfaces; everything about the display is missing.
+That is task D8.
 
 ### Callers of the direct renderer
 
@@ -89,7 +89,7 @@ Our own PM4 code stays for what it is good at: first contact on the board and te
 2. **arm64e.** The probe is arm64. The plug-in is built as arm64 and arm64e; the second one is untested with Turnip.
 3. **Both GPUs in one bundle.** Both use the same Mesa version now, but whether one binary can hold V3D and Turnip or
    the Q8B gets its own bundle is open. A separate bundle keeps the Pi 5 output untouched.
-4. **IOSurfaces** as Vulkan memory: needs the import call (D8).
+4. **IOSurfaces** as Vulkan memory: the kernel has the import call now; the way through `malum-vk` into Turnip is missing.
 
 ## What follows for the tasks
 

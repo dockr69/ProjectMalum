@@ -147,10 +147,43 @@ bool malformed_calls() {
     return true;
 }
 
+/* A surface becomes a buffer of the client that may look it up, and of no other. */
+bool imports_surfaces() {
+    Fixture f;
+    uint32_t a = 0, b = 0, n = 0;
+    CHECK(f.svc->open(a) == kOk && f.svc->open(b) == kOk);
+    g_surface_owner = a;
+    uint64_t out[4] = {};
+    CHECK(call(*f.svc, a, kGemImport, {7}, out, 3, nullptr, 0, &n) == kOk && n == 3 && out[2] == 3 * kPage);
+    const uint64_t handle = out[0], iova = out[1];
+    CHECK(call(*f.svc, a, kGemInfo, {handle}, out, 3) == kOk && out[0] == iova && out[1] == 3 * kPage &&
+          out[2] == vm::kBoCpuCached);
+    CHECK(call(*f.svc, b, kGemImport, {7}, out, 3, nullptr, 0, &n) == kNoEnt && n == 0);
+    CHECK(call(*f.svc, a, kGemImport, {8}, out, 3) == kNoEnt);
+    CHECK(call(*f.svc, a, kGemImport, {0}, out, 3) == kInval);
+    CHECK(call(*f.svc, a, kGemImport, {}, out, 3) == kInval);
+    CHECK(call(*f.svc, a, kGemImport, {7}, out, 2) == kInval);
+    CHECK(call(*f.svc, a, kGemImport, {0x100000007ull}, out, 3) == kInval);
+    CHECK(call(*f.svc, 999, kGemImport, {7}, out, 3) == kNoEnt);
+    CHECK(g_mem_live == 1);
+    g_surface_bytes = int64_t(vm::kMaxBoBytes) + 1;
+    CHECK(call(*f.svc, a, kGemImport, {7}, out, 3) == kInval && g_mem_live == 1);
+    CHECK(call(*f.svc, a, kGemClose, {handle}, out, 0) == kOk && g_mem_live == 0);
+    f.svc->shutdown();
+    /* a glue without surfaces */
+    vm::MemEnv none = f.mem;
+    none.open_surface = nullptr;
+    Service s(*f.q, f.smmu, none, ObjEnv{nullptr, obj_alloc, obj_free});
+    CHECK(s.open(a) == kOk && call(s, a, kGemImport, {7}, out, 3) == kInval);
+    s.shutdown();
+    std::printf("PASS imports_surfaces\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
-    if (!(round_trip() && waits_sleep_unlocked() && ioreturn_codes() && malformed_calls())) return 1;
+    if (!(imports_surfaces() && round_trip() && waits_sleep_unlocked() && ioreturn_codes() && malformed_calls())) return 1;
     std::printf("PASS gpu_a690_uc\n");
     return 0;
 }

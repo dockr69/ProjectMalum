@@ -11,6 +11,12 @@ constexpr uint32_t kIbMaxDwords = (1u << 20) - 1;
 /* handle = generation << 16 | slot + 1; a generation is never 0 */
 constexpr uint32_t make_handle(uint32_t slot, uint16_t gen) noexcept { return uint32_t(gen) << 16 | (slot + 1); }
 
+constexpr bool valid(uint64_t size, uint32_t flags) noexcept {
+    return size != 0 && size <= kMaxBoBytes && (flags & ~kBoFlagsKnown) == 0 &&
+           (flags & (kBoCpuCached | kBoCpuWc)) != (kBoCpuCached | kBoCpuWc);
+}
+constexpr uint64_t whole_pages(uint64_t size) noexcept { return (size + kPage - 1) & ~(kPage - 1); }
+
 int map_err(int rc) noexcept {
     if (rc == gpu_smmu::kNoMem) return kNoMem;
     if (rc == gpu_smmu::kTimeout) return kTimeout;
@@ -26,6 +32,7 @@ int Vm::init(const gpu_smmu::Env &smmu, const MemEnv &mem, int bank) noexcept {
     root_ = {};
     last_submit_ = 0;
     submitted_ = false;
+    closing_ = norder_ = 0;
     for (Slot &s : slots_) s = Slot{};
     return gpu_smmu::root_new(smmu_, root_) == gpu_smmu::kOk ? kOk : kNoMem;
 }
@@ -37,6 +44,7 @@ void Vm::destroy() noexcept {
         s = Slot{};
         s.gen = gen;
     }
+    closing_ = norder_ = 0;
     gpu_smmu::free_tree(smmu_, root_);
 }
 
@@ -47,46 +55,63 @@ const Vm::Slot *Vm::find(uint32_t handle) const noexcept {
     return s.live && !s.closing && s.gen == gen ? &s : nullptr;
 }
 
-bool Vm::range_free(uint64_t iova, uint64_t span) const noexcept {
-    for (const Slot &s : slots_) {
-        if (!s.live && !s.quarantined) continue;
-        const uint64_t lo = s.iova, hi = s.iova + s.size + kPage;
-        if (iova < hi && lo < iova + span) return false;
+/* A free slot and, first fit, an address range for `size` bytes and a guard page. */
+int Vm::reserve(uint64_t size, uint32_t &idx, uint32_t &pos, uint64_t &at) const noexcept {
+    if (norder_ == kMaxBos) return kNoSpc;
+    const uint64_t span = size + kPage;
+    at = kVaBase;
+    for (pos = 0; pos < norder_; ++pos) {
+        const Slot &s = slots_[order_[pos]];
+        if (s.iova - at >= span) break;
+        at = s.iova + s.size + kPage;
     }
-    return true;
+    if (span > kVaBase + kVaSize - at) return kNoSpc;
+    for (idx = 0; slots_[idx].live || slots_[idx].quarantined;) ++idx;
+    return kOk;
 }
 
-/* First fit: candidates are the base and the end of every reserved span (buffer + guard). */
-uint64_t Vm::place(uint64_t span) const noexcept {
-    const uint64_t end = kVaBase + kVaSize;
-    uint64_t best = 0;
-    auto consider = [&](uint64_t at) {
-        if (at < kVaBase || at > end || span > end - at || (best != 0 && at >= best)) return;
-        if (range_free(at, span)) best = at;
-    };
-    consider(kVaBase);
-    for (const Slot &s : slots_)
-        if (s.live || s.quarantined) consider(s.iova + s.size + kPage);
-    return best;
+/* `s` takes slot `idx`, whose range comes `pos`-th by address. */
+void Vm::occupy(uint32_t idx, uint32_t pos, const Slot &s) noexcept {
+    for (uint32_t i = norder_; i > pos; --i) order_[i] = order_[i - 1];
+    order_[pos] = static_cast<uint16_t>(idx);
+    ++norder_;
+    slots_[idx] = s;
 }
 
 int Vm::bo_new(uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept {
-    if (size == 0 || size > kMaxBoBytes || (flags & ~kBoFlagsKnown) != 0 ||
-        (flags & (kBoCpuCached | kBoCpuWc)) == (kBoCpuCached | kBoCpuWc))
-        return kInval;
-    size = (size + kPage - 1) & ~(kPage - 1);
-    uint32_t idx = kMaxBos;
-    for (uint32_t i = 0; i < kMaxBos; ++i)
-        if (!slots_[i].live && !slots_[i].quarantined) {
-            idx = i;
-            break;
-        }
-    if (idx == kMaxBos) return kNoSpc;
-    const uint64_t at = place(size + kPage);
-    if (at == 0) return kNoSpc;
+    if (!valid(size, flags)) return kInval;
+    size = whole_pages(size);
+    uint32_t idx = 0, pos = 0;
+    uint64_t at = 0;
+    if (const int rc = reserve(size, idx, pos, at); rc != kOk) return rc;
     const uint64_t cookie = mem_.alloc(mem_.ctx, size);
     if (cookie == 0) return kNoMem;
+    return install(idx, pos, at, cookie, size, flags, handle, iova);
+}
 
+int Vm::bo_adopt(uint64_t cookie, uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept {
+    if (cookie == 0) return kInval;
+    uint32_t idx = 0, pos = 0;
+    uint64_t at = 0;
+    int rc = valid(size, flags) ? kOk : kInval;
+    if (rc == kOk) {
+        size = whole_pages(size);
+        for (uint64_t off = 0; off < size && rc == kOk; off += kPage) {
+            const uint64_t phys = mem_.phys(mem_.ctx, cookie, off);
+            if (phys == 0 || (phys & (kPage - 1)) != 0) rc = kInval;
+        }
+    }
+    if (rc == kOk) rc = reserve(size, idx, pos, at);
+    if (rc != kOk) {
+        mem_.free(mem_.ctx, cookie);
+        return rc;
+    }
+    return install(idx, pos, at, cookie, size, flags, handle, iova);
+}
+
+/* Maps the backing at `at` and fills the slot; without success the backing is freed or quarantined. */
+int Vm::install(uint32_t idx, uint32_t pos, uint64_t at, uint64_t cookie, uint64_t size, uint32_t flags,
+                uint32_t &handle, uint64_t &iova) noexcept {
     const uint32_t perm = (flags & kBoGpuReadOnly) ? gpu_smmu::kPermReadOnly : gpu_smmu::kPermRw;
     int rc = gpu_smmu::kOk;
     uint64_t mapped = 0;
@@ -99,10 +124,10 @@ int Vm::bo_new(uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) 
         mapped += run;
     }
 
-    Slot &s = slots_[idx];
-    const uint16_t gen = static_cast<uint16_t>(s.gen + 1 == 0x10000 ? 1 : s.gen + 1);
+    const uint16_t old = slots_[idx].gen;
+    const uint16_t gen = static_cast<uint16_t>(old + 1 == 0x10000 ? 1 : old + 1);
     if (rc == gpu_smmu::kOk) {
-        s = Slot{at, size, cookie, flags, 0, gen, true, false, false, false};
+        occupy(idx, pos, Slot{at, size, cookie, flags, 0, gen, true, false, false, false});
         handle = make_handle(idx, gen);
         iova = at;
         return kOk;
@@ -113,7 +138,7 @@ int Vm::bo_new(uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) 
         mem_.free(mem_.ctx, cookie);
         return map_err(rc);
     }
-    s = Slot{at, size, cookie, flags, 0, gen, false, false, true, false};
+    occupy(idx, pos, Slot{at, size, cookie, flags, 0, gen, false, false, true, false});
     return kTimeout;
 }
 
@@ -124,12 +149,16 @@ bool Vm::busy(const Slot &s, uint32_t completed) const noexcept {
 
 /* Unmaps and frees `s`; a flush timeout quarantines it instead. */
 int Vm::release(Slot &s) noexcept {
+    closing_ -= s.closing;
     if (gpu_smmu::unmap(smmu_, root_, bank_, s.iova, s.size) != gpu_smmu::kOk) {
         s.live = s.closing = false;
         s.quarantined = true;
         return kTimeout;
     }
     mem_.free(mem_.ctx, s.cookie);
+    uint32_t pos = 0;
+    while (order_[pos] != &s - slots_) ++pos;
+    for (--norder_; pos < norder_; ++pos) order_[pos] = order_[pos + 1];
     const uint16_t gen = s.gen;
     s = Slot{};
     s.gen = gen;
@@ -146,14 +175,16 @@ int Vm::bo_free(uint32_t handle, uint32_t completed) noexcept {
 int Vm::bo_close(uint32_t handle, uint32_t completed) noexcept {
     if (!find(handle)) return kNoEnt;
     Slot &s = slots_[(handle & 0xffffu) - 1];
-    if (busy(s, completed))
+    if (busy(s, completed)) {
         s.closing = true;
-    else
+        ++closing_;
+    } else
         (void)release(s); /* freed, or quarantined after a flush timeout: the handle is gone either way */
     return kOk;
 }
 
 uint32_t Vm::reap(uint32_t completed) noexcept {
+    if (closing_ == 0) return 0;
     uint32_t n = 0;
     for (Slot &s : slots_)
         if (s.live && s.closing && !busy(s, completed) && release(s) == kOk) ++n;

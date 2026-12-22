@@ -4,7 +4,7 @@
  * parameters Turnip needs at start, buffers, submissions and fence waits. The shape follows the msm UAPI subset
  * Turnip's msm backend uses (GET_PARAM, GEM_NEW, GEM_INFO, GEM_CLOSE, GEM_SUBMIT, WAIT_FENCE; parameter and
  * buffer-flag numbers are msm's, include/uapi/drm/msm_drm.h), so a user-space shim can map one onto the other.
- * KPI-free: address-space objects come from ObjEnv (each is ~12 KB, too big for the kext's static data), the
+ * KPI-free: address-space objects come from ObjEnv (each is ~200 KB, too big for the kext's static data), the
  * rest through the Vm and Queue environments; tests/gpu_a690_service_driver.cpp drives it against fakes.
  *
  * Not thread-safe: the user client serialises every call (one lock around the service).
@@ -80,6 +80,9 @@ public:
     int get_param(uint32_t client, uint32_t param, uint64_t &value) noexcept;
     /* `flags`: msm MSM_BO_* (GPU_READONLY and one cache mode; none: write-combined). */
     int gem_new(uint32_t client, uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept;
+    /* An IOSurface as a buffer of `client` (CPU-cached; the caller keeps the caches in order). kNoEnt when the client
+     * may not use it or it does not exist, kInval for id 0 or without surface support. Importing twice maps twice. */
+    int gem_import(uint32_t client, uint32_t surface, uint32_t &handle, uint64_t &iova, uint64_t &size) noexcept;
     int gem_info(uint32_t client, uint32_t handle, a690vm::BoInfo &out) noexcept;
     int gem_close(uint32_t client, uint32_t handle) noexcept;
     int submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &fence) noexcept;

@@ -46,6 +46,14 @@ uint64_t mem_alloc(void *, uint64_t bytes) {
 }
 void mem_free(void *, uint64_t) { --g_mem_live; }
 uint64_t mem_phys(void *, uint64_t cookie, uint64_t off) { return cookie + off; }
+/* surfaces: id 7 belongs to the client in g_surface_owner, 3 pages; everything else is unknown */
+uint32_t g_surface_owner;
+int64_t g_surface_bytes = 3 * kPage;
+uint64_t open_surface(void *, uint32_t client, uint32_t surface, uint64_t *size) {
+    if (surface != 7 || client != g_surface_owner) return 0;
+    *size = uint64_t(g_surface_bytes);
+    return mem_alloc(nullptr, 3 * kPage);
+}
 int g_obj_live, g_obj_left;
 void *obj_alloc(void *, size_t bytes) {
     if (g_obj_left == 0) return nullptr;
@@ -108,7 +116,7 @@ void delay_us(void *, uint32_t us) {
 
 struct Fixture {
     sm::Env smmu{nullptr, alloc_table, free_table, table_va, flush, barrier};
-    vm::MemEnv mem{nullptr, mem_alloc, mem_free, mem_phys};
+    vm::MemEnv mem{nullptr, mem_alloc, mem_free, mem_phys, open_surface};
     gpu_ring::Ring ring{g_ring, g_memptrs + gpu_ring::kMemptrsRptr / 4};
     std::unique_ptr<aq::Queue> q;
     std::unique_ptr<Service> svc;
@@ -118,6 +126,8 @@ struct Fixture {
         g_next_phys = kMemBase;
         g_mem_live = g_obj_live = 0;
         g_obj_left = -1;
+        g_surface_owner = 0;
+        g_surface_bytes = 3 * kPage;
         std::memset(g_ring, 0, sizeof g_ring);
         std::memset(g_memptrs, 0, sizeof g_memptrs);
         g_wptr = g_ibs = 0;

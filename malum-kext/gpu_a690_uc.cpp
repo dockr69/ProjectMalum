@@ -11,7 +11,7 @@ struct Shape {
     bool sin;
 };
 constexpr Shape kShape[kSelectors] = {
-    {1, 1, false}, {2, 2, false}, {1, 3, false}, {1, 0, false}, {0, 1, true}, {2, 0, false},
+    {1, 1, false}, {2, 2, false}, {1, 3, false}, {1, 0, false}, {0, 1, true}, {2, 0, false}, {1, 3, false},
 };
 
 bool fits32(uint64_t v) noexcept { return v <= 0xffffffffull; }
@@ -59,6 +59,17 @@ int dispatch(a690svc::Service &svc, uint32_t client, Call &c) noexcept {
         if (rc == a690svc::kOk) {
             c.out[0] = handle;
             c.out[1] = iova;
+        }
+        break;
+    }
+    case kGemImport: {
+        uint32_t handle = 0;
+        uint64_t iova = 0, size = 0;
+        rc = svc.gem_import(client, static_cast<uint32_t>(c.in[0]), handle, iova, size);
+        if (rc == a690svc::kOk) {
+            c.out[0] = handle;
+            c.out[1] = iova;
+            c.out[2] = size;
         }
         break;
     }
