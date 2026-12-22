@@ -81,6 +81,24 @@ static inline bool mf_render_needs_wait(const struct mf_submit_cl *next, const s
     return false;
 }
 
+/* struct mf_gpu_submit and mf_gpu_pass in mfcs.h and mfws.h: on this back end a job for the queue and
+ * a pass's job before mf_job_end. Only these four change the type. */
+struct mf_job;
+struct mf_gpu_pass;
+struct mf_gpu_submit;
+static inline const struct mf_gpu_submit *mf_submit_to_gpu(const struct mf_submit_cl *s) {
+    return (const struct mf_gpu_submit *)s;
+}
+static inline const struct mf_submit_cl *mf_submit_from_gpu(const struct mf_gpu_submit *s) {
+    return (const struct mf_submit_cl *)s;
+}
+static inline const struct mf_gpu_pass *mf_job_to_gpu(const struct mf_job *job) {
+    return (const struct mf_gpu_pass *)job;
+}
+static inline const struct mf_job *mf_job_from_gpu(const struct mf_gpu_pass *pass) {
+    return (const struct mf_job *)pass;
+}
+
 /* Mirrors struct drm_v3d_submit_tfu (v71 layout). */
 struct mf_submit_tfu {
     uint32_t icfg, iia, iis, ica, iua, ioa, ios, coef[4];
@@ -112,6 +130,8 @@ struct mf_backend_ops {
     /* GET_PARAM; returns false if unsupported. 'param' is DRM_V3D_PARAM_*. */
     bool (*get_param)(void *ctx, uint32_t param, uint64_t *value);
 };
+/* Tests: run mfcs.h on any of these instead of a connection (mfcs_init). */
+int mfcs_init_backend(const struct mf_backend_ops *ops, void *backend);
 
 /* ------------------------------------------------------------------------ */
 /* Device                                                                   */

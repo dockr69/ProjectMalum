@@ -531,17 +531,12 @@ static MalumV3DTexture *malum_create_present_stage(MalumV3DMTLDevice *dev, uint3
     NSUInteger bytes = pitch * (NSUInteger)h;
     uint64_t in1 = bytes, out3[3] = {0, 0, 0};
     uint32_t oc = 3;
-    if (IOConnectCallScalarMethod(gDev.conn, MALUM_CREATE_BUFFER, &in1, 1, out3, &oc) != KERN_SUCCESS ||
-        !out3[0] || !out3[1])
-        return nil;
+    if (rv_gpu_bo_create(gDev.conn, &in1, out3, &oc) != KERN_SUCCESS || !out3[0] || !out3[1]) return nil;
     mach_vm_address_t addr = 0;
     mach_vm_size_t sz = 0;
-    if (IOConnectMapMemory64(gDev.conn, (uint32_t)out3[0], mach_task_self(), &addr, &sz,
-                             kIOMapAnywhere | 0x300u) != KERN_SUCCESS ||
-        !addr) {
+    if (rv_gpu_bo_map(gDev.conn, (uint32_t)out3[0], &addr, &sz) != KERN_SUCCESS || !addr) {
         uint64_t fh = out3[0];
-        IOConnectCallScalarMethod(gDev.conn, malum_request(gDev.conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL,
-                                  NULL);
+        rv_gpu_bo_release(gDev.conn, &fh);
         return nil;
     }
     MalumV3DTexture *tex = [[MalumV3DTexture alloc] init];
@@ -583,7 +578,7 @@ static kern_return_t rv_direct_call(uint64_t op, uint32_t sid, uint64_t a, uint6
                                     uint64_t *out) {
     const uint64_t in[5] = {op, sid, a, b, c};
     uint32_t n = out ? 4u : 0u;
-    return IOConnectCallScalarMethod(gDev.conn, MALUM_DIRECT_SCANOUT, in, 5u, out, out ? &n : NULL);
+    return rv_gpu_scanout_direct(gDev.conn, in, out, out ? &n : NULL);
 }
 static MalumV3DTexture *rv_direct_target(MalumV3DMTLDevice *dev, uint32_t sid, uint32_t w, uint32_t h,
                                          int *index, int *lost) {
@@ -833,8 +828,7 @@ static void malum_stage_dual_scanout(MalumV3DMTLDevice *device, MalumV3DTexture 
                 return;
             }
             const uint64_t args[3] = {sid, stage->_boHandle, stage->_pitch};
-            const kern_return_t rc =
-                IOConnectCallScalarMethod(gDev.conn, MALUM_REGISTER_SCANOUT_CONVERSION, args, 3u, NULL, NULL);
+            const kern_return_t rc = rv_gpu_scanout_register(gDev.conn, args);
             static uint32_t sLogW = 0, sLogH = 0;
             if (rc != KERN_SUCCESS || sequence <= 8u || width != sLogW || height != sLogH) {
                 sLogW = width;
@@ -906,11 +900,11 @@ static int malum_scanout_acquire(uint32_t *outVa, uint8_t **outCpu, uint32_t *ou
     const uint64_t in[2] = {50000, MALUM_DISPLAY_BUFFERS};
     uint64_t out[5] = {0, 0, 0, 0, 0};
     uint32_t oc = 5;
-    kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, MALUM_ACQUIRE_SCANOUT, in, inputs, out, &oc);
+    kern_return_t kr = rv_gpu_scanout_acquire(gDev.conn, in, inputs, out, &oc);
     if (kr == (kern_return_t)0xe00002c2 && inputs == 2) {
         inputs = 1;
         oc = 5;
-        kr = IOConnectCallScalarMethod(gDev.conn, MALUM_ACQUIRE_SCANOUT, in, inputs, out, &oc);
+        kr = rv_gpu_scanout_acquire(gDev.conn, in, inputs, out, &oc);
     }
     if (kr != KERN_SUCCESS || oc < 4 || out[0] >= MALUM_DISPLAY_BUFFERS || !out[1] ||
         out[2] < (uint64_t)gDisplay.mode.pitch * gDisplay.mode.height) {
@@ -957,7 +951,7 @@ static void malum_fb_follow(BOOL sizeMismatch) {
 static int64_t malum_scanout_flip(int idx) {
     uint64_t in = (uint64_t)idx, out[1] = {0};
     uint32_t oc = 1;
-    kern_return_t kr = IOConnectCallScalarMethod(gDev.conn, MALUM_FLIP_SCANOUT, &in, 1, out, &oc);
+    kern_return_t kr = rv_gpu_scanout_flip(gDev.conn, &in, out, &oc);
     if (kr == KERN_SUCCESS) {
         if (++gDev.flips <= 3)
             MALUM_PRESENT_LOG("flip #%llu -> buffer %d (frame %llu)", (unsigned long long)gDev.flips, idx,
@@ -1045,7 +1039,7 @@ static int malum_present_timing_fd(void) {
         (void)malum_tex_ensure_gpu_va(_presentTex);
         if (_presentTex->_boHandle) {
             uint64_t handle = _presentTex->_boHandle;
-            IOConnectCallScalarMethod(gDev.conn, MALUM_SYNC_BUFFER, &handle, 1u, NULL, NULL);
+            rv_gpu_bo_sync(gDev.conn, &handle);
         }
     }
     if (gDev.isWindowServer && !gDev.displayDirectedSwaps)
@@ -1106,7 +1100,7 @@ static int malum_present_timing_fd(void) {
                 (void)malum_tex_ensure_gpu_va(_presentTex);
                 if (_presentTex->_boHandle) {
                     uint64_t sh = _presentTex->_boHandle;
-                    IOConnectCallScalarMethod(gDev.conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+                    rv_gpu_bo_sync(gDev.conn, &sh);
                 }
             }
             MalumV3DTexture *directTex =
@@ -1207,19 +1201,13 @@ static int malum_present_timing_fd(void) {
                     /* Skip 8.3 MB CPU DCache clean+invalidate when 100% of draws ran on V3D GPU (mfws_flush already synced). */
                     if (tfuSrc == _presentTex && _cpuWrotePresent && tfuSrc->_boHandle) {
                         uint64_t sh = tfuSrc->_boHandle;
-                        IOConnectCallScalarMethod(gDev.conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+                        rv_gpu_bo_sync(gDev.conn, &sh);
                     }
-                    MalumTfuJob tfu;
-                    memset(&tfu, 0, sizeof(tfu));
-                    tfu.iia = srcVa;
-                    tfu.iis = (uint32_t)(tfuSrc->_pitch >> 2);
-                    tfu.ioa = scanVa;
-                    tfu.ios = (gDisplay.mode.height << 16) | gDisplay.mode.width;
-                    tfu.ioc = (gDisplay.mode.pitch >> 2) << 16;
-                    tfu.icfg = (101u << 16);
+                    RvGpuCopy copy;
+                    rv_gpu_copy_set(&copy, srcVa, (uint32_t)(tfuSrc->_pitch >> 2), scanVa,
+                                    gDisplay.mode.pitch >> 2, gDisplay.mode.width, gDisplay.mode.height);
                     tfuAttempted = true;
-                    if (IOConnectCallMethod(gDev.conn, MALUM_SUBMIT_TFU, NULL, 0, &tfu, sizeof(tfu),
-                                            &tfuDurationUs, &tfuOutputCount, NULL, NULL) == KERN_SUCCESS) {
+                    if (rv_gpu_copy(gDev.conn, &copy, &tfuDurationUs, &tfuOutputCount) == KERN_SUCCESS) {
                         _gpuDurationSec += (double)tfuDurationUs / 1e6;
                         tfuPresented = (tfuSrc != _presentTex) ? 2 : 1;
                     }

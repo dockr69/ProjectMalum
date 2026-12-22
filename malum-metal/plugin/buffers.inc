@@ -6,7 +6,7 @@
 /* FREE_BO drops the kernel handle but cannot remove the user's IOKit
  * mapping. Unmap with the original memory type and address first. */
 static void rv_unmap_owned_bo(mach_port_t conn, uint32_t handle, mach_vm_address_t addr) {
-    kern_return_t kr = IOConnectUnmapMemory64(conn, handle, mach_task_self(), addr);
+    kern_return_t kr = rv_gpu_bo_unmap(conn, handle, addr);
     if (kr != KERN_SUCCESS) {
         char msg[128];
         snprintf(msg, sizeof(msg), "V3D unmap failed for BO %u (0x%x)", handle, (unsigned)kr);
@@ -26,16 +26,14 @@ static inline void rv_heap_unlock(rv_lock_t *l) {
 }
 static rv_lock_t gRvMapLock;
 static void rv_heap_release_range(MalumV3DHeap *h, NSUInteger off);
-/* MALUM_CREATE_BUFFER. When the kernel refuses, this process gives back the GPU memory it only
+/* rv_gpu_bo_create. When the kernel refuses, this process gives back the GPU memory it only
  * keeps for reuse (mfrp_reclaim: shadow copies, pooled scratch, idle job pools) and asks again. */
 static BOOL rv_create_bo(mach_port_t conn, uint64_t bytes, uint64_t out3[3]) {
     for (int attempt = 0;; ++attempt) {
         uint64_t in1 = bytes;
         uint32_t oc = 3;
         out3[0] = out3[1] = out3[2] = 0;
-        if (IOConnectCallScalarMethod(conn, MALUM_CREATE_BUFFER, &in1, 1, out3, &oc) == KERN_SUCCESS &&
-            out3[0])
-            return YES;
+        if (rv_gpu_bo_create(conn, &in1, out3, &oc) == KERN_SUCCESS && out3[0]) return YES;
         if (attempt || !mfrp_reclaim()) return NO;
     }
 }
@@ -59,18 +57,14 @@ static uint32_t rv_tex_reback(MalumV3DTexture *t) {
     if (rv_create_bo(gDev.conn, bytes, out3)) {
         mach_vm_address_t addr = 0;
         mach_vm_size_t sz = 0;
-        if (IOConnectMapMemory64(gDev.conn, (uint32_t)out3[0], mach_task_self(), &addr, &sz,
-                                 kIOMapAnywhere | 0x300u) == KERN_SUCCESS &&
-            addr && sz >= bytes) {
+        if (rv_gpu_bo_map(gDev.conn, (uint32_t)out3[0], &addr, &sz) == KERN_SUCCESS && addr && sz >= bytes) {
             if (t->_csMirH) {
                 /* the compute mirror it ran from meanwhile is not needed any more */
                 mfrp_wait_resource(t->_csMirH);
                 if (t->_csMirMap)
-                    IOConnectUnmapMemory64(gDev.conn, t->_csMirH, mach_task_self(),
-                                           (mach_vm_address_t)(uintptr_t)t->_csMirMap);
+                    rv_gpu_bo_unmap(gDev.conn, t->_csMirH, (mach_vm_address_t)(uintptr_t)t->_csMirMap);
                 uint64_t fh = t->_csMirH;
-                IOConnectCallScalarMethod(gDev.conn, malum_request(gDev.conn, MALUM_RELEASE_BUFFER), &fh, 1,
-                                          NULL, NULL);
+                rv_gpu_bo_release(gDev.conn, &fh);
                 t->_csMirH = t->_csMirVa = 0;
                 t->_csMirMap = NULL;
                 t->_csMirLen = 0;
@@ -94,10 +88,9 @@ static uint32_t rv_tex_reback(MalumV3DTexture *t) {
                 malum_public_log(m);
             }
         } else {
-            if (addr) IOConnectUnmapMemory64(gDev.conn, (uint32_t)out3[0], mach_task_self(), addr);
+            if (addr) rv_gpu_bo_unmap(gDev.conn, (uint32_t)out3[0], addr);
             uint64_t fh = out3[0];
-            IOConnectCallScalarMethod(gDev.conn, malum_request(gDev.conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL,
-                                      NULL);
+            rv_gpu_bo_release(gDev.conn, &fh);
         }
     }
     rv_heap_unlock(&gRvRebackLock);
@@ -117,12 +110,10 @@ static void *rv_buf_cpu(MalumV3DBuffer *b) {
     if (!b->_contents) {
         mach_vm_address_t addr = 0;
         mach_vm_size_t sz = 0;
-        if (IOConnectMapMemory64(b->_conn, b->_boHandle, mach_task_self(), &addr, &sz,
-                                 kIOMapAnywhere | 0x300u) == KERN_SUCCESS &&
-            addr) {
+        if (rv_gpu_bo_map(b->_conn, b->_boHandle, &addr, &sz) == KERN_SUCCESS && addr) {
             /* jobs before this one ran without cache maintenance: start from memory */
             uint64_t sh = b->_boHandle;
-            IOConnectCallScalarMethod(b->_conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+            rv_gpu_bo_sync(b->_conn, &sh);
             b->_ownedBoMap = addr;
             __atomic_store_n(&b->_contents, (void *)(uintptr_t)addr, __ATOMIC_RELEASE);
         } else {
@@ -194,14 +185,14 @@ static int rv_set_owner(uint32_t identity) {
                 return self;
             }
             mach_vm_address_t addr = 0; mach_vm_size_t sz = 0;
-            if (IOConnectMapMemory64(_conn, _boHandle, mach_task_self(), &addr, &sz, kIOMapAnywhere | 0x300u) == KERN_SUCCESS && addr) {
+            if (rv_gpu_bo_map(_conn, _boHandle, &addr, &sz) == KERN_SUCCESS && addr) {
                 _ownedBoMap = addr;
                 _contents = (void *)(uintptr_t)addr;
                 rv_note_alloc((int64_t)_length);
                 return self;
             }
             uint64_t fh = _boHandle;
-            IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+            rv_gpu_bo_release(_conn, &fh);
             _boHandle = 0; _gpuVa = 0;
         }
     }
@@ -236,12 +227,9 @@ static int rv_set_owner(uint32_t identity) {
     if (!_isNoCopy && !_iosurface && (_boHandle || _contents)) rv_note_alloc(-(int64_t)_length);
     if (_mirHandle) {
         mfrp_wait_resource(_mirHandle);
-        if (_mirMap)
-            IOConnectUnmapMemory64(gDev.conn, _mirHandle, mach_task_self(),
-                                   (mach_vm_address_t)(uintptr_t)_mirMap);
+        if (_mirMap) rv_gpu_bo_unmap(gDev.conn, _mirHandle, (mach_vm_address_t)(uintptr_t)_mirMap);
         uint64_t fh = _mirHandle;
-        IOConnectCallScalarMethod(gDev.conn, malum_request(gDev.conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL,
-                                  NULL);
+        rv_gpu_bo_release(gDev.conn, &fh);
         _mirHandle = 0;
         _mirVa = 0;
         _mirMap = NULL;
@@ -251,7 +239,7 @@ static int rv_set_owner(uint32_t identity) {
         if (_boHandle && _conn) {
             mfcs_invalidate_bo(_boHandle);
             uint64_t fh = _boHandle;
-            IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+            rv_gpu_bo_release(_conn, &fh);
         }
         _boHandle = 0;
         _gpuVa = 0;
@@ -276,7 +264,7 @@ static int rv_set_owner(uint32_t identity) {
         mfrp_wait_resource(_boHandle);
         if (_ownedBoMap) rv_unmap_owned_bo(_conn, _boHandle, _ownedBoMap);
         uint64_t fh = _boHandle;
-        IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+        rv_gpu_bo_release(_conn, &fh);
     } else if (_contents) {
         free(_contents); _contents = NULL;
     }
@@ -310,7 +298,7 @@ static int rv_set_owner(uint32_t identity) {
     (void)range;
     if (_boHandle && _conn) {
         uint64_t sh = _boHandle;
-        IOConnectCallScalarMethod(_conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+        rv_gpu_bo_sync(_conn, &sh);
     }
 }
 - (id)device { return _device; }
@@ -444,9 +432,8 @@ static BOOL rv_buf_gpu(MalumV3DBuffer *b, uint32_t *handle, uint32_t *va) {
             if (rv_create_bo(gDev.conn, b->_length, out3)) {
                 mach_vm_address_t addr = 0;
                 mach_vm_size_t sz = 0;
-                if (IOConnectMapMemory64(gDev.conn, (uint32_t)out3[0], mach_task_self(), &addr, &sz,
-                                         kIOMapAnywhere | 0x300u) == KERN_SUCCESS &&
-                    addr && sz >= b->_length) {
+                if (rv_gpu_bo_map(gDev.conn, (uint32_t)out3[0], &addr, &sz) == KERN_SUCCESS && addr &&
+                    sz >= b->_length) {
                     b->_mirHandle = (uint32_t)out3[0];
                     b->_mirVa = (uint32_t)out3[1];
                     b->_mirMap = (void *)(uintptr_t)addr;
@@ -462,10 +449,9 @@ static BOOL rv_buf_gpu(MalumV3DBuffer *b, uint32_t *handle, uint32_t *va) {
                         }
                     }
                 } else {
-                    if (addr) IOConnectUnmapMemory64(gDev.conn, (uint32_t)out3[0], mach_task_self(), addr);
+                    if (addr) rv_gpu_bo_unmap(gDev.conn, (uint32_t)out3[0], addr);
                     uint64_t fh = out3[0];
-                    IOConnectCallScalarMethod(gDev.conn, malum_request(gDev.conn, MALUM_RELEASE_BUFFER), &fh,
-                                              1, NULL, NULL);
+                    rv_gpu_bo_release(gDev.conn, &fh);
                 }
             }
         }
@@ -481,7 +467,7 @@ static void rv_buf_upload(MalumV3DBuffer *b) {
     memcpy(b->_mirMap, b->_contents, b->_length);
     rv_mir_unlock();
     uint64_t sh = b->_mirHandle;
-    IOConnectCallScalarMethod(gDev.conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+    rv_gpu_bo_sync(gDev.conn, &sh);
 }
 /* The same for a pass that may queue behind earlier ones (asyncpass). A mirror a queued pass
  * still reads (only passes that do not write their mirrors queue) keeps its bytes when host

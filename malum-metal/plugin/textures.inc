@@ -26,11 +26,9 @@
         /* a view owns only its registration, label and kernel mirror; the storage is the root's */
         retire_texture(self);
         if (_csMirH && _conn) {
-            if (_csMirMap)
-                IOConnectUnmapMemory64(_conn, _csMirH, mach_task_self(),
-                                       (mach_vm_address_t)(uintptr_t)_csMirMap);
+            if (_csMirMap) rv_gpu_bo_unmap(_conn, _csMirH, (mach_vm_address_t)(uintptr_t)_csMirMap);
             uint64_t fh = _csMirH;
-            IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+            rv_gpu_bo_release(_conn, &fh);
         }
         [_viewOf release];
         if (_label) [_label release];
@@ -49,16 +47,15 @@
     int hadBo = (_boHandle != 0);
     if (_uifBoHandle && _conn) {
         uint64_t fh = _uifBoHandle;
-        IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+        rv_gpu_bo_release(_conn, &fh);
         _uifBoHandle = 0;
         _uifGpuVa = 0;
     }
     if (_csMirH && _conn) {
         mfrp_wait_resource(_csMirH);
-        if (_csMirMap)
-            IOConnectUnmapMemory64(_conn, _csMirH, mach_task_self(), (mach_vm_address_t)(uintptr_t)_csMirMap);
+        if (_csMirMap) rv_gpu_bo_unmap(_conn, _csMirH, (mach_vm_address_t)(uintptr_t)_csMirMap);
         uint64_t fh = _csMirH;
-        IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+        rv_gpu_bo_release(_conn, &fh);
         _csMirH = 0;
         _csMirVa = 0;
         _csMirMap = NULL;
@@ -68,7 +65,7 @@
         /* mfws_flush above has retired draws using this texture. */
         if (_ownedBoMap) rv_unmap_owned_bo(_conn, _boHandle, _ownedBoMap);
         uint64_t fh = _boHandle;
-        IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+        rv_gpu_bo_release(_conn, &fh);
         _boHandle = 0;
         _gpuVa = 0;
     }
@@ -379,7 +376,7 @@ static void transfer_texture(MalumV3DTexture *t, MTLRegion region, NSUInteger le
     // A CPU read consumes GPU writes. A CPU upload publishes its own writes.
     if (root->_boHandle && root->_conn) {
         const uint64_t start = rv_uptime_ns(), handle = root->_boHandle;
-        IOConnectCallScalarMethod(root->_conn, MALUM_SYNC_BUFFER, &handle, 1, NULL, NULL);
+        rv_gpu_bo_sync(root->_conn, &handle);
         mfcs_perf_add_sync(rv_uptime_ns() - start, layout.capacity, 0, 1, 0);
         root->_gpuNeedsCpuSync = 0;
     }

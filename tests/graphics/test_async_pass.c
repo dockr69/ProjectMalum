@@ -145,7 +145,7 @@ static void fold_before(const struct mfws_use *target, const struct mfws_use *us
     (void)how;
     befores++;
 }
-static uint64_t fold_into(const struct mf_job *job, const struct mfws_use *uses, unsigned n) {
+static uint64_t fold_into(const struct mf_gpu_pass *job, const struct mfws_use *uses, unsigned n) {
     CHECK(job && uses);
     (void)n;
     return job_open;
