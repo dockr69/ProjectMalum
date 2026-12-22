@@ -59,6 +59,9 @@ class TestQcomUnixnu(unittest.TestCase):
     def test_smem_alloc_find(self) -> None:
         self.scenario("smem_alloc_find")
 
+    def test_smem_unaligned_is_corrupt(self) -> None:
+        self.scenario("smem_unaligned_is_corrupt")
+
     def test_smem_free_marks_stay_inside(self) -> None:
         self.scenario("smem_free_marks_stay_inside")
 

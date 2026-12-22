@@ -17,8 +17,10 @@ that rewrites shared memory:
   publishes it to SMEM. UniXNU read it back from SMEM before every use, so an ADSP that rewrote it between the
   room check and the copy could steer our writes and reads. Test: `glink_owns_its_indices`.
 - `QcomSmem.c`: the walk and the allocation check the partition's free marks against its size before using them;
-  UniXNU checked them once at lookup, so a mark moved later could put an allocation past the partition.
-  Test: `smem_free_marks_stay_inside`.
+  UniXNU checked them once at lookup, so a mark moved later could put an allocation past the partition. An item's
+  size and padding are read once (the find used to read them again after the walk checked them), and marks, sizes
+  and paddings must be 4-byte multiples, so no 32-bit access to the device mapping is unaligned.
+  Tests: `smem_free_marks_stay_inside`, `smem_unaligned_is_corrupt`.
 
 Host tests: `tests/test_qcom_unixnu.py`.
 

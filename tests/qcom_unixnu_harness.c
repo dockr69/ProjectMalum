@@ -279,6 +279,27 @@ static void smem_free_marks_stay_inside(void) {
     if (!g_fail) puts("smem_free_marks_stay_inside PASS");
 }
 
+/* Remote-written sizes and marks that are not 4-byte multiples would make our next 32-bit access unaligned (a fault
+ * on device memory): they are refused as corrupt. */
+static void smem_unaligned_is_corrupt(void) {
+    smem_build();
+    const QcomSmem m = {g_smem, SMEM_BYTES};
+    QcomSmemPartition p;
+    CHECK(qcom_smem_partition(&m, QCOM_SMEM_HOST_APPS, 2, &p) == QcomSmemOk);
+    CHECK(qcom_smem_alloc(&m, &p, 478, 16) == QcomSmemOk);
+    uint32_t off = 0, len = 0;
+    put32le(PART_AT + 32 + 4, 15); /* the item's size, now odd */
+    put32le(PART_AT + 12, 32 + 16 + 15);
+    CHECK(qcom_smem_find(&m, &p, 479, &off, &len) == QcomSmemCorrupt);
+    smem_build();
+    put32le(PART_AT + 12, 34); /* an odd free mark */
+    CHECK(qcom_smem_find(&m, &p, 479, &off, &len) == QcomSmemCorrupt);
+    smem_build();
+    put32le(PART_AT + 16, PART_BYTES - 6); /* an odd cached free mark */
+    CHECK(qcom_smem_alloc(&m, &p, 479, 8) == QcomSmemCorrupt);
+    if (!g_fail) puts("smem_unaligned_is_corrupt PASS");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const char *s = argv[1];
@@ -289,6 +310,7 @@ int main(int argc, char **argv) {
     else if (!strcmp(s, "gpr_spf_ready")) gpr_spf_ready();
     else if (!strcmp(s, "smp2p_layout")) smp2p_layout();
     else if (!strcmp(s, "smem_alloc_find")) smem_alloc_find();
+    else if (!strcmp(s, "smem_unaligned_is_corrupt")) smem_unaligned_is_corrupt();
     else if (!strcmp(s, "smem_free_marks_stay_inside")) smem_free_marks_stay_inside();
     else return 2;
     return g_fail ? 1 : 0;
