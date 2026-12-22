@@ -84,5 +84,24 @@ writes, so an image can set it before the board's hardware UUID is known.
 
 `build_nvme_image.py --airplay-on-vm` writes the first key and, with `--account`, the second for that user.
 
+Further runs in the same VM:
+
+- **Sound into a third-party driver.** With upstream's `MalumNullAudio.driver` (an AudioServerPlugIn, built
+  from `malum-audio/null`) installed and set as the default output, the receiver's sound went into it: a test
+  build that logs the WriteMix peak once a second read 0 before mirroring and 0.9 to 1.1 while music played from
+  the sender (ControlCenter's `APReceiverAudioSessionRealTime`). An HDMI driver of the same kind behind it is all
+  the sound path on the Q8B still needs.
+- **No interaction after boot.** With auto-login (`autoLoginUser` plus `/etc/kcpassword`, the same files
+  `build_nvme_image.py --account --kcpassword` writes; `sysadminctl -autologin set` left out kcpassword here), the
+  VM logged in on its own and ControlCenter listened on TCP 7000 22 s after boot; mirroring with sound worked
+  without touching the VM. The null driver stayed the default output across the reboot.
+- **CPU.** While a vertical video (about 1167x2074) was mirrored, WindowServer used 58 % of one core and
+  ControlCenter 4 %. The VM reports hardware H.264 and HEVC decode (`VTIsHardwareDecodeSupported`), so this does
+  not show decode cost; on the M4 Max host VideoToolbox also decoded in hardware with the hardware decoder
+  disabled in the decoder specification. As a bound, ffmpeg's software decoders on one M4 Max core took 14 %
+  (H.264) and 25 % (HEVC) of real time for a noisy 1920x1080 60 fps 8 Mbit/s clip; a Cortex-X1/A78C core is
+  roughly 2 to 2.5 times slower, so decode should fit in under one of the Q8B's eight cores. CPU compositing in
+  WindowServer is the larger unknown.
+
 Differences that remain between this VM and Malum on the Q8B: the VM has Apple's paravirtual Metal GPU, Malum's
 WindowServer composites on the CPU; and the VM's network is Virtualization.framework's, Malum's the TC956x.
