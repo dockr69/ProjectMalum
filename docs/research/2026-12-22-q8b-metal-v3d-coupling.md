@@ -99,3 +99,31 @@ Our own PM4 code stays for what it is good at: first contact on the board and te
   functions.
 - **D6:** the four embedded kernels already compile. The fixed programs of `renderer/` are not needed.
 - **D7:** Turnip has its own pipeline cache; it is switched off in the probe build.
+
+## Graphics functions through Turnip (D4)
+
+`malum-vk/turnip/air_vk.c` turns the output of the unchanged `air2nir.c` into NIR that Turnip takes as a pipeline
+stage. The plug-in's back end can use it as it is. `air_gfx_probe.c` builds one pipeline per function, and
+`build_air_probe.sh` runs it over the shader libraries of the Mac it runs on.
+
+| Library (macOS 27.2) | Functions | Compiled by Turnip |
+|---|---|---|
+| SkyLight | 33 (8 vertex, 25 fragment; 3 read the framebuffer) | 33 |
+| QuartzCore `default.metallib` | 240 (39 vertex, 147 fragment, 54 compute; 8 read the framebuffer) | 240 |
+| CoreImage `default.metallib` (one run by hand) | 60 compute | 60 |
+
+SkyLight and QuartzCore also compile with 4 samples. All of this is with function constants at their defaults (D5 covers the variants),
+with a stand-in for the other stage, and without executing anything: that the code draws the right picture is for
+an A690 to show. CoreImage's `ci_filters.metallib` was not covered: `tools/metallib.py` cannot extract it.
+
+What `air_vk.c` changes, and what the back end must do for it:
+
+| In `air2nir.c`'s NIR | For Turnip | The back end must |
+|---|---|---|
+| buffer, texture, sampler and image numbers | descriptors at fixed bindings, one set per stage | write the descriptors at draw time |
+| `load_tlb_color_brcm` (`[[color(n)]]` inputs) | input attachment n | render with `VK_KHR_dynamic_rendering_local_read` and set the raster-order bit in the blend state |
+| `[[position]]` as an input variable | `load_frag_coord` | - |
+| `load_rasterization_samples_amd` | a constant | build one pipeline per sample count |
+
+Open: `constant` buffers become uniform buffers, whose Vulkan range ends at `maxUniformBufferRange`; Metal has no
+such limit, so a larger one needs the storage-buffer path.

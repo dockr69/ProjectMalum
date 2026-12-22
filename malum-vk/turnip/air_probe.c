@@ -15,92 +15,23 @@
 #include "ir3/ir3_nir.h"
 #include "ir3/ir3_shader.h"
 #include "air2nir.h"
+#include "air_vk.h"
 #include "mfcs_fill_buffer_air.h"
 #include "mfcs_copy_bytes_air.h"
 #include "mfcs_mip_air.h"
 #include "mfcs_mip3d_air.h"
 static struct ir3_compiler *g_c;
 static int failures;
+static VkDevice dev;
 /* The only thing air2nir.c needs from the V3D back end. */
 const struct nir_shader_compiler_options *mf_nir_options(struct mf_device *d) {
     (void)d;
-    return ir3_get_compiler_options(g_c);
+    return dev ? air_vk_nir_options(dev) : ir3_get_compiler_options(g_c);
 }
 static double now(void) {
     struct timespec t;
     clock_gettime(CLOCK_MONOTONIC, &t);
     return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
-}
-/* Vulkan bindings in set 0: UBO n -> n, SSBO n -> 32+n, texture -> 64+n, sampler -> 96+n, image -> 128+n */
-enum { B_UBO = 0, B_SSBO = 32, B_TEX = 64, B_SMP = 96, B_IMG = 128, B_MAX = 160 };
-static uint8_t used[B_MAX];
-static VkDescriptorType dtype[B_MAX];
-static nir_def *desc(nir_builder *b, unsigned bind, VkDescriptorType t) {
-    used[bind] = 1;
-    dtype[bind] = t;
-    nir_def *i = nir_vulkan_resource_index(b, 3, 32, nir_imm_int(b, 0), .desc_set = 0, .binding = bind,
-                                           .desc_type = t);
-    return nir_trim_vector(b, nir_load_vulkan_descriptor(b, 3, 32, i, .desc_type = t), 2);
-}
-static nir_deref_instr *res(nir_builder *b, unsigned bind, const struct glsl_type *ty, nir_variable_mode m,
-                            VkDescriptorType t) {
-    used[bind] = 1;
-    dtype[bind] = t;
-    nir_foreach_variable_with_modes(v, b->shader,
-                                    m) if (v->data.binding == bind) return nir_build_deref_var(b, v);
-    nir_variable *v = nir_variable_create(b->shader, m, ty, "res");
-    v->data.descriptor_set = 0;
-    v->data.binding = bind;
-    return nir_build_deref_var(b, v);
-}
-static bool bind_vk(nir_builder *b, nir_instr *in, void *d) {
-    (void)d;
-    b->cursor = nir_before_instr(in);
-    if (in->type == nir_instr_type_intrinsic) {
-        nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
-        unsigned s = 0;
-        switch (i->intrinsic) {
-        case nir_intrinsic_load_ubo:
-            nir_src_rewrite(&i->src[0],
-                            desc(b, B_UBO + nir_src_as_uint(i->src[0]), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER));
-            return true;
-        case nir_intrinsic_store_ssbo:
-            s = 1; /* fallthrough */
-        case nir_intrinsic_load_ssbo:
-        case nir_intrinsic_get_ssbo_size:
-        case nir_intrinsic_ssbo_atomic:
-            nir_src_rewrite(&i->src[s],
-                            desc(b, B_SSBO + nir_src_as_uint(i->src[s]), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER));
-            return true;
-        case nir_intrinsic_image_store: {
-            unsigned n = nir_src_as_uint(i->src[0]);
-            nir_deref_instr *dr = res(
-                b, B_IMG + n,
-                glsl_image_type(nir_intrinsic_image_dim(i), nir_intrinsic_image_array(i), GLSL_TYPE_FLOAT),
-                nir_var_image, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
-            i->intrinsic = nir_intrinsic_image_deref_store;
-            nir_src_rewrite(&i->src[0], &dr->def);
-            return true;
-        }
-        default:
-            return false;
-        }
-    }
-    if (in->type != nir_instr_type_tex) return false;
-    nir_tex_instr *t = nir_instr_as_tex(in);
-    if (nir_tex_instr_src_index(t, nir_tex_src_texture_deref) >= 0) return false;
-    const struct glsl_type *ty =
-        glsl_texture_type(t->sampler_dim, t->is_array, glsl_get_base_type(glsl_float_type()));
-    nir_deref_instr *dt =
-        res(b, B_TEX + t->texture_index, ty, nir_var_uniform, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE);
-    nir_tex_instr_add_src(t, nir_tex_src_texture_deref, &dt->def);
-    if (nir_tex_instr_need_sampler(t)) {
-        nir_deref_instr *ds = res(b, B_SMP + t->sampler_index, glsl_bare_sampler_type(), nir_var_uniform,
-                                  VK_DESCRIPTOR_TYPE_SAMPLER);
-        nir_tex_instr_add_src(t, nir_tex_src_sampler_deref, &ds->def);
-    }
-    t->texture_index = t->sampler_index = 0;
-    return true;
 }
 static void prep(nir_shader *s) {
     if (!s->info.shared_memory_explicit_layout)
@@ -140,7 +71,6 @@ static void direct(nir_shader *s, const char *name) {
     } while (0)
 static VkInstance inst;
 static VkPhysicalDevice pd;
-static VkDevice dev;
 static VkQueue q;
 PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
 #define I(n) PFN_##n n = (PFN_##n)vk_icdGetInstanceProcAddr(inst, #n)
@@ -174,23 +104,19 @@ static void vk_open(void) {
 }
 static void turnip(nir_shader *s, const char *name) {
     double t0 = now();
-    memset(used, 0, sizeof used);
-    prep(s);
-    nir_shader_instructions_pass(s, bind_vk, nir_metadata_control_flow, NULL);
-    nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
-    nir_validate_shader(s, "bind_vk");
+    struct air_vk_layout l;
+    if (!air_vk_lower(s, 0, 1, &l)) {
+        printf("turnip %-24s FAILED: %s\n", name, l.unsupported);
+        failures++;
+        return;
+    }
     D(vkCreateDescriptorSetLayout);
     D(vkCreatePipelineLayout);
     D(vkCreateComputePipelines);
     D(vkGetPipelineExecutableStatisticsKHR);
-    VkDescriptorSetLayoutBinding bi[B_MAX];
-    uint32_t n = 0;
-    bool buffers = true;
-    for (unsigned i = 0; i < B_MAX; i++)
-        if (used[i]) {
-            bi[n++] = (VkDescriptorSetLayoutBinding){i, dtype[i], 1, VK_SHADER_STAGE_COMPUTE_BIT, NULL};
-            buffers &= i < B_TEX;
-        }
+    VkDescriptorSetLayoutBinding bi[AIR_VK_BINDINGS];
+    const uint32_t n = air_vk_bindings(&l, VK_SHADER_STAGE_COMPUTE_BIT, bi);
+    const bool buffers = !n || bi[n - 1].binding < AIR_VK_TEXTURE;
     VkDescriptorSetLayout dl;
     VkPipelineLayout pl;
     VkPipeline p;
@@ -266,7 +192,7 @@ static void turnip(nir_shader *s, const char *name) {
     CHECK(vkBeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO}));
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p);
     VkDescriptorBufferInfo di = {b, 0, 65536};
-    VkWriteDescriptorSet w[B_MAX];
+    VkWriteDescriptorSet w[AIR_VK_BINDINGS];
     for (uint32_t i = 0; i < n; i++)
         w[i] = (VkWriteDescriptorSet){VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstBinding = bi[i].binding,
                                       .descriptorCount = 1, .descriptorType = bi[i].descriptorType,

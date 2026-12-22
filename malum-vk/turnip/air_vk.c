@@ -1,0 +1,147 @@
+#include "air_vk.h"
+#include <string.h>
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
+
+struct ctx {
+    uint32_t set, samples;
+    struct air_vk_layout *out;
+};
+static bool take(struct ctx *c, unsigned base, unsigned slot, unsigned count, VkDescriptorType t) {
+    if (slot >= count) {
+        c->out->unsupported = "resource slot out of range";
+        return false;
+    }
+    c->out->used[base + slot] = 1;
+    c->out->type[base + slot] = t;
+    return true;
+}
+static bool buffer(struct ctx *c, nir_builder *b, nir_src *src, unsigned base, VkDescriptorType t) {
+    if (!nir_src_is_const(*src)) {
+        c->out->unsupported = "buffer slot not constant";
+        return false;
+    }
+    const unsigned slot = nir_src_as_uint(*src);
+    if (!take(c, base, slot, 32, t)) return false;
+    nir_def *i = nir_vulkan_resource_index(b, 3, 32, nir_imm_int(b, 0), .desc_set = c->set,
+                                           .binding = base + slot, .desc_type = t);
+    nir_src_rewrite(src, nir_trim_vector(b, nir_load_vulkan_descriptor(b, 3, 32, i, .desc_type = t), 2));
+    return true;
+}
+static nir_def *resource(struct ctx *c, nir_builder *b, unsigned binding, const struct glsl_type *ty,
+                         nir_variable_mode mode, uint32_t index) {
+    /* One slot can be read as different types (a depth texture sampled plainly): a variable for each. */
+    nir_foreach_variable_with_modes(v, b->shader, mode) {
+        if (v->data.binding == binding && v->type == ty) return &nir_build_deref_var(b, v)->def;
+    }
+    nir_variable *v = nir_variable_create(b->shader, mode, ty, "res");
+    v->data.descriptor_set = c->set;
+    v->data.binding = binding;
+    v->data.index = index;
+    return &nir_build_deref_var(b, v)->def;
+}
+static bool image(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i, nir_intrinsic_op op,
+                  nir_alu_type t) {
+    if (!nir_src_is_const(i->src[0])) {
+        c->out->unsupported = "image slot not constant";
+        return false;
+    }
+    const unsigned slot = nir_src_as_uint(i->src[0]);
+    if (!take(c, AIR_VK_IMAGE, slot, 32, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)) return false;
+    const struct glsl_type *ty = glsl_image_type(nir_intrinsic_image_dim(i), nir_intrinsic_image_array(i),
+                                                 nir_get_glsl_base_type_for_nir_type(t));
+    nir_def *d = resource(c, b, AIR_VK_IMAGE + slot, ty, nir_var_image, 0);
+    i->intrinsic = op;
+    nir_src_rewrite(&i->src[0], d);
+    return true;
+}
+static bool intrinsic(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i) {
+    switch (i->intrinsic) {
+    case nir_intrinsic_load_deref: {
+        /* [[position]] of a fragment function: an input on V3D, a system value here */
+        const nir_variable *v = nir_intrinsic_get_var(i, 0);
+        if (b->shader->info.stage != MESA_SHADER_FRAGMENT || !v || v->data.mode != nir_var_shader_in ||
+            v->data.location != VARYING_SLOT_POS)
+            return false;
+        nir_def_replace(&i->def, nir_trim_vector(b, nir_load_frag_coord(b), i->def.num_components));
+        return true;
+    }
+    case nir_intrinsic_load_ubo:
+        return buffer(c, b, &i->src[0], AIR_VK_UBO, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    case nir_intrinsic_store_ssbo:
+        return buffer(c, b, &i->src[1], AIR_VK_SSBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    case nir_intrinsic_load_ssbo:
+    case nir_intrinsic_get_ssbo_size:
+    case nir_intrinsic_ssbo_atomic:
+    case nir_intrinsic_ssbo_atomic_swap:
+        return buffer(c, b, &i->src[0], AIR_VK_SSBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    case nir_intrinsic_image_store:
+        return image(c, b, i, nir_intrinsic_image_deref_store, nir_type_float32);
+    case nir_intrinsic_image_load:
+        return image(c, b, i, nir_intrinsic_image_deref_load, nir_type_float32);
+    case nir_intrinsic_load_rasterization_samples_amd:
+        nir_def_replace(&i->def, nir_imm_intN_t(b, c->samples, i->def.bit_size));
+        return true;
+    case nir_intrinsic_load_tlb_color_brcm: {
+        /* A [[color(n)]] input. Turnip reads it from tile memory when the pass uses local read. */
+        const unsigned rt = nir_src_as_uint(i->src[0]);
+        if (!take(c, AIR_VK_COLOR, rt, 8, VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT)) return false;
+        c->out->color_reads |= 1u << rt;
+        const enum glsl_sampler_dim dim =
+            c->samples > 1 ? GLSL_SAMPLER_DIM_SUBPASS_MS : GLSL_SAMPLER_DIM_SUBPASS;
+        nir_def *d = resource(c, b, AIR_VK_COLOR + rt, glsl_image_type(dim, false, GLSL_TYPE_FLOAT),
+                              nir_var_image, rt);
+        nir_def *sample = c->samples > 1 ? nir_load_sample_id(b) : nir_imm_int(b, 0);
+        nir_def *v = nir_image_deref_input_attachment_load(
+            b, 4, 32, d, nir_imm_ivec2(b, 0, 0), sample, nir_imm_int(b, 0), .image_dim = dim,
+            .dest_type = nir_type_float32, .base = rt, .range = 1);
+        nir_def_replace(&i->def, nir_channel(b, v, nir_intrinsic_component(i)));
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+static bool lower(nir_builder *b, nir_instr *in, void *data) {
+    struct ctx *c = data;
+    b->cursor = nir_before_instr(in);
+    if (in->type == nir_instr_type_intrinsic) return intrinsic(c, b, nir_instr_as_intrinsic(in));
+    if (in->type != nir_instr_type_tex) return false;
+    nir_tex_instr *t = nir_instr_as_tex(in);
+    if (nir_tex_instr_src_index(t, nir_tex_src_texture_deref) >= 0) return false;
+    if (!take(c, AIR_VK_TEXTURE, t->texture_index, 32, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE)) return false;
+    const enum glsl_base_type base =
+        nir_get_glsl_base_type_for_nir_type(nir_alu_type_get_base_type(t->dest_type) | 32);
+    nir_tex_instr_add_src(t, nir_tex_src_texture_deref,
+                          resource(c, b, AIR_VK_TEXTURE + t->texture_index,
+                                   glsl_texture_type(t->sampler_dim, t->is_array, base), nir_var_uniform, 0));
+    if (nir_tex_instr_need_sampler(t)) {
+        if (!take(c, AIR_VK_SAMPLER, t->sampler_index, 32, VK_DESCRIPTOR_TYPE_SAMPLER)) return false;
+        nir_tex_instr_add_src(
+            t, nir_tex_src_sampler_deref,
+            resource(c, b, AIR_VK_SAMPLER + t->sampler_index, glsl_bare_sampler_type(), nir_var_uniform, 0));
+    }
+    t->texture_index = t->sampler_index = 0;
+    return true;
+}
+bool air_vk_lower(nir_shader *s, uint32_t set, uint32_t samples, struct air_vk_layout *out) {
+    struct ctx c = {set, samples ? samples : 1, out};
+    memset(out, 0, sizeof *out);
+    if (!s->info.shared_memory_explicit_layout)
+        NIR_PASS(_, s, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+                 glsl_get_natural_size_align_bytes);
+    NIR_PASS(_, s, nir_lower_explicit_io, nir_var_mem_shared, nir_address_format_32bit_offset);
+    nir_shader_instructions_pass(s, lower, nir_metadata_control_flow, &c);
+    NIR_PASS(_, s, nir_opt_dce); /* the derefs of a replaced position input */
+    NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_in, NULL);
+    nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+    nir_validate_shader(s, "air_vk_lower");
+    return !out->unsupported;
+}
+uint32_t air_vk_bindings(const struct air_vk_layout *l, VkShaderStageFlags stage,
+                         VkDescriptorSetLayoutBinding *b) {
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < AIR_VK_BINDINGS; i++)
+        if (l->used[i]) b[n++] = (VkDescriptorSetLayoutBinding){i, l->type[i], 1, stage, NULL};
+    return n;
+}

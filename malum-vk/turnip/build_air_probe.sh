@@ -51,7 +51,19 @@ PY
 )
 for d in compiler/nir vulkan/util freedreno freedreno/common; do FLAGS+=(-I"$M/src/$d" -I"$B/src/$d"); done
 CC=(clang -arch arm64 -O2 -std=gnu11 -w -I"$REPO/malum-air2v3d/runtime" -I"$REPO/malum-metal/v3d" "${FLAGS[@]}")
-"${CC[@]}" -c "$HERE/air_probe.c" -o "$WORK/air_probe.o"
+for f in air_probe air_gfx_probe air_vk; do "${CC[@]}" -c "$HERE/$f.c" -o "$WORK/$f.o"; done
+# air_vk_options.cc sees Turnip's private structs: the flags of Turnip's own tu_device.cc
+python3 -I - "$B" "$HERE/air_vk_options.cc" "$WORK/air_vk_options.o" <<'PY'
+import json, shlex, subprocess, sys
+b, src, out = sys.argv[1:]
+c = next(c for c in json.load(open(b + "/compile_commands.json")) if c["file"].endswith("vulkan/tu_device.cc"))
+a = shlex.split(c["command"])
+skip = {a.index("-o"), a.index("-o") + 1, a.index("-c"), a.index("-c") + 1}
+for f in ("-MF", "-MQ"):
+    if f in a: skip |= {a.index(f), a.index(f) + 1}
+a = [x for i, x in enumerate(a) if i not in skip and x != "-MD"]
+sys.exit(subprocess.call(a + ["-w", "-c", src, "-o", out], cwd=c["directory"]))
+PY
 "${CC[@]}" -I"$("$LLVM_CONFIG" --includedir)" -c "$REPO/malum-air2v3d/runtime/air2nir.c" -o "$WORK/air2nir.o"
 
 LIBS=()
@@ -67,7 +79,22 @@ for l in freedreno/ir3/libfreedreno_ir3 freedreno/isa/libir3encode freedreno/isa
 done
 read -ra LLVM <<< "$("$LLVM_CONFIG" --ldflags) $(tr '\n' ' ' < "$G/out/llvm-static.libs")"
 cp "$TURNIP/out-fake/libdrm.dylib" "$WORK/"
-clang++ -arch arm64 -w -Wl,-dead_strip,-undefined,dynamic_lookup,-rpath,@executable_path "$WORK/air_probe.o" \
-    "$WORK/air2nir.o" "$G/out/obj/air2nir_passes.o" "$B"/src/freedreno/vulkan/libvulkan_freedreno.dylib.p/*.o \
-    "${LIBS[@]}" "${LLVM[@]}" "$WORK/libdrm.dylib" -lz -o "$WORK/air_probe"
+link() {
+    clang++ -arch arm64 -w -Wl,-dead_strip,-undefined,dynamic_lookup,-rpath,@executable_path "$@" \
+        "$WORK/air_vk.o" "$WORK/air_vk_options.o" "$WORK/air2nir.o" "$G/out/obj/air2nir_passes.o" \
+        "$B"/src/freedreno/vulkan/libvulkan_freedreno.dylib.p/*.o "${LIBS[@]}" "${LLVM[@]}" "$WORK/libdrm.dylib" -lz
+}
+link "$WORK/air_probe.o" -o "$WORK/air_probe"
+link "$WORK/air_gfx_probe.o" -o "$WORK/air_gfx_probe"
 "$WORK/air_probe"
+# This Mac's own shader libraries: read where they are, never copied into the repository
+SHADERS=("$WORK"/air/skylight "$WORK"/air/quartzcore)
+S=/System/Library
+for i in 0 1; do
+    [ -d "${SHADERS[$i]}" ] && continue
+    lib=("$S/PrivateFrameworks/SkyLight.framework/Versions/A/Resources/SkyLightShaders.air64.metallib" \
+        "$S/Frameworks/QuartzCore.framework/Versions/A/Resources/default.metallib")
+    mkdir -p "${SHADERS[$i]}"
+    python3 -I "$REPO/malum-metal/tools/metallib.py" extract-all "${lib[$i]}" "${SHADERS[$i]}" > /dev/null
+done
+"$WORK/air_gfx_probe" "${SHADERS[@]}"
