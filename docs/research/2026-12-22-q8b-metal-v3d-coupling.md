@@ -84,9 +84,10 @@ Our own PM4 code stays for what it is good at: first contact on the board and te
 
 ### What the experiment does not answer
 
-1. **Graphics.** Only compute kernels were tried. Vertex and fragment functions need varyings, attributes and
-   framebuffer fetch mapped to Vulkan.
-2. **arm64e.** The probe is arm64. The plug-in is built as arm64 and arm64e; the second one is untested with Turnip.
+1. **Graphics.** Only compute kernels were tried here; answered below (D4).
+2. **arm64e.** The plug-in is linked as arm64 and converted (`packaging/slice.cpp`). A bundle with Turnip, the
+   translator and LLVM goes through the same linker and conversion (43.8 MB, not stripped). Loading the arm64e half into
+   a system process is untested.
 3. **Both GPUs in one bundle.** Both use the same Mesa version now, but whether one binary can hold V3D and Turnip or
    the Q8B gets its own bundle is open. A separate bundle keeps the Pi 5 output untouched.
 4. **IOSurfaces** as Vulkan memory: the kernel has the import call now; the way through `malum-vk` into Turnip is missing.

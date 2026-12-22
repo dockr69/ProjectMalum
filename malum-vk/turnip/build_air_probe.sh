@@ -12,6 +12,7 @@ TURNIP="${MALUM_TURNIP_WORK:-$HOME/Downloads/malum-turnip}"
 WORK="${MALUM_AIR_PROBE_WORK:-$TURNIP/air-probe}"
 MESON="${MESON:-meson}"
 LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
+LLD="${LD64_LLD:-/opt/homebrew/opt/lld/bin/ld64.lld}" # the linker build_malum_metal.py uses
 G="$REPO/build/graphics"
 M="$WORK/mesa"
 B="$WORK/build"
@@ -86,6 +87,11 @@ link() {
 }
 link "$WORK/air_probe.o" -o "$WORK/air_probe"
 link "$WORK/air_gfx_probe.o" -o "$WORK/air_gfx_probe"
+# As a bundle, the way the plug-in would carry it: does the arm64e conversion of build_malum_metal.py take it?
+link -bundle -fuse-ld="$LLD" -mmacosx-version-min=15.0 -Wl,-fixup_chains "$WORK/air_gfx_probe.o" "$G/out/obj/mfcs_zstd_stubs.o" -o "$WORK/turnip.bundle"
+clang++ -std=c++20 "$REPO/malum-metal/packaging/slice.cpp" -o "$WORK/slice"
+"$WORK/slice" "$WORK/turnip.bundle" "$WORK/turnip.arm64e.bundle"
+echo "arm64e bundle: $(stat -f %z "$WORK/turnip.arm64e.bundle") bytes"
 "$WORK/air_probe"
 # This Mac's own shader libraries: read where they are, never copied into the repository
 SHADERS=("$WORK"/air/skylight "$WORK"/air/quartzcore)
