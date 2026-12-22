@@ -6,14 +6,19 @@ Copied from https://github.com/UniXNU/UniXNU-sheng, commit `2b4662bca3615c412d73
 | File | What it is |
 | --- | --- |
 | `QcomGlink.c`, `QcomGlink.h` | GLINK over a pair of SMEM FIFOs: version handshake, channels, intents, data |
+| `QcomSmem.c`, `QcomSmem.h` | SMEM partitions: find items, allocate the ones the apps side owns |
 | `QcomSmp2p.c`, `QcomSmp2p.h` | SMP2P items: outbound entries, inbound checks |
 | `ShengGpr.c`, `ShengGpr.h` | GPR packet codec and the APM readiness query |
 
-Kept as close to UniXNU as possible so later fixes can be compared and taken. One local change:
+Kept as close to UniXNU as possible so later fixes can be compared and taken. Local changes, all against a remote
+that rewrites shared memory:
 
 - `QcomGlink.c/.h`: each side keeps the FIFO index it owns (TX head, RX tail) in `QcomGlinkFifo.own` and only
   publishes it to SMEM. UniXNU read it back from SMEM before every use, so an ADSP that rewrote it between the
   room check and the copy could steer our writes and reads. Test: `glink_owns_its_indices`.
+- `QcomSmem.c`: the walk and the allocation check the partition's free marks against its size before using them;
+  UniXNU checked them once at lookup, so a mark moved later could put an allocation past the partition.
+  Test: `smem_free_marks_stay_inside`.
 
 Host tests: `tests/test_qcom_unixnu.py`.
 

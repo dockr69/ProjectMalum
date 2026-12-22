@@ -6,6 +6,7 @@
 #include <string.h>
 
 #include "QcomGlink.h"
+#include "QcomSmem.h"
 #include "QcomSmp2p.h"
 #include "ShengGpr.h"
 
@@ -212,6 +213,72 @@ static void smp2p_layout(void) {
     if (!g_fail) puts("smp2p_layout PASS");
 }
 
+/* ---- SMEM: the table in the last 4 KiB, a "$PRT" partition shared by apps (0) and the ADSP (2) ---- */
+#define SMEM_BYTES 0x4000u
+#define PART_AT 0x1000u
+#define PART_BYTES 0x100u
+static _Alignas(8) uint8_t g_smem[SMEM_BYTES];
+static void put32le(uint32_t at, uint32_t v) { memcpy(g_smem + at, &v, 4); }
+static void smem_build(void) {
+    memset(g_smem, 0, sizeof(g_smem));
+    const uint32_t toc = SMEM_BYTES - 0x1000u, hosts = 0u | 2u << 16;
+    put32le(toc, 0x434f5424u); /* "$TOC" */
+    put32le(toc + 4, 1);
+    put32le(toc + 8, 1);
+    put32le(toc + 32, PART_AT); /* entry 0: offset, size, flags, host0|host1, cacheline */
+    put32le(toc + 36, PART_BYTES);
+    put32le(toc + 44, hosts);
+    put32le(toc + 48, 64);
+    put32le(PART_AT, 0x54525024u); /* "$PRT" */
+    put32le(PART_AT + 4, hosts);
+    put32le(PART_AT + 8, PART_BYTES);
+    put32le(PART_AT + 12, 32);         /* offset_free_uncached: right after the header */
+    put32le(PART_AT + 16, PART_BYTES); /* offset_free_cached: nothing cached */
+    memset(g_smem + PART_AT + PART_BYTES, 0x5a, 0x400); /* whatever follows the partition */
+}
+static int after_partition_untouched(void) {
+    for (uint32_t i = 0; i < 0x400; ++i)
+        if (g_smem[PART_AT + PART_BYTES + i] != 0x5a) return 0;
+    return 1;
+}
+
+static void smem_alloc_find(void) {
+    smem_build();
+    const QcomSmem m = {g_smem, SMEM_BYTES};
+    QcomSmemPartition p;
+    CHECK(qcom_smem_partition(&m, QCOM_SMEM_HOST_APPS, 2, &p) == QcomSmemOk);
+    CHECK(p.offset == PART_AT && p.size == PART_BYTES && p.cacheline == 64);
+    uint32_t off = 0, len = 0;
+    CHECK(qcom_smem_find(&m, &p, 478, &off, &len) == QcomSmemMissing);
+    CHECK(qcom_smem_alloc(&m, &p, 478, 20) == QcomSmemOk);
+    CHECK(qcom_smem_find(&m, &p, 478, &off, &len) == QcomSmemOk);
+    CHECK(off == PART_AT + 32 + 16 && len == 20);
+    CHECK(le32(g_smem + PART_AT + 12) == 32 + 16 + 24); /* the free mark moved over the 8-aligned item */
+    CHECK(qcom_smem_alloc(&m, &p, 478, 20) == QcomSmemExists);
+    CHECK(qcom_smem_alloc(&m, &p, 479, PART_BYTES) == QcomSmemNoSpace);
+    CHECK(after_partition_untouched());
+    if (!g_fail) puts("smem_alloc_find PASS");
+}
+
+/* The ADSP shares the partition header: free marks it moved past the partition must not send our reads or the
+ * allocation outside it. */
+static void smem_free_marks_stay_inside(void) {
+    smem_build();
+    const QcomSmem m = {g_smem, SMEM_BYTES};
+    QcomSmemPartition p;
+    CHECK(qcom_smem_partition(&m, QCOM_SMEM_HOST_APPS, 2, &p) == QcomSmemOk);
+    put32le(PART_AT + 16, 0x100000u); /* free_cached far past the partition */
+    CHECK(qcom_smem_alloc(&m, &p, 479, 0x200) != QcomSmemOk);
+    CHECK(after_partition_untouched());
+    put32le(PART_AT + 16, PART_BYTES);
+    put32le(PART_AT + 12, 0x100000u); /* free_uncached far past it */
+    uint32_t off = 0, len = 0;
+    CHECK(qcom_smem_find(&m, &p, 478, &off, &len) == QcomSmemCorrupt);
+    CHECK(qcom_smem_alloc(&m, &p, 478, 8) == QcomSmemCorrupt);
+    CHECK(after_partition_untouched());
+    if (!g_fail) puts("smem_free_marks_stay_inside PASS");
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     const char *s = argv[1];
@@ -221,6 +288,8 @@ int main(int argc, char **argv) {
     else if (!strcmp(s, "gpr_layout")) gpr_layout();
     else if (!strcmp(s, "gpr_spf_ready")) gpr_spf_ready();
     else if (!strcmp(s, "smp2p_layout")) smp2p_layout();
+    else if (!strcmp(s, "smem_alloc_find")) smem_alloc_find();
+    else if (!strcmp(s, "smem_free_marks_stay_inside")) smem_free_marks_stay_inside();
     else return 2;
     return g_fail ? 1 : 0;
 }

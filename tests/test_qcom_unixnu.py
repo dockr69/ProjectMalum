@@ -24,7 +24,7 @@ class TestQcomUnixnu(unittest.TestCase):
         cls.exe = cls.tmp / "qcom_unixnu"
         flags = ["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", f"-I{SRC}"]
         srcs = [str(REPO_ROOT / "tests" / "qcom_unixnu_harness.c"),
-                *(str(SRC / n) for n in ("QcomGlink.c", "QcomSmp2p.c", "ShengGpr.c"))]
+                *(str(SRC / n) for n in ("QcomGlink.c", "QcomSmem.c", "QcomSmp2p.c", "ShengGpr.c"))]
         san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
         if subprocess.run([CC, *flags, *san, *srcs, "-o", str(cls.exe)], capture_output=True).returncode:
             subprocess.run([CC, *flags, *srcs, "-o", str(cls.exe)], check=True)
@@ -55,6 +55,12 @@ class TestQcomUnixnu(unittest.TestCase):
 
     def test_smp2p_layout(self) -> None:
         self.scenario("smp2p_layout")
+
+    def test_smem_alloc_find(self) -> None:
+        self.scenario("smem_alloc_find")
+
+    def test_smem_free_marks_stay_inside(self) -> None:
+        self.scenario("smem_free_marks_stay_inside")
 
     def test_provenance_is_recorded(self) -> None:
         text = (SRC / "PROVENANCE.md").read_text()
