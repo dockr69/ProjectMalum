@@ -112,6 +112,11 @@ size_t mq8b_subtract_regions(struct mq8b_region *regions, size_t count, size_t c
 /* 1 if the FDT's root node lists `compatible` (a whole string) in its compatible property, else 0. */
 int mq8b_fdt_root_compatible(const uint8_t *fdt, uint64_t size, const char *compatible);
 const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gicd);
+/* The GICv3 redistributor range: the second reg entry of the arm,gic-v3 node (Linux arm,gic-v3 binding). */
+const char *mq8b_fdt_gicv3_redist(const uint8_t *fdt, uint64_t size, uint64_t *base, uint64_t *len);
+/* NULL if [base, base + len) lies inside [fw_base, fw_base + fw_len), else why not. The stub's GIC relay writes the
+ * bundle's range, so it must be the GIC the firmware describes. */
+const char *mq8b_gicr_covers(uint64_t fw_base, uint64_t fw_len, uint64_t base, uint64_t len);
 
 /* Gate G9: where an SMMU sends a stream's DMA. */
 enum { MQ8B_SMMU_TRANSLATE = 0, MQ8B_SMMU_BYPASS = 1, MQ8B_SMMU_FAULT = 2 };

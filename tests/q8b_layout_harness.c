@@ -121,6 +121,25 @@ int main(int argc, char **argv) {
         free(b);
         return 0;
     }
+    if (argc == 3 && !strcmp(argv[1], "gicr")) {
+        uint64_t size, base = 0, len = 0;
+        uint8_t *b = slurp(argv[2], &size);
+        if (!b) return 2;
+        const char *err = mq8b_fdt_gicv3_redist(b, size, &base, &len);
+        if (err)
+            printf("ERR %s\n", err);
+        else
+            printf("%#llx+%#llx\n", (unsigned long long)base, (unsigned long long)len);
+        free(b);
+        return 0;
+    }
+    if (argc == 6 && !strcmp(argv[1], "gicrcover")) {
+        uint64_t v[4];
+        for (int i = 0; i < 4; ++i) v[i] = strtoull(argv[2 + i], NULL, 0);
+        const char *err = mq8b_gicr_covers(v[0], v[1], v[2], v[3]);
+        printf(err ? "ERR %s\n" : "OK\n", err);
+        return 0;
+    }
     if ((argc == 4 || argc == 5) && !strcmp(argv[1], "findreg")) {
         uint64_t size, base = 0;
         uint8_t *b = slurp(argv[2], &size);
