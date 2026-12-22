@@ -96,6 +96,15 @@ int Vm::bo_adopt(uint64_t cookie, uint64_t size, uint32_t flags, uint32_t &handl
     int rc = valid(size, flags) ? kOk : kInval;
     if (rc == kOk) {
         size = whole_pages(size);
+        for (uint32_t i = 0; i < norder_; ++i) {
+            const Slot &s = slots_[order_[i]];
+            if (!s.live || s.closing || s.cookie != cookie) continue;
+            mem_.free(mem_.ctx, cookie); /* the buffer has its own reference */
+            if (s.size != size || s.flags != flags) return kInval;
+            handle = make_handle(order_[i], s.gen);
+            iova = s.iova;
+            return kOk;
+        }
         for (uint64_t off = 0; off < size && rc == kOk; off += kPage) {
             const uint64_t phys = mem_.phys(mem_.ctx, cookie, off);
             if (phys == 0 || (phys & (kPage - 1)) != 0) rc = kInval;

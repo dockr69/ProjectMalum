@@ -1,10 +1,10 @@
 #!/bin/bash
 # Builds Turnip (Mesa's Vulkan driver for Adreno) for macOS on the Malum A690 accelerator:
 #   libdrm.dylib            the libdrm subset (malum-vk/libdrm_malum.c) over IOKit, or over the host fakes (--fake)
-#   libvulkan_freedreno.dylib  Turnip from the Mesa pin with 0001-turnip-on-malum-macos.patch
-#   malum_icd.json, turnip_smoke   ICD manifest and the smoke test (loads the ICD directly, no Vulkan loader needed)
+#   libvulkan_freedreno.dylib  Turnip from the Mesa pin with patches 0001 and 0003
+#   malum_icd.json, turnip_smoke, turnip_surface   ICD manifest, the smoke test and the IOSurface test (load the ICD directly, no Vulkan loader needed)
 #
-# Usage: build_turnip_macos.sh [--fake]     (--fake: host build against the fake CP, then runs turnip_smoke)
+# Usage: build_turnip_macos.sh [--fake]     (--fake: host build against the fake CP, then runs both tests)
 # Environment: MESA_PIN (git checkout containing the pinned commit, default ~/Downloads/mesa-pin),
 #   MALUM_TURNIP_WORK (default ~/Downloads/malum-turnip), MESON (default: meson on PATH).
 # Needs: meson with mako, ninja, bison >= 3 (Homebrew's), glslangValidator, Apple clang.
@@ -56,6 +56,9 @@ if [ ! -d "$MESA" ]; then
     git -C "$MESA_PIN" worktree add --detach "$MESA" "$MESA_COMMIT"
     git -C "$MESA" apply "$HERE/0001-turnip-on-malum-macos.patch"
 fi
+# also into a tree an older version of this script made
+grep -q drmMalumBoSize "$MESA/src/freedreno/vulkan/tu_knl_drm_msm.cc" ||
+    patch -s -d "$MESA" -p1 < "$HERE/0003-turnip-import-iosurfaces.patch"
 BUILD="$WORK/build"
 if [ ! -f "$BUILD/build.ninja" ]; then
     PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" "$MESON" setup "$BUILD" "$MESA" -Dbuildtype=release \
@@ -89,6 +92,8 @@ else
 fi
 clang -std=c11 -arch arm64 -O2 -Wall -Wextra -Werror -I "$MESA/include" "$REPO/tests/turnip_smoke.c" \
     -o "$OUT/turnip_smoke"
+clang -std=c11 -arch arm64 -O2 -Wall -Wextra -Werror -Wno-four-char-constants -I "$MESA/include" \
+    "$REPO/tests/turnip_surface.c" -framework IOSurface -framework CoreFoundation -o "$OUT/turnip_surface"
 cat > "$OUT/malum_icd.json" <<'EOF'
 {
     "file_format_version": "1.0.1",
@@ -99,8 +104,10 @@ cat > "$OUT/malum_icd.json" <<'EOF'
     }
 }
 EOF
-codesign -s - -f "$OUT/libvulkan_freedreno.dylib" "$OUT/libdrm.dylib" "$OUT/turnip_smoke" >/dev/null 2>&1
+codesign -s - -f "$OUT/libvulkan_freedreno.dylib" "$OUT/libdrm.dylib" "$OUT/turnip_smoke" \
+    "$OUT/turnip_surface" >/dev/null 2>&1
 echo "built: $OUT"
 if [ $FAKE = 1 ]; then
     MALUM_FAKE_REPORT=1 "$OUT/turnip_smoke" "$OUT/libvulkan_freedreno.dylib" --no-gpu
+    "$OUT/turnip_surface" "$OUT/libvulkan_freedreno.dylib" --no-gpu
 fi

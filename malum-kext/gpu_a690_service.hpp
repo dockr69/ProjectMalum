@@ -81,7 +81,9 @@ public:
     /* `flags`: msm MSM_BO_* (GPU_READONLY and one cache mode; none: write-combined). */
     int gem_new(uint32_t client, uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept;
     /* An IOSurface as a buffer of `client` (CPU-cached; the caller keeps the caches in order). kNoEnt when the client
-     * may not use it or it does not exist, kInval for id 0 or without surface support. Importing twice maps twice. */
+     * may not use it or it does not exist, kInval for id 0 or without surface support. Importing twice gives
+     * the same buffer (compared by memory, not by id: an id can go to a new surface while the old memory is still
+     * imported); one gem_close ends it, as with a DRM prime import. */
     int gem_import(uint32_t client, uint32_t surface, uint32_t &handle, uint64_t &iova, uint64_t &size) noexcept;
     int gem_info(uint32_t client, uint32_t handle, a690vm::BoInfo &out) noexcept;
     int gem_close(uint32_t client, uint32_t handle) noexcept;

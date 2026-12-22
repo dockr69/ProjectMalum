@@ -5,9 +5,13 @@
  * Turnip opens that path (once for the physical device, again for each logical one); the first call on such a
  * descriptor attaches a fresh malum_msm and marks the open file description O_NONBLOCK. A descriptor whose
  * description is unmarked is a new open() even if its number is an old one's: whatever the closed one left is
- * replaced. Calls on other descriptors fail with EBADF. Buffers are mapped with drmMalumMap (Turnip patch), not mmap: a /dev/null descriptor has no pages.
+ * replaced. Calls on other descriptors fail with EBADF. Buffers are mapped with drmMalumMap (Turnip patch), not
+ * mmap: a /dev/null descriptor has no pages.
+ * A surface to import is a /dev/null descriptor too, with a tag and the IOSurface id as its file offset (macOS keeps
+ * one for the node): dup and close work as for a dma-buf, and there is no table that a reused number could confuse.
  * Return conventions follow libdrm: drmIoctl-style calls return -1 with errno; drmCommand* and the waits return
- * -errno (and set errno). Only binary syncobjs: no timeline capability, no fd export/import. */
+ * -errno (and set errno). Only binary syncobjs: no timeline capability, no fd export/import. Buffers: import
+ * of surfaces, no export. */
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -15,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 #include <xf86drm.h>
 
@@ -23,6 +28,7 @@
 
 #define MALUM_NODE "/dev/null"
 #define MAX_FDS 64
+#define SURFACE_TAG 0x4d535246ll /* "MSRF", bits 63:32 of a surface descriptor's offset */
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct malum_drm_backend g_backend;
@@ -58,6 +64,12 @@ static int is_node(int fd) {
            a.st_rdev == b.st_rdev;
 }
 
+/* The IOSurface id a descriptor of drmMalumSurfaceFD carries; 0 for any other. */
+static uint32_t surface_of(int fd) {
+    const off_t at = is_node(fd) ? lseek(fd, 0, SEEK_CUR) : -1;
+    return at >= 0 && at >> 32 == SURFACE_TAG ? (uint32_t)at : 0;
+}
+
 /* The descriptor's device, attaching one to a new open file description; NULL if it is not the node or the
  * backend cannot connect. With g_lock held. */
 static struct malum_msm *attach(int fd) {
@@ -72,6 +84,7 @@ static struct malum_msm *attach(int fd) {
         backend()->close(backend()->ctx, g_fds[at].dev);
         g_fds[at].dev = NULL;
     }
+    if (surface_of(fd)) return NULL; /* names a surface, not a device */
     for (int i = 0; i < MAX_FDS && at < 0; ++i)
         if (!g_fds[i].dev) at = i;
     if (at < 0) return NULL;
@@ -256,13 +269,35 @@ void *drmMalumMap(int fd, uint64_t offset, uint64_t size) {
 
 int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd) {
     (void)fd, (void)handle, (void)flags, (void)prime_fd;
-    errno = EOPNOTSUPP; /* no buffer sharing */
+    errno = EOPNOTSUPP; /* our buffers are not shared with others */
     return -1;
 }
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
-    (void)fd, (void)prime_fd, (void)handle;
-    errno = EOPNOTSUPP;
+    const uint32_t surface = surface_of(prime_fd);
+    int rc = -EINVAL;
+    WITH_DEV(fd, return -1, if (surface) rc = malum_msm_import_surface(d, surface, handle));
+    return m1(rc);
+}
+
+int drmMalumSurfaceFD(uint32_t surface) {
+    if (!surface) {
+        errno = EINVAL;
+        return -1;
+    }
+    const int fd = open(MALUM_NODE, O_RDWR | O_CLOEXEC);
+    if (fd >= 0 && lseek(fd, (off_t)(SURFACE_TAG << 32 | surface), SEEK_SET) >= 0 && surface_of(fd) == surface)
+        return fd;
+    const int err = fd < 0 ? errno : ENOTSUP; /* a node without an offset cannot carry the id */
+    if (fd >= 0) close(fd);
+    errno = err;
     return -1;
+}
+
+uint64_t drmMalumBoSize(int fd, uint32_t handle) {
+    uint64_t size = 0;
+    int rc = 0;
+    WITH_DEV(fd, return 0, rc = malum_msm_bo_size(d, handle, &size));
+    return m1(rc) == 0 ? size : 0;
 }
 
 /* ---- syncobjs ---- */

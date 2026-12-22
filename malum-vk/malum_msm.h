@@ -8,6 +8,7 @@
  *    Turnip treats as "not supported" for its optional parameters.
  *  - GEM_NEW drops MSM_BO_NO_SHARE and MSM_BO_SCANOUT (no sharing, no scanout yet) and forwards the rest;
  *    GEM_INFO answers GET_IOVA, GET_OFFSET (a token for malum_msm_mmap), GET_FLAGS, SET_NAME (ignored).
+ *  - malum_msm_import_surface has no msm command: libdrm_malum reaches it through drmPrimeFDToHandle.
  *  - GEM_SUBMIT: cmds of type BUF and CTX_RESTORE_BUF become IBs (IB_TARGET_BUF are skipped), no relocs, at
  *    most kMalumMaxIbs per kernel submission (more are split into several, in order); the kernel gets only
  *    the IB buffers, every listed buffer remembers the fence for CPU_PREP. Accepted flags: NO_IMPLICIT,
@@ -28,7 +29,7 @@ extern "C" {
 
 /* The accelerator's method table: selectors as malum-kext/gpu_a690_uc.hpp. */
 enum { kMalumGetParam = 0, kMalumGemNew = 1, kMalumGemInfo = 2, kMalumGemClose = 3, kMalumSubmit = 4,
-       kMalumWait = 5 };
+       kMalumWait = 5, kMalumGemImport = 6 };
 enum { kMalumMaxIbs = 16, kMalumMaxWaitUs = 10000000 };
 
 /* How the shim reaches the kernel: the IOKit connection on the board, a fake in host tests. */
@@ -51,6 +52,12 @@ void *malum_msm_ctx(struct malum_msm *dev);   /* the ctx given to malum_msm_crea
 
 /* A DRM_MSM_* command (drmCommandWrite/WriteRead index) with its msm_drm.h structure. */
 int malum_msm_command(struct malum_msm *dev, uint32_t cmd, void *arg, size_t size);
+/* The IOSurface with this id as a buffer (MSM_BO_CACHED: CPU-cached, the caller orders the caches). Like a DRM prime
+ * import: a surface that is already open gives the same handle again, and one gem_close ends it, so the caller counts
+ * its users. -ENOENT when the process may not use the surface. */
+int malum_msm_import_surface(struct malum_msm *dev, uint32_t surface, uint32_t *handle);
+/* The buffer's size as the kernel gave it. */
+int malum_msm_bo_size(struct malum_msm *dev, uint32_t handle, uint64_t *size);
 /* DRM_IOCTL_GEM_CLOSE */
 int malum_msm_gem_close(struct malum_msm *dev, uint32_t handle);
 /* mmap of a GEM_INFO(GET_OFFSET) token; the mapping lives until the buffer is closed. */

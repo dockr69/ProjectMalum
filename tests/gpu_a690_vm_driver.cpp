@@ -61,7 +61,11 @@ uint64_t mem_alloc(void *, uint64_t bytes) {
     g_next_phys += (g_scatter ? 2 : 1) * bytes + kPage;
     return g_mem.size();
 }
-void mem_free(void *, uint64_t cookie) { g_mem.at(cookie - 1).live = false; }
+int g_frees;
+void mem_free(void *, uint64_t cookie) {
+    g_mem.at(cookie - 1).live = false;
+    ++g_frees;
+}
 uint64_t mem_phys(void *, uint64_t cookie, uint64_t off) {
     const Backing &b = g_mem.at(cookie - 1);
     if (off >= b.bytes || off % kPage) return ~0ull;
@@ -90,6 +94,7 @@ MemEnv mem_env() {
     g_mem.clear();
     g_next_phys = kMemBase;
     g_mem_left = -1;
+    g_frees = 0;
     g_scatter = false;
     return MemEnv{nullptr, mem_alloc, mem_free, mem_phys};
 }
@@ -386,13 +391,39 @@ bool adopts_backings() {
     return true;
 }
 
+/* The same backing twice is one buffer: one handle and range, and the second reference goes back. */
+bool adopts_a_backing_once() {
+    Fixture f;
+    uint32_t h = 0, h2 = 0, h3 = 0, own = 0;
+    uint64_t iova = 0, iova2 = 0, iova3 = 0;
+    CHECK(f.vm->bo_new(kPage, 0, own, iova) == kOk);
+    const uint64_t cookie = mem_alloc(nullptr, 3 * kPage);
+    CHECK(f.vm->bo_adopt(cookie, 3 * kPage, kBoCpuCached, h, iova) == kOk && g_frees == 0);
+    CHECK(f.vm->bo_adopt(cookie, 3 * kPage - 100, kBoCpuCached, h2, iova2) == kOk);
+    CHECK(h2 == h && iova2 == iova && f.vm->live() == 2 && g_frees == 1);
+    /* not with another size or other flags */
+    CHECK(f.vm->bo_adopt(cookie, kPage, kBoCpuCached, h2, iova2) == kInval && g_frees == 2);
+    CHECK(f.vm->bo_adopt(cookie, 3 * kPage, 0, h2, iova2) == kInval && g_frees == 3);
+    /* closed while the GPU may use it: the old handle is gone, so the backing becomes a new buffer */
+    f.vm->submitted(4);
+    CHECK(f.vm->bo_close(h, 3) == kOk);
+    CHECK(f.vm->bo_adopt(cookie, 3 * kPage, kBoCpuCached, h3, iova3) == kOk && h3 != h && iova3 != iova);
+    CHECK(f.vm->reap(4) == 1 && g_frees == 4 && f.vm->live() == 2);
+    CHECK(f.vm->bo_close(h3, 4) == kOk && g_frees == 5);
+    CHECK(f.vm->bo_adopt(cookie, 3 * kPage, kBoCpuCached, h, iova) == kOk && h != h3);
+    f.vm->destroy();
+    std::printf("PASS adopts_a_backing_once\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
     const bool ok = maps_pages_and_guard() && scattered_backing() && rejects_bad_arguments() &&
                     stale_handles_and_reuse() && busy_until_fence() && resolves_indirect_buffers() &&
                     runs_out_cleanly() && flush_timeouts_quarantine() && deferred_close() &&
-                    thousands_of_buffers() && adopts_backings();
+                    thousands_of_buffers() && adopts_backings() &&
+                    adopts_a_backing_once();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_vm\n");
     return 0;

@@ -166,6 +166,11 @@ bool imports_surfaces() {
     CHECK(call(*f.svc, a, kGemImport, {0x100000007ull}, out, 3) == kInval);
     CHECK(call(*f.svc, 999, kGemImport, {7}, out, 3) == kNoEnt);
     CHECK(g_mem_live == 1);
+    /* the same surface again: the same buffer; its id given to a new surface meanwhile: another one */
+    CHECK(call(*f.svc, a, kGemImport, {7}, out, 3) == kOk && out[0] == handle && out[1] == iova && g_mem_live == 1);
+    g_surface_memory += 0x100000;
+    CHECK(call(*f.svc, a, kGemImport, {7}, out, 3) == kOk && out[0] != handle && out[1] != iova && g_mem_live == 2);
+    CHECK(call(*f.svc, a, kGemClose, {out[0]}, out, 0) == kOk && g_mem_live == 1);
     g_surface_bytes = int64_t(vm::kMaxBoBytes) + 1;
     CHECK(call(*f.svc, a, kGemImport, {7}, out, 3) == kInval && g_mem_live == 1);
     CHECK(call(*f.svc, a, kGemClose, {handle}, out, 0) == kOk && g_mem_live == 0);

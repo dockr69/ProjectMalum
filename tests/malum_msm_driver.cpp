@@ -326,10 +326,61 @@ bool empty_submissions() {
     return true;
 }
 
+/* An IOSurface as a buffer: found again under its handle, sized by the kernel, closed once. */
+bool surfaces() {
+    Env e;
+    uint32_t h = 77, h2 = 0;
+    uint64_t iova = 0, v = 0, size = 0;
+    CHECK(malum_msm_import_surface(e.dev, 7, &h) == -ENOENT && h == 77); /* not this client's */
+    g_surface_owner = e.conn.client;
+    CHECK(malum_msm_import_surface(e.dev, 0, &h) == -EINVAL && malum_msm_import_surface(e.dev, 8, &h) == -ENOENT);
+    CHECK(malum_msm_import_surface(e.dev, 7, nullptr) == -EINVAL && g_surface_refs == 0);
+    g_surface_bytes = int64_t(vm::kMaxBoBytes) + 1;
+    CHECK(malum_msm_import_surface(e.dev, 7, &h) == -EINVAL && h == 77 && g_surface_refs == 0);
+    g_surface_bytes = 3 * kPage;
+    CHECK(malum_msm_import_surface(e.dev, 7, &h) == 0 && h != 77 && h != 0);
+    CHECK(malum_msm_bo_size(e.dev, h, &size) == 0 && size == 3 * kPage);
+    CHECK(malum_msm_bo_size(e.dev, h + 1, &size) == -ENOENT);
+    CHECK(gem_info(e.dev, h, MSM_INFO_GET_IOVA, iova) == 0 && iova >= 0x100000000ull);
+    CHECK(gem_info(e.dev, h, MSM_INFO_GET_FLAGS, v) == 0 && v == MSM_BO_CACHED);
+    /* its mapping and its fence survive a second import, which is the same buffer */
+    CHECK(gem_info(e.dev, h, MSM_INFO_GET_OFFSET, v) == 0);
+    void *p = malum_msm_mmap(e.dev, v, 3 * kPage);
+    CHECK(p != nullptr);
+    const uint32_t cmd = gem_new(e.dev, 4096, MSM_BO_WC);
+    g_hung = true;
+    uint32_t fence = 0;
+    CHECK(submit(e.dev, {{0, cmd, 0}, {MSM_SUBMIT_BO_WRITE, h, 0}}, {buf(0, 64)}, fence) == 0);
+    CHECK(malum_msm_import_surface(e.dev, 7, &h2) == 0 && h2 == h && g_surface_refs == 1);
+    CHECK(malum_msm_mmap(e.dev, v, 3 * kPage) == p && e.conn.maps == 1);
+    drm_msm_gem_cpu_prep ns{h, MSM_PREP_READ | MSM_PREP_NOSYNC, abs_in(0)};
+    CHECK(malum_msm_command(e.dev, DRM_MSM_GEM_CPU_PREP, &ns, sizeof ns) == -EBUSY);
+    /* closed under the GPU: the handle goes at once, the memory when the job is done; then it is a new buffer */
+    CHECK(malum_msm_gem_close(e.dev, h) == 0 && e.conn.unmaps == 1 && g_surface_refs == 1);
+    CHECK(malum_msm_gem_close(e.dev, h) == -ENOENT);
+    CHECK(malum_msm_import_surface(e.dev, 7, &h2) == 0 && h2 != h && g_surface_refs == 2);
+    g_hung = false;
+    run_cp();
+    CHECK(gem_new(e.dev, 4096, MSM_BO_WC) != 0 && g_surface_refs == 1); /* the kernel reaps on its next call */
+    /* the id of a surface that went away belongs to another one now: never the old memory */
+    g_surface_memory += 0x100000;
+    CHECK(malum_msm_import_surface(e.dev, 7, &h) == 0 && h != h2 && g_surface_refs == 2);
+    CHECK(malum_msm_gem_close(e.dev, h2) == 0 && g_surface_refs == 1);
+    CHECK(malum_msm_bo_size(e.dev, h, &size) == 0);
+    /* what is still open goes with the connection */
+    CHECK(e.f.svc->close(e.conn.client) == kOk);
+    run_cp();
+    e.f.svc->shutdown();
+    CHECK(g_surface_refs == 0 && g_mem_live == 0);
+    std::printf("PASS surfaces\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
-    if (!(params() && buffers() && submit_and_wait() && submit_shapes() && syncobjs() && empty_submissions()))
+    if (!(params() && buffers() && submit_and_wait() && submit_shapes() && syncobjs() && empty_submissions() &&
+          surfaces()))
         return 1;
     std::printf("PASS malum_msm\n");
     return 0;
