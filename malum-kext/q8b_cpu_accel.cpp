@@ -73,12 +73,27 @@ IOReturn uc_clientMemoryForType(void *, uint32_t type, IOOptionBits *options, IO
     if (!memory) return kIOReturnBadArgument;
     uint64_t phys = 0, size = 0;
     const uint32_t rc = cpu_accel::memory_for_type(type, may_scan_out(), g_fb, phys, size);
+    if (type == MALUM_FB_PRIMARY) {
+        char name[32]{};
+        kpi_proc_selfname(name, sizeof(name));
+        klog("[Q8B-WSCPU] framebuffer mapping for %s -> 0x%x\n", name, rc);
+    }
     if (rc != cpu_accel::kSuccess) return IOReturn(rc);
     if (!g_fb_md) return kIOReturnNoMemory;
     kpi_OSObject_retain(reinterpret_cast<const OSObject *>(g_fb_md));
     *memory = g_fb_md;
     if (options) *options = kIOMapWriteCombineCache; /* CPU-written frames reach memory without cache upkeep */
     return kIOReturnSuccess;
+}
+
+/* the first call of each selector, with its result: where a client such as WindowServer got to */
+uint32_t g_seen = 0;
+void log_first(uint32_t selector, uint32_t rc) noexcept {
+    const uint32_t bit = selector < 32u ? 1u << selector : 1u << 31;
+    if (__atomic_fetch_or(&g_seen, bit, __ATOMIC_RELAXED) & bit) return;
+    char name[32]{};
+    kpi_proc_selfname(name, sizeof(name));
+    klog("[Q8B-WSCPU] first selector %u from %s -> 0x%x\n", selector, name, rc);
 }
 
 IOReturn uc_externalMethod(void *, uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *,
@@ -89,12 +104,16 @@ IOReturn uc_externalMethod(void *, uint32_t selector, IOExternalMethodArguments 
     const uint32_t rc = cpu_accel::dispatch(c, g_fb);
     args->scalarOutputCount = c.nout;
     if (selector == MALUM_GPU_INFO && rc == cpu_accel::kSuccess) args->structureOutputSize = c.struct_out_size;
+    log_first(selector, rc);
     return IOReturn(rc);
 }
 
 IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t type, OSDictionary *props,
                             IOUserClient **handler) noexcept {
     if (!task || type != 0u) return kIOReturnBadArgument;
+    char name[32]{};
+    kpi_proc_selfname(name, sizeof(name));
+    klog("[Q8B-WSCPU] client opened by %s (uid %u)\n", name, kpi_kauth_getuid());
     return g_clients.open(static_cast<IOService *>(self), handler, [&](IOService *client) {
         return kpi_IOUserClient_initWithTask4(client, task, security, type, props);
     });
