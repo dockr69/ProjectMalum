@@ -236,6 +236,7 @@ size_t strlen(const char *s);
         "-I", str(OUT.parent / "mesa/src"),
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-DMALUM_GRAPHICS_DIAGNOSTICS=" + os.environ.get("MALUM_GRAPHICS_DIAGNOSTICS", "0"),
+        "-DMALUM_CPU_COMPOSITOR=" + os.environ.get("MALUM_CPU_COMPOSITOR", "0"),
         "-fobjc-runtime=macosx-15.0", "-fno-objc-arc", "-fobjc-weak",
         # LLVM 22+ emits objc_msgSend$sel / objc_msgSendClass$sel$cls stubs; lld can't
         # synthesize the class variant. Disable both to get plain objc_msgSend calls.

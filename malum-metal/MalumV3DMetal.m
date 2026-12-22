@@ -2,6 +2,9 @@
  * WindowServer and applications share the device and resource implementations.
  * Application shaders enter through the AIR compiler.
  */
+#ifndef MALUM_CPU_COMPOSITOR
+#define MALUM_CPU_COMPOSITOR 0 /* 1: no GPU compute back end (build_malum_metal.py) */
+#endif
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -16606,6 +16609,23 @@ static id rv_new_air_compute_pipeline(RavynV3DMTLDevice *dev, id fn, id desc, NS
     } else if (!linked_ok) {
         snprintf(msg, sizeof(msg), "compute pipeline %s: %s", name, lwhy);
     } else if (!mfcs_init(gDev.conn)) {
+        /* MALUM_CPU_COMPOSITOR (a board without a supported GPU, e.g. the Q8B): WindowServer aborts when
+         * a pipeline it asks for is nil (MetalPerformanceShaders' MPSLibrary asserts on sum_rgba_columns).
+         * It gets the placeholder pipeline instead: its dispatch runs a kernel the plug-in emulates by name
+         * and otherwise marks the outputs unusable, as for any kernel not run. */
+        if (MALUM_CPU_COMPOSITOR && gDev.isWindowServer) {
+            MalumV3DComputePipelineState *pso = [[MalumV3DComputePipelineState alloc] init];
+            pso->_device = dev;
+            pso->_fnName = [nm retain];
+            if (desc) {
+                NSString *lbl = rv_msg_o(desc, @selector(label));
+                if (lbl) pso->_rvLabel = [lbl retain];
+                pso->_rvMaxThreads = rv_msg_u(desc, @selector(maxTotalThreadsPerThreadgroup), 0);
+            }
+            snprintf(msg, sizeof(msg), "compute pipeline %s: no GPU compute, placeholder (not run)", name);
+            malum_public_log(msg);
+            return pso;
+        }
         snprintf(msg, sizeof(msg), "compute pipeline %s: V3D compute back end unavailable", name);
     } else {
         char emsg[320];
