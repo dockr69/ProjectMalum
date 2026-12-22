@@ -182,6 +182,8 @@ REQUIRED_KPIS: list[tuple[str, str]] = [
     ("kpi_IOMemoryDescriptor_map", "__ZN18IOMemoryDescriptor3mapEj"),
     ("kpi_IOMemoryMap_getVirtualAddress", "__ZN11IOMemoryMap17getVirtualAddressEv"),
     ("kpi_IOBufferMemoryDescriptor_withOptions", "__ZN24IOBufferMemoryDescriptor11withOptionsEjmm"),
+    ("kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask",
+     "__ZN24IOBufferMemoryDescriptor22inTaskWithPhysicalMaskEP4taskjyy"),
     ("kpi_IOBufferMemoryDescriptor_getBytesNoCopy", "__ZN24IOBufferMemoryDescriptor14getBytesNoCopyEv"),
     ("kpi_IOMemoryDescriptor_getDirection", "__ZNK18IOMemoryDescriptor12getDirectionEv"),
     ("kpi_IOMemoryDescriptor_getLength", "__ZNK18IOMemoryDescriptor9getLengthEv"),

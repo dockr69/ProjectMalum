@@ -825,7 +825,7 @@ const OSMetaClass *dev_get_meta(void *self) noexcept {
 bool dev_init_hardware(void *self, IOService *provider) noexcept {
     if (!kpi_IOAudioDevice_initHardware(self, provider)) return false;
     kpi_IOAudioDevice_setDeviceName(self, hw_sink_name());
-    kpi_IOAudioDevice_setManufacturerName(self, "Broadcom");
+    kpi_IOAudioDevice_setManufacturerName(self, kManufacturerName);
     kpi_IOAudioDevice_setDeviceModelName(self, g_compat_str ? g_compat_str : "brcm,bcm2712-hdmi");
     kpi_IOAudioDevice_setDeviceTransportType(self, kHdmiTransportFourCc);
 
