@@ -64,7 +64,7 @@ typedef struct {
     void *install_protocol_interface, *reinstall_protocol_interface, *uninstall_protocol_interface;
     efi_status (*handle_protocol)(efi_handle handle, const efi_guid *protocol, void **interface);
     void *reserved, *register_protocol_notify, *locate_handle, *locate_device_path;
-    void *install_configuration_table;
+    efi_status (*install_configuration_table)(const efi_guid *guid, void *table);
     efi_status (*load_image)(uint8_t boot_policy, efi_handle parent, void *device_path, void *source,
                              uint64_t source_size, efi_handle *image);
     efi_status (*start_image)(efi_handle image, uint64_t *exit_data_size, char16 **exit_data);

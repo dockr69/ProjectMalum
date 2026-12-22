@@ -1,0 +1,67 @@
+# Q8B: WindowServer is on the AirPlay receiver's critical path, and a CPU-only route exists (2026-12-22)
+
+The goal is an AirPlay receiver on the TV, with HDMI sound, under stock macOS. This note records what the
+multi-user QEMU run of 26B131 (2026-12-19/20, `malum-nvme.img`) shows about it, and the shortest route to a
+running WindowServer on the Q8B without an A690 Metal driver.
+
+## Evidence from the QEMU run [qemu]
+
+The unified log of the run was read on the host: the Data volume of the image mounted read-only, its
+`/private/var/db/diagnostics` and `/private/var/db/uuidtext` copied into a `.logarchive`, with an
+`Info.plist` (OSArchiveVersion 6, oldest/end time references) rebuilt from the guest's `timesync` records.
+`log show --archive` then reads all three boots (about 4 million lines).
+
+- **WindowServer never started, on purpose.** `malum-xlate/build_nvme_image.py` disables
+  `com.apple.WindowServer` ("crash-loop without the GPU bundle"). loginwindow, corebrightnessd, apsd and
+  PerfPowerServices fail their `com.apple.windowserver` look-ups.
+- **The AirPlay service runs but waits for a user.** `AirPlayXPCHelper` starts, registers
+  `com.apple.airplay.receiver.services`, then loops on `CUPairingManager: TargetUserSession, but no console
+  user?` and `Get paired peers failed: NSXPCConnectionInvalid` (`com.apple.PairingManager` is absent without a
+  login session). It also logs `Ignoring known network profile monitoring on VirtualMachine`.
+- So the receiver needs a console user session, which needs loginwindow, which needs WindowServer.
+  **WindowServer is required for the goal, not an optimisation.**
+
+## The CPU route in the upstream Metal plug-in (origin/main `malum-metal/MalumV3DMetal.m`)
+
+In WindowServer the plug-in composites on the CPU unless its V3D engine context comes up:
+
+- `-initWithAcceleratorPort:options:` sets `useHwBo = 0` for WindowServer, opens the accelerator, and calls
+  `malum_probe_gpu` (`v3d/iokit_probe.h`): selector `MALUM_GPU_INFO` (0) must return a full `MalumGpuInfo` with
+  `ver == 71`, `iprev != 0`, `total_qpus != 0`, and `MALUM_QUERY_QUEUE` (15) six words.
+- The engine context (`malum_initialize`) and display-directed swaps (`MALUM_ENABLE_DISPLAY_SWAPS`, 19) are
+  skipped with `MALUM_CPU_ONLY` and simply stay off when the kernel refuses them.
+- The display comes from `renderer/display.h`: `MALUM_FRAMEBUFFER_INFO` (9) for the mode, memory type
+  `MALUM_FB_PRIMARY + plane` (0xFB00..) mapped with `IOConnectMapMemory64`, and optionally
+  `MALUM_FRAMEBUFFER_VA` (10; a refusal only leaves the GPU address unset).
+- Upstream ran the Pi 5 desktop this way ("CPU-coherent 2D Metal compositor", `docs/MACOS-27-PI5-PORTING-GUIDE.md`).
+
+## Proposed Q8B step (not built yet)
+
+A display-only accelerator in the Q8B kext, publishing what the plug-in matches (the `RavynV3DAccelerator`
+properties, to be copied from the upstream kext) and answering only: `MALUM_GPU_INFO` (a CPU-only identity
+that passes the probe), `MALUM_QUERY_QUEUE`, `MALUM_FRAMEBUFFER_INFO` and the `MALUM_FB_PRIMARY` memory types
+backed by the GOP framebuffer; every other selector returns `kIOReturnUnsupported`. The NVMe image then ships
+`RavynV3DMetal.bundle` and leaves WindowServer enabled. This is testable in QEMU first (ramfb GOP), and gives
+loginwindow, a console user and with it the AirPlay receiver's session, independent of the A690 work (R8).
+
+Open questions for that step: which further selectors WindowServer's CPU compositor reaches in practice
+(`CREATE_BUFFER`/`SYNC_BUFFER`/`IMPORT_SURFACE` appear in shared paths), whether the plug-in must be told
+`MALUM_CPU_ONLY` (launchd environment of the WindowServer job), and the frame rate a CPU compositor reaches
+on the SC8280XP's Cortex-X1/A78 cores at 1080p (the decoded AirPlay video is the main load).
+
+## What gates the receiver itself (host macOS 27.2 26B118, disassembled with lldb)
+
+`-[APRKStreamRenderingManager isAirPlayReceiverSupported]` (AirPlayReceiverKit) caches, once:
+
+    APSIsVirtualMachine() ? IsAppleInternalBuild() : APSSystemSupportsWiFiUDM()
+
+- `APSSystemSupportsWiFiUDM` (AirPlaySupport) returns 1 unconditionally.
+- `APSIsVirtualMachine` (AirPlaySupport, `__APSIsVirtualMachine_block_invoke`) reads the sysctl
+  `kern.hv_vmm_present`; when it is non-zero the answer is "virtual machine" **unless the AirPlay setting
+  `useWiFiAndAWDLOnVirtualMachine` (`APSSettingsGetInt64`, CFPreferences domain `com.apple.airplay`, with
+  `com.apple.coremedia` for some keys) is non-zero**, which clears it.
+- Malum runs as a VirtualMac and AirPlay already logs `Ignoring known network profile monitoring on
+  VirtualMachine` in QEMU, so the receiver is off as shipped (no internal build). Apple's own switch should turn
+  it on without touching macOS: `useWiFiAndAWDLOnVirtualMachine = 1` in `/Library/Preferences/com.apple.airplay.plist`
+  (written into the image by `build_nvme_image.py`). Unproven until a run shows `isAirPlayReceiverSupported: yes`
+  in the `AirPlayReceiverKit` log category; the alternative is a DT/sysctl change so `kern.hv_vmm_present` reads 0.
