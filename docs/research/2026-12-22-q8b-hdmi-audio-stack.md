@@ -23,9 +23,12 @@ Estimated own code: 4,000-5,000 lines, most of it host-testable against a script
 ## Shortcuts worth taking
 
 - **Golden capture.** Radxa's own Linux image (`~/Downloads/radxa-work/image.img`, kernel 7.0.11) plays HDMI
-  audio on this board. Booting it once from USB with GLINK/GPR tracing (`dyndbg` for `qcom_glink_native`,
-  `apr`, `audioreach`, plus the `rpmsg` tracepoints) records the exact packet sequence for layers 3-6. Replaying a
+  audio on this board. Booting it once from USB with GLINK/GPR tracing records the exact packet sequence for
+  layers 3-6: `malum-xlate/q8b/q8b_golden_capture.sh`, guide in `2026-12-22-q8b-golden-capture.md`. Replaying a
   known-good sequence is far less risky than deriving the graph from the topology alone.
+- **Which route is HDMI.** Radxa's UCM profile (`ucm2/Qualcomm/sc8280xp/Dragon-Q8B-HiFi.conf` in the image) names
+  device `HDMI2` "HDMI playback": mixer `DISPLAY_PORT_RX_2 Audio Mixer MultiMedia4`, PCM device 3, jack
+  `DP2 Jack`. `HDMI0`/`HDMI1` are the two Type-C DisplayPort outputs (`DISPLAY_PORT_RX_0`/`_1`, PCM 1/2).
 - **Fixed graph first.** One sample rate (48 kHz), one format (S16LE stereo), one route (DISPLAY_PORT_RX).
   The topology parser (layer 6) can come after the first sound.
 - **Polling before interrupts.** IPCC can be polled in the first version; the GIC wiring comes later.
