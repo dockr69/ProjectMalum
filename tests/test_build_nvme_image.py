@@ -156,7 +156,8 @@ class TestProvisionDataHost(unittest.TestCase):
             bni.airplay_on_vm(self.data)
         job = plistlib.loads(daemon.read_bytes())
         self.assertTrue(job["RunAtLoad"])
-        self.assertIn("pmset -a sleep 0 displaysleep 0", job["ProgramArguments"][2])
+        self.assertEqual(job["ProgramArguments"], ["/usr/bin/pmset", "-a", "sleep", "0", "displaysleep", "0",
+                                                   "disksleep", "0"])  # and nothing about the screen lock
 
     def test_coreauth_is_opt_in(self) -> None:
         user = self.data / "private/var/db/com.apple.xpc.launchd/disabled.501.plist"

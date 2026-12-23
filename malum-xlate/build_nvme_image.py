@@ -315,13 +315,10 @@ def _merge_plist(path: Path, values: dict) -> bytes:
 AIRPLAY_KEEP = ("com.apple.rapportd",)
 
 # A receiver at a TV has nobody at its keyboard: with the defaults (display off after 10 minutes, then sleep) the picture
-# goes and the network with it, and the lock screen survives a power cut (autoLoginUserScreenLocked) and holds up
-# the next automatic login.
+# goes and the network with it. A lock the user sets stays: loginwindow keeps it across a restart.
 AIRPLAY_AWAKE = {
     "Label": "local.malum.awake", "RunAtLoad": True,
-    "ProgramArguments": ["/bin/sh", "-c",
-                         "/usr/bin/pmset -a sleep 0 displaysleep 0 disksleep 0; /usr/bin/defaults delete "
-                         "/Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>/dev/null; true"]}
+    "ProgramArguments": ["/usr/bin/pmset", "-a", "sleep", "0", "displaysleep", "0", "disksleep", "0"]}
 
 
 def airplay_on_vm(data: Path, user: str | None = None) -> None:
