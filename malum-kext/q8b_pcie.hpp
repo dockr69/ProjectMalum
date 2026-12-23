@@ -16,7 +16,9 @@ inline bool on_board() noexcept {
     return true;
 }
 
-/* Reads only; false (with the reason in the log) if an access to `bar` could stop the SoC. */
+/* False (with the reason in the log) if an access to `bar` could stop the SoC. Turns the root port's bus mastering
+ * back on: the loader sees it on, but behind the Ethernet it was off once macOS ran (2026-12-23, command 0x0003), and
+ * every DMA access of the MAC then ended in a bus error. */
 inline bool reachable(const char *tag, uint64_t bar) noexcept {
     if (!on_board()) return true;
     const Controller *c = controller_of(bar);
@@ -43,7 +45,14 @@ inline bool reachable(const char *tag, uint64_t bar) noexcept {
     }
     const uint32_t status = root.rd32(kLinkStatus);
     klog("%s %s link status 0x%08x: %s\n", tag, c->name, status, link_up(status) ? "up" : "down, not touched");
-    return link_up(status);
+    if (!link_up(status)) return false;
+    const uint32_t before = root.rd32(kCommand);
+    if (const uint32_t command = command_with_bus_master(before)) {
+        root.wr32(kCommand, command);
+        klog("%s %s root port did not master the bus: command 0x%08x -> 0x%08x\n", tag, c->name, before,
+             root.rd32(kCommand));
+    }
+    return true;
 }
 
 } // namespace malum::q8b_pcie

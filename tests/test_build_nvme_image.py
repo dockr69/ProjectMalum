@@ -148,6 +148,16 @@ class TestProvisionDataHost(unittest.TestCase):
         self.assertIs(plistlib.loads(user.read_bytes())["com.apple.rapportd"], False)
         self.assertTrue(self.disabled()["com.apple.backupd"])  # the rest of the diet stays
 
+    def test_airplay_on_vm_keeps_the_display_on(self) -> None:
+        daemon = self.data / "Library/LaunchDaemons/local.malum.awake.plist"
+        with mock.patch("os.chown"):
+            bni.provision_data(self.data, None, None, ntp_server=None)
+            self.assertFalse(daemon.exists())
+            bni.airplay_on_vm(self.data)
+        job = plistlib.loads(daemon.read_bytes())
+        self.assertTrue(job["RunAtLoad"])
+        self.assertIn("pmset -a sleep 0 displaysleep 0", job["ProgramArguments"][2])
+
     def test_coreauth_is_opt_in(self) -> None:
         user = self.data / "private/var/db/com.apple.xpc.launchd/disabled.501.plist"
         with mock.patch("os.chown"):

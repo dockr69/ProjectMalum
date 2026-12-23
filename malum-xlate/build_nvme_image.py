@@ -314,6 +314,15 @@ def _merge_plist(path: Path, values: dict) -> bytes:
 # receiver was proven only with it running; whether mirroring needs it is untested.
 AIRPLAY_KEEP = ("com.apple.rapportd",)
 
+# A receiver at a TV has nobody at its keyboard: with the defaults (display off after 10 minutes, then sleep) the picture
+# goes and the network with it, and the lock screen survives a power cut (autoLoginUserScreenLocked) and holds up
+# the next automatic login.
+AIRPLAY_AWAKE = {
+    "Label": "local.malum.awake", "RunAtLoad": True,
+    "ProgramArguments": ["/bin/sh", "-c",
+                         "/usr/bin/pmset -a sleep 0 displaysleep 0 disksleep 0; /usr/bin/defaults delete "
+                         "/Library/Preferences/com.apple.loginwindow autoLoginUserScreenLocked 2>/dev/null; true"]}
+
 
 def airplay_on_vm(data: Path, user: str | None = None) -> None:
     """Turn on the AirPlay receiver in a VM; with user, let everyone on the network mirror to that account.
@@ -324,6 +333,7 @@ def airplay_on_vm(data: Path, user: str | None = None) -> None:
     for name in ("disabled.plist", "disabled.501.plist"):
         plist = launchd_db / name
         root_file(plist, _merge_plist(plist, {label: False for label in AIRPLAY_KEEP}))
+    root_file(data / "Library/LaunchDaemons/local.malum.awake.plist", plistlib.dumps(AIRPLAY_AWAKE))
     if user:
         cc = data / "Users" / macos_account.check_name(user) / "Library/Preferences/com.apple.controlcenter.plist"
         cc.parent.mkdir(parents=True, exist_ok=True)

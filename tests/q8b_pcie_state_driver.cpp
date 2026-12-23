@@ -14,5 +14,7 @@ static_assert(power_problems(0x80000000, 1, 0x80000000, 1, 1) == 4);
 static_assert(power_problems(0x80000000, 1, 1, 0x80000000, 1) == 8);
 static_assert(power_problems(0x80000000, 1, 1, 1, 0x80000000) == 16);
 static_assert(link_up(0x20430000) && !link_up(0x00430000) && !link_up(0xffffffff));
+static_assert(command_with_bus_master(0x00100007) == 0);
+static_assert(command_with_bus_master(0x20100003) == 0x7); /* the board; no status bit is cleared */
 
 int main() { return 0; }

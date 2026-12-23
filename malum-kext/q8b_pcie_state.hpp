@@ -23,6 +23,14 @@ inline constexpr uint32_t kGdscr = 0x04, kSlaveQ2aCbcr = 0x10, kSlaveCbcr = 0x14
 inline constexpr uint32_t kRootPortId = 0x010e17cb;
 inline constexpr uint32_t kLinkStatus = 0x80; /* DesignWare: PCIe capability at 0x70, link control/status at + 0x10 */
 
+inline constexpr uint32_t kCommand = 0x04, kBusMaster = 1u << 2;
+
+/* What to write to the root port's command register so that it passes its devices' DMA on, 0 if it does already.
+ * The upper half is status, cleared by writing ones: it is written as zeros. */
+constexpr uint32_t command_with_bus_master(uint32_t command) noexcept {
+    return command & kBusMaster ? 0 : (command & 0xffffu) | kBusMaster;
+}
+
 /* nullptr for an address outside both windows. */
 constexpr const Controller *controller_of(uint64_t cpu) noexcept {
     for (const Controller &c : kControllers)
