@@ -1,5 +1,6 @@
 /* The Vulkan device, buffers, memory for a pass's uploads, command buffers */
 #include "mvk.h"
+#include <libkern/OSCacheControl.h>
 #include <stdarg.h>
 
 struct mvk_functions vk;
@@ -47,7 +48,6 @@ static bool open_locked(char *err, size_t err_size) {
     GetPhysicalDeviceProperties(pd, &p);
     gpu.uniform_align = p.limits.minUniformBufferOffsetAlignment;
     gpu.uniform_range = p.limits.maxUniformBufferRange;
-    gpu.storage_align = p.limits.minStorageBufferOffsetAlignment;
     gpu.threads =
         p.limits.maxComputeWorkGroupInvocations < 1024 ? p.limits.maxComputeWorkGroupInvocations : 1024;
     gpu.shared_size = p.limits.maxComputeSharedMemorySize;
@@ -58,13 +58,17 @@ static bool open_locked(char *err, size_t err_size) {
     /* The plug-in writes and reads buffers directly; memory the CPU caches is the better choice for that. */
     const VkMemoryPropertyFlags seen =
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    int best = -1;
+    int best = -1, cached = -1;
     for (uint32_t i = 0; i < m.memoryTypeCount; i++) {
         const VkMemoryPropertyFlags f = m.memoryTypes[i].propertyFlags;
         if ((f & seen) == seen && (best < 0 || f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) best = (int)i;
+        if ((f & (seen | VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) ==
+            (VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT))
+            cached = (int)i;
     }
     if (best < 0) return mvk_fail(err, err_size, "no memory both the CPU and the GPU see");
     gpu.memory_type = (uint32_t)best;
+    gpu.surface_type = (uint32_t)(cached < 0 ? best : cached);
 
     /* everything the driver has: what the back end needs is checked below */
     VkPhysicalDeviceRobustness2FeaturesEXT ro2 = {
@@ -98,16 +102,19 @@ static bool open_locked(char *err, size_t err_size) {
     for (unsigned i = 0; i < sizeof needs / sizeof *needs; i++)
         if (!needs[i].has) return mvk_fail(err, err_size, "the GPU driver lacks %s", needs[i].name);
     ro2.robustBufferAccess2 = ro2.robustImageAccess2 = VK_FALSE;
-    static const char *const ext[] = {
-        "VK_EXT_robustness2", "VK_KHR_maintenance5", "VK_EXT_vertex_attribute_divisor",
-        "VK_EXT_rasterization_order_attachment_access", "VK_KHR_dynamic_rendering_local_read"};
+    const char *ext[16] = {"VK_EXT_robustness2", "VK_KHR_maintenance5", "VK_EXT_vertex_attribute_divisor",
+                           "VK_EXT_rasterization_order_attachment_access",
+                           "VK_KHR_dynamic_rendering_local_read"};
+    uint32_t exts = 5;
+    for (unsigned i = 0; i < mvk_surface_extension_count; i++)
+        ext[exts++] = mvk_surface_extensions[i];
     const float priority = 1;
     const VkDeviceQueueCreateInfo q = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
                                        .pQueuePriorities = &priority};
     VkDevice dev;
     MVK_TRY(CreateDevice(pd,
                          &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f, 0, 1, &q, 0, NULL,
-                                               sizeof ext / sizeof *ext, ext, NULL},
+                                               exts, ext, NULL},
                          NULL, &dev),
             err, err_size);
 #define F(n)                                                                                                 \
@@ -120,8 +127,11 @@ static bool open_locked(char *err, size_t err_size) {
     return true;
 }
 bool mvk_open(char *err, size_t err_size) {
+    static char
+        refused[160]; /* asked for every buffer: the answer stays, also for a GPU that comes up later */
     pthread_mutex_lock(&gpu.lock);
-    const bool ok = gpu.dev || open_locked(err, err_size);
+    const bool ok = gpu.dev || (!refused[0] && open_locked(refused, sizeof refused));
+    if (!ok) mvk_fail(err, err_size, "%s", refused);
     pthread_mutex_unlock(&gpu.lock);
     return ok;
 }
@@ -150,13 +160,13 @@ struct mvk_hold {
 static struct mvk_shared **table; /* handle - 1 */
 static uint32_t table_size;
 
+static const VkBufferUsageFlags usage =
+    VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
+    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+
 static bool allocate(uint64_t size, struct mvk_bo *bo) {
     *bo = (struct mvk_bo){.size = size};
-    const VkBufferCreateInfo ci = {
-        VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
-        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
+    const VkBufferCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage};
     if (vk.CreateBuffer(gpu.dev, &ci, NULL, &bo->buffer) != VK_SUCCESS) return false;
     VkMemoryRequirements r;
     vk.GetBufferMemoryRequirements(gpu.dev, bo->buffer, &r);
@@ -177,19 +187,14 @@ static void unref(struct mvk_shared *s) {
     if (!last) return;
     vk.DestroyBuffer(gpu.dev, s->bo.buffer, NULL);
     vk.FreeMemory(gpu.dev, s->bo.memory, NULL);
+    if (s->bo.surface) mvk_surface_close(s->bo.surface);
     free(s);
 }
-uint32_t mvk_bo_create(uint64_t size) {
-    if (!size || !mvk_open(NULL, 0)) return 0;
-    struct mvk_shared *s = calloc(1, sizeof *s);
-    if (!s || !allocate(size, &s->bo)) {
-        free(s);
-        return 0;
-    }
+/* A handle and an address for the buffer, which the table owns from here on; 0: none, and it is freed */
+static uint32_t enter(struct mvk_shared *s) {
     s->refs = 1;
     static uint64_t next = 1ull << 32; /* never used again, so an old one is found out */
-    s->bo.address = __atomic_fetch_add(&next, (size + 0x1ffff) & ~0xffffull, __ATOMIC_RELAXED);
-    memset(s->bo.map, 0, size); /* another process's data must not be seen, as from the V3D's kernel driver */
+    s->bo.address = __atomic_fetch_add(&next, (s->bo.size + 0x1ffff) & ~0xffffull, __ATOMIC_RELAXED);
     pthread_mutex_lock(&gpu.lock);
     uint32_t i = 0;
     while (i < table_size && table[i])
@@ -209,6 +214,33 @@ uint32_t mvk_bo_create(uint64_t size) {
     table[i] = s;
     pthread_mutex_unlock(&gpu.lock);
     return i + 1;
+}
+uint32_t mvk_bo_create(uint64_t size) {
+    if (!size || !mvk_open(NULL, 0)) return 0;
+    struct mvk_shared *s = calloc(1, sizeof *s);
+    if (!s || !allocate(size, &s->bo)) {
+        free(s);
+        return 0;
+    }
+    memset(s->bo.map, 0, size); /* another process's data must not be seen, as from the V3D's kernel driver */
+    return enter(s);
+}
+uint32_t mvk_bo_import(uint32_t surface) {
+    if (!surface || !mvk_open(NULL, 0)) return 0;
+    struct mvk_shared *s = calloc(1, sizeof *s);
+    if (!s || !mvk_surface_open(surface, usage, &s->bo)) {
+        free(s);
+        return 0;
+    }
+    if (vk.MapMemory(gpu.dev, s->bo.memory, 0, VK_WHOLE_SIZE, 0, &s->bo.map) != VK_SUCCESS) {
+        s->refs = 1;
+        unref(s);
+        return 0;
+    }
+    return enter(s);
+}
+void mvk_bo_sync(const struct mvk_bo *bo) {
+    if (bo->surface) sys_dcache_flush(bo->map, bo->size);
 }
 bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo) {
     pthread_mutex_lock(&gpu.lock);
@@ -269,11 +301,14 @@ struct mvk_object *mvk_use_object(struct mvk_use *u) {
     o->next = u->objects;
     return u->objects = o;
 }
-bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
+/* by handle, or without one by address */
+static bool hold(struct mvk_use *u, uint32_t handle, uint64_t address, struct mvk_bo *bo) {
     struct mvk_hold *h = calloc(1, sizeof *h);
     if (!h) return false;
     pthread_mutex_lock(&gpu.lock);
     struct mvk_shared *s = handle && handle <= table_size ? table[handle - 1] : NULL;
+    for (uint32_t i = 0; !handle && !s && i < table_size; i++)
+        if (table[i] && address - table[i]->bo.address < table[i]->bo.size) s = table[i];
     const struct mvk_hold *held = u->holds;
     while (held && held->s != s)
         held = held->next;
@@ -287,6 +322,12 @@ bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
     pthread_mutex_unlock(&gpu.lock);
     free(h);
     return s != NULL;
+}
+bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
+    return handle && hold(u, handle, 0, bo);
+}
+bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo) {
+    return hold(u, 0, address, bo);
 }
 VkCommandBuffer mvk_use_commands(struct mvk_use *u) {
     VkCommandBuffer cb;
@@ -318,12 +359,17 @@ void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_
     b->used = (b->used + size + align - 1) & ~(align - 1);
     return (uint8_t *)b->bo.map + *offset;
 }
-bool mvk_run(VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size) {
+static void sync_held(const struct mvk_use *u) {
+    for (const struct mvk_hold *h = u->holds; h; h = h->next)
+        mvk_bo_sync(&h->s->bo);
+}
+bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size) {
     for (uint32_t i = 0; i < count; i++)
         MVK_TRY(vk.EndCommandBuffer(cb[i]), err, err_size);
     VkFence done;
     MVK_TRY(vk.CreateFence(gpu.dev, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &done),
             err, err_size);
+    sync_held(u);
     pthread_mutex_lock(&gpu.lock);
     VkResult r = vk.QueueSubmit(
         gpu.queue, 1,
@@ -333,6 +379,7 @@ bool mvk_run(VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size) {
     /* The driver ends a job that hangs, so there is an answer in the end. */
     if (r == VK_SUCCESS) r = vk.WaitForFences(gpu.dev, 1, &done, VK_TRUE, UINT64_MAX);
     vk.DestroyFence(gpu.dev, done, NULL);
+    sync_held(u); /* what the CPU read ahead meanwhile is old */
     return r == VK_SUCCESS || mvk_fail(err, err_size, "the GPU did not run the job: VkResult %d", r);
 }
 void mvk_barrier(VkCommandBuffer cb) {

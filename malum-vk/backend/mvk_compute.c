@@ -206,7 +206,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
         for (const struct mvk_image *i = images.first; i; i = i->next)
             if (i->written) mvk_image_store(cb[1], i);
         mvk_barrier(cb[1]);
-        ok = mvk_run(cb, 2, err, err_size);
+        ok = mvk_run(&u, cb, 2, err, err_size);
     }
     mvk_images_drop(&images);
     mvk_use_end(&u);

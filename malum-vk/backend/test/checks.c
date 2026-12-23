@@ -1,6 +1,7 @@
 /* What cannot be compared with Metal: memory the caller must not reach, or not lose while it is in use */
 #include "../mvk.h"
 #include "scene.h"
+#include "mvk_plugin.h"
 
 static unsigned failed;
 static void expect(bool ok, const char *what) {
@@ -267,7 +268,54 @@ static void stencil_rows(void) {
     mfrp_s8_move(image, 7, 6, 2, 3, 4, 2, back, 5, 1);
     expect(!memcmp(back, rows, 4) && !memcmp(back + 5, rows + 5, 4) && !back[4], "stencil rows read");
 }
+/* What the plug-in's device layer is made of: buffers, copies by address, an IOSurface's own memory */
+static void device_layer(void) {
+    uint32_t a, b, c;
+    uint64_t at_a, at_b, at_c, size = 0;
+    expect(mvk_plugin_open() && mvk_plugin_create(64 * 16, &a, &at_a) &&
+               mvk_plugin_create(64 * 16, &b, &at_b),
+           "buffers");
+    uint32_t *pa = mvk_plugin_map(a, &size), *pb = mvk_plugin_map(b, &size);
+    expect(pa && pb && size == 64 * 16 && !mvk_plugin_map(0, &size) && !mvk_plugin_map(9999, &size),
+           "their memory");
+    for (uint32_t i = 0; i < 256; i++)
+        pa[i] = i + 1;
+    /* 3 x 2 pixels from (1, 1) of rows of 16 to (2, 3) of rows of 8 */
+    struct mvk_plugin_copy copy = {at_a + 4 * 17, at_b + 4 * 26, 16, 8, 3, 2};
+    expect(mvk_plugin_copy(&copy), "a copy");
+    unsigned wrong = 0;
+    for (uint32_t i = 0; i < 256; i++) {
+        const uint32_t x = i % 8, y = i / 8;
+        wrong += pb[i] != (x >= 2 && x < 5 && y >= 3 && y < 5 ? 18 + (x - 2) + 16 * (y - 3) : 0);
+    }
+    expect(!wrong, "what it copies");
+    copy = (struct mvk_plugin_copy){at_a, at_b, 16, 16, 16, 16};
+    expect(mvk_plugin_copy(&copy) && !memcmp(pa, pb, 1024), "a copy of everything");
+    copy.dst += 4;
+    expect(!mvk_plugin_copy(&copy), "a copy past the end is refused");
+    copy = (struct mvk_plugin_copy){at_a, at_b, 8, 16, 16, 1};
+    expect(!mvk_plugin_copy(&copy), "a row shorter than the copy is refused");
+
+    const uint32_t id = test_surface(16, 16);
+    expect(id && mvk_plugin_import(id, &c, &at_c, &size) && size >= 1024, "a surface");
+    uint32_t *seen = test_surface_memory(), *map = mvk_plugin_map(c, &size);
+    copy = (struct mvk_plugin_copy){at_a, at_c, 16, 16, 16, 16};
+    expect(map && mvk_plugin_copy(&copy) && !memcmp(seen, pa, 1024) && !memcmp(map, pa, 1024),
+           "a copy arrives in the surface");
+    seen[5] = 0x12345678;
+    mvk_plugin_sync(c);
+    copy = (struct mvk_plugin_copy){at_c, at_b, 16, 16, 16, 16};
+    expect(mvk_plugin_copy(&copy) && pb[5] == 0x12345678, "the CPU's writes to a surface arrive");
+    mvk_plugin_release(c);
+    expect(!mvk_plugin_import(0, &c, &at_c, &size) && !mvk_plugin_import(0x7ffffff0, &c, &at_c, &size),
+           "no such surface");
+    copy = (struct mvk_plugin_copy){at_a, at_c, 16, 16, 16, 16};
+    expect(!mvk_plugin_copy(&copy), "a released surface is gone");
+    mvk_plugin_release(a);
+    mvk_plugin_release(b);
+}
 unsigned checks(void) {
+    device_layer();
     argument_buffers();
     stencil_rows();
     heaps();

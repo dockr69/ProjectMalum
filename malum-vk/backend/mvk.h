@@ -9,6 +9,9 @@
  *   mvk_pass.c      render passes and draws
  *   mvk_compute.c   kernels
  *   mvk_order.c     the functions of mfcs.h that have nothing to do while passes are not queued
+ *   mvk_plugin.c    what the plug-in's device layer (malum-vk/plugin/gpu_device.h) is made of
+ *   mvk_surface.c   an IOSurface's memory as a buffer, through Turnip
+ *   mvk_ws.c        mfws.h, the V3D's own desktop compositor, as switched off
  *
  * Buffers are the memory everything lives in, as on the V3D: a texture is rows of pixels in a buffer (or in an
  * IOSurface). The GPU's own images are copies of it, made for one pass: filled before the pass and, if the pass
@@ -31,7 +34,7 @@
 #define MVK_FUNCTIONS(F)                                                                                    \
     F(AllocateCommandBuffers) F(AllocateDescriptorSets) F(AllocateMemory) F(BeginCommandBuffer)             \
     F(BindBufferMemory) F(BindImageMemory) F(CmdBeginQuery) F(CmdBeginRendering) F(CmdBindDescriptorSets)   \
-    F(CmdBindIndexBuffer) F(CmdBindPipeline) F(CmdBindVertexBuffers2) F(CmdCopyBufferToImage)               \
+    F(CmdBindIndexBuffer) F(CmdBindPipeline) F(CmdBindVertexBuffers2) F(CmdCopyBuffer) F(CmdCopyBufferToImage) \
     F(CmdCopyImageToBuffer) F(CmdDispatch) F(CmdDraw) F(CmdDrawIndexed) F(CmdEndQuery) F(CmdEndRendering)   \
     F(CmdPipelineBarrier2) F(CmdPushConstants) F(CmdResetQueryPool) F(CmdSetBlendConstants)                 \
     F(CmdSetCullMode) F(CmdSetDepthBias) F(CmdSetDepthBiasEnable) F(CmdSetDepthBounds)                      \
@@ -57,10 +60,11 @@ extern struct mvk_functions vk;
 struct mvk_gpu {
     VkDevice dev;
     VkQueue queue;
-    uint32_t uniform_align, uniform_range, storage_align;
+    uint32_t uniform_align, uniform_range;
     uint32_t threads, shared_size; /* of a threadgroup */
     uint32_t group[3], groups[3];  /* the largest threadgroup and dispatch, per dimension */
     uint32_t memory_type;          /* seen by the CPU, coherent */
+    uint32_t surface_type;         /* seen by the CPU and cached, for memory that is not ours */
     pthread_mutex_t lock;          /* the queue, the buffer table, the samplers, pipelines' variants */
 };
 extern struct mvk_gpu gpu;
@@ -82,10 +86,15 @@ struct mvk_bo {
     uint64_t size;
     uint64_t address; /* the plug-in's name for byte 0: unique, above 4 GB, not the GPU's own address */
     void *map;
+    void *
+        surface; /* the IOSurface it is the memory of; its CPU caches are cleaned around every job (mvk_run) */
 };
 uint32_t mvk_bo_create(uint64_t size);
 void mvk_bo_release(uint32_t handle); /* the memory stays until the passes that use it have run */
 bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo); /* false: no such buffer */
+uint32_t mvk_bo_import(uint32_t surface); /* the IOSurface with this id; released like any buffer */
+/* The CPU's writes reach memory, and it reads from there next */
+void mvk_bo_sync(const struct mvk_bo *bo);
 
 /* What a pass or a dispatch uses until it has run: command buffers, images, views, descriptor pools, uploads. */
 struct mvk_use {
@@ -111,6 +120,8 @@ void mvk_use_end(struct mvk_use *u);
 struct mvk_object *mvk_use_object(struct mvk_use *u);
 /* A buffer for commands: every one they name must come from here. false: no such buffer, or no memory */
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
+/* The same for the buffer that has the byte at 'address' */
+bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo);
 /* Where in the buffer 'va' is: what is in a heap has the heap's handle and an address of its own. 0: at byte 0.
  * false: not in this buffer */
 static inline bool mvk_bo_at(const struct mvk_bo *bo, uint64_t va, uint64_t *at) {
@@ -120,10 +131,17 @@ static inline bool mvk_bo_at(const struct mvk_bo *bo, uint64_t va, uint64_t *at)
 VkCommandBuffer mvk_use_commands(struct mvk_use *u); /* begun; VK_NULL_HANDLE on failure */
 /* 'size' bytes for the GPU to read, NULL: none left */
 void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_t *offset);
-/* Ends the command buffers, runs them in order, and waits. */
-bool mvk_run(VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size);
+/* Ends the command buffers, which use what 'u' holds, runs them in order, and waits. */
+bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size);
 /* Everything before is done and seen by everything after. */
 void mvk_barrier(VkCommandBuffer cb);
+
+/* --- mvk_surface.c (test/surface_host.c in the host's test) --------------- */
+extern const char *const mvk_surface_extensions[];
+extern const unsigned mvk_surface_extension_count;
+/* Fills in buffer, memory, size and surface, which it retains. false: not possible, and nothing is left behind */
+bool mvk_surface_open(uint32_t id, VkBufferUsageFlags usage, struct mvk_bo *bo);
+void mvk_surface_close(void *surface);
 
 /* --- mvk_format.c -------------------------------------------------------- */
 struct mvk_format {

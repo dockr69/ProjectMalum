@@ -52,8 +52,8 @@ const char *mfrp_alone_reason_name(unsigned reason) {
     (void)reason;
     return "?";
 }
-/* The memory is coherent (mvk_bo_create): the CPU's caches need no care. That has to be looked at again for memory
- * this back end did not allocate, an IOSurface's. */
+/* The memory is coherent (mvk_bo_create): the CPU's caches need no care, and those of an IOSurface get it around
+ * every job that uses it (mvk_run). */
 void mfcs_set_cleaning(int ranges, int reads) {
     (void)ranges, (void)reads;
 }
@@ -148,6 +148,12 @@ int mfrp_pipeline_config(const struct mfrp_pipeline *p, uint32_t *size) {
 }
 
 /* measurements */
+void mf_waitstat_frame(const char *path) {
+    (void)path;
+}
+void mf_waitstat_set_extra(int (*fn)(char *buf, size_t cap, double seconds, uint64_t frames)) {
+    (void)fn;
+}
 void mfcs_perf_take(struct mfcs_perf_frame *out) {
     memset(out, 0, sizeof *out);
 }

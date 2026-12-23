@@ -49,7 +49,7 @@ static int rv_ws_air_mode(void) {
     static uint64_t sNext = 0;
     if (sEnv < 0) {
         const char *e = getenv("MALUM_WS_AIR");
-        sEnv = !e ? 1 : e[0] == '0' ? 0 : rv_contains(e, "2m") ? 2 : 1;
+        sEnv = !e ? RV_GPU_WS_AIR : e[0] == '0' ? 0 : rv_contains(e, "2m") ? 2 : 1;
     }
     const uint64_t now = rv_uptime_ns();
     if (MALUM_GRAPHICS_DIAGNOSTICS && now >= sNext) {

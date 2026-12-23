@@ -164,7 +164,7 @@ static MalumV3DBuffer *rv_tex_mem(MalumV3DTexture *t, int plane, NSUInteger leve
         if (t->_rvKind == RV_TEX_2D_MS) lh *= 2;
         image = y / lh * lh * lp;
         y %= lh;
-        lp /= 2;
+        lp = RV_GPU_DEPTH_BYTES(1, lp);
     }
     const NSUInteger at = (NSUInteger)(p - (uint8_t *)t->_contents) + image + (y / side) * lp +
                           (x / side) * rv_plane_bpp(t, plane);

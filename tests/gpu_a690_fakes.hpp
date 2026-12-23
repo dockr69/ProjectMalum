@@ -52,14 +52,15 @@ void mem_free(void *, uint64_t cookie) {
     if (cookie >= kSurfaceBase) --g_surface_refs;
 }
 uint64_t mem_phys(void *, uint64_t cookie, uint64_t off) { return cookie + off; }
-/* surfaces: id 7 belongs to the client in g_surface_owner (kAnyClient: to all), 3 pages; everything else is unknown.
+/* surfaces: id 7 (g_surface_id) belongs to the client in g_surface_owner (kAnyClient: to all), 3 pages; everything else is unknown.
  * Every open takes a reference on the same memory; g_surface_memory moves on when the id is given to a new surface. */
 constexpr uint32_t kAnyClient = 0xffffffffu;
 uint32_t g_surface_owner;
+uint32_t g_surface_id = 7;
 uint64_t g_surface_memory = kSurfaceBase;
 int64_t g_surface_bytes = 3 * kPage;
 uint64_t open_surface(void *, uint32_t client, uint32_t surface, uint64_t *size) {
-    if (surface != 7 || (client != g_surface_owner && g_surface_owner != kAnyClient)) return 0;
+    if (surface != g_surface_id || (client != g_surface_owner && g_surface_owner != kAnyClient)) return 0;
     *size = uint64_t(g_surface_bytes);
     ++g_mem_live;
     ++g_surface_refs;

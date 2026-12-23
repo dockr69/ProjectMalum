@@ -51,7 +51,9 @@ static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform,
         if (at >= bo.size)
             return mvk_fail(err, err_size, "buffer %u: offset %u in %llu bytes", slot, b->offset,
                             (unsigned long long)bo.size);
-        if (at % (uniform ? gpu.uniform_align : gpu.storage_align))
+        /* Turnip takes a storage buffer from every fourth byte on, as Metal does. Lavapipe says 16, but reads
+         * each element on its own. */
+        if (at % (uniform ? gpu.uniform_align : 4))
             return mvk_fail(err, err_size, "buffer %u: offset %u is not supported", slot, b->offset);
         /* Metal lets a function read past the length it was told, up to the end of the buffer. */
         *out = (VkDescriptorBufferInfo){bo.buffer, at, bo.size - at};

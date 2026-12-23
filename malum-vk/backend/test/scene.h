@@ -39,6 +39,8 @@ bool metal_open(const char *shaders);
 const void *metal_bitcode(const char *function, size_t *size);
 bool metal_run(struct memory *out, char *why, size_t why_size);
 bool backend_run(struct memory *out, char *why, size_t why_size);
+uint32_t test_surface(uint32_t width, uint32_t height); /* a new BGRA8 IOSurface's id, 0: failed */
+void *test_surface_memory(void);                       /* the newest one's */
 /* scenes.c calls it for each scene it has filled in */
 void scene_check(void);
 unsigned checks(void); /* what has no counterpart in Metal; the number that failed */

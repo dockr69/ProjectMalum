@@ -377,14 +377,14 @@ static void rv_tex_plane_move(MalumV3DTexture *t, int plane, NSUInteger level, N
     p += y / lh * lh * lp;
     y %= lh;
     if (plane == RV_PLANE_STENCIL) {
-        if (rv_tex_root(t)->_pixelFormat == 260) p += lh * lp / 2;
+        if (rv_tex_root(t)->_pixelFormat == 260) p += RV_GPU_DEPTH_BYTES(lh, lp);
         mfrp_s8_move(p, (uint32_t)lw, (uint32_t)lh, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, rows,
                      (uint32_t)pitch, load);
         return;
     }
-    p += y * lp / 2 + x * 4;
+    p += RV_GPU_DEPTH_BYTES(y, lp) + x * 4;
     for (NSUInteger r = 0; r < h; ++r) {
-        uint8_t *image = p + r * lp / 2, *row = (uint8_t *)rows + r * pitch;
+        uint8_t *image = p + RV_GPU_DEPTH_BYTES(r, lp), *row = (uint8_t *)rows + r * pitch;
         memcpy(load ? row : image, load ? image : row, w * 4);
     }
 }
@@ -537,7 +537,7 @@ static inline mf_gpu_va malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
     return (uint64_t)(uintptr_t)self;
 }
 - (NSString *)name {
-    return [NSString stringWithUTF8String:"broadcom_v3d71"];
+    return [NSString stringWithUTF8String:RV_GPU_ARCHITECTURE];
 }
 @end
 

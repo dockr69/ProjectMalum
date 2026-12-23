@@ -85,6 +85,14 @@ class TestMetalBackendInterface(unittest.TestCase):
         missing = [n for n in sorted(names) if not re.search(rf"^[a-z][\w \*]*\b{n}\([^;]*?\{{", code, flags=re.M)]
         self.assertEqual(missing, [])
 
+    def test_both_device_layers_have_the_same_functions(self):
+        def names(path):
+            text = code(path)
+            return set(re.findall(r"\b(?:rv_gpu_\w+(?=\()|RV_GPU_(?!CALL|NO_|BAD_)[A-Z_]+|RvGpuCopy)", text))
+        v3d = names(PLUGIN / "gpu_device.h")
+        self.assertIn("rv_gpu_import_surface", v3d)
+        self.assertEqual(v3d, names(ROOT / "malum-vk/plugin/gpu_device.h"))
+
     def test_copy_plans_above_4_gigabytes(self):
         cc = shutil.which("clang")
         if not cc:

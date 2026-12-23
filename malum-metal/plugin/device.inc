@@ -131,7 +131,7 @@ static id rv_addon_desktop_device(mach_port_t port) {
     /* The 3D/2D engine context (about 10 MB of GPU buffers) serves WindowServer's compositor and
      * the experimental application render passes (MALUM_METAL_APP); application compute
      * pipelines use mfcs, which allocates on first use. */
-    if (!gDev.hwCtx.initialized && !getenv("MALUM_CPU_ONLY") &&
+    if (RV_GPU_DIRECT_RENDERER && !gDev.hwCtx.initialized && !getenv("MALUM_CPU_ONLY") &&
         (gDev.isWindowServer || getenv("MALUM_METAL_APP"))) {
         if (gDev.iprev && malum_initialize(&gDev.hwCtx, gDev.conn, &info)) {
             char msg[96];
@@ -190,13 +190,12 @@ static id rv_addon_desktop_device(mach_port_t port) {
     if (!sArch) sArch = [[MalumV3DArchitecture alloc] init];
     return sArch;
 }
-- (NSString *)vendorName { return [NSString stringWithUTF8String:"Broadcom"]; }
-- (NSString *)familyName { return [NSString stringWithUTF8String:"VideoCore VII"]; }
+- (NSString *)vendorName { return [NSString stringWithUTF8String:RV_GPU_VENDOR]; }
+- (NSString *)familyName { return [NSString stringWithUTF8String:RV_GPU_FAMILY]; }
 - (NSString *)productName {
-    if (!gDev.ver) return [NSString stringWithUTF8String:"Broadcom VideoCore VII"];
+    if (!gDev.ver) return [NSString stringWithUTF8String:RV_GPU_PRODUCT];
     char name[80];
-    snprintf(name, sizeof(name), "Broadcom VideoCore VII (V3D %u.%u.%u)", gDev.ver / 10, gDev.ver % 10,
-             gDev.iprev);
+    rv_gpu_product(name, sizeof(name), gDev);
     return [NSString stringWithUTF8String:name];
 }
 /* Such an attachment can be cleared and tested but not loaded or stored here (rp_zs_attachment), and an

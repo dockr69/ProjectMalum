@@ -94,6 +94,7 @@ extern "C" void malum_fake_surface(uint64_t bytes) {
     need_fixture();
     g_surface_bytes = int64_t(bytes);
 }
+extern "C" void malum_fake_surface_id(uint32_t id) { g_surface_id = id; } /* in place of 7 */
 extern "C" int malum_fake_surface_refs(void) { return g_surface_refs; }
 extern "C" uint64_t malum_fake_surface_iova(void) { return g_surface_iova; }
 /* how often the mapped buffers (command streams among them) hold `iova` as two dwords followed by `next` */

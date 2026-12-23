@@ -1,8 +1,8 @@
 /* gpu_device.h - what the plug-in asks of the GPU's kernel driver itself: buffers, surface imports, copies and the
  * display. Everything else reaches the GPU through mfcs.h and mfws.h.
  *
- * This is the V3D's version: each function is one request to its user client (malum-kext/v3d_jobs.h). Another
- * back end brings the same functions; nothing in plugin/ names a request itself. They return the kernel's answer
+ * This is the V3D's version: each function is one request to its user client (malum-kext/v3d_jobs.h). The A690's
+ * is malum-vk/plugin/gpu_device.h (MALUM_GPU_VULKAN); nothing in plugin/ names a request itself. They return the kernel's answer
  * as it came, because the callers tell some refusals apart.
  *
  * A request reads its words from the caller's variables, and the functions are always inlined: the plug-in is
@@ -19,6 +19,20 @@
 #include "../transfer.h"
 
 #define RV_GPU_CALL static inline __attribute__((always_inline))
+
+/* --- what it is ---------------------------------------------------------- */
+
+#define RV_GPU_DIRECT_RENDERER 1 /* renderer/, for WindowServer and MALUM_METAL_APP */
+#define RV_GPU_WS_AIR 1          /* rv_ws_air_mode without a choice made by the user */
+#define RV_GPU_VENDOR "Broadcom"
+#define RV_GPU_FAMILY "VideoCore VII"
+#define RV_GPU_PRODUCT "Broadcom VideoCore VII"
+#define RV_GPU_ARCHITECTURE "broadcom_v3d71"
+#define rv_gpu_product(name, size, info)                                                                     \
+    snprintf(name, size, "Broadcom VideoCore VII (V3D %u.%u.%u)", (info).ver / 10, (info).ver % 10,          \
+             (info).iprev)
+/* Depth32Float_Stencil8 (mfrp_zs_pitch): the bytes of 'rows' depth rows of an image with this pitch */
+#define RV_GPU_DEPTH_BYTES(rows, pitch) ((rows) * (pitch) / 2)
 
 /* --- buffers ------------------------------------------------------------- */
 
@@ -81,36 +95,7 @@ RV_GPU_CALL kern_return_t rv_gpu_copy(mach_port_t conn, const RvGpuCopy *c, uint
     return IOConnectCallMethod(conn, MALUM_SUBMIT_TFU, NULL, 0, c, sizeof(*c), us, count, NULL, NULL);
 }
 
-/* --- display (WindowServer) ---------------------------------------------- */
-
-/* The display driver shows the swaps' surfaces itself: asked for version 2, a kernel that can answers 2. */
-RV_GPU_CALL kern_return_t rv_gpu_display_swaps(mach_port_t conn, const uint64_t *version, uint64_t *answer,
-                                               uint32_t *count) {
-    return IOConnectCallScalarMethod(conn, MALUM_ENABLE_DISPLAY_SWAPS, version, 1u, answer, count);
-}
-/* A scanout buffer that is not on screen. in: timeout in us, buffers this process can map (inputs 1: an older
- * kernel, without the second). out: index, GPU address, size, index on screen, handle (*count 4: no handle). */
-RV_GPU_CALL kern_return_t rv_gpu_scanout_acquire(mach_port_t conn, const uint64_t in[2], uint32_t inputs,
-                                                 uint64_t out[5], uint32_t *count) {
-    return IOConnectCallScalarMethod(conn, MALUM_ACQUIRE_SCANOUT, in, inputs, out, count);
-}
-/* Show that buffer from the next frame on. out: the frame's number, if *count is still 1. */
-RV_GPU_CALL kern_return_t rv_gpu_scanout_flip(mach_port_t conn, const uint64_t *index, uint64_t out[1],
-                                              uint32_t *count) {
-    return IOConnectCallScalarMethod(conn, MALUM_FLIP_SCANOUT, index, 1, out, count);
-}
-/* Converting a surface straight into a scanout buffer. in: operation, surface and three arguments; operations 0
- * and 3 hand out a buffer (width, height, pitch -> index, GPU address, size, handle; bit 8 of the index: nobody
- * knows what the buffers hold), 1 shows it once a job is done (index, job), 2 gives it back (index), 4 says which
- * display the surface covers. inputs 6: the display comes last. */
-RV_GPU_CALL kern_return_t rv_gpu_scanout_direct(mach_port_t conn, const uint64_t *in, uint32_t inputs,
-                                                uint64_t *out, uint32_t *count) {
-    return IOConnectCallScalarMethod(conn, MALUM_DIRECT_SCANOUT, in, inputs, out, count);
-}
-/* A swap of a surface shows a BGRA8 buffer in its place. in: surface, buffer's handle, pitch in bytes. */
-RV_GPU_CALL kern_return_t rv_gpu_scanout_register(mach_port_t conn, const uint64_t in[3]) {
-    return IOConnectCallScalarMethod(conn, MALUM_REGISTER_SCANOUT_CONVERSION, in, 3u, NULL, NULL);
-}
+#include "gpu_display.h"
 
 /* --- queue --------------------------------------------------------------- */
 

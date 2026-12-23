@@ -103,7 +103,11 @@ extern uint32_t IOSurfaceGetPixelFormat(void *buffer);
 #include "renderer/compute.h"
 #include "renderer/texture.h"
 #include "renderer/display.h"
+#ifdef MALUM_GPU_VULKAN
+#include "../malum-vk/plugin/gpu_device.h"
+#else
 #include "plugin/gpu_device.h"
+#endif
 #include "texture_choice.h"
 #include "desktop.h"
 #include "../malum-kext/addon_slot.h"

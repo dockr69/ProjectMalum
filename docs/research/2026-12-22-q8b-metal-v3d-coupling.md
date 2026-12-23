@@ -90,7 +90,7 @@ Our own PM4 code stays for what it is good at: first contact on the board and te
    translator and LLVM goes through the same linker and conversion (43.8 MB, not stripped). Loading the arm64e half into
    a system process is untested.
 3. **Both GPUs in one bundle.** Both use the same Mesa version now, but whether one binary can hold V3D and Turnip or
-   the Q8B gets its own bundle is open. A separate bundle keeps the Pi 5 output untouched.
+   the Q8B gets its own bundle was open; it now does. A separate bundle keeps the Pi 5 output untouched.
 4. **IOSurfaces** as Vulkan memory: answered on the host, see "IOSurfaces as Vulkan memory" below.
 
 ## IOSurfaces as Vulkan memory
@@ -204,30 +204,44 @@ A back end implements the functions of three headers. The V3D is the only one so
   them and kernel requests in `plugin/*.inc`. `tests/graphics/test_gpu_device.c` checks selector and arguments of each
   request.
 
-### What remains before a second back end fits
+### The second back end is in
 
-1. **GPU addresses: done.** `mf_gpu_va` (`malum-air2v3d/runtime/mf_gpu_va.h`) has 32 bits, or 64 with `MF_GPU_VA64`. The
-   Pi 5 bundle is byte-identical to the one before. With 64 bits the plug-in compiles without an address being cut,
-   except where `V3D_VA` marks code only the V3D runs. That build has not been linked or run yet.
-2. **The V3D's memory layouts show through `mfcs.h`:** 4x textures (`MFCS_TEX_2D_MS`, rows twice as wide and twice as
-   many) and the stencil plane (`mfrp_zs_pitch`, `mfrp_s8_pitch`). `device.inc` sizes textures by them. A second back
-   end needs a function that returns size and pitch.
-   Since upstream's `rv_tex_plane_move` (`plugin/surfaces.inc`) also the CPU copies of Depth32Float_Stencil8: it
-   expects the depth rows at half the pitch and the stencil image behind half the memory, the back end has them at
-   4/5 (`mfrp_zs_pitch`).
-3. **The direct renderer** (`gDev.hwCtx`, the callers listed above) and its tiled sampling copy
-   (`malum_tex_ensure_uif_va`, `malum_upload_texture`) are still called from `plugin/`.
-4. **Opening the device:** `malum_probe_gpu` accepts only V3D 7.1, and `MalumGpuInfo` is the V3D's answer. Limits and
-   names reported to applications are those of the V3D.
-5. **Link-time leftovers:** the plug-in declares `mf_waitstat_frame` and `mf_waitstat_set_extra` (statistics,
-   `v3d/mfv3d.h`) itself, and `struct mfcs_perf_frame` has counters named after CSD and TFU. Another back end can fill
-   or stub them.
-6. **Choosing the back end:** `build_malum_metal.py` always links the V3D libraries and includes the V3D's
-   `gpu_device.h`. Whether the Q8B gets its own bundle is still open (see above).
+`build_malum_metal.py --gpu vulkan` builds the plug-in with Turnip, the Vulkan back end and 64-bit addresses, as a
+bundle of its own (`build/malum-metal-vulkan`, arm64 and arm64e, 88 MB). The Pi 5 bundle is byte-identical to before.
+
+- **Two kernel services.** The plug-in's connection leads to the service it was loaded for, which has the display
+  (`q8b_cpu_accel.cpp`, boot-arg `malum_ws_cpu=1`). Buffers, surfaces and copies go to the Vulkan back end, whose driver
+  opens `MalumA690Accelerator` itself. So the A690 service needs no display calls and no `MetalPluginName`.
+- **Without a GPU** every buffer is refused and the plug-in goes on in host memory. The answer is asked for once per
+  process: a GPU that comes up later is used by processes started after that.
+- **An IOSurface** is imported with its own pages. Its CPU caches are cleaned before and after every job that uses it.
+- **The desktop** has no compositor written by hand (`mfws.h` answers "off"): WindowServer's pipelines run from their AIR
+  (`RV_GPU_WS_AIR`), and what cannot is drawn by the CPU.
+- What differs between the machines is in the two `gpu_device.h` files: names, the direct renderer (off), the depth
+  rows of Depth32Float_Stencil8. A test keeps their function names the same.
+
+Checked with `malum-vk/plugin/build_plugin_test.sh`, which drives the whole plug-in through Metal's API on a Mac:
+
+| Run | Result |
+|---|---|
+| on Lavapipe, compared with this Mac's GPU: compute, heap, blits, mipmaps, depth/stencil copies, a texture kernel, blended textured draws, an IOSurface target | 9 of 9 the same (colours within 1 of 255) |
+| `--fake`: real Turnip on the fake A690 | 9 of 9 accepted and ended; nothing is executed there |
+| `--bundle`: the finished bundle, no A690 | loads; memory works, a copy and a pipeline are refused with a reason |
+
+**Not run:** the bundle in WindowServer, and anything on an A690.
+
+Left:
+
+1. 4x textures, layered rendering, tile and SIMD functions: the back end refuses them. `device.inc` still sizes 4x
+   textures as the V3D stores them.
+2. Limits reported to applications are the V3D's.
+3. Every pass copies its textures into images and back, and waits. Correct, but not fast.
+4. Pictures reach the screen by a CPU copy: there is no scanout buffer the GPU can write.
+5. Messages still say "V3D" in places, and the device is called Adreno 690 also when no GPU was found.
 
 ## What follows for the tasks
 
-- **D3:** the cut is made and addresses can have 64 bits; the rest of the list above is left.
+- **D3:** the plug-in runs on both back ends; what the second one lacks is listed above.
 - **D4:** mostly answered. ir3 comes with Turnip, and one Mesa version serves both. What is left is vertex and fragment
   functions.
 - **D6:** done, see "The plug-in's own programs". The four embedded kernels run through the new back end; the fixed
