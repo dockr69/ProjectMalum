@@ -67,7 +67,12 @@ static bool image(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i, nir_int
         d = &nir_build_deref_array(b, nir_instr_as_deref(nir_def_instr(d)), n)->def;
         nir_src_rewrite(&i->src[level], nir_imm_int(b, 0));
     }
+    /* The two intrinsics keep the type at different places; without one ir3 writes floats as integers. */
     i->intrinsic = op;
+    if (op == nir_intrinsic_image_deref_store)
+        nir_intrinsic_set_src_type(i, t);
+    else
+        nir_intrinsic_set_dest_type(i, t);
     nir_src_rewrite(&i->src[0], d);
     return true;
 }
