@@ -1578,7 +1578,19 @@ static inline const uint8_t *rv_enc_vbuf(MalumV3DRenderCommandEncoder *e, NSUInt
     rv_tex_sync_for_cpu(tex0);
     rv_tex_sync_for_cpu(tex1);
     uint32_t tris = 0;
-    if (R.clipX0 < R.clipX1 && R.clipY0 < R.clipY1) {
+#if MALUM_CPU_COMPOSITOR
+    const int banded = !rv_off_word("bands");
+    if (banded) {
+        /* shared surfaces can be mapped uncached; the other textures are ordinary memory */
+        const unsigned slow = (tex0 && rv_ws_surface_id(tex0) ? 1u : 0u) |
+                              (tex1 && rv_ws_surface_id(tex1) ? 2u : 0u) |
+                              (rv_ws_surface_id(_colorTex) ? 4u : 0u);
+        tris = rv_raster_draw(&R, verts, vok, cnt, pt == 3u, slow);
+    }
+#else
+    const int banded = 0;
+#endif
+    if (!banded && R.clipX0 < R.clipX1 && R.clipY0 < R.clipY1) {
         if (pt == 3u) {
             for (NSUInteger k = 0; k + 2 < cnt; k += 3) {
                 if (!vok[k] || !vok[k + 1] || !vok[k + 2]) continue;

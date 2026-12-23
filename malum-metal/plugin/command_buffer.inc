@@ -1286,8 +1286,11 @@ static int malum_present_timing_fd(void) {
                 scanCpu, gDisplay.mode.pitch, gDisplay.mode.size, gDisplay.mode.width, gDisplay.mode.height,
                 80};
 #if MALUM_CPU_COMPOSITOR
-            present_texture(target, _presentTex, (MalumLayer){fitX, fitY, fitW, fitH},
-                            (MalumClip){0, 0, gDisplay.mode.width, gDisplay.mode.height});
+            const uint64_t presentStart = mach_absolute_time();
+            gPresentPixels = present_texture(target, _presentTex, (MalumLayer){fitX, fitY, fitW, fitH},
+                                             (MalumClip){0, 0, gDisplay.mode.width, gDisplay.mode.height},
+                                             gDisplay.mode.generation);
+            gPresentTicks = mach_absolute_time() - presentStart;
 #else
             composite_texture(target, _presentTex, (MalumLayer){fitX, fitY, fitW, fitH},
                               (MalumClip){0, 0, gDisplay.mode.width, gDisplay.mode.height}, false);
@@ -1452,6 +1455,12 @@ static int malum_present_timing_fd(void) {
                        _presentRank, gapMs, gRvStatDraws, gRvStatTris, (unsigned long long)gRvStatPixels,
                        gRvStatSkips, gRvStatLegacy, ms);
                 sPrevPresentTick = nowTick;
+#if MALUM_CPU_COMPOSITOR
+                RV_LOG("  shown in %.2fms, %llu of %llu display pixels written",
+                       (double)gPresentTicks * (double)sTb.numer / (double)sTb.denom / 1e6,
+                       (unsigned long long)gPresentPixels,
+                       (unsigned long long)gDisplay.mode.width * gDisplay.mode.height);
+#endif
                 for (int i = 0; i < gRvSkipCount; ++i)
                     RV_LOG("  skipped %s x%u on %ux%u", gRvSkipTab[i].name, gRvSkipTab[i].n,
                            (unsigned)gRvSkipTab[i].w, (unsigned)gRvSkipTab[i].h);

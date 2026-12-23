@@ -11,6 +11,16 @@ unsigned refused_requests(void);
 unsigned refused_requests(void) {
     return refused;
 }
+/* A display for bench_windowserver.m: until it is set, there is none. */
+static struct {
+    uint8_t *memory;
+    uint32_t width, height, pitch;
+} display;
+void made_up_display(uint8_t *memory, uint32_t width, uint32_t height, uint32_t pitch);
+void made_up_display(uint8_t *memory, uint32_t width, uint32_t height, uint32_t pitch) {
+    display.memory = memory;
+    display.width = width, display.height = height, display.pitch = pitch;
+}
 #ifdef INTERPOSE
 #define NAME(f) my_##f
 #define PASS(ours, f, ...)                                                                                   \
@@ -53,6 +63,13 @@ static kern_return_t request(uint32_t selector, uint64_t *out, uint32_t *nout, v
         memset(out, 0, (*nout = MALUM_QUEUE_WORDS) * sizeof *out);
         return KERN_SUCCESS;
     }
+    if (selector == MALUM_FRAMEBUFFER_INFO && display.memory && out && *nout >= 5) {
+        const uint64_t info[5] = {1, display.width, display.height, display.pitch,
+                                  (uint64_t)display.pitch * display.height};
+        memcpy(out, info, sizeof info);
+        *nout = 5;
+        return KERN_SUCCESS;
+    }
     refused++;
     return UNSUPPORTED;
 }
@@ -82,7 +99,12 @@ kern_return_t NAME(IOConnectMapMemory64)(io_connect_t c, uint32_t type, task_por
                                          mach_vm_address_t *address, mach_vm_size_t *size,
                                          IOOptionBits options) {
     PASS(c == CONNECTION, IOConnectMapMemory64, c, type, task, address, size, options);
-    (void)type, (void)task, (void)address, (void)size, (void)options;
+    (void)task, (void)options;
+    if (type == MALUM_FB_PRIMARY && display.memory) {
+        *address = (mach_vm_address_t)(uintptr_t)display.memory;
+        *size = (mach_vm_size_t)display.pitch * display.height;
+        return KERN_SUCCESS;
+    }
     refused++;
     return UNSUPPORTED;
 }

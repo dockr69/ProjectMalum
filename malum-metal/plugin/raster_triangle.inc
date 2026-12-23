@@ -296,6 +296,11 @@ static void rv_raster_tri(RvRaster *R, const RvVert *a, const RvVert *b, const R
                 continue;
             }
         }
+#if MALUM_CPU_COMPOSITOR
+        if (constColor &&
+            rv_raster_row(R, row, px0, n, u0, v0, du0x, dv0x, solid, (uint32_t[]){cmr, cmg, cmb, cma}))
+            continue;
+#endif
         for (int i = 0; i < n; ++i) {
             int px = px0 + i;
             uint32_t mr, mg, mb, ma;

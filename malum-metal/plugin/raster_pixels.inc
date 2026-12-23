@@ -162,6 +162,9 @@ typedef struct {
         glassMlc;  /* RV_FS_GLASS_TEX: GlassBackgroundUniformsExt face_color_matrix_max_luma_complement @16 */
     int glassCmOk; /* RV_FS_GLASS_TEX: 1 if glassCm/glassOp decoded validly */
     uint64_t pixels;
+#if MALUM_CPU_COMPOSITOR
+    struct RvLines *lines; /* scratch for whole rows (raster_rows.inc), or NULL */
+#endif
 } RvRaster;
 
 static inline int rv_source_over(const RvRaster *r) {

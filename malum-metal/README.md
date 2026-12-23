@@ -103,6 +103,19 @@ boot-arg names and translates them. The first start after the update is slower, 
   Selector 9 reports generation, width, height, pitch and size. Check the generation again after mapping: a
   buffer snapshot can differ from the plane on screen.
 
+## Drawing without a GPU
+
+With `MALUM_CPU_COMPOSITOR=1` (the Vulkan build's default) WindowServer's draws run on all cores in bands of rows
+([raster_bands.inc](plugin/raster_bands.inc)), with whole rows of the common draws vectorised
+([raster_rows.inc](plugin/raster_rows.inc)). Shared surfaces are read through a copy in ordinary memory.
+[present.h](present.h) writes only what changed since the last picture, plus 1/64 of the display each time, so that
+anything else that drew there disappears again. The pixels are those of the serial code; a Pi 5 build has none of this.
+The compositor log has a `shown in` line for each frame with the time and size of the present.
+
+`tests/graphics/test_bands.c` and `test_present.c` compare with the serial code; `tests/graphics/bench_desktop.c`
+times both. `malum-vk/plugin/bench_windowserver.sh OLD.bundle NEW.bundle` runs frames through two finished bundles on
+a Mac and compares the display after each. Times on a Mac do not carry over to a board.
+
 ## Verification
 
 Run these after building. The AIR and Metal tests need access to the Metal compiler service. The last suite's
