@@ -94,7 +94,9 @@ typedef efi_status (*efi_pci_io_config)(efi_pci_io *self, uint32_t width, uint32
                                         void *buffer);
 struct efi_pci_io {
     void *poll_mem, *poll_io;
-    void *mem_read, *mem_write, *io_read, *io_write;
+    efi_status (*mem_read)(efi_pci_io *self, uint32_t width, uint8_t bar_index, uint64_t offset, uint64_t count,
+                           void *buffer);
+    void *mem_write, *io_read, *io_write;
     efi_pci_io_config pci_read, pci_write;
     void *copy_mem, *map, *unmap, *allocate_buffer, *free_buffer, *flush;
     efi_status (*get_location)(efi_pci_io *self, uint64_t *segment, uint64_t *bus, uint64_t *device,

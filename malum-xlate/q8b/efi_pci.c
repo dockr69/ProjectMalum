@@ -65,15 +65,17 @@ static int pci_bar_number(efi_pci_io *io, uint32_t index) {
     return reg == index ? number : -1;
 }
 
-/* The SC8280XP's PCIe controllers with something behind them on the Q8B, by segment (board DTB: linux,pci-domain,
- * reg "atu"; ranges: the CPU address of their 256 MiB memory window at bus 0x40000000) and their register blocks in GCC
- * (gcc-sc8280xp.c). */
+/* The SC8280XP's PCIe controllers with something behind them on the Q8B, by segment: register block in GCC
+ * (gcc-sc8280xp.c), and config space (ECAM) and the 256 MiB memory window at bus 0x40000000 as the CPU sees them
+ * (board DTB reg "config" and ranges; Radxa's BIOS 260818 has the same numbers). */
 #define SC8280XP_ROOT_PORT 0x010e17cbU
+#define PCI_WINDOW_BUS 0x40000000ULL
+#define PCI_WINDOW_SIZE 0x10000000ULL
 static const struct pci_controller {
-    uint64_t seg, atu, gcc, window;
+    uint64_t seg, gcc, ecam, window;
 } kControllers[] = {
-    {2, 0x3c001000, 0x0019d000, 0x510000000}, /* pcie@1c20000, 2A: M.2 */
-    {4, 0x34001000, 0x001a0000, 0x490000000}, /* pcie@1c10000, 3A: QPS615 Ethernet */
+    {2, 0x0019d000, 0x500000000, 0x510000000}, /* pcie@1c20000, 2A: M.2 */
+    {4, 0x001a0000, 0x480000000, 0x490000000}, /* pcie@1c10000, 3A: QPS615 Ethernet */
 };
 
 static uint32_t mmio32(uint64_t at) { return *(volatile const uint32_t *)(uintptr_t)at; }
@@ -107,46 +109,11 @@ static int pci_is_sc8280xp(uint64_t want) {
     return known[want] == 2;
 }
 
-static uint64_t atu_at(const struct pci_controller *c, uint32_t region) {
-    return c->atu + (uint64_t)region * MQ8B_ATU_STRIDE;
-}
-
-static void atu_read(const struct pci_controller *c, uint32_t region, uint32_t w[MQ8B_ATU_WORDS]) {
-    for (uint32_t i = 0; i < MQ8B_ATU_WORDS; ++i)
-        w[i] = mmio32(atu_at(c, region) + 4U * i);
-}
-
-/* Opens the DTB's memory window in the last region that is free and exists (its registers keep what is written).
- * Like Linux: everything first, the enable bit last. */
-static int atu_open(const struct pci_controller *c, struct mq8b_atu *r) {
-    uint32_t want[MQ8B_ATU_WORDS], got[MQ8B_ATU_WORDS];
-    *r = (struct mq8b_atu){.base = c->window, .limit = c->window + 0x0fffffffULL, .target = 0x40000000ULL};
-    mq8b_atu_encode(r, want);
-    for (uint32_t n = MQ8B_ATU_REGIONS; n-- > 0;) {
-        static const uint8_t order[] = {2, 3, 4, 5, 6, 0, 1};
-        atu_read(c, n, got);
-        if (got[1] >> 31) continue; /* in use */
-        for (size_t i = 0; i < sizeof(order); ++i)
-            *(volatile uint32_t *)(uintptr_t)(atu_at(c, n) + 4U * order[i]) = want[order[i]];
-        __asm__ volatile("dsb sy");
-        for (int tries = 0; tries < 10; ++tries) {
-            struct mq8b_atu now;
-            atu_read(c, n, got);
-            if (mq8b_atu_decode(got, &now) && now.base == r->base && now.limit == r->limit && now.target == r->target) {
-                out_kv(" [opened iATU region ", n);
-                out("]");
-                return 0;
-            }
-            g_bs->stall(1000);
-        }
-    }
-    return -1;
-}
-
 /* Radxa's UEFI reports bus addresses with translation 0, but the CPU reaches them elsewhere (the M.2 slot: bus
- * 0x40000000 is CPU 0x510000000), and an access to the bus address itself stops the SoC. Takes the mapping from the
- * controller, or opens the one of the DTB: UEFI may leave none. 0 if *cpu is right or was corrected, else -1. */
-static int pci_bus_to_cpu(efi_pci_io *io, uint64_t *cpu, uint64_t size) {
+ * 0x40000000 is CPU 0x510000000), and an access to the bus address itself stops the SoC. Takes the controller's
+ * window, and only if it is proven: the BAR's first register reads the same there as through UEFI. `number` is the
+ * BAR as EFI_PCI_IO counts. 0 if *cpu is right or was corrected, -1 with the reason printed if not. */
+static int pci_bus_to_cpu(efi_pci_io *io, uint8_t number, uint64_t *cpu, uint64_t size) {
     uint64_t seg, bus, dev, fn;
     if (io->get_location(io, &seg, &bus, &dev, &fn)) return -1;
     if (!pci_is_sc8280xp(seg)) return 0;
@@ -157,25 +124,32 @@ static int pci_bus_to_cpu(efi_pci_io *io, uint64_t *cpu, uint64_t size) {
         out(c ? " [controller without power or clocks]" : " [unknown controller]");
         return -1;
     }
-    struct mq8b_atu r;
-    uint64_t at = 0;
-    int overlap = 0;
-    for (uint32_t n = 0; n < MQ8B_ATU_REGIONS && !at; ++n) {
-        uint32_t w[MQ8B_ATU_WORDS];
-        atu_read(c, n, w);
-        const int memory = mq8b_atu_decode(w, &r);
-        if (w[1] >> 31) {
-            out_kv("\n[Q8B] G10  iATU region ", n);
-            out_kv(" ctrl ", w[0]);
-            out_kv(" cpu ", r.base);
-            out_kv("..", r.limit);
-            out_kv(" bus ", r.target);
-            overlap |= r.base <= c->window + 0x0fffffffULL && r.limit >= c->window;
-        }
-        if (memory) at = mq8b_atu_cpu(&r, *cpu, size);
+    if (*cpu < PCI_WINDOW_BUS || size > PCI_WINDOW_SIZE || *cpu - PCI_WINDOW_BUS > PCI_WINDOW_SIZE - size) {
+        out(" [outside the controller's window]");
+        return -1;
     }
-    if (!at && !overlap && !atu_open(c, &r)) at = mq8b_atu_cpu(&r, *cpu, size);
-    if (!at) return -1;
+    const uint64_t at = c->window + (*cpu - PCI_WINDOW_BUS);
+    uint32_t firmware = 0;
+    if (io->attributes(io, EFI_PCI_IO_ATTRIBUTE_OPERATION_ENABLE, EFI_PCI_IO_ATTRIBUTE_MEMORY, 0) ||
+        io->mem_read(io, EFI_PCI_IO_WIDTH_UINT32, number, 0, 1, &firmware) || firmware == 0xffffffffU) {
+        out(" [UEFI cannot read it]");
+        return -1;
+    }
+    out_kv(" [first register ", firmware);
+    out_kv(" through UEFI; config space at ", c->ecam);
+    g_bs->stall(100000); /* let the UART drain: a wrong address ends here */
+    const uint32_t root = mmio32(c->ecam);
+    out_kv(" reads ", root);
+    if (root != SC8280XP_ROOT_PORT) {
+        out(", not the root port]");
+        return -1;
+    }
+    out_kv("; at ", at);
+    g_bs->stall(100000);
+    const uint32_t direct = mmio32(at);
+    out_kv(" reads ", direct);
+    out("]");
+    if (direct != firmware) return -1;
     *cpu = at;
     return 0;
 }
@@ -210,10 +184,10 @@ static int pci_mem_bar(efi_pci_io *io, uint8_t index, uint64_t *cpu, uint64_t *s
         return -1;
     }
     if (bar == MQ8B_BAR_CORRECTED) out(" (AddrRangeMin was the device address: corrected)");
-    if (pci_bus_to_cpu(io, cpu, *size)) {
+    if (pci_bus_to_cpu(io, (uint8_t)number, cpu, *size)) {
         out(name);
         out_kv(" bus ", *cpu);
-        out(": no window of the PCIe controller reaches it: skipped\n");
+        out(": not proven reachable: skipped\n");
         return -1;
     }
     out(name);

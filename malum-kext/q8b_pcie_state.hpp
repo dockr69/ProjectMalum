@@ -2,7 +2,7 @@
 /* Is the PCIe controller behind a BAR on? The SC8280XP never answers an access to a controller without power or
  * clocks, or to a device whose link is down, and the whole SoC stops. So the NVMe and Ethernet drivers ask here
  * before their first BAR access. Facts: gcc-sc8280xp.c (GDSCR bit 31 PWR_ON, CBCR bit 31 CLK_OFF, the same
- * offsets for both controllers) and the board DTB (dbi, windows). Free of kernel calls (host-tested);
+ * offsets for both controllers) and the board DTB (config space, windows). Free of kernel calls (host-tested);
  * q8b_pcie.hpp does the reads. */
 #include <stdint.h>
 
@@ -11,15 +11,16 @@ namespace malum::q8b_pcie {
 struct Controller {
     const char *name;
     uint64_t gcc;    /* its register block in GCC, physical */
-    uint64_t dbi;    /* the root port's config space */
+    uint64_t ecam;   /* config space; the root port is at its start */
     uint64_t window; /* CPU addresses of its memory windows, 1 GiB from here */
 };
 inline constexpr uint64_t kWindowSize = 0x40000000;
 inline constexpr Controller kControllers[] = {
-    {"pcie2a (M.2)", 0x0019d000, 0x3c000000, 0x500000000},
-    {"pcie3a (Ethernet)", 0x001a0000, 0x34000000, 0x480000000},
+    {"pcie2a (M.2)", 0x0019d000, 0x500000000, 0x500000000},
+    {"pcie3a (Ethernet)", 0x001a0000, 0x480000000, 0x480000000},
 };
 inline constexpr uint32_t kGdscr = 0x04, kSlaveQ2aCbcr = 0x10, kSlaveCbcr = 0x14, kCfgCbcr = 0x24, kAuxCbcr = 0x28;
+inline constexpr uint32_t kRootPortId = 0x010e17cb;
 inline constexpr uint32_t kLinkStatus = 0x80; /* DesignWare: PCIe capability at 0x70, link control/status at + 0x10 */
 
 /* nullptr for an address outside both windows. */

@@ -24,8 +24,8 @@ inline bool reachable(const char *tag, uint64_t bar) noexcept {
         klog("%s BAR 0x%llx is in no PCIe window of the SC8280XP: not touched\n", tag, bar);
         return false;
     }
-    MmioRegion gcc, dbi;
-    if (!gcc.map(c->gcc, 0x100) || !dbi.map(c->dbi, 0x100)) {
+    MmioRegion gcc, root;
+    if (!gcc.map(c->gcc, 0x100) || !root.map(c->ecam, 0x100)) {
         klog("%s cannot map the registers of %s\n", tag, c->name);
         return false;
     }
@@ -37,7 +37,11 @@ inline bool reachable(const char *tag, uint64_t bar) noexcept {
         klog("%s %s is off after the firmware (problems 0x%x): not touched\n", tag, c->name, p);
         return false;
     }
-    const uint32_t status = dbi.rd32(kLinkStatus);
+    if (const uint32_t id = root.rd32(0); id != kRootPortId) {
+        klog("%s %s root port reads 0x%08x: not touched\n", tag, c->name, id);
+        return false;
+    }
+    const uint32_t status = root.rd32(kLinkStatus);
     klog("%s %s link status 0x%08x: %s\n", tag, c->name, status, link_up(status) ? "up" : "down, not touched");
     return link_up(status);
 }
