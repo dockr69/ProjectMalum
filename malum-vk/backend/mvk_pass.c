@@ -29,6 +29,8 @@ struct mfrp_pass {
     struct mfrp_output output;
     bool open;  /* the segment is rendering */
     bool drawn; /* something, since the segment began */
+    bool wrote; /* a draw may have written to buffers */
+    bool read;  /* the last draw read the targets */
 };
 
 /* What nobody cares for is cleared to 0: a new image holds what the GPU's memory held before, whoever's it was. */
@@ -43,7 +45,7 @@ static VkClearColorValue clear_value(const struct mvk_format *f, const double c[
         else if (f->type == MVK_SINT)
             v.int32[i] = c[i] <= -2147483648.0 ? INT32_MIN : c[i] >= 2147483647.0 ? INT32_MAX : (int32_t)c[i];
         else
-            v.float32[i] = (float)c[i];
+            v.float32[i] = f->mtl == MVK_XR && i < 3 ? (float)(c[i] * 510 + 384) / 1023 : (float)c[i];
     }
     return v;
 }
@@ -284,14 +286,16 @@ int mfrp_pass_set_zs_store(struct mfrp_pass *p, uint8_t stencil, uint8_t store) 
 }
 
 /* --- draws --------------------------------------------------------------- */
-static struct mvk_variant_key variant_key(const struct mfrp_draw_state *st, uint8_t primitive) {
+static struct mvk_variant_key variant_key(const struct mfrp_draw_state *st, uint8_t primitive, bool pending) {
     struct mvk_variant_key k;
     memset(&k, 0, sizeof k); /* compared with memcmp */
-    k.storage[0] = mvk_storage_mask(&st->pipeline->stage[0].info, st->vs.buffers);
+    k.storage[0] = mvk_storage_mask(&st->pipeline->stage[0], st->vs.buffers, pending);
     if (st->pipeline->stage[1].nir)
-        k.storage[1] = mvk_storage_mask(&st->pipeline->stage[1].info, st->fs.buffers);
+        k.storage[1] = mvk_storage_mask(&st->pipeline->stage[1], st->fs.buffers, pending);
     k.srgb[0] = mvk_srgb_mask(&st->pipeline->stage[0], st->vs.textures);
     k.srgb[1] = mvk_srgb_mask(&st->pipeline->stage[1], st->fs.textures);
+    k.xr[0] = mvk_xr_mask(&st->pipeline->stage[0], st->vs.textures);
+    k.xr[1] = mvk_xr_mask(&st->pipeline->stage[1], st->fs.textures);
     k.topology = primitive == 0 ? 0 : primitive < 3 ? 1 : 2;
     k.lines = st->fill_lines != 0;
     k.depth_clamp = st->depth_clamp != 0;
@@ -370,6 +374,21 @@ static bool memory_of(struct mfrp_pass *p, const struct mfcs_buffer *b, VkBuffer
     *size = bo.size - at;
     return true;
 }
+/* Turnip keeps the order only among draws that read the targets themselves. Between those and the others, either way: */
+static void order_targets(VkCommandBuffer cb) {
+    const VkPipelineStageFlags2 stages =
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    const VkMemoryBarrier2 m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                NULL,
+                                stages,
+                                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                stages,
+                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT};
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                                   .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+                                                   .memoryBarrierCount = 1, .pMemoryBarriers = &m});
+}
 int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
               size_t err_size) {
     static const VkPrimitiveTopology topology[] = {
@@ -386,7 +405,7 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
          fs->indirect_texture_count) &&
         !st->indirect_bound)
         return mvk_fail(err, err_size, "%s: what its argument buffers point to is not bound", pl->name);
-    const struct mvk_variant_key key = variant_key(st, dr->primitive);
+    const struct mvk_variant_key key = variant_key(st, dr->primitive, p->wrote);
     const struct mvk_variant *v = mvk_variant_get(pl, &key, err, err_size);
     if (!v) return 0;
     VkCommandBuffer copy = p->cb[2 * p->segments - 2], cb = p->cb[2 * p->segments - 1];
@@ -394,7 +413,7 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
     for (unsigned i = 0; i < 2; i++) {
         const struct mfrp_stage_bindings *b = i ? &st->fs : &st->vs;
         const struct mvk_bindings r = {b->buffers, b->textures, b->samplers, p->view};
-        if (!mvk_bind(&p->use, &p->textures, copy, &v->set[i], &pl->stage[i].info, &r, &sets[i], err,
+        if (!mvk_bind(&p->use, &p->textures, copy, &v->set[i], &pl->stage[i], &r, &sets[i], err,
                       err_size))
             return 0;
     }
@@ -423,6 +442,9 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
         vk.CmdBindIndexBuffer(cb, buffer, offset,
                               dr->index_type ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     }
+    const bool reads = v->set[1].layout.color_reads;
+    if (p->drawn && reads != p->read) order_targets(cb);
+    p->read = reads;
     vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipeline);
     vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, v->layout, 0, 2, sets, 0, NULL);
     set_state(p, cb, st);
@@ -435,9 +457,12 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
     else
         vk.CmdDraw(cb, dr->vertex_count, dr->instance_count, dr->vertex_start, dr->base_instance);
     p->drawn = true;
+    p->wrote |= mfrp_pipeline_writes_memory(pl);
     return 1;
 }
 int mfrp_draw_ready(const struct mfrp_draw_state *st, char *err, size_t err_size) {
-    const struct mvk_variant_key key = variant_key(st, 3);
+    /* Never 0: what the plug-in draws meanwhile is an approximation, and stays on a screen that nothing changes.
+     * CoreAnimation makes its special pipelines on a thread of its own, so little is left to wait for here. */
+    const struct mvk_variant_key key = variant_key(st, 3, false);
     return mvk_variant_get(st->pipeline, &key, err, err_size) ? 1 : -1;
 }

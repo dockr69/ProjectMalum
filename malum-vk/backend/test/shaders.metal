@@ -62,6 +62,76 @@ struct Dual {
 fragment Dual f_dual(Varying in [[stage_in]]) {
     return {in.color, in.color.wzyx};
 }
+/* Two bytes of constants, alone and among others */
+fragment float4 f_half(Varying in [[stage_in]], constant half &scale [[buffer(5)]], constant half *more [[buffer(0)]]) {
+    return float4(scale, more[0], more[1], more[3]);
+}
+/* As CoreAnimation dithers */
+fragment half4 f_noise(Varying in [[stage_in]], constant half &scale [[buffer(5)]],
+                       texture2d<half> noise [[texture(9)]]) {
+    constexpr sampler s(address::repeat, filter::nearest);
+    return half4(0.5h) + (noise.sample(s, in.position.xy / 32) - half4(0.5h)) * scale;
+}
+/* As CoreAnimation draws letters: bytes of a buffer, at a place computed from values that are the same at every vertex */
+struct Letter {
+    float2 at, size;
+    float first, row;
+};
+struct LetterOut {
+    float4 position [[position]];
+    float2 in;
+    float first, row, right, bottom;
+};
+vertex LetterOut v_letter(ushort v [[vertex_id]], ushort i [[instance_id]], constant float2 &target [[buffer(2)]],
+                          const device Letter *letters [[buffer(1)]]) {
+    const float2 in = select(float2(0), letters[i].size, bool2(!(v & 1), !(v & 2)));
+    const float2 p = (letters[i].at + in) / target * 2 - 1;
+    return {float4(p.x, -p.y, 0, 1), in, letters[i].first, letters[i].row, letters[i].size.x - 1, letters[i].size.y - 1};
+}
+fragment half4 f_letter(LetterOut l [[stage_in]], const device uchar *bytes [[buffer(9)]]) {
+    const float2 p = min(floor(l.in), float2(l.right, l.bottom));
+    return half4(bytes[int(p.y * l.row + p.x + l.first)] / 255.0h);
+}
+/* The corners of a rectangle and of a smaller one inside it, from the index alone, as RenderBox makes them */
+struct Shape {
+    packed_float2 x, y, origin;
+    float inset[4];
+    float aspect;
+};
+struct ShapeOut {
+    float4 position [[position]];
+    float2 at;
+};
+vertex ShapeOut v_shape(constant Shape &s [[buffer(0)]], ushort v [[vertex_id]]) {
+    const ushort c = v & 3;
+    float2 p(c == 0 || c == 3 ? 0.0f : 1.0f, c > 1 ? 1.0f : 0.0f);
+    if (v > 3) {
+        const float4 inset(s.inset[0], s.inset[1], s.inset[2], s.inset[3]);
+        float2 by = select(float2(inset[c]), -float2(inset[c]), p > 0.5f);
+        by.x /= s.aspect;
+        p += by;
+    }
+    return {float4(fma(p.xx, float2(s.x), fma(p.yy, float2(s.y), float2(s.origin))), 0, 1), (p - 0.5f) * float2(s.aspect, 1)};
+}
+fragment float4 f_shape(ShapeOut in [[stage_in]]) {
+    return length(in.at) < 0.5f ? float4(in.at + 0.5f, 0, 1) : float4(0, 0, 1, 1);
+}
+/* A component that a comparison picks: the index has one bit */
+fragment float4 f_picked(ShapeOut in [[stage_in]], constant half4 &pick [[buffer(1)]]) {
+    const half2 two = half2(pick.xy) + half2(in.at.yx);
+    return float4(two[in.at.x > 0.13f], pick[in.at.y > 0.26f ? 1 : 0], 0, 1);
+}
+/* Single bytes, read and written by neighbours at the same time */
+kernel void k_bytes(uint i [[thread_position_in_grid]], uint l [[thread_index_in_threadgroup]],
+                    const device uchar *in [[buffer(0)]], device uchar *out [[buffer(1)]],
+                    const device packed_uchar3 *three [[buffer(2)]], device char *sign [[buffer(3)]],
+                    threadgroup uchar *shared [[threadgroup(0)]]) {
+    shared[l] = in[i * 3 + 1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[i + 1] = shared[l ^ 1] + 1;
+    const uchar3 t = three[i];
+    sign[i] = char(t.x) - char(t.y ^ t.z);
+}
 fragment float4 f_uniform(Varying in [[stage_in]], constant Uniform &u [[buffer(0)]]) {
     return in.color * u.tint + u.offset;
 }
@@ -74,6 +144,16 @@ fragment Two f_two(Varying in [[stage_in]]) {
 }
 fragment float4 f_fetch(Varying in [[stage_in]], float4 before [[color(0)]]) {
     return before.gbra * 0.5 + in.color * 0.5;
+}
+/* One draw makes a mask, the next one reads it */
+struct Mask {
+    float4 m [[color(1)]];
+};
+fragment Mask f_mask(Varying in [[stage_in]]) {
+    return {in.color.bgra};
+}
+fragment float4 f_masked(Varying in [[stage_in]], float4 before [[color(0)]], float4 m [[color(1)]]) {
+    return before.gbra * 0.5 + m * in.color * 0.5;
 }
 struct Deep {
     float4 color [[color(0)]];

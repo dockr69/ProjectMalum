@@ -249,6 +249,105 @@ static void basics(void) {
     draw(3, 0, 3);
     scene_check();
 }
+static void halves(void) {
+    static const uint16_t h[12] = {0x3400, 0x3800, 0x3a00, 0x3555, 0x3b00, 0x3700, 0x3666, 0x3999, 0x3100}, tiny = 0x1c04;
+    for (unsigned i = 0; i < 6; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "constants of two bytes at %u%s", i * 4, i == 5 ? ", as bytes" : "");
+        simple(n, "v_plain", "f_half", RGBA16F, 2);
+        struct mfrp_draw_state *st = quad(0);
+        st->fs.buffers[0].handle = st->fs.buffers[5].handle = memory(h, sizeof h);
+        st->fs.buffers[5].offset = i == 5 ? 0 : i * 4;
+        st->fs.buffers[0].offset = i == 5 ? 0 : i / 2 * 4;
+        if (i == 5) st->fs.buffers[5] = (struct mfcs_buffer){.bytes = h, .bytes_len = 2};
+        scene_check();
+    }
+    static const uint32_t f[] = {10, 12, 20, 22, 25, 70, 80, 115};
+    for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "noise of format %u", f[i]);
+        simple(n, "v_full", "f_noise", RGBA16F, 2);
+        struct mfrp_draw_state *st = draw(3, 0, 3);
+        const struct mfcs_texture t = texture(f[i], 32, 32, 0);
+        paint(&t);
+        st->fs.textures[9] = t;
+        st->fs.buffers[5] = (struct mfcs_buffer){.bytes = &tiny, .bytes_len = 2};
+        s.slack = 0.001f;
+        scene_check();
+    }
+}
+static void shapes(void) {
+    static const uint16_t index[] = {0, 4, 1, 5, 2, 6, 3, 7, 0, 4, 4, 5, 7, 6};
+    static const float shape[] = {1.75f, 0, 0, -1.75f, -0.875f, 0.875f, 0.125f, 0.125f, 0.125f, 0.125f, 1};
+    static const uint16_t pick[4] = {0x3400, 0x3800, 0x3a00, 0x3c00};
+    static const char *name[] = {"shape, its rim", "shape, its inside", "shape, both", "shape, picked components"};
+    for (unsigned i = 0; i < 4; i++) {
+        simple(name[i], "v_shape", i == 3 ? "f_picked" : "f_shape", RGBA8, 2);
+        const uint32_t constants = memory(shape, sizeof shape), indices = memory(index, sizeof index);
+        for (unsigned k = 0; k < 2; k++) {
+            if (i < 2 && k != i) continue;
+            struct mfrp_draw *d = &s.draw[s.draws].d;
+            struct mfrp_draw_state *st = draw(4, 0, k ? 4 : 10);
+            st->vs.buffers[0].handle = constants;
+            st->fs.buffers[1] = (struct mfcs_buffer){.bytes = pick, .bytes_len = sizeof pick};
+            d->indexed = 1;
+            d->index.handle = indices;
+            d->index.offset = k ? 20 : 0;
+        }
+        scene_check();
+    }
+}
+/* Places in memory that are made of values that were interpolated, and single bytes there */
+static void letters(void) {
+    static struct { float x, y, w, h, first, row; } l[64];
+    static uint8_t bytes[200000];
+    static const float target[2] = {W, H};
+    for (unsigned i = 0; i < sizeof bytes; i++) bytes[i] = (uint8_t)(i * 167 + i / 256 * 31);
+    for (unsigned k = 0; k < 4; k++) {
+        char n[64];
+        snprintf(n, sizeof n, "letters from byte %u", k * 60000);
+        simple(n, "v_letter", "f_letter", RGBA16F, 2);
+        unsigned c = 0;
+        float at = k * 60000 + k;
+        for (unsigned y = 0; y + 9 <= H; y += 9)
+            for (unsigned x = 0; x + 9 <= W && c < 64; x += 9, c++) {
+                l[c].x = x, l[c].y = y, l[c].w = 2 + (c + k) % 8, l[c].h = 5 + c % 5, l[c].first = at, l[c].row = l[c].w;
+                at += l[c].w * l[c].h;
+            }
+        struct mfrp_draw_state *st = draw(4, 0, 4);
+        s.draw[0].d.instance_count = c;
+        st->vs.buffers[1].handle = memory(l, sizeof l);
+        st->vs.buffers[2] = (struct mfcs_buffer){.bytes = target, .bytes_len = sizeof target};
+        st->fs.buffers[9].handle = memory(bytes, sizeof bytes);
+        scene_check();
+    }
+}
+/* Metal's wide 10-bit format: written with every blending that is supported, cleared, read and filtered */
+static void wide(void) {
+    static const uint8_t blend[][2] = {{1, 0}, {1, 5}, {4, 5}, {1, 1}, {1, 0}, {0, 4}, {0, 1},
+                                       {5, 5}, {2, 1}, {8, 5}, {9, 8}, {10, 1}, {4, 9}};
+    for (unsigned i = 0; i < sizeof blend / sizeof *blend; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "format 554 %s %u", i == 4 ? "cleared" : "blend", i);
+        simple(n, "v_plain", "f_color", 554, 2);
+        const double clear[4] = {0.25, -0.25, 1.25, 1};
+        memcpy(s.pass.color[0].clear, clear, sizeof clear);
+        struct mfrp_color_desc *c = &s.pipeline[0].color[0];
+        c->blend = i && i != 4;
+        c->src_rgb = c->src_a = blend[i][0];
+        c->dst_rgb = c->dst_a = blend[i][1];
+        quad(0);
+        if (i != 4) quad(1);
+        if (i > 2) s.slack = 0.01f; /* two roundings */
+        scene_check();
+    }
+    simple("format 554 sampled", "v_full", "f_sample", RGBA16F, 2);
+    struct mfrp_draw_state *st = draw(3, 0, 3);
+    st->fs.textures[0] = texture(554, 16, 16, 0);
+    st->fs.samplers[0] = (struct mfcs_sampler){.min_linear = 1, .mag_linear = 1};
+    s.slack = 0.01f;
+    scene_check();
+}
 static void blending(void) {
     /* blend factors, for colour and alpha, and operations */
     for (unsigned i = 0; i < 19 + 19 + 5; i++) {
@@ -288,6 +387,30 @@ static void blending(void) {
     quad(1);
     quad(0);
     scene_check();
+    for (unsigned size = W; size <= 256; size *= 2) {
+        char n[64];
+        snprintf(n, sizeof n, "masks between draws, %u wide", size);
+        begin(n, "v_plain", "f_mask");
+        s.pipeline[1].vs_name = "v_plain";
+        s.pipeline[1].fs_name = "f_masked";
+        for (unsigned i = 0; i < 2; i++) {
+            target(i, i ? RGBA8 : RGBA16F, 1);
+            const struct mfcs_texture t = texture(i ? RGBA8 : RGBA16F, size, size, 0);
+            paint(&t);
+            s.pass.color[i] = attachment(&t, 1);
+            s.written[i] = t;
+            vertices(i);
+        }
+        s.pass.width = s.pass.height = size;
+        s.pipeline[1].color[1].write_mask = 0;
+        for (unsigned i = 0; i < DRAWS; i++) {
+            struct mfrp_draw_state *st = quad(i / 2 % 3);
+            st->viewport[2] = st->viewport[3] = size;
+            s.draw[i].pipeline = i & 1;
+        }
+        s.slack = 0.004f;
+        scene_check();
+    }
 }
 static void depth_and_stencil(void) {
     static const uint32_t formats[] = {D32F, 250, D32FS8};
@@ -452,7 +575,7 @@ static void vertex_fetch(void) {
         st = quad(0);
         st->vs.buffers[5].handle = st->fs.buffers[0].handle = memory(data, sizeof data);
         st->vs.buffers[5].offset = 16u << i * 2;
-        st->fs.buffers[0].offset = 32;
+        st->fs.buffers[0].offset = i == 2 ? 20 : 32; /* 20: no step of any driver */
         scene_check();
     }
     for (unsigned f = 1; f < 56; f++) {
@@ -664,6 +787,28 @@ static void formats(void) {
         scene_check();
     }
 }
+/* Textures of a size that the GPU keeps in tiles, small ones are linear */
+static void large(void) {
+    static const uint32_t f[] = {1, 10, 25, 30, 55, 65, 70, 80, 90, 115, 125, 554};
+    for (unsigned i = 0; i < 2 * sizeof f / sizeof *f; i++) {
+        const uint32_t w = i & 1 ? 517 : 1100, h = i & 1 ? 301 : 40;
+        char n[64];
+        snprintf(n, sizeof n, "read %u x %u of format %u", w, h, f[i / 2]);
+        begin(n, "v_full", "f_read");
+        target(0, RGBA32F, 0);
+        const struct mfcs_texture out = texture(RGBA32F, w, h, 0), t = texture(f[i / 2], w, h, 0);
+        s.pass.color[0] = attachment(&out, 0);
+        s.pass.width = w;
+        s.pass.height = h;
+        s.written[s.textures - 1] = out;
+        paint(&t);
+        struct mfrp_draw_state *st = draw(3, 0, 3);
+        st->viewport[2] = w;
+        st->viewport[3] = h;
+        st->fs.textures[0] = t;
+        scene_check();
+    }
+}
 static void inside_a_pass(void) {
     simple("barrier", "v_plain", "f_color", BGRA8, 2);
     s.pipeline[1].vs_name = "v_full";
@@ -756,6 +901,15 @@ static void kernels(void) {
         s.slack = 0.01f;
         scene_check();
     }
+    kernel("kernel reads and writes bytes", "k_bytes", SIZE(8, 1, 1), SIZE(32, 1, 1), NULL);
+    static uint8_t bytes[1024];
+    for (unsigned k = 0; k < sizeof bytes; k++) bytes[k] = (uint8_t)noise(k);
+    s.bind.buffers[0].handle = memory(bytes, sizeof bytes);
+    s.bind.buffers[1].handle = memory(bytes, sizeof bytes);
+    s.bind.buffers[2].handle = memory(bytes, sizeof bytes);
+    s.bind.buffers[3].handle = memory(bytes, 260);
+    s.bind.threadgroup_length[0] = 32;
+    scene_check();
     kernel("kernel reads and writes one texture", "k_both", SIZE(4, 4, 1), SIZE(8, 8, 1), NULL);
     s.bind.textures[2] = s.written[s.textures++] = texture(RGBA32F, W, H, 0);
     paint(&s.bind.textures[2]);
@@ -840,10 +994,15 @@ static void own_kernels(void) {
 void scenes(void) {
     basics();
     blending();
+    wide();
+    halves();
+    letters();
+    shapes();
     depth_and_stencil();
     vertex_fetch();
     sampling();
     formats();
+    large();
     inside_a_pass();
     counting();
     kernels();

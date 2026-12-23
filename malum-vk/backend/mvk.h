@@ -95,6 +95,7 @@ bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo); /* false: no such buffer */
 uint32_t mvk_bo_import(uint32_t surface); /* the IOSurface with this id; released like any buffer */
 /* The CPU's writes reach memory, and it reads from there next */
 void mvk_bo_sync(const struct mvk_bo *bo);
+void mvk_flush(const void *memory, uint64_t size); /* writes the CPU's caches back and empties them */
 
 /* What a pass or a dispatch uses until it has run: command buffers, images, views, descriptor pools, uploads. */
 struct mvk_use {
@@ -108,15 +109,28 @@ struct mvk_use {
         struct mvk_object *next;
         VkImage image;
         VkImageView view;
-        VkDeviceMemory memory;
+        VkDeviceMemory memory; /* from mvk_memory_get */
+        uint64_t size;
+        uint32_t type;
         VkDescriptorPool pool;
         VkQueryPool queries;
     } *objects;
     VkDescriptorPool sets;  /* the newest pool */
     struct mvk_hold *holds; /* the buffers, whatever their handles name by now */
+    struct mvk_late {
+        struct mvk_late *next;
+        const void *from;
+        void *to;
+        uint64_t size;
+    } *late; /* copies by the CPU when the job starts: the plug-in fills buffers until then */
 };
 bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size);
 void mvk_use_end(struct mvk_use *u);
+bool mvk_use_copy(struct mvk_use *u, void *to, const void *from, uint64_t size); /* in mvk_run */
+/* Memory for an image that lives as long as its pass; what is there from before is undefined. The driver takes long
+ * to map and unmap memory for the GPU, so some is kept for the next pass. *size: rounded up. */
+VkDeviceMemory mvk_memory_get(uint64_t *size, uint32_t type);
+void mvk_memory_put(VkDeviceMemory memory, uint64_t size, uint32_t type); /* the GPU is done with it */
 struct mvk_object *mvk_use_object(struct mvk_use *u);
 /* A buffer for commands: every one they name must come from here. false: no such buffer, or no memory */
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
@@ -152,6 +166,8 @@ struct mvk_format {
     VkImageAspectFlags aspect;
 };
 enum { MVK_FLOAT, MVK_UINT, MVK_SINT };
+enum { MVK_COPIED = 4096 }; /* bytes: a constant buffer at an odd offset is copied up to here */
+enum { MVK_XR = 554 }; /* MTLPixelFormatBGR10_XR: air_vk_encode_xr */
 const struct mvk_format *mvk_format(uint32_t mtl); /* NULL: not supported */
 VkFormat mvk_linear(VkFormat f);                   /* the format of the same bits that is not sRGB */
 /* 'wants': the shader input is a float, an unsigned or a signed integer */
@@ -193,21 +209,26 @@ bool mvk_cache_write(const char *path, void *data, size_t size);
 
 /* --- mvk_bind.c ---------------------------------------------------------- */
 /* The translator and Mesa's NIR passes are used by one thread at a time (mvk_pipeline.c). */
-extern pthread_mutex_t mvk_translator;
 struct mvk_stage {
     struct nir_shader *nir;
     struct mf_air_info info;
     uint32_t written; /* textures */
+    uint32_t indexed; /* constant buffers read at offsets only known at run time: always storage buffers */
+    uint16_t extent[MFCS_MAX_BUFFERS]; /* the others: how far they are read; 0: further than is worth a copy */
 };
-/* The constant buffer slots to read as storage buffers, for air_vk_lower: Vulkan cannot bind these offsets */
-uint32_t mvk_storage_mask(const struct mf_air_info *info, const struct mfcs_buffer *b);
+/* The constant buffer slots to read as storage buffers, for air_vk_lower: Vulkan cannot bind these offsets. Short
+ * ones are copied instead, or CoreAnimation's offsets would make a new variant every few draws; not where the GPU
+ * may still write them ('pending'): what is not in this pass has run. */
+uint32_t mvk_storage_mask(const struct mvk_stage *s, const struct mfcs_buffer *b, bool pending);
 /* Of the textures the stage writes, those whose format is sRGB, for air_vk_encode_srgb */
 uint32_t mvk_srgb_mask(const struct mvk_stage *s, const struct mfcs_texture *t);
-void mvk_stage_scan(struct mvk_stage *s); /* fills in 'written'; holds mvk_translator */
+void mvk_stage_scan(struct mvk_stage *s); /* fills in 'written' */
 struct mvk_set {
     struct air_vk_layout layout;
     VkDescriptorSetLayout dsl;
 };
+/* Of the textures the stage uses, those in Metal's XR format */
+uint32_t mvk_xr_mask(const struct mvk_stage *s, const struct mfcs_texture *t);
 struct mvk_bindings {
     const struct mfcs_buffer *buffers;
     const struct mfcs_texture *textures;
@@ -215,17 +236,21 @@ struct mvk_bindings {
     const VkImageView *color; /* attachments, for [[color(n)]] inputs */
 };
 bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy, const struct mvk_set *set,
-              const struct mf_air_info *info, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
+              const struct mvk_stage *stage, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
               size_t err_size);
 
 /* --- mvk_pipeline.c ------------------------------------------------------ */
 struct mvk_variant_key {
-    uint32_t storage[2], srgb[2];
+    uint32_t storage[2], srgb[2], xr[2];
     uint8_t topology; /* 0 points, 1 lines, 2 triangles */
     uint8_t lines, depth_clamp;
 };
 struct mvk_variant {
     struct mvk_variant *next;
+    struct mfrp_pipeline *owner;
+    enum { MVK_QUEUED, MVK_BUILDING, MVK_READY, MVK_FAILED } state;
+    bool sent; /* to a worker */
+    char *why; /* it failed */
     struct mvk_variant_key key;
     struct mvk_set set[2];
     VkPipelineLayout layout;
@@ -235,9 +260,13 @@ struct mfrp_pipeline {
     struct mvk_stage stage[2];   /* vertex, fragment (nir NULL: none) */
     struct mfrp_pipeline_desc d; /* without the pointers */
     uint32_t vertex_buffers;     /* slots [[stage_in]] reads */
+    struct air_vk_xr xr;         /* the render targets */
     struct mvk_variant *variants;
+    unsigned building; /* compiles that still use it */
+    uint64_t functions; /* a hash: the functions and their constants, without the state around them */
     char name[160];
 };
+/* waits for the compiler; NULL: failed */
 const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct mvk_variant_key *key,
                                           char *err, size_t err_size);
 #endif

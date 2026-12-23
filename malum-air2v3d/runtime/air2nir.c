@@ -758,6 +758,10 @@ static nir_def *load_dispatch_param(nir_builder *b, unsigned offset) {
                         .align_mul = 16, .align_offset = 0, .range_base = 0, .range = ~0u);
 }
 
+/* The index of a vector's element: unsigned, and of any size, such as the one bit of a comparison */
+static nir_def *lane_index(nir_builder *b, nir_def *i) {
+    return i->bit_size == 1 ? nir_b2i32(b, i) : nir_u2u32(b, i);
+}
 static nir_def *cast_compute_sysval(nir_builder *b, nir_def *v, LLVMTypeRef ty) {
     unsigned n, bits;
     bool f;
@@ -999,10 +1003,10 @@ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
                 new_val(c, arg, AV_VALUE)->def = io_load(c, var, ty);
             }
         } else if (!strcmp(kind, "air.sample_id") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
-            new_val(c, arg, AV_VALUE)->def = nir_load_sample_id(b);
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_sample_id(b), ty);
         } else if (!strcmp(kind, "air.sample_mask_in") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
             /* the samples of the pixel the primitive covers (V3D: MSF) */
-            new_val(c, arg, AV_VALUE)->def = nir_load_sample_mask_in(b);
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_sample_mask_in(b), ty);
         } else if (!strcmp(kind, "air.position") && c->b.shader->info.stage == MESA_SHADER_FRAGMENT) {
             /* V3D reads the fragment position as an FS input at VARYING_SLOT_POS
           * (what nir_lower_sysvals_to_varyings makes of gl_FragCoord). */
@@ -1071,14 +1075,15 @@ static void bind_args(struct ctx *c, LLVMValueRef fn, LLVMValueRef args_md) {
                 nir_vec2(b, nir_channel(b, pc, 0), nir_fsub_imm(b, 1.0, nir_channel(b, pc, 1)));
             c->info->reads_point_coord = true;
         } else if (!strcmp(kind, "air.vertex_id")) {
-            new_val(c, arg, AV_VALUE)->def = nir_load_vertex_id(b);
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_vertex_id(b), ty); /* also ushort */
         } else if (!strcmp(kind, "air.instance_id")) {
             /* Metal's instance_id counts from baseInstance; V3D's starts at 0 */
-            new_val(c, arg, AV_VALUE)->def = nir_iadd(b, nir_load_instance_id(b), nir_load_base_instance(b));
+            new_val(c, arg, AV_VALUE)->def =
+                cast_compute_sysval(b, nir_iadd(b, nir_load_instance_id(b), nir_load_base_instance(b)), ty);
         } else if (!strcmp(kind, "air.base_instance")) {
-            new_val(c, arg, AV_VALUE)->def = nir_load_base_instance(b);
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_base_instance(b), ty);
         } else if (!strcmp(kind, "air.base_vertex")) {
-            new_val(c, arg, AV_VALUE)->def = nir_load_base_vertex(b);
+            new_val(c, arg, AV_VALUE)->def = cast_compute_sysval(b, nir_load_base_vertex(b), ty);
         } else if (!c->simd32 && !strcmp(kind, "air.thread_position_in_grid")) {
             /* (a tile function's thread positions and indices: tile_thread, below - these generic
           * branches used to come first and shadowed it, so tile functions ran row-major threads
@@ -4973,7 +4978,7 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         if (c->failed) break;
         set_def(c, inst,
                 LLVMIsAConstantInt(idx) ? nir_channel(b, v, (unsigned)LLVMConstIntGetZExtValue(idx))
-                                        : nir_vector_extract(b, v, nir_u2u32(b, getd(c, idx))));
+                                        : nir_vector_extract(b, v, lane_index(b, getd(c, idx))));
         break;
     }
     case LLVMInsertElement: {
@@ -4985,7 +4990,7 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         set_def(c, inst,
                 LLVMIsAConstantInt(idx)
                     ? nir_vector_insert_imm(b, v, s, (unsigned)LLVMConstIntGetZExtValue(idx))
-                    : nir_vector_insert(b, v, s, nir_u2u32(b, getd(c, idx))));
+                    : nir_vector_insert(b, v, s, lane_index(b, getd(c, idx))));
         break;
     }
     case LLVMShuffleVector: {

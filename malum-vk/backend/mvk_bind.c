@@ -4,22 +4,40 @@
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 
-uint32_t mvk_storage_mask(const struct mf_air_info *info, const struct mfcs_buffer *b) {
+uint32_t mvk_storage_mask(const struct mvk_stage *s, const struct mfcs_buffer *b, bool pending) {
     uint32_t mask = 0;
     for (unsigned i = 0; i < MFCS_MAX_BUFFERS; i++)
-        if (info->buffer_mask >> i & 1 && b[i].handle && !b[i].bytes &&
+        if (s->info.buffer_mask >> i & 1 && !(s->indexed >> i & 1) && (pending || !s->extent[i]) && b[i].handle && !b[i].bytes &&
             (b[i].va + b[i].offset) % gpu.uniform_align)
             mask |= 1u << i;
     return mask;
 }
-static bool written(struct nir_builder *b, nir_intrinsic_instr *i, void *mask) {
+static bool scan(struct nir_builder *b, nir_intrinsic_instr *i, void *stage) {
     (void)b;
-    if (i->intrinsic == nir_intrinsic_image_store && nir_src_is_const(i->src[0]))
-        *(uint32_t *)mask |= 1u << (nir_src_as_uint(i->src[0]) & 31);
+    struct mvk_stage *s = stage;
+    const bool load = i->intrinsic == nir_intrinsic_load_ubo;
+    if ((i->intrinsic != nir_intrinsic_image_store && !load) || !nir_src_is_const(i->src[0])) return false;
+    const uint64_t slot = nir_src_as_uint(i->src[0]);
+    if (!load) {
+        s->written |= 1u << (slot & 31);
+    } else if (slot < MFCS_MAX_BUFFERS) {
+        const uint64_t end =
+            nir_src_is_const(i->src[1])
+                ? nir_src_as_uint(i->src[1]) + (uint64_t)i->def.num_components * i->def.bit_size / 8
+                : UINT64_MAX;
+        if (end == UINT64_MAX) s->indexed |= 1u << slot;
+        if (end > MVK_COPIED) s->extent[slot] = UINT16_MAX; /* for now */
+        if (end > s->extent[slot]) s->extent[slot] = (uint16_t)end;
+    }
     return false;
 }
 void mvk_stage_scan(struct mvk_stage *s) {
-    if (s->nir) nir_shader_intrinsics_pass(s->nir, written, nir_metadata_all, &s->written);
+    if (s->nir) {
+        NIR_PASS(_, s->nir, nir_opt_constant_folding); /* as air_vk_lower does it */
+        nir_shader_intrinsics_pass(s->nir, scan, nir_metadata_all, s);
+    }
+    for (unsigned i = 0; i < MFCS_MAX_BUFFERS; i++)
+        if (s->extent[i] > MVK_COPIED) s->extent[i] = 0;
 }
 uint32_t mvk_srgb_mask(const struct mvk_stage *s, const struct mfcs_texture *t) {
     uint32_t mask = 0;
@@ -30,7 +48,13 @@ uint32_t mvk_srgb_mask(const struct mvk_stage *s, const struct mfcs_texture *t) 
     }
     return mask;
 }
-static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform, unsigned slot,
+uint32_t mvk_xr_mask(const struct mvk_stage *s, const struct mfcs_texture *t) {
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < MFCS_MAX_TEXTURES; i++)
+        if (s->info.texture_mask >> i & 1 && t[i].handle && t[i].pixel_format == MVK_XR) mask |= 1u << i;
+    return mask;
+}
+static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform, unsigned extent, unsigned slot,
                    VkDescriptorBufferInfo *out, char *err, size_t err_size) {
     *out = (VkDescriptorBufferInfo){VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
     if (b->bytes && b->bytes_len) {
@@ -51,6 +75,17 @@ static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform,
         if (at >= bo.size)
             return mvk_fail(err, err_size, "buffer %u: offset %u in %llu bytes", slot, b->offset,
                             (unsigned long long)bo.size);
+        if (uniform && at % gpu.uniform_align && extent) {
+            const uint64_t size = (extent + 63u) & ~63u, there = bo.size - at;
+            uint8_t *p = mvk_use_upload(u, size, &out->buffer, &out->offset);
+            if (!p) return mvk_fail(err, err_size, "no memory for a copy of buffer %u", slot);
+            const uint64_t n = there < size ? there : size;
+            if (!mvk_use_copy(u, p, (const uint8_t *)bo.map + at, n))
+                return mvk_fail(err, err_size, "no memory for a copy of buffer %u", slot);
+            memset(p + n, 0, size - n);
+            out->range = size;
+            return true;
+        }
         /* Turnip takes a storage buffer from every fourth byte on, as Metal does. Lavapipe says 16, but reads
          * each element on its own. */
         if (at % (uniform ? gpu.uniform_align : 4))
@@ -88,7 +123,7 @@ static VkDescriptorSet allocate(struct mvk_use *u, VkDescriptorSetLayout l) {
     return VK_NULL_HANDLE;
 }
 bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy, const struct mvk_set *set,
-              const struct mf_air_info *info, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
+              const struct mvk_stage *stage, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
               size_t err_size) {
     const struct air_vk_layout *l = &set->layout;
     *out = allocate(u, set->dsl);
@@ -102,8 +137,8 @@ bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy
             ii[k] = (VkDescriptorImageInfo){VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
         if (i < AIR_VK_TEXTURE) {
             if (slot < MFCS_MAX_BUFFERS &&
-                !buffer(u, &b->buffers[slot], l->type[i] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, slot, &bi, err,
-                        err_size))
+                !buffer(u, &b->buffers[slot], l->type[i] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, stage->extent[slot], slot,
+                        &bi, err, err_size))
                 return false;
         } else if (i < AIR_VK_SAMPLER || (i >= AIR_VK_IMAGE && i < AIR_VK_COLOR)) {
             const struct mfcs_texture *t = slot < MFCS_MAX_TEXTURES ? &b->textures[slot] : NULL;
@@ -114,7 +149,7 @@ bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy
                     true, err, err_size);
                 if (!im) return false;
                 im->written |= written;
-                const unsigned dim = info->texture_dim[slot], levels = t->levels ? t->levels : 1;
+                const unsigned dim = stage->info.texture_dim[slot], levels = t->levels ? t->levels : 1;
                 for (unsigned k = 0; k < l->used[i]; k++) {
                     ii[k].imageView = mvk_image_view(u, im, dim, !written ? -1 : k < levels ? (int)k : 0);
                     if (!ii[k].imageView)
@@ -125,7 +160,7 @@ bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy
         } else if (i < AIR_VK_IMAGE || i >= AIR_VK_SHADOW) {
             struct mfcs_sampler s = {0};
             if (slot >= MF_AIR_INLINE_SAMPLER_BASE)
-                s = mvk_inline_sampler(info->inline_sampler_bits[slot - MF_AIR_INLINE_SAMPLER_BASE]);
+                s = mvk_inline_sampler(stage->info.inline_sampler_bits[slot - MF_AIR_INLINE_SAMPLER_BASE]);
             else
                 s = b->samplers[slot];
             ii[0].sampler = mvk_sampler(&s, i >= AIR_VK_SHADOW);

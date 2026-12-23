@@ -1,0 +1,18 @@
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -1163,11 +1163,11 @@
+          if (tblock != instr->cat0.target) {
+             progress = true;
+ 
+-            /* Exit early if we deleted a block to avoid iterator
+-             * weirdness/assert fails
++            /* The block this may delete is empty or a lone jump and never the
++             * current one, so go on: starting over for each deleted block
++             * takes minutes in a shader with thousands of them (Malum).
+              */
+-            if (retarget_jump(instr, tblock))
+-               return true;
++            retarget_jump(instr, tblock);
+          }
+       }
+ 

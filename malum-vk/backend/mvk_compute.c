@@ -5,7 +5,7 @@
 
 struct kernel_key {
     struct air_vk_dispatch d;
-    uint32_t storage, srgb;
+    uint32_t storage, srgb, xr;
 };
 struct kernel_variant {
     struct kernel_variant *next;
@@ -16,6 +16,7 @@ struct kernel_variant {
 };
 struct mfcs_pipeline {
     struct mvk_stage stage;
+    pthread_mutex_t lock; /* the variants; held while one is compiled */
     struct kernel_variant *variants;
     char name[128];
 };
@@ -36,14 +37,13 @@ struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t si
         free(none);
         return mvk_fail(err, err_size, "no memory"), NULL;
     }
+    pthread_mutex_init(&p->lock, NULL);
     snprintf(p->name, sizeof p->name, "%s", name);
     char why[400] = "";
-    pthread_mutex_lock(&mvk_translator);
     p->stage.nir = mf_air_to_nir_linked(NULL, bitcode, size, name, constants,
                                         (const struct mf_air_linked_function *)linked, linked_count, none,
                                         &p->stage.info, why, sizeof why);
     mvk_stage_scan(&p->stage);
-    pthread_mutex_unlock(&mvk_translator);
     free(none);
     if (p->stage.nir && p->stage.info.stage != MESA_SHADER_COMPUTE) mvk_fail(why, sizeof why, "not a kernel");
     if (p->stage.nir && !why[0]) return p;
@@ -85,6 +85,7 @@ void mfcs_pipeline_destroy(struct mfcs_pipeline *p) {
         drop(v);
     }
     ralloc_free(p->stage.nir);
+    pthread_mutex_destroy(&p->lock);
     free(p);
 }
 static bool build(const struct mfcs_pipeline *p, struct kernel_variant *v, nir_shader *s, char *err,
@@ -95,6 +96,7 @@ static bool build(const struct mfcs_pipeline *p, struct kernel_variant *v, nir_s
         return mvk_fail(err, err_size, "%u bytes of threadgroup memory, the GPU has %u", s->info.shared_size,
                         gpu.shared_size);
     air_vk_encode_srgb(s, v->key.srgb);
+    air_vk_encode_xr(s, &(struct air_vk_xr){v->key.xr, v->key.xr, 0, 0, 0});
     if (!air_vk_lower(s, 0, 1, v->key.storage, &v->set.layout))
         return mvk_fail(err, err_size, "%s", v->set.layout.unsupported);
     if (v->set.layout.simd) return mvk_fail(err, err_size, "SIMD-group functions are not supported yet");
@@ -121,7 +123,7 @@ static bool build(const struct mfcs_pipeline *p, struct kernel_variant *v, nir_s
 }
 static const struct kernel_variant *variant(struct mfcs_pipeline *p, const struct kernel_key *key, char *err,
                                             size_t err_size) {
-    pthread_mutex_lock(&mvk_translator);
+    pthread_mutex_lock(&p->lock);
     struct kernel_variant *v = p->variants;
     while (v && memcmp(&v->key, key, sizeof *key))
         v = v->next;
@@ -139,7 +141,7 @@ static const struct kernel_variant *variant(struct mfcs_pipeline *p, const struc
         }
         ralloc_free(s);
     }
-    pthread_mutex_unlock(&mvk_translator);
+    pthread_mutex_unlock(&p->lock);
     return v;
 }
 int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32_t groups[3],
@@ -182,8 +184,9 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
                             b->threadgroup_length[i]);
         key.d.threadgroup_length[i] = b->threadgroup_length[i];
     }
-    key.storage = mvk_storage_mask(&p->stage.info, b->buffers);
+    key.storage = mvk_storage_mask(&p->stage, b->buffers, false);
     key.srgb = mvk_srgb_mask(&p->stage, b->textures);
+    key.xr = mvk_xr_mask(&p->stage, b->textures);
     const struct kernel_variant *v = variant(p, &key, err, err_size);
     if (!v) return 0;
     struct mvk_use u;
@@ -195,7 +198,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
     bool ok = (cb[0] && cb[1]) || mvk_fail(err, err_size, "no memory for commands");
     if (ok) {
         mvk_barrier(cb[0]);
-        ok = mvk_bind(&u, &images, cb[0], &v->set, &p->stage.info, &r, &set, err, err_size);
+        ok = mvk_bind(&u, &images, cb[0], &v->set, &p->stage, &r, &set, err, err_size);
     }
     if (ok) {
         mvk_barrier(cb[0]);

@@ -134,6 +134,36 @@ static void released(void) {
     mfrp_pipeline_destroy(pl);
     if (why[0]) printf("  %s\n", why);
 }
+/* The plug-in fills buffers after the draws that read them, until the pass ends. */
+static void filled_late(void) {
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_full", .fs_name = "f_uniform", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    for (unsigned offset = 0; offset <= 20; offset += 20) { /* 20 is not aligned for the GPU */
+        const uint32_t target = filled(32 * 128, 0), uniform = filled(256, 0);
+        const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, 2)};
+        struct mfrp_pass *p = pl ? mfrp_pass_begin(&d, why, sizeof why) : NULL;
+        struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+        st.fs.buffers[0].handle = uniform;
+        st.fs.buffers[0].offset = offset;
+        const struct mfrp_draw dr = {.primitive = 3, .vertex_count = 3, .instance_count = 1};
+        const bool drawn = p && mfrp_draw(p, &st, &dr, why, sizeof why);
+        struct mvk_bo bo;
+        static const float value[8] = {0, 0, 0, 0, 1, 1, 1, 1};
+        if (mvk_bo_get(uniform, &bo)) memcpy((char *)bo.map + offset, value, sizeof value);
+        expect(drawn && mfrp_pass_end(p, NULL, why, sizeof why) && all(target, 0xff),
+               offset ? "constants filled after the draw, unaligned" : "constants filled after the draw");
+        mvk_bo_release(uniform);
+        mvk_bo_release(target);
+    }
+    mfrp_pipeline_destroy(pl);
+    if (why[0]) printf("  %s\n", why);
+}
 /* Sizes whose products do not fit in 32 or 64 bits */
 static void huge_kernels(void) {
     static const struct {
@@ -370,7 +400,48 @@ static void pipeline_file(void) {
     unlink(path);
     rmdir(dir);
 }
+/* Pipelines made in several threads at once: mfrp_draw_ready answers when it is, and one may be
+ * destroyed while it is still being compiled. */
+static struct mfrp_pipeline_desc thread_desc[4];
+static void *make_pipelines(void *number) {
+    const unsigned n = (unsigned)(uintptr_t)number;
+    char why[300] = "";
+    uintptr_t bad = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        struct mfrp_pipeline_desc d = thread_desc[(n + i) % 4];
+        d.color[0].blend = 1; /* a pipeline of its own for each */
+        d.color[0].dst_rgb = (uint8_t)(1 + n);
+        d.color[0].dst_a = (uint8_t)(1 + i);
+        struct mfrp_pipeline *p = mfrp_pipeline_create(&d, why, sizeof why);
+        struct mfrp_draw_state st = {.pipeline = p};
+        bad += !p || (i % 3 && mfrp_draw_ready(&st, why, sizeof why) != 1);
+        mfrp_pipeline_destroy(p);
+    }
+    return (void *)bad;
+}
+static void pipelines_in_threads(void) {
+    static const char *const fs[4] = {"f_color", "f_uniform", "f_sample", "f_read"};
+    for (unsigned i = 0; i < 4; i++) {
+        struct mfrp_pipeline_desc *d = &thread_desc[i];
+        *d = (struct mfrp_pipeline_desc){.vs_name = "v_full", .fs_name = fs[i], .rasterization_enabled = 1};
+        d->vs_bitcode = metal_bitcode(d->vs_name, &d->vs_size);
+        d->fs_bitcode = metal_bitcode(d->fs_name, &d->fs_size);
+        d->color[0] = (struct mfrp_color_desc){.pixel_format = 80, .write_mask = 15, .src_rgb = 1, .src_a = 1};
+    }
+    pthread_t t[6];
+    uintptr_t bad = 0;
+    for (uintptr_t i = 0; i < 6; i++)
+        pthread_create(&t[i], NULL, make_pipelines, (void *)i);
+    for (unsigned i = 0; i < 6; i++) {
+        void *r;
+        pthread_join(t[i], &r);
+        bad += (uintptr_t)r;
+    }
+    expect(!bad, "pipelines made in several threads");
+}
 unsigned checks(void) {
+    filled_late();
+    pipelines_in_threads();
     pipeline_file();
     device_layer();
     measurements();

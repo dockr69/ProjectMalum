@@ -180,13 +180,18 @@ static int malum_surface_kind(MalumV3DTexture *t) {
         if (strcmp(n, "CA Framebuffer") == 0 || strcmp(n, "CA Transient Framebuffer") == 0) kind = 1;
         for (size_t i = 0; kind == 4 && i < sizeof(kIntermediates) / sizeof(kIntermediates[0]); ++i)
             if (strcmp(n, kIntermediates[i]) == 0) kind = 2;
-        /* SkyLight names screen-capture targets with the SL.<decimal>:CaptureSurface format.
+        /* SkyLight names screen-capture targets with the SL.<decimal>:CaptureSurface format, and what screen
+         * sharing and recording get, SL.<decimal>:DisplayStream surface 0/8: that one has the size of the screen.
          * Their BGRA8 size rank can exceed that of the actual CA framebuffer. */
         if (kind == 4 && n[0] == 'S' && n[1] == 'L' && n[2] == '.') {
             const char *suffix = n + 3;
             while (*suffix >= '0' && *suffix <= '9')
                 ++suffix;
-            if (suffix != n + 3 && strcmp(suffix, ":CaptureSurface") == 0) kind = 2;
+            static const char kStream[] = ":DisplayStream";
+            size_t same = 0;
+            while (kStream[same] && suffix[same] == kStream[same])
+                ++same;
+            if (suffix != n + 3 && (strcmp(suffix, ":CaptureSurface") == 0 || !kStream[same])) kind = 2;
         }
         t->_rvSurfKind = kind;
         if (t->_rvSurfKind == 1) gRvSeenCaFramebuffer = 1;

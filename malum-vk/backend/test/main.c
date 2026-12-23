@@ -135,6 +135,8 @@ static bool pixel_same(float slack, uint32_t format, const uint8_t *a, const uin
     case 90:
     case 94:
         return fields(*(const uint32_t *)a, *(const uint32_t *)b, (const uint8_t[4]){10, 10, 10, 2}, steps);
+    case 554: /* the two unused bits too: they are 0 */
+        return fields(*(const uint32_t *)a, *(const uint32_t *)b, (const uint8_t[4]){10, 10, 10}, steps);
     case 92:
         return fields(*(const uint32_t *)a, *(const uint32_t *)b, (const uint8_t[4]){11, 11, 10}, 1);
     case 93:
@@ -179,6 +181,19 @@ void scene_check(void) {
             free(out[k][i].data);
             out[k][i] = (struct memory){malloc(s.memory[i].size), s.memory[i].size};
         }
+#ifdef RECORD
+    if (getenv("ONLY_METAL")) { /* this Mac's Lavapipe is not asked: LLVM fails for some shaders */
+        size_t size;
+        if (metal_run(out[0], why[0], sizeof why[0])) run.same++;
+        else run.failed++;
+        for (unsigned i = 0; i < PIPELINES; i++) {
+            if (s.pipeline[i].vs_name) metal_bitcode(s.pipeline[i].vs_name, &size);
+            if (s.pipeline[i].fs_name) metal_bitcode(s.pipeline[i].fs_name, &size);
+        }
+        if (s.kernel) metal_bitcode(s.kernel, &size);
+        return;
+    }
+#endif
     if (!metal_run(out[0], why[0], sizeof why[0]) || !backend_run(out[1], why[1], sizeof why[1])) {
         run.failed++;
         printf("  FAILED     %-36s %s%s\n", s.name, why[0][0] ? "Metal: " : "", why[0][0] ? why[0] : why[1]);

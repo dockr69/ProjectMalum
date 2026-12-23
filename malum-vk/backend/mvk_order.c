@@ -96,7 +96,7 @@ void mfrp_reclaim_stats(uint64_t *reclaims, uint64_t *bytes) {
     *reclaims = *bytes = 0;
 }
 
-/* Pipelines are compiled in the draw that needs them first, or in mfrp_draw_ready. */
+/* Pipelines are compiled when they are made (mvk_pipeline.c). */
 void mfrp_set_compile_threads(unsigned n) {
     (void)n;
 }
