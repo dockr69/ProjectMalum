@@ -60,9 +60,9 @@ typedef MalumTfuJob RvGpuCopy;
 #define rv_gpu_copy_set(c, src, src_row, dst, dst_row, width, height)                                        \
     do {                                                                                                     \
         memset((c), 0, sizeof(*(c)));                                                                        \
-        (c)->iia = V3D_VA(src);                                                                                    \
+        (c)->iia = V3D_VA(src);                                                                              \
         (c)->iis = (src_row);                                                                                \
-        (c)->ioa = V3D_VA(dst);                                                                                    \
+        (c)->ioa = V3D_VA(dst);                                                                              \
         (c)->ios = ((height) << 16) | (width);                                                               \
         (c)->ioc = (dst_row) << 16;                                                                          \
         (c)->icfg = (101u << 16);                                                                            \
@@ -101,10 +101,11 @@ RV_GPU_CALL kern_return_t rv_gpu_scanout_flip(mach_port_t conn, const uint64_t *
 }
 /* Converting a surface straight into a scanout buffer. in: operation, surface and three arguments; operations 0
  * and 3 hand out a buffer (width, height, pitch -> index, GPU address, size, handle; bit 8 of the index: nobody
- * knows what the buffers hold), 1 shows it once a job is done (index, job), 2 gives it back (index). */
-RV_GPU_CALL kern_return_t rv_gpu_scanout_direct(mach_port_t conn, const uint64_t in[5], uint64_t *out,
-                                                uint32_t *count) {
-    return IOConnectCallScalarMethod(conn, MALUM_DIRECT_SCANOUT, in, 5u, out, count);
+ * knows what the buffers hold), 1 shows it once a job is done (index, job), 2 gives it back (index), 4 says which
+ * display the surface covers. inputs 6: the display comes last. */
+RV_GPU_CALL kern_return_t rv_gpu_scanout_direct(mach_port_t conn, const uint64_t *in, uint32_t inputs,
+                                                uint64_t *out, uint32_t *count) {
+    return IOConnectCallScalarMethod(conn, MALUM_DIRECT_SCANOUT, in, inputs, out, count);
 }
 /* A swap of a surface shows a BGRA8 buffer in its place. in: surface, buffer's handle, pitch in bytes. */
 RV_GPU_CALL kern_return_t rv_gpu_scanout_register(mach_port_t conn, const uint64_t in[3]) {

@@ -11,6 +11,7 @@
  *   and advances PC += 4.
  */
 #include "el0_translate.h"
+#include "fcma_emulate.h"
 
 /* thread->translated bit 0 (vma2 26B131): set for Rosetta 2 (x86_64) threads; the EL0 vectors test it too. */
 #define VMA2_THREAD_TRANSLATED_OFF 0x120u
@@ -22,7 +23,9 @@ static inline int current_thread_translated(void) {
 
 /* XNU vma2 (26B131) phystokv @ 0xfffffe000a09e740 */
 typedef uint64_t (*phystokv_fn_t)(uint64_t pa);
+#ifndef VMA2_PHYSTOKV_VA /* tests/lse2_qemu.c has its own */
 #define VMA2_PHYSTOKV_VA 0xfffffe000a09e740ULL
+#endif
 
 /* Raw PAR_EL1 after an EL0 read lookup of va (bit 0 set: the lookup faulted, FST in bits 6:1). */
 static inline uint64_t el0_read_par(uint64_t va) {
@@ -82,6 +85,8 @@ static int raise_el0_dabt(arm_saved_state64_t *ss, uint64_t va, uint64_t par, ui
     ss->esr = (0x24u << 26) | (1u << 25) | ((wnr & 1u) << 6) | fsc; /* EC=DABT_EL0, IL=1 */
     return SHIM_DATA_ABORT;
 }
+
+#include "lse2_emulate.h"
 
 /* Resolve n bytes at EL0 va (may span two pages) to kernel direct-map aliases.
  * kva[0] covers the first chunk (len0 bytes), kva[1] the rest. Returns 0 on success,
@@ -262,7 +267,8 @@ static int flagm_site_rewrite(uint64_t pc, uint64_t pa, uint64_t kva, uint32_t w
     if (kept == 0) return 0;
     volatile uint64_t *slot = &kept[flagm_kept_slot(pa)];
     if (*slot == (pa | 1ULL)) return 0;
-    int ok = (at_el0(pc, 1) & 1ULL) != 0ULL; /* not writable by EL0 */
+    /* Translated code only (a native app's page is signed), and not writable by EL0. */
+    int ok = current_thread_translated() && (at_el0(pc, 1) & 1ULL) != 0ULL;
     if (ok)
         ok = flagm_site_nop((const volatile uint32_t *)(kva & ~0x3fffULL), 0x1000u,
                             (uint32_t)(kva & 0x3fffULL) >> 2, FS_OPT_CALLS, 0);
@@ -387,9 +393,10 @@ static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note
         uint64_t kva_page = kva & ~0x3fffULL;
         uint64_t par_w = 1;
         __asm__ volatile("at s1e1w, %1\nisb\nmrs %0, par_el1\n" : "=r"(par_w) : "r"(kva_page) : "memory");
-        int cnt = (par_w & 1ULL) ? -1
-                                 : tier1_rewrite_page((volatile uint32_t *)kva_page,
-                                                      (abi_flags() & TRAP_ABI_FLAG_CORECRYPTO_RW) != 0ULL);
+        int cnt = ((par_w & 1ULL) || tier1_keep_page((volatile uint32_t *)kva_page, repl))
+                      ? -1
+                      : tier1_rewrite_page((volatile uint32_t *)kva_page,
+                                           (abi_flags() & TRAP_ABI_FLAG_CORECRYPTO_RW) != 0ULL);
         if (cnt < 0) {
             if (repl == 0xd5033fdfu) __asm__ volatile("isb" ::: "memory");
             note->disp = CENSUS_EMUL_TIER1;
@@ -451,6 +458,13 @@ static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note
         uint32_t nbytes = 1u << sz;
         /* Unallocated: LDAPURSW-style opc=3 at 32 bits, sign-extending opc>=2 at 64 bits. */
         if ((sz == 2u && opc == 3u) || (sz == 3u && opc >= 2u)) return SHIM_UNHANDLED;
+        /* Unaligned inside 16 bytes: atomic on an Apple chip. lse2_emulate.h needs interrupts on, so pass it on as
+         * the alignment fault that LDAR or STLR would raise. Across 16 bytes it goes byte by byte, not atomic. */
+        if (!current_thread_translated() && lse2_inside(addr & ~(0xffULL << 56), nbytes)) {
+            ss->far = addr;
+            ss->esr = (0x24u << 26) | (1u << 25) | ((opc == 0u ? 1u : 0u) << 6) | 0x21u;
+            return SHIM_DATA_ABORT;
+        }
         if (opc == 0u) {
             /* STLUR */
             __asm__ volatile("dmb ish" ::: "memory");
@@ -476,8 +490,21 @@ static int shim_translate(arm_saved_state64_t *ss, uint64_t pc, struct shim_note
         return SHIM_HANDLED;
     }
 
-    /* 3. FEAT_SHA3: EOR3 / BCAX / RAX1 / XAR on the saved NEON context (el0_translate.h). */
-    if ((w & 0xff000000u) == 0xce000000u && sha3_emulate(ss, w) == SHIM_HANDLED) return SHIM_HANDLED;
+    /* 3. FEAT_SHA3 and FEAT_SHA512 on the saved NEON context (el0_translate.h). SHA-512 goes on up to the end
+     *    of the 4 KiB that kva is known to map. */
+    if ((w & 0xff000000u) == 0xce000000u) {
+        if (sha3_emulate(ss, w) == SHIM_HANDLED) return SHIM_HANDLED;
+        const uint32_t words = (uint32_t)(0x1000ULL - (pc & 0xfffULL)) / 4u;
+        if (sha512_run_emulate(ss, (const volatile uint32_t *)kva, words) == SHIM_HANDLED)
+            return SHIM_HANDLED;
+    }
+
+    /* 4. FEAT_FCMA and FEAT_FHM (fcma_emulate.h), with the ones that follow in the same 4 KiB. All of them have
+     *    bits 28:25 = 0111. */
+    if ((w & 0x9e000000u) == 0x0e000000u) {
+        const uint32_t words = (uint32_t)(0x1000ULL - (pc & 0xfffULL)) / 4u;
+        if (fcma_run_emulate(ss, (const volatile uint32_t *)kva, words) == SHIM_HANDLED) return SHIM_HANDLED;
+    }
 
     /* SMP race guard: another core may have just finished Tier-1 page rewriting
      * between this core's instruction fetch (which trapped on PAC/BTI/ECV) and

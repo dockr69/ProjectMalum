@@ -19,6 +19,9 @@ static bool translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *
     struct mf_air_varyings *vary = calloc(1, sizeof *vary);
     struct mf_air_constants c;
     if (!vary) return mvk_fail(err, err_size, "no memory");
+    for (unsigned i = 0; d->has_vertex_desc && i < MFRP_MAX_ATTRS; i++)
+        if (d->attr[i].format && d->attr[i].buffer < MFCS_MAX_BUFFERS)
+            vary->vertex_buffers |= 1u << d->attr[i].buffer;
     pthread_mutex_lock(&mvk_translator);
     /* one table for both: it says which varying of the vertex function is which of the fragment function */
     p->stage[0].nir =
@@ -327,12 +330,24 @@ const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct 
 int mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p) {
     return p->stage[0].nir->info.writes_memory || (p->stage[1].nir && p->stage[1].nir->info.writes_memory);
 }
-int mfrp_pipeline_indirect(const struct mfrp_pipeline *p, unsigned stage, unsigned i, unsigned *slot,
-                           unsigned *buffer, unsigned *id) {
-    if (stage > 1 || !p->stage[stage].nir || i >= p->stage[stage].info.indirect_count) return 0;
-    const struct mf_air_indirect *e = &p->stage[stage].info.indirect[i];
+static int indirect(const struct mf_air_indirect *e, unsigned count, unsigned i, unsigned *slot,
+                    unsigned *buffer, unsigned *id) {
+    if (i >= count) return 0;
+    e += i;
     *slot = e->slot;
     *buffer = e->buffer;
     *id = e->id;
     return 1;
+}
+int mfrp_pipeline_indirect(const struct mfrp_pipeline *p, unsigned stage, unsigned i, unsigned *slot,
+                           unsigned *buffer, unsigned *id) {
+    if (stage > 1 || !p->stage[stage].nir) return 0;
+    const struct mf_air_info *info = &p->stage[stage].info;
+    return indirect(info->indirect, info->indirect_count, i, slot, buffer, id);
+}
+int mfrp_pipeline_indirect_texture(const struct mfrp_pipeline *p, unsigned stage, unsigned i, unsigned *slot,
+                                   unsigned *buffer, unsigned *id) {
+    if (stage > 1 || !p->stage[stage].nir) return 0;
+    const struct mf_air_info *info = &p->stage[stage].info;
+    return indirect(info->indirect_texture, info->indirect_texture_count, i, slot, buffer, id);
 }

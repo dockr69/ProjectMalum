@@ -20,6 +20,49 @@ int mfrp_resource_busy(uint32_t handle) {
     (void)handle;
     return 0;
 }
+int mfrp_range_busy(uint32_t handle, uint64_t lo, uint64_t hi) {
+    (void)handle, (void)lo, (void)hi;
+    return 0;
+}
+void mfrp_wait_range(uint32_t handle, uint64_t lo, uint64_t hi) {
+    (void)handle, (void)lo, (void)hi;
+}
+void mfrp_wait_cpu(uint32_t handle, int reads_stay) {
+    (void)handle, (void)reads_stay;
+}
+void mfrp_pass_note_range(struct mfrp_pass *pass, uint32_t handle, uint64_t lo, uint64_t hi) {
+    (void)pass, (void)handle, (void)lo, (void)hi;
+}
+/* no pass is kept back for a later one to go on in */
+void mfrp_set_merge(int flags) {
+    (void)flags;
+}
+struct mfrp_pass *mfrp_pass_resume(const struct mfrp_pass_desc *desc, const struct mfrp_ticket *ticket) {
+    (void)desc, (void)ticket;
+    return NULL;
+}
+void mfrp_merge_stats(struct mfrp_merge_stats *out) {
+    memset(out, 0, sizeof *out);
+}
+const char *mfrp_run_reason_name(unsigned reason) {
+    (void)reason;
+    return "?";
+}
+const char *mfrp_alone_reason_name(unsigned reason) {
+    (void)reason;
+    return "?";
+}
+/* The memory is coherent (mvk_bo_create): the CPU's caches need no care. That has to be looked at again for memory
+ * this back end did not allocate, an IOSurface's. */
+void mfcs_set_cleaning(int ranges, int reads) {
+    (void)ranges, (void)reads;
+}
+void mfcs_clean(uint32_t conn, uint32_t handle, mf_gpu_va va, uint32_t bytes, int app) {
+    (void)conn, (void)handle, (void)va, (void)bytes, (void)app;
+}
+void mfcs_surface_written(uint32_t surface) {
+    (void)surface;
+}
 void mfrp_wait_queued_access(uint32_t handle, uint32_t sid, int presync) {
     (void)handle, (void)sid, (void)presync;
 }

@@ -69,26 +69,35 @@ class Wpa2Supplicant {
     static void aes_cmac(const uint8_t key[16], const uint8_t *data, size_t bytes, uint8_t out[16]) noexcept;
 
   private:
-    void compute_mic(const uint8_t *data, size_t bytes, uint8_t out[16]) const noexcept;
-    size_t build_reply(uint8_t *out, uint8_t eapol_ver, uint16_t key_info, const uint8_t *replay,
-                       const uint8_t *nonce, ByteView key_data) const noexcept;
-    bool read_group_keys(ByteView key_data, Aes128DecryptFn aes_dec, bool message3, Result &out) noexcept;
+    // One pairwise key and the access point's nonce it was made from.
+    struct Ptk {
+        uint8_t anonce[32];
+        uint8_t kck[16];
+        uint8_t kek[16];
+        uint8_t tk[16];
+    };
+
+    void compute_mic(const uint8_t kck[16], const uint8_t *data, size_t bytes,
+                     uint8_t out[16]) const noexcept;
+    size_t build_reply(const uint8_t kck[16], uint8_t *out, uint8_t eapol_ver, uint16_t key_info,
+                       const uint8_t *replay, const uint8_t *nonce, ByteView key_data) const noexcept;
+    bool read_group_keys(const uint8_t kek[16], ByteView key_data, Aes128DecryptFn aes_dec, bool message3,
+                         Result &out) noexcept;
 
     bool sae_ = false;
     uint8_t peer_ies_[kRsnIeMax + kRsnxeMax]{};
     size_t peer_rsn_len_ = 0, peer_rsnxe_len_ = 0;
     bool armed_ = false;
-    bool have_ptk_ = false;
-    bool ptk_installed_ = false;
+    bool ptk_installed_ = false; // current_ is valid.
+    bool have_pending_ = false;
     bool have_replay_ = false;
     uint8_t pmk_[32]{};
     uint8_t aa_[6]{};
     uint8_t spa_[6]{};
     uint8_t snonce_[32]{};
-    uint8_t anonce_[32]{};
-    uint8_t kck_[16]{};
-    uint8_t kek_[16]{};
-    uint8_t tk_[16]{};
+    // Anybody can send message 1, so what it leads to waits until a message 3 proves it (802.11 12.7.6.3, TPTK).
+    Ptk current_{};
+    Ptk pending_{};
     uint8_t last_replay_[8]{};
     uint8_t assoc_rsn_[kRsnIeMax + kRsnxeMax]{};
     size_t assoc_rsn_len_ = 0;
@@ -118,8 +127,12 @@ static_assert(sizeof(PendingEapolReply::gtk) == sizeof(Wpa2Supplicant::Result::g
 static_assert(sizeof(PendingEapolReply::rsc) <= sizeof(Wpa2Supplicant::Result::rsc));
 static_assert(sizeof(PendingEapolReply::frame) == sizeof(Wpa2Supplicant::Result::reply));
 
+// False if the reply is dropped. While the pairwise key still waits, only another message 4 may take its place: any
+// other reply would replace the only copy of that key. The access point sends its message again.
 inline bool stage_pending_eapol(PendingEapolReply &p, const Wpa2Supplicant::Result &res) noexcept {
     if (res.reply_len > sizeof(p.frame)) return false;
+    if (p.active && p.sent_us && res.action != Wpa2Supplicant::Action::InstallPtkGtkAndSendM4) return false;
+    p.sent_us = 0;
     p.active = true;
     for (size_t i = 0; i < res.reply_len; ++i)
         p.frame[i] = res.reply[i];
@@ -143,10 +156,14 @@ inline bool stage_pending_eapol(PendingEapolReply &p, const Wpa2Supplicant::Resu
     return true;
 }
 
-// The pairwise key the radio is using.
+// The keys the radio is using. Group keys are by key index: 0 to 3 for data, 4 and 5 for management frames.
 struct InstalledKey {
     bool valid;
     uint8_t tk[16];
+    struct Group {
+        bool valid;
+        uint8_t key[16];
+    } group[6];
 };
 
 // The radio encrypts a frame when it leaves, not when it is handed over, and the access point can only read message 4
@@ -159,8 +176,22 @@ struct EapolStep {
     bool done, sent, keys, installed;
 };
 
-// A repeated message 3 is answered, but a key already in use is not installed again: that would restart its packet
-// numbers.
+// A key already in use is not installed again: that would restart its packet numbers or its replay counter.
+template <typename Link>
+bool install_group_key(InstalledKey &keys, Link &link, unsigned index, const uint8_t *key,
+                       const uint8_t *counter) noexcept {
+    constexpr unsigned slots = sizeof(keys.group) / sizeof(keys.group[0]);
+    if (index < slots && keys.group[index].valid && same_bytes(keys.group[index].key, key, 16)) return true;
+    if (!link.set_ccmp_key(false, index, key, counter)) return false;
+    if (index < slots) {
+        for (unsigned i = 0; i < 16u; ++i)
+            keys.group[index].key[i] = key[i];
+        keys.group[index].valid = true;
+    }
+    return true;
+}
+
+// A repeated message 3 or group message is answered, but its keys are not installed again.
 template <typename Link>
 EapolStep service_pending_eapol(PendingEapolReply &p, InstalledKey &key, Link &link,
                                 uint64_t now_us) noexcept {
@@ -189,8 +220,8 @@ EapolStep service_pending_eapol(PendingEapolReply &p, InstalledKey &key, Link &l
             key.tk[i] = p.tk[i];
         key.valid = true;
     }
-    ok = ok && (!p.have_gtk || link.set_ccmp_key(false, p.gtk_index, p.gtk, p.rsc)) &&
-         (!p.have_igtk || link.set_ccmp_key(false, p.igtk_index, p.igtk, p.ipn));
+    ok = ok && (!p.have_gtk || install_group_key(key, link, p.gtk_index, p.gtk, p.rsc)) &&
+         (!p.have_igtk || install_group_key(key, link, p.igtk_index, p.igtk, p.ipn));
     step.installed = ok && (!pairwise || link.authorize());
     return step;
 }

@@ -275,6 +275,13 @@ static inline uint32_t rv_ws_surface_id(MalumV3DTexture *t) {
     void *surface = root->_parentBuf ? root->_parentBuf->_iosurface : root->_iosurface;
     return surface ? IOSurfaceGetID(surface) : 0;
 }
+/* The surface behind a texture's memory whatever the process: two textures of one IOSurface can have
+ * different handles. */
+static inline uint32_t rv_surface_alias(MalumV3DTexture *t) {
+    MalumV3DTexture *root = rv_tex_root(t);
+    void *surface = root->_parentBuf ? root->_parentBuf->_iosurface : root->_iosurface;
+    return surface ? IOSurfaceGetID(surface) : 0;
+}
 static int rv_off(const char *word);
 static inline void rv_tex_refresh_iosurf(MalumV3DTexture *t) {
     MalumV3DTexture *r = rv_tex_root(t);
@@ -297,6 +304,8 @@ static inline void rv_tex_mark_cpu_wrote(MalumV3DTexture *t) {
     if (r->_iosurface) r->_lastIosurfSeed = IOSurfaceGetSeed(r->_iosurface);
     r->_contentGen = ++gMalumTexGen;
     rv_tex_damage_all(r);
+    /* the surface's other textures have generations of their own (WindowServer tracks damage instead) */
+    if (!gIsWindowServer) mfcs_surface_written(rv_surface_alias(r));
 }
 /* Another process that reads this surface on the GPU (the iOS Simulator's display blitter,
  * any client caching per IOSurface) only sees a new frame when the seed moves; Apple's
@@ -339,6 +348,7 @@ static inline void rv_tex_mark_gpu_drew(MalumV3DTexture *t, int skippedPostSync)
 static inline void rv_tex_mark_gpu_wrote(MalumV3DTexture *t, int skippedPostSync) {
     rv_tex_mark_gpu_drew(t, skippedPostSync);
     rv_tex_damage_all(t);
+    if (!gIsWindowServer) mfcs_surface_written(rv_surface_alias(t));
 }
 /* "asyncpass" in malum_off: an application's passes wait as before - for their mirrors'
  * writeback, and on IOSurface targets - and texture copies and dependent passes run after a
@@ -346,12 +356,16 @@ static inline void rv_tex_mark_gpu_wrote(MalumV3DTexture *t, int skippedPostSync
 static inline int rv_async_passes(void) {
     return !rv_off("asyncpass");
 }
+/* The allocation a root texture's pixels are in: its buffer's, if it was made from one. */
+static inline uint32_t rv_tex_memory(MalumV3DTexture *root) {
+    return root->_parentBuf ? root->_parentBuf->_boHandle : root->_boHandle;
+}
 static inline void rv_tex_sync_for_cpu(MalumV3DTexture *t) {
     MalumV3DTexture *r = rv_tex_root(t);
     if (!r) return;
     /* any import of the surface may be queued (an application's, with asyncpass) */
     if (r->_iosurface && (gIsWindowServer || rv_async_passes())) mfrp_desktop_barrier();
-    mfrp_wait_resource(r->_boHandle);
+    mfrp_wait_cpu(rv_tex_memory(r), 0);
     if (r->_gpuNeedsCpuSync && r->_boHandle && r->_conn) {
         uint64_t t0 = rv_uptime_ns();
         uint64_t sh = r->_boHandle;
@@ -649,6 +663,9 @@ enum { RV_OP_ENCODER = 1, RV_OP_WAIT = 2, RV_OP_SIGNAL = 3 };
 #define RV_CB_MAX_SEEDS 16
     MalumV3DTexture *_rvSeedTex[RV_CB_MAX_SEEDS];
     int _rvSeedCount;
+    /* what the passes kept back for a later part use (rv_cb_keep_used), until they are done */
+    id *_rvUsed;
+    NSUInteger _rvUsedCount, _rvUsedCap;
     char _rvErr[256];          /* first GPU work failure: status Error, -error describes it */
     double _gpuStart, _gpuEnd; /* host seconds (mach_absolute_time base) */
     /* presentDrawable: (applications): presented when the command buffer is scheduled */
@@ -663,7 +680,7 @@ enum { RV_OP_ENCODER = 1, RV_OP_WAIT = 2, RV_OP_SIGNAL = 3 };
     BOOL _rvDefer, _rvDeferCounted;
     BOOL _rvReady;
     void *_rvScheduledGroup, *_rvCompletedGroup;
-    int _rvOverlap; /* 1: committed, its last GPU job still runs (rv_overlap_finish) */
+    int _rvOverlap;  /* RV_OVERLAP_*: -commit left the last GPU job or its handlers to rv_overlap_finish */
     void **_rvInUse; /* IOSurfaces its work uses (rv_cb_use) */
     unsigned _rvInUseCount, _rvInUseCap;
     struct rv_cb_op *_rvOps;
@@ -686,6 +703,7 @@ enum { RV_OP_ENCODER = 1, RV_OP_WAIT = 2, RV_OP_SIGNAL = 3 };
 - (NSError *)error;
 @end
 static void rv_cb_seed_later(MalumV3DCommandBuffer *cb, MalumV3DTexture *r);
+static void rv_cb_keep_used(MalumV3DCommandBuffer *cb, id const *objs, NSUInteger n);
 
 @interface MalumV3DBlitCommandEncoder : NSObject {
   @public
@@ -733,6 +751,8 @@ static void rv_cb_seed_later(MalumV3DCommandBuffer *cb, MalumV3DTexture *r);
     NSString *_label;
     NSUInteger _dispatchType; /* MTLDispatchType the encoder was made with */
     BOOL _usesIndirect;       /* useResource / useHeap: kernels may reach more than the bound resources */
+    /* the plug-in's own copies: the bytes the dispatch uses of buffers 0 and 1, from their offsets on */
+    uint32_t _rvTouch[2];
 }
 - (void)setComputePipelineState:(MalumV3DComputePipelineState *)pso;
 - (void)setBuffer:(MalumV3DBuffer *)buf offset:(NSUInteger)offset atIndex:(NSUInteger)idx;

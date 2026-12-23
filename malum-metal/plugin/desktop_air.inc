@@ -629,6 +629,7 @@ static void rv_ws_air_compiling(MalumV3DRenderPipelineState *pso) {
  * (rv_buf_upload_range_ordered); only mirrors written to are synced. */
 static void rv_mirror_upload_ranged(struct rv_mirror_set *ms, int ranged, int ordered) {
     const NSUInteger from = ms->uploaded;
+    ms->exact = 0;
     if (from >= ms->n) return;
     MalumByteRange *done =
         ranged && ms->ranged && ms->rng ? calloc(ms->n, sizeof(*done) + sizeof(uint8_t)) : NULL;
@@ -707,6 +708,11 @@ static void rv_mirror_upload_ranged(struct rv_mirror_set *ms, int ranged, int or
         if (!wrote[i]) continue;
         uint64_t sh = b->_mirHandle;
         rv_gpu_bo_sync(gDev.conn, &sh);
+    }
+    if (ordered) {
+        memcpy(ms->rng + from, done + from, (ms->n - from) * sizeof(*done));
+        ms->exact = 1;
+        ms->exactFrom = from;
     }
     ms->uploaded = ms->n;
     free(done);
@@ -1276,6 +1282,8 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
                 if (b->_iosurface) sb->buffers[i].surface_id = IOSurfaceGetID(b->_iosurface);
                 sb->buffers[i].offset = (uint32_t)off;
                 sb->buffers[i].size = off < b->_length ? (uint32_t)(b->_length - off) : 0;
+                if (s && b->_contents && off < b->_length)
+                    sb->buffers[i].contents = (const uint8_t *)b->_contents + off;
             }
             MalumV3DTexture *t = s ? e->_textures.fragment[i] : e->_textures.vertex[i];
             if (t) {
@@ -1323,6 +1331,8 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
     }
     st.cull_mode = e->_cullBack ? 2 : 0; /* MTLCullModeBack, Metal's default (clockwise) winding */
     st.depth_compare = 7;                /* no depth attachment */
+    /* "values" in malum_off: large shaders read every value from their buffers again */
+    st.fs_values = !rv_off_word("values");
     struct mfrp_draw dr;
     memset(&dr, 0, sizeof(dr));
     dr.primitive = (uint8_t)pt;

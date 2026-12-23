@@ -53,6 +53,37 @@ static int rv_off_word(const char *word) {
 static int rv_on_word(const char *word) {
     return malum_switch_word(rv_on_buf(), word) ? 1 : 0;
 }
+/* "cleanrange", "cleanread" in malum_off: cache maintenance of whole buffers, and after a job also of the buffers
+ * it only reads (mfcs_set_cleaning). "cleanonce": see -copyFromBuffer:. */
+static void rv_set_cleaning(void) {
+    mfcs_set_cleaning(!rv_off_word("cleanrange"), !rv_off_word("cleanread"));
+}
+/* "mergestat" in malum_on: at a commit, at most once a second, what passmerge did so far. */
+static void rv_merge_log(void) {
+    static double last;
+    const double now = rv_host_seconds();
+    if (now - last < 1.0 || !rv_on_word("mergestat")) return;
+    last = now;
+    struct mfrp_merge_stats s;
+    mfrp_merge_stats(&s);
+    char b[700];
+    size_t n = (size_t)snprintf(
+        b, sizeof(b),
+        "mergestat %s: passes %llu kept %llu joined %llu fresh %llu missed %llu, jobs %llu, px %llu loaded "
+        "%llu, copies %llu saved %llu, compute %llu; run:",
+        getprogname(), (unsigned long long)s.passes, (unsigned long long)s.kept, (unsigned long long)s.joined,
+        (unsigned long long)s.fresh, (unsigned long long)s.missed, (unsigned long long)s.jobs,
+        (unsigned long long)s.px, (unsigned long long)s.px_loaded, (unsigned long long)s.copies,
+        (unsigned long long)s.copies_saved, (unsigned long long)s.compute);
+    for (unsigned i = 0; i < MFRP_RUN_REASONS && n < sizeof(b); ++i)
+        n += (size_t)snprintf(b + n, sizeof(b) - n, " %s %llu", mfrp_run_reason_name(i),
+                              (unsigned long long)s.run[i]);
+    if (n < sizeof(b)) n += (size_t)snprintf(b + n, sizeof(b) - n, "; alone:");
+    for (unsigned i = 0; i < MFRP_ALONE_REASONS && n < sizeof(b); ++i)
+        n += (size_t)snprintf(b + n, sizeof(b) - n, " %s %llu", mfrp_alone_reason_name(i),
+                              (unsigned long long)s.alone[i]);
+    malum_public_log(b);
+}
 extern void mfws_submit_pending(void);
 extern void mfws_flush_before_pass(void);
 extern void mfws_wait_queued(const struct mf_gpu_submit *next);
@@ -516,46 +547,7 @@ static void malum_rv_classify(MalumV3DRenderPipelineState *pso) {
                      * modifiers start upper-case; most only refine sampling and are ignored. "N3O..." is the
                      * image's colour program: _rvDraw takes it from the function constants (videocolor) */
                     int modOk = (k >= 3) && (k == 3 || (r[3] >= 'A' && r[3] <= 'Z'));
-                    if (modOk) {
-                        char c3[4] = {r[0], r[1], r[2], 0};
-                        if (!strcmp(c3, "src") || !strcmp(c3, "srg") || !strcmp(c3, "sar") ||
-                            !strcmp(c3, "sr1") || !strcmp(c3, "sa1"))
-                            code = RV_IN_SRC;
-                        else if (!strcmp(c3, "xrg"))
-                            code = RV_IN_XRG;
-                        else if (!strcmp(c3, "sxr"))
-                            code = RV_IN_SXR;
-                        else if (!strcmp(c3, "alp"))
-                            code = RV_IN_ALP;
-                        else if (!strcmp(c3, "red"))
-                            code = RV_IN_RED;
-                        else if (!strcmp(c3, "grn"))
-                            code = RV_IN_GRN;
-                        else if (!strcmp(c3, "blu"))
-                            code = RV_IN_BLU;
-                        else if (!strcmp(c3, "clr"))
-                            code = RV_IN_ZERO;
-                        else if (!strcmp(c3, "cir"))
-                            code = RV_IN_CIR;
-                        else if (!strcmp(c3, "sqr"))
-                            code = RV_IN_SQR;
-                        else if (!strcmp(c3, "blk"))
-                            code = RV_IN_BLK;
-                        else if (!strcmp(c3, "wht"))
-                            code = RV_IN_WHT;
-                        else if (!strcmp(c3, "dst"))
-                            code = RV_IN_DST;
-                        else if (!strcmp(c3, "rrg"))
-                            code = RV_IN_RRG;
-                        else if (!strcmp(c3, "rsd"))
-                            code = RV_IN_RSD;
-                        else if (!strcmp(c3, "ref"))
-                            code = RV_IN_REF;
-                        else if (!strcmp(c3, "dfr"))
-                            code = RV_IN_DFR;
-                        else if (!strcmp(c3, "dfa"))
-                            code = RV_IN_DFA;
-                    }
+                    if (modOk) code = rv_input_for_name(r);
                     if (code == RV_IN_NONE) bad = 1;
                     if (nIn < 2) ins[nIn] = code;
                     if (nIn < 2 && k >= 6 && malum_has_prefix(r + 3, "Fmb"))
@@ -821,25 +813,23 @@ struct MalumAsyncPso {
     id desc;
     id handler;
     int kind;
+    NSUInteger options;
 };
 static void malum_rv_async_pso_work(void *ctx) {
     struct MalumAsyncPso *a = (struct MalumAsyncPso *)ctx;
     NSError *err = nil;
     id pso = [a->dev newRenderPipelineStateWithDescriptor:a->desc error:&err];
-    if (a->kind == 2) {
+    if (a->kind == 2)
         malum_invoke_block2(a->handler, pso, err);
-    } else {
-        struct malum_block_literal *b = (struct malum_block_literal *)a->handler;
-        uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fn) ((void (*)(void *, id, id, id))fn)(b, pso, nil, err);
-    }
+    else
+        malum_invoke_block3(a->handler, pso, pso ? reflect_render_pipeline(a->desc, a->options) : nil, err);
     if (pso) [pso release];
     [a->handler release];
     [a->desc release];
     [a->dev release];
     free(a);
 }
-static int malum_rv_async_pso(id dev, id desc, id handler, int kind) {
+static int malum_rv_async_pso(id dev, id desc, id handler, int kind, NSUInteger options) {
     /* Opt-in (MALUM_ASYNC_PSO=1): the default stays synchronous, as before this change. */
     if (!gIsWindowServer || !getenv("MALUM_ASYNC_PSO")) return 0;
     struct MalumAsyncPso *a = (struct MalumAsyncPso *)malloc(sizeof(*a));
@@ -848,6 +838,7 @@ static int malum_rv_async_pso(id dev, id desc, id handler, int kind) {
     a->desc = desc ? [desc copy] : nil; /* the caller may mutate its descriptor after returning */
     a->handler = [handler copy];
     a->kind = kind;
+    a->options = options;
     dispatch_async_f(dispatch_get_global_queue(0, 0), a, malum_rv_async_pso_work);
     return 1;
 }

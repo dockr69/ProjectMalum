@@ -82,11 +82,14 @@ struct FrameClock {
     uint64_t start(uint64_t f) const noexcept { return lo + (hi - lo) / 2u - (frame - f) * period; }
 
     /* When to read the counter again for the start of frame `f`, still to come: in the middle of the time it
-     * can start in, which halves that, or just after it once that is short. Seldom if it is overdue: then the
-     * output is probably off. */
+     * can start in, which halves that, or just after it once that is short. At first and after a pause that time
+     * is long, and half of it would be the error in what the client is told: then step through it. Seldom if the
+     * frame is overdue: then the output is probably off. */
     uint64_t look(uint64_t f, uint64_t now) const noexcept {
         const uint64_t step = period / 256u;
         const uint64_t ahead = (f - frame) * period;
+        if (hi - lo > period / 16u && now < hi + ahead)
+            return (lo + ahead > now ? lo + ahead : now) + period / 32u;
         const uint64_t at = (hi - lo > step ? lo + (hi - lo) / 2u : hi + step / 2u) + ahead;
         if (at <= now) return now + period / 16u;
         return at > now + step ? at : now + step;
@@ -99,6 +102,8 @@ struct Swap {
     uint64_t frame; /* shown from this frame on (0: not flipped to yet) */
     uint32_t id;
     uint32_t surface; /* the desktop picture it shows (0: it only moves the pointer) */
+    /* who swapped; only compared, it may be gone */
+    const void *client = nullptr;
 };
 
 /* Accepted swaps the client has not been told about yet, oldest first. A swap is flipped to at once, or (direct
@@ -112,6 +117,7 @@ struct SwapQueue {
 
     Swap swaps[kSize];
     uint32_t used;
+    uint32_t forgotten; /* swaps that found no room */
 
     void flipped(uint64_t next) noexcept {
         for (uint32_t i = 0u; i < used; ++i) {
@@ -147,6 +153,7 @@ struct SwapQueue {
             while (drop < used && swaps[drop].surface)
                 ++drop;
             remove(drop < used ? drop : 0u);
+            ++forgotten;
         }
         swaps[used] = swap;
         /* A pointer move is in the armed list already. A picture that waits for the GPU is not. */
@@ -165,14 +172,16 @@ struct SwapQueue {
             if (swaps[i].id == id && !swaps[i].frame) remove(i);
     }
 
-    /* The oldest swap that is on the glass, or that has waited too long; `time` is when it got there. */
+    /* The oldest swap that is on the glass, or that has waited too long; `time` is when it got there. The client
+     * sets its timer by that, so a swap that waited in vain gets the start of the current frame, if there is one. */
     bool take(const FrameClock &clock, uint64_t now, Swap &out, uint64_t &time) noexcept {
         for (uint32_t i = 0u; i < used; ++i) {
             const Swap &s = swaps[i];
             const bool shown = s.frame && s.frame <= clock.frame;
             if (!shown && now - s.noted < kPatience * clock.period) continue;
             out = s;
-            time = shown ? clock.start(s.frame) : now;
+            time = clock.start(shown ? s.frame : clock.frame);
+            if (!shown && (!clock.seen || now - time > clock.period)) time = now;
             remove(i);
             return true;
         }

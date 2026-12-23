@@ -45,14 +45,14 @@ struct aval {
 #define MAX_CLIP_DISTANCES 8 /* V3D ucp_enables, two varying slots */
     nir_def *m[MAX_AGG];     /* AV_AGG members */
     unsigned nm;
-    unsigned res;       /* buffer / texture / sampler slot */
-    nir_def *offset;    /* AV_PTR_* byte offset (32-bit) */
-    nir_def *nn;        /* AV_PTR_* that may be null (a select / phi with a null side): 1-bit
+    unsigned res;        /* buffer / texture / sampler slot */
+    nir_def *offset;     /* AV_PTR_* byte offset (32-bit) */
+    nir_def *nn;         /* AV_PTR_* that may be null (a select / phi with a null side): 1-bit
                            * "not null"; loads through it read 0 when null. NULL = never null */
-    nir_variable *priv; /* AV_PTR_PRIV: the uint[] variable backing the alloca */
-    uint64_t cand;      /* AV_PTR_SSBO: the buffers (bits) a run-time choice (select / phi of pointers
+    nir_variable *priv;  /* AV_PTR_PRIV: the uint[] variable backing the alloca */
+    uint64_t cand;       /* AV_PTR_SSBO: the buffers (bits) a run-time choice (select / phi of pointers
                            * into different buffers) can point into; 0 = always 'res' */
-    nir_def *which;     /* with cand: the chosen buffer's number (32-bit) */
+    nir_def *which;      /* with cand: the chosen buffer's number (32-bit) */
     LLVMValueRef argbuf; /* an argument buffer: its type's members (air.struct_type_info); only
                           * pointers can be read from it (argbuf_load) */
 };
@@ -355,6 +355,42 @@ static bool lower_int64(nir_shader *s) {
     return !left;
 }
 
+/* NIR has vectors of 1 to 5, 8 and 16 components. LLVM makes others: the low half of the third lane of a uint3
+ * is lane 4 of a <6 x i16>. Such a value has the next size NIR has, its upper components undefined; what depends
+ * on the number of lanes (memory, shuffles, bitcasts) takes it from the LLVM type. */
+#define MAX_LANES NIR_MAX_VEC_COMPONENTS
+
+static unsigned lanes_of(LLVMTypeRef t) {
+    return LLVMGetTypeKind(t) == LLVMVectorTypeKind ? LLVMGetVectorSize(t) : 1;
+}
+
+/* the components of the NIR value for n <= MAX_LANES lanes */
+static unsigned nir_size(unsigned n) {
+    return nir_round_up_components(n);
+}
+
+/* the value of n lanes; comps has room for MAX_LANES */
+static nir_def *vec_of(nir_builder *b, nir_def **comps, unsigned n) {
+    if (n == 1) return comps[0];
+    for (unsigned i = n; i < nir_size(n); i++)
+        comps[i] = nir_undef(b, 1, comps[0]->bit_size);
+    return nir_vec(b, comps, nir_size(n));
+}
+
+/* 'x' (sn lanes) as dn lanes of dbits bits; NULL if NIR has no vector for one of the steps */
+static nir_def *bitcast_lanes(nir_builder *b, nir_def *x, unsigned sn, unsigned dn, unsigned dbits) {
+    /* the padded result can need more bits than the source has */
+    const unsigned need = DIV_ROUND_UP(nir_size(dn) * dbits, x->bit_size);
+    if (need > MAX_LANES) return NULL;
+    nir_def *comps[MAX_LANES];
+    for (unsigned i = 0; i < sn; i++)
+        comps[i] = nir_channel(b, x, i);
+    for (unsigned i = sn; i < need; i++)
+        comps[i] = nir_undef(b, 1, x->bit_size);
+    if (need > sn) x = vec_of(b, comps, need);
+    return nir_extract_bits(b, &x, 1, 0, nir_size(dn), dbits);
+}
+
 /* bits of a scalar or vector type as LLVM stores it (0: not a plain value) */
 static unsigned raw_bits(LLVMTypeRef t) {
     unsigned n = 1;
@@ -385,7 +421,7 @@ static const struct glsl_type *glsl_for(LLVMTypeRef t) {
 static const struct glsl_type *glsl_for_any(LLVMTypeRef t) {
     unsigned n, bits;
     bool f;
-    if (!type_shape(t, &n, &bits, &f) || n > 16) return NULL;
+    if (!type_shape(t, &n, &bits, &f) || n > MAX_LANES) return NULL;
     enum glsl_base_type bt;
     switch (bits) {
     case 1:
@@ -404,7 +440,7 @@ static const struct glsl_type *glsl_for_any(LLVMTypeRef t) {
         bt = f ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT;
         break;
     }
-    return glsl_vector_type(bt, n);
+    return glsl_vector_type(bt, nir_size(n));
 }
 
 /* ---- values -------------------------------------------------------------- */
@@ -565,6 +601,10 @@ static struct aval *get(struct ctx *c, LLVMValueRef v) {
         LLVMDisposeMessage(ts);
         return NULL;
     }
+    if (n > MAX_LANES) {
+        fail(c, "a constant of %u components", n);
+        return NULL;
+    }
     nir_builder *b = &c->b;
     /* Constants are cached per LLVM value and may be used from any block, so
     * materialise them at the top of the entry block (which dominates all). */
@@ -572,11 +612,11 @@ static struct aval *get(struct ctx *c, LLVMValueRef v) {
     b->cursor = nir_before_impl(b->impl);
     nir_def *d = NULL;
     if (LLVMIsAUndefValue(v) || LLVMIsAPoisonValue(v)) {
-        d = nir_undef(b, n, bits);
+        d = nir_undef(b, nir_size(n), bits);
     } else if (LLVMIsAConstantAggregateZero(v)) {
-        d = bits == 1 ? nir_imm_zero(b, n, 1) : nir_imm_zero(b, n, bits);
+        d = nir_imm_zero(b, nir_size(n), bits);
     } else if (LLVMGetTypeKind(LLVMTypeOf(v)) == LLVMVectorTypeKind) {
-        nir_def *comps[16];
+        nir_def *comps[MAX_LANES];
         for (unsigned i = 0; i < n; i++) {
             comps[i] = const_scalar(c, LLVMGetAggregateElement(v, i), bits, f);
             if (!comps[i]) {
@@ -585,7 +625,7 @@ static struct aval *get(struct ctx *c, LLVMValueRef v) {
                 return NULL;
             }
         }
-        d = nir_vec(b, comps, n);
+        d = vec_of(b, comps, n);
     } else {
         d = const_scalar(c, v, bits, f);
     }
@@ -1281,6 +1321,12 @@ static void make_outputs(struct ctx *c, LLVMTypeRef ret, LLVMValueRef outs_md, s
  * narrower values are bit fields of a word. Indirect indices are lowered to
  * selects after translation (nir_lower_indirect_derefs_to_if_else_trees), then to SSA. */
 
+/* The convolution of MetalPerformanceShaders has 256 KiB a thread and uses a few words of it, in short
+ * loops. Unrolled, only those words are left. An index that is still unknown then must choose among all
+ * the array's words, so such an array has a lower limit. */
+#define PRIV_MAX_WORDS 65536u
+#define PRIV_MAX_INDEXED_WORDS 4096u
+
 static nir_deref_instr *priv_word(struct ctx *c, nir_variable *var, nir_def *byte_off) {
     nir_builder *b = &c->b;
     return nir_build_deref_array(b, nir_build_deref_var(b, var), nir_ushr_imm(b, byte_off, 2));
@@ -1321,6 +1367,19 @@ static void priv_store(struct ctx *c, const struct aval *p, nir_def *val) {
     }
 }
 
+/* A buffer is only as aligned as its elements: MetalPerformanceShaders casts float pointers to float4 pointers,
+ * so what AIR calls 16-byte aligned can start at any float, and one V3D access to four words must not cross a
+ * multiple of 16 bytes. mfcs and mfv3d find the larger alignments that the offsets prove. */
+static unsigned element_align(unsigned align, unsigned bits) {
+    const unsigned element = bits >= 32 ? 4 : bits > 8 ? bits / 8 : 1;
+    return align && align < element ? align : element;
+}
+
+/* The alignment of what lies 'off' bytes after an address aligned to 'align' (0: not known) */
+static unsigned align_at(unsigned align, unsigned off) {
+    return off && align ? MIN2(align, off & -off) : align;
+}
+
 /* Store 'val' through a device / threadgroup / thread-private pointer. */
 static void store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned align) {
     nir_builder *b = &c->b;
@@ -1339,12 +1398,28 @@ static void store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned alig
         priv_store(c, p, val);
     } else if (p->kind == AV_PTR_SHARED) {
         nir_store_shared(b, val, p->offset, .write_mask = nir_component_mask(val->num_components),
-                         .align_mul = align ? align : 4, .align_offset = 0);
+                         .align_mul = element_align(align, val->bit_size), .align_offset = 0);
     } else {
         nir_store_ssbo(b, val, nir_imm_int(b, p->res), p->offset,
-                       .write_mask = nir_component_mask(val->num_components), .align_mul = align ? align : 4,
-                       .align_offset = 0);
+                       .write_mask = nir_component_mask(val->num_components),
+                       .align_mul = element_align(align, val->bit_size), .align_offset = 0);
         b->shader->info.writes_memory = true;
+    }
+}
+
+/* Store the n lanes of 'val', which NIR may hold in a longer vector. */
+static void store_lanes(struct ctx *c, struct aval *p, nir_def *val, unsigned n, unsigned align) {
+    nir_builder *b = &c->b;
+    if (n == val->num_components) {
+        store_ptr(c, p, val, align);
+        return;
+    }
+    for (unsigned i = 0; i < n && !c->failed; i += 4) {
+        struct aval at = *p;
+        const unsigned off = i * (val->bit_size / 8);
+        at.offset = nir_iadd_imm(b, p->offset, off);
+        store_ptr(c, &at, nir_channels(b, val, nir_component_mask(MIN2(n - i, 4)) << i),
+                  align_at(align, off));
     }
 }
 
@@ -1352,10 +1427,23 @@ static void store_ptr(struct ctx *c, struct aval *p, nir_def *val, unsigned alig
 static nir_def *load_ptr(struct ctx *c, const struct aval *p, unsigned n, unsigned bits, unsigned align) {
     nir_builder *b = &c->b;
     nir_def *ld;
+    if (!nir_num_components_valid(n)) {
+        nir_def *comps[MAX_LANES];
+        for (unsigned i = 0; i < n; i += 4) {
+            struct aval at = *p;
+            const unsigned off = i * (bits / 8), m = MIN2(n - i, 4);
+            at.offset = nir_iadd_imm(b, p->offset, off);
+            nir_def *part = load_ptr(c, &at, m, bits, align_at(align, off));
+            for (unsigned k = 0; k < m; k++)
+                comps[i + k] = nir_channel(b, part, k);
+        }
+        return vec_of(b, comps, n);
+    }
     if (p->kind == AV_PTR_PRIV) {
         ld = priv_load(c, p, n, bits);
     } else if (p->kind == AV_PTR_SHARED) {
-        ld = nir_load_shared(b, n, bits, p->offset, .align_mul = align ? align : 4, .align_offset = 0);
+        ld = nir_load_shared(b, n, bits, p->offset, .align_mul = element_align(align, bits),
+                             .align_offset = 0);
     } else if (p->kind == AV_PTR_SSBO && p->cand) {
         /* read every buffer it can be (the ones it is not at offset 0) and keep the right value */
         ld = NULL;
@@ -1363,15 +1451,16 @@ static nir_def *load_ptr(struct ctx *c, const struct aval *p, unsigned n, unsign
             nir_def *is = nir_ieq_imm(b, p->which, res);
             nir_def *v =
                 nir_load_ssbo(b, n, bits, nir_imm_int(b, res), nir_bcsel(b, is, p->offset, nir_imm_int(b, 0)),
-                              .align_mul = align ? align : 4, .align_offset = 0);
+                              .align_mul = element_align(align, bits), .align_offset = 0);
             ld = ld ? nir_bcsel(b, is, v, ld) : v;
         }
     } else if (p->kind == AV_PTR_SSBO) {
-        ld = nir_load_ssbo(b, n, bits, nir_imm_int(b, p->res), p->offset, .align_mul = align ? align : 4,
-                           .align_offset = 0);
+        ld = nir_load_ssbo(b, n, bits, nir_imm_int(b, p->res), p->offset,
+                           .align_mul = element_align(align, bits), .align_offset = 0);
     } else {
-        ld = nir_load_ubo(b, n, bits, nir_imm_int(b, p->res), p->offset, .align_mul = align ? align : 4,
-                          .align_offset = 0, .range_base = 0, .range = ~0u);
+        ld = nir_load_ubo(b, n, bits, nir_imm_int(b, p->res), p->offset,
+                          .align_mul = element_align(align, bits), .align_offset = 0, .range_base = 0,
+                          .range = ~0u);
     }
     /* through a pointer that may be null: the memory read uses offset 0 of the
     * other side's buffer when null (always valid), and the result is 0 then */
@@ -1956,10 +2045,11 @@ static void group_allocas(struct ctx *c, LLVMValueRef fn) {
 
 /* ---- instructions ---------------------------------------------------------- */
 
-/* The [[id(n)]] of the buffer pointer at byte 'want' of an argument buffer's type, or -1. Each member
+/* The [[id(n)]] of the entry at byte 'want' of an argument buffer's type and what it is ("air.buffer",
+ * "air.texture", ...), or -1. Each member
  * is { offset, size, array length, type, name, "air.indirect_argument", X }: X is the argument's own
  * entry, or for a nested struct or array its first id, with the member's own list in front of it. */
-static int64_t argbuf_id(LLVMValueRef members, uint64_t want, int64_t base_id) {
+static int64_t argbuf_id(LLVMValueRef members, uint64_t want, int64_t base_id, const char **what) {
     LLVMValueRef m[256];
     const unsigned n = members ? md_ops(members, m, 256) : 0;
     LLVMValueRef nested = NULL;
@@ -1973,20 +2063,42 @@ static int64_t argbuf_id(LLVMValueRef members, uint64_t want, int64_t base_id) {
         if (off < 0 || size <= 0 || want < (uint64_t)off) continue;
         const uint64_t at = want - (uint64_t)off;
         if (at >= (uint64_t)size * (uint64_t)(len > 1 ? len : 1)) continue;
-        if (LLVMIsAConstantInt(x)) return len ? -1 : argbuf_id(sub, at, base_id + md_int(x, 0));
+        if (LLVMIsAConstantInt(x)) return len ? -1 : argbuf_id(sub, at, base_id + md_int(x, 0), what);
         LLVMValueRef ops[32];
         const unsigned nops = md_ops(x, ops, 32);
         const char *kind = nops > 1 ? md_str(ops[1]) : NULL;
         const int li = md_find(ops, nops, "air.location_index");
-        if (!kind || strcmp(kind, "air.buffer") || li < 0 || (unsigned)li + 1 >= nops || size != 8 || at % 8)
-            return -1;
+        if (!kind || li < 0 || (unsigned)li + 1 >= nops || size != 8 || at % 8) return -1;
+        *what = kind;
         return base_id + md_int(ops[li + 1], 0) + (int64_t)(at / 8);
     }
     return -1;
 }
 
-/* A pointer read from an argument buffer in a vertex or fragment function: the buffer it points to gets
- * a number of its own (struct mf_air_indirect). The place in the argument buffer must be known now. */
+/* A pointer or texture read from an argument buffer in a vertex or fragment function: the buffer it points to
+ * or the texture gets a number of its own (struct mf_air_indirect). The place in the argument buffer must be
+ * known now. */
+static void argbuf_texture(struct ctx *c, LLVMValueRef inst, unsigned buffer, uint16_t id) {
+    struct mf_air_info *info = c->info;
+    unsigned i = 0;
+    while (i < info->indirect_texture_count &&
+           (info->indirect_texture[i].buffer != buffer || info->indirect_texture[i].id != id))
+        i++;
+    if (i == info->indirect_texture_count) {
+        int slot = 15;
+        while (slot >= 0 && (info->texture_mask & (1u << slot)))
+            slot--;
+        if (slot < 0 || i == MF_AIR_MAX_INDIRECT) {
+            fail(c, "too many textures read through argument buffers");
+            return;
+        }
+        info->indirect_texture[info->indirect_texture_count++] =
+            (struct mf_air_indirect){.slot = (uint8_t)slot, .buffer = (uint8_t)buffer, .id = id};
+        info->texture_mask |= 1u << slot;
+    }
+    new_val(c, inst, AV_TEXTURE)->res = info->indirect_texture[i].slot;
+}
+
 static void argbuf_load(struct ctx *c, LLVMValueRef inst, const struct aval *p) {
     nir_builder *b = &c->b;
     uint64_t off = 0;
@@ -2013,9 +2125,19 @@ static void argbuf_load(struct ctx *c, LLVMValueRef inst, const struct aval *p) 
     }
     const LLVMTypeRef ty = LLVMTypeOf(inst);
     const unsigned space = LLVMGetTypeKind(ty) == LLVMPointerTypeKind ? LLVMGetPointerAddressSpace(ty) : 0;
-    const int64_t id = LLVMIsAArgument(at) && (space == 1 || space == 2) ? argbuf_id(p->argbuf, off, 0) : -1;
-    if (id < 0 || id > UINT16_MAX) {
-        fail(c, "only buffer pointers can be read from an argument buffer (byte %llu)",
+    const char *what = "";
+    const int64_t id =
+        LLVMIsAArgument(at) && (space == 1 || space == 2) ? argbuf_id(p->argbuf, off, 0, &what) : -1;
+    if (id >= 0 && id <= UINT16_MAX && !strcmp(what, "air.texture")) {
+        argbuf_texture(c, inst, p->res, (uint16_t)id);
+        return;
+    }
+    if (id >= 0 && !strcmp(what, "air.sampler")) {
+        fail(c, "a sampler in an argument buffer is not supported (byte %llu)", (unsigned long long)off);
+        return;
+    }
+    if (id < 0 || id > UINT16_MAX || strcmp(what, "air.buffer")) {
+        fail(c, "only buffer pointers and textures can be read from an argument buffer (byte %llu)",
              (unsigned long long)off);
         return;
     }
@@ -2024,9 +2146,12 @@ static void argbuf_load(struct ctx *c, LLVMValueRef inst, const struct aval *p) 
     while (i < info->indirect_count && (info->indirect[i].buffer != p->res || info->indirect[i].id != id))
         i++;
     if (i == info->indirect_count) {
-        /* from the top: vertex descriptors use the low numbers */
+        /* from the top: the functions themselves mostly use low numbers */
+        const uint32_t used =
+            info->buffer_mask |
+            (c->b.shader->info.stage == MESA_SHADER_VERTEX && c->vary ? c->vary->vertex_buffers : 0);
         int slot = 30;
-        while (slot >= 0 && (info->buffer_mask & (1u << slot)))
+        while (slot >= 0 && (used & (1u << slot)))
             slot--;
         if (slot < 0 || i == MF_AIR_MAX_INDIRECT) {
             fail(c, "too many buffers read through argument buffers");
@@ -3844,6 +3969,33 @@ static nir_def *hyperbolic(nir_builder *b, nir_def *v, char which) {
     return v->bit_size == 16 ? nir_f2f16(b, d) : d;
 }
 
+/* air.ctz ('t'), air.clz ('l') and air.popcount ('p'). Metal's result has the operand's width, and
+ * ctz(0) and clz(0) are that width; NIR's results are 32-bit, find_lsb(0) is -1 and uclz takes only
+ * 32-bit operands. */
+static nir_def *bit_scan(nir_builder *b, nir_def *x, char op) {
+    const unsigned bits = x->bit_size;
+    nir_def *r;
+    if (bits == 64) {
+        nir_def *lo = nir_unpack_64_2x32_split_x(b, x), *hi = nir_unpack_64_2x32_split_y(b, x);
+        if (op == 'p')
+            r = nir_iadd(b, nir_bit_count(b, lo), nir_bit_count(b, hi));
+        else if (op == 'l')
+            r = nir_bcsel(b, nir_ine_imm(b, hi, 0), nir_uclz(b, hi), nir_iadd_imm(b, nir_uclz(b, lo), 32));
+        else
+            r = nir_bcsel(b, nir_ine_imm(b, lo, 0), nir_find_lsb(b, lo),
+                          nir_iadd_imm(b, nir_umin(b, nir_find_lsb(b, hi), nir_imm_int(b, 32)), 32));
+    } else {
+        nir_def *w = nir_u2u32(b, x);
+        if (op == 'p')
+            r = nir_bit_count(b, w);
+        else if (op == 'l')
+            r = nir_iadd_imm(b, nir_uclz(b, w), -(int)(32 - bits));
+        else /* -1, for no bit set, is the largest unsigned value */
+            r = nir_umin(b, nir_find_lsb(b, w), nir_imm_int(b, bits));
+    }
+    return nir_u2uN(b, r, bits);
+}
+
 static void emit_call(struct ctx *c, LLVMValueRef inst) {
     nir_builder *b = &c->b;
     LLVMValueRef callee = LLVMGetCalledValue(inst);
@@ -4164,11 +4316,11 @@ static void emit_call(struct ctx *c, LLVMValueRef inst) {
         nir_def *rsh = nir_iand_imm(b, nir_ineg(b, sh), (int64_t)(bits - 1));
         d = nir_ior(b, nir_ishl(b, a[0], sh), nir_ushr(b, a[0], rsh));
     } else if (starts(name, "air.ctz."))
-        d = nir_find_lsb(b, a[0]);
+        d = bit_scan(b, a[0], 't');
     else if (starts(name, "air.clz."))
-        d = nir_uclz(b, a[0]);
+        d = bit_scan(b, a[0], 'l');
     else if (starts(name, "air.popcount."))
-        d = nir_bit_count(b, a[0]);
+        d = bit_scan(b, a[0], 'p');
     else if (starts(name, "air.floor."))
         d = nir_ffloor(b, a[0]);
     else if (starts(name, "air.ceil."))
@@ -4179,7 +4331,8 @@ static void emit_call(struct ctx *c, LLVMValueRef inst) {
         d = nir_fround_even(b, a[0]);
     else if (starts(name, "air.round.")) {
         /* Metal round(): halfway cases round away from zero (exact for f16 & f32,
-       * avoids the 0.49999997 + 0.5 rounding-up pitfall and preserves -0.0). */
+       * avoids the 0.49999997 + 0.5 rounding-up pitfall). A zero result is always +0.0, as on Apple's
+       * GPUs, also for -0.0 and -0.25; rint, trunc and ceil do keep the sign. */
         nir_def *x = a[0];
         nir_def *t = nir_ftrunc(b, x);
         nir_def *rem = nir_fabs(b, nir_fsub(b, x, t));
@@ -4187,8 +4340,11 @@ static void emit_call(struct ctx *c, LLVMValueRef inst) {
         nir_def *one = nir_imm_floatN_t(b, 1.0, x->bit_size);
         const uint64_t sign_bit = 1ull << (x->bit_size - 1);
         nir_def *signed_one = nir_ior(b, one, nir_iand_imm(b, x, (int64_t)sign_bit));
-        d = nir_fadd(b, t,
-                     nir_bcsel(b, nir_fge(b, rem, half), signed_one, nir_imm_floatN_t(b, 0.0, x->bit_size)));
+        nir_def *up = nir_bcsel(b, nir_fge(b, rem, half), signed_one, nir_imm_floatN_t(b, 0.0, x->bit_size));
+        const uint32_t ctrl = b->fp_math_ctrl;
+        b->fp_math_ctrl |= nir_fp_preserve_signed_zero; /* -0.0 + 0.0 must not become -0.0 */
+        d = nir_fadd(b, t, up);
+        b->fp_math_ctrl = ctrl;
     } else if (starts(name, "air.fmod."))
         /* Metal fmod(x, y) = x - y * trunc(x / y) (preserves sign of x) */
         d = nir_fsub(b, a[0], nir_fmul(b, a[1], nir_ftrunc(b, nir_fdiv(b, a[0], a[1]))));
@@ -4499,6 +4655,10 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
     const LLVMOpcode op = LLVMGetInstructionOpcode(inst);
     c->info->instructions++;
 #define OPD(i) getd(c, LLVMGetOperand(inst, i))
+    if (lanes_of(LLVMTypeOf(inst)) > MAX_LANES) {
+        fail(c, "a vector of %u components", lanes_of(LLVMTypeOf(inst)));
+        return;
+    }
     switch (op) {
     case LLVMFAdd:
         set_def(c, inst, nir_fadd(b, OPD(0), OPD(1)));
@@ -4654,16 +4814,18 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         bool sf, df;
         if (LLVMGetTypeKind(st) != LLVMPointerTypeKind && LLVMGetTypeKind(dt) != LLVMPointerTypeKind &&
             type_shape(st, &sn, &sbits, &sf) && type_shape(dt, &dn, &dbits, &df) &&
-            (x->num_components != dn || x->bit_size != dbits)) {
+            (x->num_components != nir_size(dn) || x->bit_size != dbits)) {
             /* 64-bit integers are narrowed to 32 bits (type_shape): their bit
           * pattern is not there to reinterpret */
-            if (x->num_components * x->bit_size != dn * dbits ||
-                raw_bits(st) != x->num_components * x->bit_size || raw_bits(dt) != dn * dbits) {
-                fail(c, "bitcast between %u x %u-bit and %u x %u-bit values", x->num_components, x->bit_size,
-                     dn, dbits);
+            nir_def *cast = NULL;
+            if (x->bit_size >= 8 && dbits >= 8 && sn * x->bit_size == dn * dbits &&
+                raw_bits(st) == sn * x->bit_size && raw_bits(dt) == dn * dbits)
+                cast = bitcast_lanes(b, x, sn, dn, dbits);
+            if (!cast) {
+                fail(c, "bitcast between %u x %u-bit and %u x %u-bit values", sn, x->bit_size, dn, dbits);
                 break;
             }
-            x = nir_bitcast_vector(b, x, dbits);
+            x = cast;
         }
         set_def(c, inst, x);
         break;
@@ -4732,13 +4894,13 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         }
         size *= LLVMConstIntGetZExtValue(cnt);
         const unsigned words = (unsigned)((size + 3) / 4);
-        if (!words || words > 4096) {
+        if (!words || words > PRIV_MAX_WORDS) {
             fail(c, "alloca of %llu bytes", (unsigned long long)size);
             break;
         }
         struct hash_entry *ge = c->alloca_group ? _mesa_hash_table_search(c->alloca_group, inst) : NULL;
         struct alloca_group *g = ge ? ge->data : NULL, *root = g ? group_find(g) : NULL;
-        if (root && root->total > 4096 * 4) {
+        if (root && root->total > PRIV_MAX_WORDS * 4) {
             fail(c, "thread arrays of %llu bytes that one pointer can point into",
                  (unsigned long long)root->total);
             break;
@@ -4830,21 +4992,18 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         nir_def *x = OPD(0), *y = OPD(1);
         if (c->failed) break;
         const unsigned n = LLVMGetNumMaskElements(inst);
-        if (!nir_num_components_valid(n)) {
-            fail(c, "shufflevector to %u components", n);
-            break;
-        }
-        nir_def *comps[NIR_MAX_VEC_COMPONENTS];
+        const unsigned xn = lanes_of(LLVMTypeOf(LLVMGetOperand(inst, 0)));
+        nir_def *comps[MAX_LANES];
         for (unsigned i = 0; i < n; i++) {
             int m = LLVMGetMaskValue(inst, i);
             if (m == LLVMGetUndefMaskElem())
                 comps[i] = nir_undef(b, 1, x->bit_size);
-            else if ((unsigned)m < x->num_components)
+            else if ((unsigned)m < xn)
                 comps[i] = nir_channel(b, x, m);
             else
-                comps[i] = nir_channel(b, y, m - x->num_components);
+                comps[i] = nir_channel(b, y, m - xn);
         }
-        set_def(c, inst, n == 1 ? comps[0] : nir_vec(b, comps, n));
+        set_def(c, inst, vec_of(b, comps, n));
         break;
     }
     case LLVMExtractValue: {
@@ -4931,7 +5090,7 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
             break;
         }
         if (p && p->kind == AV_NULL_PTR && type_shape(LLVMTypeOf(inst), &n, &bits, &f) && bits >= 8) {
-            set_def(c, inst, nir_imm_zero(b, n, bits));
+            set_def(c, inst, nir_imm_zero(b, nir_size(n), bits));
             break;
         }
         if (p && p->kind == AV_NULL_PTR && LLVMGetTypeKind(LLVMTypeOf(inst)) == LLVMPointerTypeKind) {
@@ -4971,15 +5130,15 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
             break;
         }
         if (bits == 64) {
-            nir_def *q[16];
-            for (unsigned i = 0; i < n && i < 16; i++) {
+            nir_def *q[MAX_LANES];
+            for (unsigned i = 0; i < n; i++) {
                 struct aval e = *p;
                 e.offset = nir_iadd_imm(b, p->offset, 8 * i);
                 nir_def *w = load_ptr(c, &e, 2, 32, 4);
                 if (!w) break;
                 q[i] = nir_pack_64_2x32_split(b, nir_channel(b, w, 0), nir_channel(b, w, 1));
             }
-            if (!c->failed) set_def(c, inst, n == 1 ? q[0] : nir_vec(b, q, n));
+            if (!c->failed) set_def(c, inst, vec_of(b, q, n));
             break;
         }
         set_def(c, inst, load_ptr(c, p, n, bits, LLVMGetAlignment(inst)));
@@ -5030,8 +5189,9 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
             fail(c, "store to an unsupported pointer or type");
             break;
         }
+        const unsigned n = lanes_of(LLVMTypeOf(LLVMGetOperand(inst, 0)));
         if (val->bit_size == 64) {
-            for (unsigned i = 0; i < val->num_components && !c->failed; i++) {
+            for (unsigned i = 0; i < n && !c->failed; i++) {
                 struct aval e = *p;
                 nir_def *q = nir_channel(b, val, i);
                 e.offset = nir_iadd_imm(b, p->offset, 8 * i);
@@ -5040,7 +5200,7 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
             }
             break;
         }
-        store_ptr(c, p, val, LLVMGetAlignment(inst));
+        store_lanes(c, p, val, n, LLVMGetAlignment(inst));
         break;
     }
     case LLVMCall:
@@ -5758,6 +5918,22 @@ static bool list_indexes_private_array(struct exec_list *list) {
     return false;
 }
 
+/* The size in words of a private array over PRIV_MAX_INDEXED_WORDS that still has a run-time index, or 0. */
+static unsigned large_indexed_array(nir_shader *s) {
+    nir_foreach_block(block, nir_shader_get_entrypoint(s)) {
+        nir_foreach_instr(instr, block) {
+            if (instr->type != nir_instr_type_deref) continue;
+            nir_deref_instr *d = nir_instr_as_deref(instr);
+            if (d->deref_type != nir_deref_type_array || !nir_deref_mode_is(d, nir_var_function_temp) ||
+                nir_src_is_const(d->arr.index))
+                continue;
+            const unsigned words = glsl_get_length(nir_deref_instr_parent(d)->type);
+            if (words > PRIV_MAX_INDEXED_WORDS) return words;
+        }
+    }
+    return 0;
+}
+
 static bool list_has_loop(struct exec_list *list) {
     foreach_list_typed(nir_cf_node, node, node, list) {
         if (node->type == nir_cf_node_loop) return true;
@@ -5967,9 +6143,14 @@ struct nir_shader *mf_air_to_nir_linked(struct mf_device *dev, const void *bitco
        * ones select between the words */
         if (stage == MESA_SHADER_COMPUTE) unroll_private_array_loops(c.b.shader);
         NIR_PASS(_, c.b.shader, nir_opt_constant_folding);
-        NIR_PASS(_, c.b.shader, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp,
-                 UINT32_MAX);
-        NIR_PASS(_, c.b.shader, nir_lower_vars_to_ssa);
+        const unsigned large = large_indexed_array(c.b.shader);
+        if (large) {
+            fail(&c, "run-time index into a thread array of %u bytes", large * 4);
+        } else {
+            NIR_PASS(_, c.b.shader, nir_lower_indirect_derefs_to_if_else_trees, nir_var_function_temp,
+                     UINT32_MAX);
+            NIR_PASS(_, c.b.shader, nir_lower_vars_to_ssa);
+        }
     }
     if (!c.failed && c.has_subgroups) {
         /* Lower subgroup reductions and scans (nir_reduce / inclusive_scan /

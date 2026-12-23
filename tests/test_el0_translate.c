@@ -111,9 +111,76 @@ static int test_sha3(void) {
     return 0;
 }
 
+/* A run of SHA-512 code must give what one instruction at a time gives, and stop where it has to. The results of
+ * the single instructions are checked in test_el1_simd.py. */
+static int test_sha512_run(void) {
+    static const uint32_t code[] = {
+        0xce608400 | 2 << 16 | 1 << 5 | 3, /* sha512h2 q3, q1, v2.2d */
+        0x6e004000 | 3 << 16 | 1 << 5 | 4, /* ext v4.16b, v1.16b, v3.16b, #8 */
+        0x4ee08400 | 4 << 16 | 3 << 5 | 5, /* add v5.2d, v3.2d, v4.2d */
+        0xce608000 | 5 << 16 | 4 << 5 | 5, /* sha512h q5, q4, v5.2d */
+        0xd503201f,                        /* nop */
+        0xce608000 | 5 << 16 | 4 << 5 | 5,
+    };
+    static uint64_t start[0x350 / 8], run[0x350 / 8], step[0x350 / 8];
+    for (size_t i = 0; i < 0x350 / 8; ++i)
+        start[i] = 0x9e3779b97f4a7c15ULL * (i + 1);
+    *(uint32_t *)((uint8_t *)start + CTX_NEON_FLAVOR_OFF) = ARM_NEON_SAVED_STATE64;
+    ((arm_saved_state64_t *)start)->pc = 0x8000;
+    for (uint32_t words = 1; words <= 6; ++words) {
+        const uint32_t done = words < 4 ? words : 4; /* the nop ends the run */
+        memcpy(run, start, sizeof(run));
+        memcpy(step, start, sizeof(step));
+        CHECK(sha512_run_emulate((arm_saved_state64_t *)run, code, words) == SHIM_HANDLED);
+        for (uint32_t i = 0; i < done; ++i)
+            CHECK(sha512_emulate((arm_saved_state64_t *)step, code[i]) == SHIM_HANDLED ||
+                  sha512_glue_emulate((arm_saved_state64_t *)step, code[i]) == SHIM_HANDLED);
+        CHECK(((arm_saved_state64_t *)run)->pc == 0x8000 + 4 * done);
+        CHECK(!memcmp(run, step, sizeof(run)));
+    }
+    /* Only a SHA-512 instruction starts a run; no words or no NEON save area: leave everything alone. */
+    memcpy(run, start, sizeof(run));
+    CHECK(sha512_run_emulate((arm_saved_state64_t *)run, code + 1, 3) == SHIM_UNHANDLED);
+    CHECK(sha512_run_emulate((arm_saved_state64_t *)run, code + 4, 2) == SHIM_UNHANDLED);
+    CHECK(sha512_run_emulate((arm_saved_state64_t *)run, code, 0) == SHIM_UNHANDLED);
+    CHECK(!memcmp(run, start, sizeof(run)));
+    *(uint32_t *)((uint8_t *)run + CTX_NEON_FLAVOR_OFF) = 0;
+    CHECK(sha512_run_emulate((arm_saved_state64_t *)run, code, 6) == SHIM_UNHANDLED);
+    CHECK(((arm_saved_state64_t *)run)->pc == 0x8000);
+    return 0;
+}
+
+/* A third-party arm64 page with an XPACI keeps every byte; Apple's arm64e pages are still rewritten. */
+static int test_keep_page(void) {
+    static uint32_t page[4096];
+    const uint32_t arm64e[] = {0xd65f0bff, 0xd65f0fff, 0xd73f0bc1, 0xd73f0c20, 0xd71f0fa0,
+                               0xd71f0820, 0xd63f0c3f, 0xd63f081f, 0xd61f081f, 0xd61f0c3f};
+    uint32_t replacement;
+    page[1] = 0xa9bf7bfd; /* stp x29, x30, [sp, #-16]! */
+    page[2] = 0xdac143fe; /* xpaci x30, as in Spotify's framework */
+    page[3] = 0xd65f03c0; /* ret */
+    page[4] = 0xd63f0100; /* blr x8 */
+    page[5] = 0xd61f0200; /* br x16 */
+    CHECK(tier1_rewrite_word(page[2], &replacement));
+    CHECK(tier1_keep_page(page, replacement));
+    arm_saved_state64_t state = {.pc = 8, .lr = 0x1234};
+    CHECK(tier1_emulate(&state, replacement) == SHIM_HANDLED && state.pc == 12 && state.lr == 0x1234);
+    for (size_t i = 0; i < sizeof(arm64e) / sizeof(arm64e[0]); ++i) {
+        page[4095] = arm64e[i];
+        CHECK(!tier1_keep_page(page, replacement));
+    }
+    page[4095] = 0;
+    CHECK(tier1_rewrite_word(0xd53be0c1, &replacement) && !tier1_keep_page(page, replacement));
+    CHECK(tier1_rewrite_word(0xd53be0a1, &replacement) && !tier1_keep_page(page, replacement));
+    CHECK(tier1_rewrite_word(0xd53b42a0, &replacement) && tier1_keep_page(page, replacement));
+    return 0;
+}
+
 int main(void) {
+    CHECK(test_keep_page() == 0);
     CHECK(test_state() == 0);
     CHECK(test_sha3() == 0);
+    CHECK(test_sha512_run() == 0);
     uint32_t page[4096] = {0};
     page[0] = 0xd65f0fff;
     page[1] = 0xd503201f;

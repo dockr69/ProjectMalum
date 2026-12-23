@@ -192,7 +192,84 @@ static void heaps(void) {
     mvk_bo_release(h);
     mvk_bo_release(t);
 }
+/* Buffers and textures a pipeline reaches through argument buffers: the caller reads those and binds what they name.
+ * The vertices come from the number the translator would give away first. */
+static void argument_buffers(void) {
+    static const float corner[4][8] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1}};
+    static const float scale[2][4] = {{1, 1, 1, 1}, {1, 0.5f, 1, 1}}, shift[4] = {0.2f, 0, 0, 0};
+    static const uint64_t table[3];
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_table", .fs_name = "f_table", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.has_vertex_desc = 1;
+    pd.attr[0] = (struct mfrp_vertex_attr){31, 30, 0};
+    pd.attr[1] = (struct mfrp_vertex_attr){31, 30, 16};
+    pd.layout[30] = (struct mfrp_vertex_layout){32, 1, 1};
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    const uint32_t target = filled(32 * 128, 0), image = filled(32 * 128, 0x66);
+    const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, 2)};
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    struct mfrp_pass *p = pl ? mfrp_pass_begin(&d, why, sizeof why) : NULL;
+    if (!p) return expect(false, why);
+    struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+    const struct mfrp_draw dr = {.primitive = 4, .vertex_count = 4, .instance_count = 1};
+    st.vs.buffers[30] = (struct mfcs_buffer){.bytes = corner, .bytes_len = sizeof corner};
+    st.vs.buffers[3] = st.fs.buffers[0] = (struct mfcs_buffer){.bytes = table, .bytes_len = sizeof table};
+    unsigned slot, buffer, id, found[2] = {0, 0}, images = 0;
+    for (unsigned s = 0; s < 2; s++) {
+        struct mfcs_buffer *b = s ? st.fs.buffers : st.vs.buffers;
+        for (unsigned i = 0; mfrp_pipeline_indirect(pl, s, i, &slot, &buffer, &id); i++, found[s]++) {
+            expect(buffer == (s ? 0 : 3) && !b[slot].bytes, "a buffer gets a number nothing else uses");
+            b[slot] = id ? (struct mfcs_buffer){.bytes = shift, .bytes_len = sizeof shift}
+                         : (struct mfcs_buffer){.bytes = scale, .bytes_len = sizeof scale};
+        }
+    }
+    for (; mfrp_pipeline_indirect_texture(pl, 1, images, &slot, &buffer, &id); images++) {
+        expect(!buffer && id == 1, "the texture's place in the argument buffer");
+        st.fs.textures[slot] = (struct mfcs_texture){
+            .handle = image, .width = 32, .height = 32, .pitch = 128, .pixel_format = 80};
+    }
+    expect(found[0] == 1 && found[1] == 2 && images == 1, "what the functions reach");
+    expect(!mfrp_pipeline_indirect_texture(pl, 0, 0, &slot, &buffer, &id),
+           "no texture in the vertex function");
+    expect(!mfrp_draw(p, &st, &dr, why, sizeof why),
+           "a draw without what the argument buffers name is refused");
+    mfrp_pass_abort(p);
+    p = mfrp_pass_begin(&d, why, sizeof why);
+    st.indirect_bound = 1;
+    why[0] = 0;
+    expect(p && mfrp_draw(p, &st, &dr, why, sizeof why) && mfrp_pass_end(p, NULL, why, sizeof why), "a draw");
+    struct mvk_bo bo;
+    bool same = mvk_bo_get(target, &bo);
+    for (unsigned i = 0; same && i < 32 * 32; i++) /* 0x66 is 0.4: b 0.4, g 0.2, r 0.4 + 0.2 */
+        same = ((uint32_t *)bo.map)[i] == 0x66993366;
+    expect(same, "what it draws");
+    if (why[0]) printf("  %s\n", why);
+    mfrp_pipeline_destroy(pl);
+    mvk_bo_release(target);
+    mvk_bo_release(image);
+}
+/* The plug-in's CPU copies of a stencil image */
+static void stencil_rows(void) {
+    uint8_t image[6 * 8], rows[2 * 5], back[2 * 5];
+    memset(image, 0, sizeof image);
+    memset(back, 0, sizeof back);
+    for (unsigned i = 0; i < sizeof rows; i++)
+        rows[i] = (uint8_t)(i + 1);
+    const uint32_t pitch = mfrp_s8_pitch(7, 6);
+    mfrp_s8_move(image, 7, 6, 2, 3, 4, 2, rows, 5, 0);
+    expect(pitch == 8 && !image[3 * 8 + 1] && !memcmp(image + 3 * 8 + 2, rows, 4) && !image[3 * 8 + 6] &&
+               !memcmp(image + 4 * 8 + 2, rows + 5, 4) && !image[5 * 8 + 2],
+           "stencil rows written");
+    mfrp_s8_move(image, 7, 6, 2, 3, 4, 2, back, 5, 1);
+    expect(!memcmp(back, rows, 4) && !memcmp(back + 5, rows + 5, 4) && !back[4], "stencil rows read");
+}
 unsigned checks(void) {
+    argument_buffers();
+    stencil_rows();
     heaps();
     huge_kernels();
     padded_stencil();

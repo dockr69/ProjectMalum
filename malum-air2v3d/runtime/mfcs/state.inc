@@ -13,6 +13,7 @@ static struct mf_iokit g_kio;
  * touches, so a failed submit in test_mfcs --hw read "kr 0x0"). */
 static struct mf_iokit *g_kio_used;
 static void rp_drain_locked(void);
+static void rp_run_all_kept_locked(enum mfrp_run_reason why);
 struct mfrp_pass;
 static void cs_wait_uses_locked(const struct mfcs_pipeline *p, const struct mfcs_bindings *b);
 static struct mfrp_pass *cs_pass_new_locked(uint32_t unif_bytes, struct mf_bo **scratch, struct mf_bo **unif);
@@ -25,7 +26,8 @@ static void rp_drain_queued_locked(void);
 static void cs_shared_grows_locked(uint32_t bytes);
 static bool g_cs_async_failed; /* a queued dispatch failed: they are waited for from then on */
 static void rp_wait_handle_locked(uint32_t handle);
-static void rp_wait_access_locked(uint32_t handle, uint32_t va, bool shared_read);
+static void rp_wait_access_locked(uint32_t handle, uint32_t va, bool shared_read, uint32_t alias);
+static bool rp_same_memory(const struct mf_bo *a, const struct mf_bo *b);
 static inline uint32_t rp_last_kr(void) {
     return g_kio_used ? (uint32_t)g_kio_used->last_kr : 0u;
 }

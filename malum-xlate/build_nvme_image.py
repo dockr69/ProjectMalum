@@ -40,6 +40,7 @@ APFS_TYPE = "7C3457EF-0000-11AA-AA11-00306543ECAC"
 EFI_TYPE = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
 CMDLINE_TEMPLATE = Path(__file__).resolve().parents[1] / "config/cmdline.txt"
 RECEIPT_NAME = "malum-install.json"
+NO_INDEX = ".metadata_never_index"  # an empty file with this name keeps Spotlight from indexing a volume
 # Where the kext keeps NVRAM variables (malum-kext/nvram_store.hpp); zeros are an empty store.
 NVRAM_STORE = "PI5NVRAM.BIN"
 # Where the Metal bundle goes on the System volume. Metal looks in /Library/GPUBundles first and then here,
@@ -61,9 +62,11 @@ DISABLED_SERVICES = {"com.apple.WindowServer": True, "com.apple.DumpPanic": True
 # lskdd (FairPlay streaming keys) exits 92 about 300 ms after every start and launchd starts it again 10 seconds
 # later for as long as the system runs; each start makes a window drag hitch (issue #45, geerlingguy). It never gets
 # as far as doing its job, so turning it off takes nothing away that worked. docs/DAEMON-DIET.md has the details.
+# fairplayd (FairPlay) doesn't answer on a Pi, and Music waits for it forever at launch; turned off, Music gets an
+# error and opens. Cosmo's fix, from Pectin. This entry is the only switch: take it out if the service comes to work.
 IDLE_DAEMONS = ("com.apple.rapportd", "com.apple.icloud.searchpartyd", "com.apple.backupd", "com.apple.coreduetd",
                 "com.apple.dasd", "com.apple.peakpowermanagerd", "com.apple.iomfb_fdr_loader",
-                "com.apple.lskdd")
+                "com.apple.lskdd", "com.apple.fairplayd")
 # The same for per-user agents, disabled for the first account (uid 501) before it's created. WallpaperAgent's
 # extensions time out without a user keybag, so it only ever shows the fallback still. intelligenceplatformd
 # runs into its own per-process memory limit during first-boot indexing and gets jetsammed.
@@ -231,7 +234,8 @@ def fill_boot(boot_dev: str, boot_dir: Path, root_guid: str, receipt: dict | Non
             for name in names:
                 run("cp", "-X", str(boot_dir / name), str(mnt / name))
             (mnt / "cmdline.txt").write_text(boot_command(CMDLINE_TEMPLATE.read_text(), root_guid))
-            files = {name: sha256(mnt / name) for name in names + ["cmdline.txt"]}
+            (mnt / NO_INDEX).touch()
+            files = {name: sha256(mnt / name) for name in {*names, "cmdline.txt", NO_INDEX}}
             if receipt is not None:
                 receipt["boot_files"] = files
                 (mnt / RECEIPT_NAME).write_text(json.dumps(receipt, indent=2, sort_keys=True) + "\n")
@@ -385,6 +389,15 @@ def provision_data(data: Path, ssh_key: str | None, ip: ipaddress.IPv4Interface 
                    "; /usr/sbin/systemsetup -setusingnetworktime on")
     netsetup = {"Label": "local.malum.netsetup", "RunAtLoad": True, "ProgramArguments": ["/bin/sh", "-c", script]}
     root_file(data / "Library/LaunchDaemons/local.malum.netsetup.plist", plistlib.dumps(netsetup))
+    # macOS forgets the Underscan slider without it (docs/OVERSCAN.md); the same files as scripts/malum-display-keep.sh
+    scripts = Path(__file__).resolve().parent.parent / "scripts"
+    keep_dir = data / "Library/Application Support/Malum"
+    keep_dir.mkdir(parents=True, exist_ok=True)
+    os.chown(keep_dir, 0, 0)
+    keep_dir.chmod(0o755)
+    root_file(keep_dir / "display-keep.js", (scripts / "malum-display-keep.js").read_bytes())
+    root_file(data / "Library/LaunchAgents/local.malum.display-keep.plist",
+              (scripts / "local.malum.display-keep.plist").read_bytes())
     if ip:
         daemon = {"Label": "local.malum.en0", "RunAtLoad": True,
                   "ProgramArguments": ["/sbin/ifconfig", "en0", "inet", str(ip.ip), "netmask", str(ip.netmask), "alias"]}

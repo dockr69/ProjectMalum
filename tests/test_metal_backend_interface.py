@@ -77,6 +77,14 @@ class TestMetalBackendInterface(unittest.TestCase):
             for line in found(narrow, part) + [x for x in found(cast, part) if address.search(x)]:
                 self.assertIn("V3D_VA(", line)
 
+    def test_the_vulkan_back_end_defines_the_whole_interface(self):
+        code = "\n".join(p.read_text() for p in (ROOT / "malum-vk/backend").glob("mvk*.c"))
+        text = re.sub(r"/\*.*?\*/", "", MFCS.read_text(), flags=re.S)
+        names = set(re.findall(r"^[a-z][\w \*]*?\b(mf(?:cs|rp)_\w+)\(", text, flags=re.M))
+        self.assertGreater(len(names), 80)
+        missing = [n for n in sorted(names) if not re.search(rf"^[a-z][\w \*]*\b{n}\([^;]*?\{{", code, flags=re.M)]
+        self.assertEqual(missing, [])
+
     def test_copy_plans_above_4_gigabytes(self):
         cc = shutil.which("clang")
         if not cc:

@@ -17,6 +17,17 @@ struct Uniform {
 vertex Varying v_plain(Vertex in [[stage_in]]) {
     return {in.position, in.color, in.position.xy * 0.5 + 0.5};
 }
+struct Table {
+    constant float4 *scale [[id(0)]];
+    texture2d<float> image [[id(1)]];
+    constant float4 *shift [[id(2)]];
+};
+vertex Varying v_table(Vertex in [[stage_in]], constant Table &t [[buffer(3)]]) {
+    return {in.position * t.scale[0], in.color, {0, 0}};
+}
+fragment float4 f_table(Varying in [[stage_in]], constant Table &t [[buffer(0)]]) {
+    return t.image.read(uint2(in.position.xy)) * t.scale[1] + t.shift[0];
+}
 vertex Varying v_uniform(Vertex in [[stage_in]], constant Uniform &u [[buffer(5)]], uint i [[instance_id]],
                          uint b [[base_instance]], uint v [[vertex_id]]) {
     return {in.position + u.offset * float(i), in.color * u.tint + float4(0, 0, float(b) / 16, float(v) / 64), {0, 0}};

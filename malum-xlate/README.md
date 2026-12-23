@@ -259,7 +259,8 @@ Data, Preboot and VM volumes added, and the SystemOS and AppOS cryptexes in `Pre
   `parsecd`, `axassetsd`, `intelligenceflowd`, `intelligenceplatformd`, `imagent`, `promotedcontentd` and
   `adprivacyd`. It also disables `peakpowermanagerd` and `iomfb_fdr_loader`, which exit with an error
   because the Pi has no battery and no built-in panel, and `lskdd` (FairPlay streaming keys), which exits and
-  restarts every 10 seconds ([details](../docs/DAEMON-DIET.md#lskdd-and-protected-video)). `mobileactivationd`
+  restarts every 10 seconds ([details](../docs/DAEMON-DIET.md#lskdd-and-protected-video)). It disables `fairplayd` too,
+  which Music would otherwise wait for forever ([details](../docs/DAEMON-DIET.md#fairplayd-and-music)). `mobileactivationd`
   isn't on the list: launchd ignores a disable for it, and it runs as long as the kext's NVRAM controller is on
   ([why](../docs/DAEMON-DIET.md#labels-launchd-wont-disable)). Re-enable one with
   `launchctl enable system/<label>` or `launchctl enable gui/501/<label>`; the labels are `IDLE_DAEMONS` and `IDLE_AGENTS` in `build_nvme_image.py`.
@@ -326,8 +327,6 @@ python3 malum-xlate/malum_pack.py --trustcaches "$(ls build/macos27-rootfs/*.tru
 sudo cp build/work/kernel_2712_macos27.img /boot/firmware/malum/kernel_2712.img
 sudo reboot '0 tryboot'
 ```
-
-## Checking emulated instructions against real hardware
 
 ## Radxa Dragon Q8B (SC8280XP), experimental
 
@@ -442,8 +441,9 @@ first one changes nothing on the board.
 
 Loader and bundle must come from the same build: both check the bundle ABI version, now 5.
 
-## Architectural Guarantees
-`insncheck/` runs ARMv8.3+ instructions that Apple's compilers emit and a Cortex-A76 lacks (FJCVTZS, LDAPUR/STLUR, EOR3/BCAX/RAX1/XAR, FRINT32/64, LDRAA/LDRAB and others, plus a few natively supported controls) on random register and memory contents, and records every register, NZCV, FPSR, the touched memory and any signal. The inputs are a fixed pseudo-random sequence, so the same binary run on an Apple Silicon Mac and on the system under test must produce identical files.
+## Checking emulated instructions against real hardware
+
+`insncheck/` runs ARMv8.3+ instructions that Apple's compilers emit and a Cortex-A76 lacks (FJCVTZS, LDAPUR/STLUR, EOR3/BCAX/RAX1/XAR, FRINT32/64, FCMLA/FCADD, FMLAL/FMLSL, LDRAA/LDRAB and others, plus a few natively supported controls) on random register and memory contents, and records every register, NZCV, FPSR, the touched memory and any signal. The inputs are a fixed pseudo-random sequence, so the same binary run on an Apple Silicon Mac and on the system under test must produce identical files.
 
 ```bash
 # On an Apple Silicon Mac (reference). The binary is plain arm64, so it also runs on the target.
@@ -462,17 +462,19 @@ Some differences are expected and are not emulation bugs:
 
 - **LDRAA/LDRAB:** the test's base register is not a signed pointer, so real hardware fails the authentication and faults, while a translation that drops the authentication performs the load.
 - **XPACI/XPACD:** real hardware clears the PAC field; a core without pointer authentication leaves the value alone.
-- **Unaligned LDAPUR/STLUR that cross a 16-byte boundary:** Apple cores raise an alignment fault (SIGBUS); an emulation that splits the access does not.
+- **Unaligned LDAPUR/STLUR that cross a 16-byte boundary:** Apple cores raise an alignment fault (SIGBUS); an emulation that splits the access does not. Inside 16 bytes both are atomic (`lse2_emulate.h`).
 - **Instructions nothing handles** (SIGILL on the system under test): a gap rather than a wrong result. Whether it matters depends on whether shipped code uses the instruction.
 
 Anything reported as `values` for an instruction the shim emulates is a wrong result delivered to the application.
 
-insncheck runs with the default FPCR. `insncheck/fpcheck.c` goes further for FEAT_FRINTTS and FEAT_JSCVT: on the Mac it runs every FRINT32/64 Z/X form (scalar and vector) and FJCVTZS natively and through the shim's emulation code (`el0_translate.h`) for every FPCR.RMode with FZ off and on, and compares Vd or Wd, NZCV and FPSR. An M1 sets NZCV.Z for FJCVTZS of a positive subnormal with FZ; Arm's pseudocode, an M4 and an M5 Max don't, and neither does the shim, so on an M1 `fpcheck` lists that case as a known difference and still passes. `insncheck/trapbench.c` times a trapped FRINT32Z or FJCVTZS on the system under test, from a normal text page and from a MAP_JIT page, against a native control, to compare shim builds.
+insncheck runs with the default FPCR. `insncheck/fpcheck.c` goes further for FEAT_FRINTTS and FEAT_JSCVT: on the Mac it runs every FRINT32/64 Z/X form (scalar and vector) and FJCVTZS natively and through the shim's emulation code (`el0_translate.h`) for every FPCR.RMode with FZ off and on, and compares Vd or Wd, NZCV and FPSR. An M1 sets NZCV.Z for FJCVTZS of a positive subnormal with FZ; Arm's pseudocode, an M4 and an M5 Max don't, and neither does the shim, so on an M1 `fpcheck` lists that case as a known difference and still passes. `insncheck/fcmacheck.c` does the same for every form of FCMLA, FCADD, FMLAL and FMLSL (`fcma_emulate.h`, `fcma_fp.S`), with FZ16 and DN as well. `insncheck/trapbench.c` times a trapped FRINT32Z or FJCVTZS on the system under test, from a normal text page and from a MAP_JIT page, against a native control, to compare shim builds.
 
 ```bash
 # On an Apple Silicon Mac:
 clang -O2 -I malum-xlate malum-xlate/insncheck/fpcheck.c malum-xlate/insncheck/fprun.s -o build/work/fpcheck
 build/work/fpcheck            # prints PASS, or the first mismatches and a count per form
+clang -O2 -DMALUM_FP_AT_EL0 -I malum-xlate malum-xlate/insncheck/fcmacheck.c malum-xlate/fcma_fp.S -o build/work/fcmacheck
+build/work/fcmacheck          # the same
 clang -O2 malum-xlate/insncheck/trapbench.c malum-xlate/insncheck/tbrun.s -o build/work/trapbench
 # Copy build/work/trapbench to the system under test and run it there with the trap census off.
 ```

@@ -80,6 +80,7 @@ static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mi
     mt->pitch = (uint32_t)t->_pitch;
     mt->pixel_format = (uint32_t)t->_pixelFormat;
     mt->surface_id = rv_ws_surface_id(t);
+    mt->alias = rv_surface_alias(t);
     mt->swizzle = t->_rvSwizzle; /* reads and samples only (mfcs); attachments ignore it */
     mt->kind = t->_rvKind;       /* RV_TEX_* = MFCS_TEX_* */
     mt->layers = (uint32_t)rv_tex_imgs(t, 0);
@@ -104,6 +105,7 @@ static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mi
 /* Attachment setup needs the full image pitch for locating stencil. */
 static void rv_app_shader_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mir) {
     rv_app_tex(mt, obj, mir);
+    if (!obj || !malum_is_cls(obj, "MalumV3DTexture")) return; /* the slot is empty now */
     rv_bind_plane(mt, rv_tex_root(obj)->_pixelFormat);
 }
 
@@ -242,6 +244,7 @@ static const char *rv_app_attachment(struct mfrp_attachment *ma, id att, BOOL co
         if (rt.width < t->_width || rt.height < t->_height)
             return "resolve texture level smaller than the attachment";
         ma->resolve_handle = rt.handle;
+        ma->resolve_alias = rt.alias;
         ma->resolve_va = rt.va;
         ma->resolve_offset = rt.offset;
         ma->resolve_pitch = rt.pitch;
@@ -270,6 +273,7 @@ static const char *rv_app_attachment(struct mfrp_attachment *ma, id att, BOOL co
     ma->pitch = mt.pitch;
     ma->gpu_clean = mt.gpu_clean;
     ma->no_post_sync = mt.no_post_sync;
+    ma->alias = mt.alias;
     ma->load = (uint8_t)rv_msg_u(att, @selector(loadAction), 0);
     if (color) {
         /* storing is a valid "don't care"; only memoryless targets have nowhere to go. 4x: the
@@ -323,6 +327,14 @@ static void rv_dump_attachment(MalumV3DTexture *t, NSUInteger level, NSUInteger 
     for (NSUInteger y = 0; y < h; ++y)
         (void)write(fd, p + y * pitch, w * malum_bpp(pf));
     close(fd);
+}
+
+/* passmerge (malum_off: off, a job per pass as before): passes that continue an earlier one on the
+ * same target share its job (mfrp_pass_resume). */
+static void rv_merge_set(void) {
+    mfrp_set_merge(gIsWindowServer || rv_off_word("passmerge") ? 0
+                   : rv_off_word("mergestore")                 ? MFRP_MERGE_PASSES
+                                                               : MFRP_MERGE_PASSES | MFRP_MERGE_STORES);
 }
 
 @implementation MalumV3DAppRenderEncoder
@@ -480,7 +492,12 @@ MALUM_COMMAND_ERRORS("render command encoder")
         [self rvFail:"render pass: V3D back end unavailable"];
     } else {
         mfrp_set_async(rv_async_passes()); /* its draws make the texture copies (rp_shadow) */
-        _pass = mfrp_pass_begin(&pd, err, sizeof(err));
+        rv_merge_set();
+        rv_set_cleaning();
+        /* the pass before on the same target may go on (passmerge) */
+        err[0] = 0;
+        _pass = cb && !gIsWindowServer ? mfrp_pass_resume(&pd, &cb->_renderTicket) : NULL;
+        if (!_pass) _pass = mfrp_pass_begin(&pd, err, sizeof(err));
         if (_pass) mfrp_pass_set_prepare_split(_pass, rv_mirror_prepare_render, &_mir);
         if (!_pass) {
             char m[400];
@@ -728,6 +745,7 @@ static struct mfrp_stage_bindings *rv_stage(MalumV3DAppRenderEncoder *e, int s) 
     _bufObj[s ? 1 : 0][idx] = b;
     mb->handle = bh;
     mb->owned_bo = rv_owned_buffer(b);
+    mb->alias = b->_iosurface ? IOSurfaceGetID(b->_iosurface) : 0;
     mb->va = bva;
     mb->offset = (uint32_t)off;
     mb->size = off < b->_length ? (uint32_t)(b->_length - off) : 0;
@@ -1106,24 +1124,63 @@ struct rv_indirect {
     MalumV3DBuffer *obj;
     uint8_t stage, slot;
 };
-- (unsigned)rvBindIndirect:(struct rv_indirect *)was max:(unsigned)max {
+struct rv_indirect_texture {
+    struct mfcs_texture mt;
+    uint8_t stage, slot;
+};
+- (BOOL)rvIndirectEntry:(unsigned)ident ofBuffer:(unsigned)buffer stage:(unsigned)s value:(uint64_t *)value {
+    const struct mfcs_buffer *ab = &rv_stage(self, (int)s)->buffers[buffer];
+    MalumV3DBuffer *abo = _bufObj[s][buffer];
+    const uint8_t *field = abo ? malum_argument_slot(abo->_contents, abo->_length, ab->offset, ident)
+                           : ab->bytes
+                               ? malum_argument_slot((void *)(uintptr_t)ab->bytes, ab->bytes_len, 0, ident)
+                               : NULL;
+    if (field) memcpy(value, field, sizeof(*value));
+    return field != NULL;
+}
+/* The same for textures: the argument buffer holds a texture's gpuResourceID. */
+- (unsigned)rvBindIndirectTextures:(struct rv_indirect_texture *)was max:(unsigned)max {
     unsigned n = 0, slot, buffer, ident;
     for (unsigned s = 0; s < 2; ++s) {
-        for (unsigned i = 0; mfrp_pipeline_indirect(_st.pipeline, s, i, &slot, &buffer, &ident); ++i) {
-            const struct mfcs_buffer *ab = &rv_stage(self, (int)s)->buffers[buffer];
-            MalumV3DBuffer *abo = _bufObj[s][buffer];
+        for (unsigned i = 0; mfrp_pipeline_indirect_texture(_st.pipeline, s, i, &slot, &buffer, &ident);
+             ++i) {
             uint64_t value = 0;
-            const uint8_t *field =
-                abo         ? malum_argument_slot(abo->_contents, abo->_length, ab->offset, ident)
-                : ab->bytes ? malum_argument_slot((void *)(uintptr_t)ab->bytes, ab->bytes_len, 0, ident)
-                            : NULL;
             char m[160];
-            if (!field || n == max) {
+            if (n == max || ![self rvIndirectEntry:ident ofBuffer:buffer stage:s value:&value]) {
                 snprintf(m, sizeof(m), "argument buffer %u: entry %u is not readable", buffer, ident);
                 [self rvFail:m];
                 return n;
             }
-            memcpy(&value, field, sizeof(value));
+            MalumV3DTexture *to = nil;
+            for (NSUInteger k = _nkeep; value && k && !to; --k) {
+                MalumV3DTexture *t = malum_is_cls(_keep[k - 1], "MalumV3DTexture") ? _keep[k - 1] : nil;
+                if (t && [t gpuResourceID] == value) to = t;
+            }
+            if (value && !to) {
+                snprintf(m, sizeof(m), "argument buffer %u: entry %u is no texture the encoder uses", buffer,
+                         ident);
+                [self rvFail:m];
+                return n;
+            }
+            was[n++] = (struct rv_indirect_texture){rv_stage(self, (int)s)->textures[slot], (uint8_t)s,
+                                                    (uint8_t)slot};
+            [self rvSetTexture:to index:slot stage:(int)s];
+            if (_failed) return n;
+        }
+    }
+    return n;
+}
+- (unsigned)rvBindIndirect:(struct rv_indirect *)was max:(unsigned)max {
+    unsigned n = 0, slot, buffer, ident;
+    for (unsigned s = 0; s < 2; ++s) {
+        for (unsigned i = 0; mfrp_pipeline_indirect(_st.pipeline, s, i, &slot, &buffer, &ident); ++i) {
+            uint64_t value = 0;
+            char m[160];
+            if (n == max || ![self rvIndirectEntry:ident ofBuffer:buffer stage:s value:&value]) {
+                snprintf(m, sizeof(m), "argument buffer %u: entry %u is not readable", buffer, ident);
+                [self rvFail:m];
+                return n;
+            }
             MalumV3DBuffer *to = nil;
             for (NSUInteger k = _nkeep; value && k && !to; --k) {
                 MalumV3DBuffer *b = malum_is_cls(_keep[k - 1], "MalumV3DBuffer") ? _keep[k - 1] : nil;
@@ -1167,6 +1224,8 @@ struct rv_indirect {
     rv_app_draw_config(self);
     struct rv_indirect was[2 * MFCS_MAX_BUFFERS];
     const unsigned nwas = [self rvBindIndirect:was max:2 * MFCS_MAX_BUFFERS];
+    struct rv_indirect_texture twas[2 * MFCS_MAX_TEXTURES];
+    const unsigned ntwas = _failed ? 0 : [self rvBindIndirectTextures:twas max:2 * MFCS_MAX_TEXTURES];
     _st.indirect_bound = !_failed;
     const uint64_t t0 = rv_uptime_ns();
     const int drawn = !_failed && mfrp_draw(_pass, &_st, dr, err, sizeof(err));
@@ -1176,6 +1235,8 @@ struct rv_indirect {
         rv_stage(self, w->stage)->buffers[w->slot] = w->mb;
         _bufObj[w->stage][w->slot] = w->obj;
     }
+    for (unsigned i = ntwas; i; --i)
+        rv_stage(self, twas[i - 1].stage)->textures[twas[i - 1].slot] = twas[i - 1].mt;
     if (_failed) return;
     const uint64_t ms = (rv_uptime_ns() - t0) / 1000000u;
     if (ms >= 250) {
@@ -1480,8 +1541,11 @@ RV_TILE_SETTERS
     const BOOL mirOK = !_mir.n || (async && wb == MALUM_WB_NONE);
     const BOOL surfOK = root && (!root->_iosurface || (async && !gIsWindowServer));
     const uint32_t queuedBefore = _cb ? __atomic_load_n(&_cb->_renderTicket.queued, __ATOMIC_RELAXED) : 0;
-    if (mirOK && _cb && surfOK && !root->_parentBuf && !_resolveTexs[0] && _pd.color[0].store)
-        mfrp_enqueue(p, &_cb->_renderTicket);
+    /* (NULL: a resumed pass came with the ticket, and is waited for as well then) */
+    const BOOL later = mirOK && _cb && surfOK && !root->_parentBuf && !_resolveTexs[0] && _pd.color[0].store;
+    mfrp_enqueue(p, later ? &_cb->_renderTicket : NULL);
+    for (NSUInteger i = _mir.exactFrom; _mir.exact && i < _mir.n; ++i)
+        mfrp_pass_note_range(p, _mir.b[i]->_mirHandle, _mir.rng[i].lo, _mir.rng[i].hi);
     uint64_t stored;
     uint64_t *samples = _nvis ? calloc(_nvis, sizeof(*samples)) : NULL;
     if (_nvis && !samples) {
@@ -1497,6 +1561,8 @@ RV_TILE_SETTERS
     const double t1 = rv_host_seconds();
     /* the pass is still on the GPU (rp_submit_render queued it) */
     const BOOL queued = _cb && __atomic_load_n(&_cb->_renderTicket.queued, __ATOMIC_RELAXED) != queuedBefore;
+    if (_cb && __atomic_load_n(&_cb->_renderTicket.kept, __ATOMIC_ACQUIRE))
+        rv_cb_keep_used(_cb, _keep, _nkeep);
     if (ok) {
         /* A read-only pass stored nothing, and host memory may already hold newer CPU writes
          * (SimMetalHost: the simulated app's next frame), which a memcmp writeback would revert. */
@@ -1533,10 +1599,10 @@ RV_TILE_SETTERS
         for (unsigned i = 0; i < MFRP_MAX_RTS; ++i) {
             if (_colorTexs[i]) {
                 MalumV3DTexture *r = rv_tex_root(_colorTexs[i]);
-                const int later = queued && r->_iosurface && !gIsWindowServer;
+                const int seedLater = queued && r->_iosurface && !gIsWindowServer;
                 rv_tex_finish_gpu_draw_ex(_colorTexs[i], gIsWindowServer ? 1 : 0, i ? ++gMalumTexGen : stored,
-                                          !later);
-                if (later) rv_cb_seed_later(_cb, r);
+                                          !seedLater);
+                if (seedLater) rv_cb_seed_later(_cb, r);
                 rv_tex_damage_all(_colorTexs[i]);
                 if (MALUM_GRAPHICS_DIAGNOSTICS && _draws)
                     rv_dump_attachment(_colorTexs[i], _colorLvl[i], _colorImg[i], i);

@@ -132,11 +132,15 @@ bool is_active_instance(void *) {
 void complete_storage(IOStorageCompletion *c, IOReturn status, uint64_t bytes) {
     c->action(c->target, c->parameter, status, bytes);
 }
-uint64_t kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(IOMemoryDescriptor *md, IOByteCount off,
-                                                          IOByteCount *len, uint32_t) {
+namespace request_memory {
+bool has_segments(const IOMemoryDescriptor *) {
+    return true;
+}
+uint64_t segment(IOMemoryDescriptor *md, IOByteCount off, IOByteCount *len) {
     *len = md->length - off;
     return 0x40000000u + off;
 }
+} // namespace request_memory
 IOByteCount kpi_IOMemoryDescriptor_readBytes(IOMemoryDescriptor *, IOByteCount, void *, IOByteCount n) {
     return n;
 }
@@ -215,6 +219,16 @@ bool start_rw(NvmeDriver &, int, IOMemoryDescriptor *, uint64_t, uint64_t, uint6
     ++g_io_calls;
     g_mapped_during_io = g_mapped;
     return true;
+}
+
+namespace request_memory {
+bool has_segments(const IOMemoryDescriptor *) {
+    return true;
+}
+} // namespace request_memory
+/* Its own buffer needs memory too: here there is none. */
+IOReturn bounced_rw(NvmeDriver &, IOMemoryDescriptor *, uint64_t, uint64_t, bool, uint64_t &) {
+    return kIOReturnNoMemory;
 }
 
 #include "nvme_request.inc"

@@ -16,6 +16,14 @@ uint32_t mfrp_s8_pitch(uint32_t width, uint32_t height) {
     (void)height;
     return ALIGN4(width);
 }
+void mfrp_s8_move(void *image, uint32_t width, uint32_t height, uint32_t x, uint32_t y, uint32_t w,
+                  uint32_t h, void *rows, uint32_t pitch, int load) {
+    const size_t row = mfrp_s8_pitch(width, height);
+    for (uint32_t i = 0; i < h; i++) {
+        uint8_t *a = (uint8_t *)image + (y + i) * row + x, *b = (uint8_t *)rows + (size_t)i * pitch;
+        memcpy(load ? b : a, load ? a : b, w);
+    }
+}
 void mfcs_bind_depth_plane(struct mfcs_texture *tex) {
     if (tex->pixel_format != 260) return;
     tex->pixel_format = 252;

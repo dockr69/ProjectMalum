@@ -212,6 +212,9 @@ A back end implements the functions of three headers. The V3D is the only one so
 2. **The V3D's memory layouts show through `mfcs.h`:** 4x textures (`MFCS_TEX_2D_MS`, rows twice as wide and twice as
    many) and the stencil plane (`mfrp_zs_pitch`, `mfrp_s8_pitch`). `device.inc` sizes textures by them. A second back
    end needs a function that returns size and pitch.
+   Since upstream's `rv_tex_plane_move` (`plugin/surfaces.inc`) also the CPU copies of Depth32Float_Stencil8: it
+   expects the depth rows at half the pitch and the stencil image behind half the memory, the back end has them at
+   4/5 (`mfrp_zs_pitch`).
 3. **The direct renderer** (`gDev.hwCtx`, the callers listed above) and its tiled sampling copy
    (`malum_tex_ensure_uif_va`, `malum_upload_texture`) are still called from `plugin/`.
 4. **Opening the device:** `malum_probe_gpu` accepts only V3D 7.1, and `MalumGpuInfo` is the V3D's answer. Limits and
