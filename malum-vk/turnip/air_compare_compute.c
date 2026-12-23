@@ -101,7 +101,9 @@ static bool run(struct cmp_case *c, nir_shader *s, const struct mf_air_info *inf
     VkBuffer buf[32] = {0};
     void *map[32] = {0};
     for (uint32_t i = 0; i < n; i++) {
-        const uint32_t b = bi[i].binding, slot = b & 31;
+        const uint32_t b = bi[i].binding < AIR_VK_SHADOW ? bi[i].binding
+                                                         : bi[i].binding - AIR_VK_SHADOW + AIR_VK_SAMPLER,
+                       slot = b & 31;
         VkDescriptorImageInfo ii[AIR_VK_LEVELS] = {{VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL}};
         VkDescriptorBufferInfo bu = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         if (b < AIR_VK_TEXTURE) {
@@ -132,7 +134,7 @@ static bool run(struct cmp_case *c, nir_shader *s, const struct mf_air_info *inf
         VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
                                   NULL,
                                   ds,
-                                  b,
+                                  bi[i].binding,
                                   0,
                                   bi[i].descriptorCount,
                                   bi[i].descriptorType,

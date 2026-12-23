@@ -329,7 +329,7 @@ Kernels skipped: the 13 tile functions, and the 8 with SIMD functions (`compute_
 which are built for 16 lanes while Lavapipe has 4. `backdrop_capture_compute_tile_*` is the same but proves little: it
 draws a list of rectangles from an untyped buffer, which the harness leaves out, so it only copies the target.
 
-Changing the lowering on purpose is found: grid from the group count, group size of the last group
+Changing the lowering on purpose is found: grid from the group count, group size of the last group,
 slice rows and columns swapped, imageblock not cleared, threads past the grid writing (12 to 81 runs differ).
 
 Two of QuartzCore's kernels are only defined for some inputs, so the harness keeps to those:

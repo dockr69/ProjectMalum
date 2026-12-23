@@ -18,8 +18,9 @@ enum {
     AIR_VK_TEXTURE = 64,
     AIR_VK_SAMPLER = 96, /* 16 argument samplers, then the function's constexpr ones */
     AIR_VK_IMAGE = 128,
-    AIR_VK_COLOR = 160, /* [[color(n)]] inputs: input attachments */
-    AIR_VK_BINDINGS = 168,
+    AIR_VK_COLOR = 160,  /* [[color(n)]] inputs: input attachments */
+    AIR_VK_SHADOW = 192, /* the samplers again, where the function compares: Metal has one for both uses */
+    AIR_VK_BINDINGS = 224,
     AIR_VK_LEVELS = 16 /* descriptors of an image binding whose function chooses the mip level */
 };
 struct air_vk_layout {

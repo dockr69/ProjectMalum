@@ -1,0 +1,117 @@
+/* A stage's resources as a descriptor set. Metal slot n of a kind is binding base + n (air_vk.h). What the
+ * application left out reads as 0 (null descriptors), as the V3D back end does it. */
+#include "mvk.h"
+
+uint32_t mvk_storage_mask(const struct mf_air_info *info, const struct mfcs_buffer *b) {
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < MFCS_MAX_BUFFERS; i++)
+        if (info->buffer_mask >> i & 1 && b[i].handle && !b[i].bytes && b[i].offset % gpu.uniform_align)
+            mask |= 1u << i;
+    return mask;
+}
+static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform, unsigned slot,
+                   VkDescriptorBufferInfo *out, char *err, size_t err_size) {
+    *out = (VkDescriptorBufferInfo){VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
+    if (b->bytes && b->bytes_len) {
+        /* vectors at the end of a structure are read whole */
+        const uint64_t size = (b->bytes_len + 15u) & ~15u;
+        uint8_t *p = mvk_use_upload(u, size, &out->buffer, &out->offset);
+        if (!p) return mvk_fail(err, err_size, "no memory for the bytes of buffer %u", slot);
+        memcpy(p, b->bytes, b->bytes_len);
+        memset(p + b->bytes_len, 0, size - b->bytes_len);
+        out->range = size;
+    } else if (b->handle) {
+        struct mvk_bo bo;
+        if (!mvk_bo_get(b->handle, &bo)) return mvk_fail(err, err_size, "buffer %u: unknown memory", slot);
+        if (b->offset >= bo.size)
+            return mvk_fail(err, err_size, "buffer %u: offset %u in %llu bytes", slot, b->offset,
+                            (unsigned long long)bo.size);
+        if (b->offset % (uniform ? gpu.uniform_align : gpu.storage_align))
+            return mvk_fail(err, err_size, "buffer %u: offset %u is not supported", slot, b->offset);
+        /* Metal lets a function read past the length it was told, up to the end of the buffer. */
+        *out = (VkDescriptorBufferInfo){bo.buffer, b->offset, bo.size - b->offset};
+    } else
+        return true;
+    if (uniform && out->range > gpu.uniform_range) out->range = gpu.uniform_range;
+    return true;
+}
+/* A descriptor set of this layout; a new pool when the last one is full */
+static VkDescriptorSet allocate(struct mvk_use *u, VkDescriptorSetLayout l) {
+    VkDescriptorSet s;
+    for (int tries = 0; tries < 2; tries++) {
+        const VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, u->sets,
+                                                1, &l};
+        if (u->sets && vk.AllocateDescriptorSets(gpu.dev, &ai, &s) == VK_SUCCESS) return s;
+        const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 512},
+                                              {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512},
+                                              {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512},
+                                              {VK_DESCRIPTOR_TYPE_SAMPLER, 512},
+                                              {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16 * AIR_VK_LEVELS},
+                                              {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 64}};
+        struct mvk_object *o = mvk_use_object(u);
+        if (!o ||
+            vk.CreateDescriptorPool(gpu.dev,
+                                    &(VkDescriptorPoolCreateInfo){
+                                        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 128,
+                                        .poolSizeCount = sizeof sizes / sizeof *sizes, .pPoolSizes = sizes},
+                                    NULL, &o->pool) != VK_SUCCESS)
+            return VK_NULL_HANDLE;
+        u->sets = o->pool;
+    }
+    return VK_NULL_HANDLE;
+}
+bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy, const struct mvk_set *set,
+              const struct mf_air_info *info, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
+              size_t err_size) {
+    const struct air_vk_layout *l = &set->layout;
+    *out = allocate(u, set->dsl);
+    if (!*out) return mvk_fail(err, err_size, "no memory for descriptors");
+    for (uint32_t i = 0; i < AIR_VK_BINDINGS; i++) {
+        if (!l->used[i]) continue;
+        const uint32_t slot = i & 31;
+        VkDescriptorBufferInfo bi = {0};
+        VkDescriptorImageInfo ii[AIR_VK_LEVELS];
+        for (unsigned k = 0; k < AIR_VK_LEVELS; k++)
+            ii[k] = (VkDescriptorImageInfo){VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
+        if (i < AIR_VK_TEXTURE) {
+            if (slot < MFCS_MAX_BUFFERS &&
+                !buffer(u, &b->buffers[slot], l->type[i] == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, slot, &bi, err,
+                        err_size))
+                return false;
+        } else if (i < AIR_VK_SAMPLER || (i >= AIR_VK_IMAGE && i < AIR_VK_COLOR)) {
+            const struct mfcs_texture *t = slot < MFCS_MAX_TEXTURES ? &b->textures[slot] : NULL;
+            const bool written = i >= AIR_VK_IMAGE, both = l->used[AIR_VK_IMAGE + slot];
+            if (t && t->handle) {
+                struct mvk_image *im = mvk_image_get(
+                    images, u, copy, t, VK_IMAGE_USAGE_SAMPLED_BIT | (both ? VK_IMAGE_USAGE_STORAGE_BIT : 0),
+                    true, err, err_size);
+                if (!im) return false;
+                im->written |= written;
+                const unsigned dim = info->texture_dim[slot], levels = t->levels ? t->levels : 1;
+                for (unsigned k = 0; k < l->used[i]; k++) {
+                    ii[k].imageView = mvk_image_view(u, im, dim, !written ? -1 : k < levels ? (int)k : 0);
+                    if (!ii[k].imageView)
+                        return mvk_fail(err, err_size,
+                                        "texture %u is not of the type the function wants (%u)", slot, dim);
+                }
+            }
+        } else if (i < AIR_VK_IMAGE || i >= AIR_VK_SHADOW) {
+            struct mfcs_sampler s = {0};
+            if (slot >= MF_AIR_INLINE_SAMPLER_BASE)
+                s = mvk_inline_sampler(info->inline_sampler_bits[slot - MF_AIR_INLINE_SAMPLER_BASE]);
+            else
+                s = b->samplers[slot];
+            ii[0].sampler = mvk_sampler(&s, i >= AIR_VK_SHADOW);
+            if (!ii[0].sampler) return mvk_fail(err, err_size, "sampler %u is not supported", slot);
+        } else {
+            ii[0].imageView = b->color ? b->color[i - AIR_VK_COLOR] : VK_NULL_HANDLE;
+            if (!ii[0].imageView)
+                return mvk_fail(err, err_size, "reads colour attachment %u, which the pass does not have",
+                                i - AIR_VK_COLOR);
+        }
+        const VkWriteDescriptorSet w = {
+            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, *out, i, 0, l->used[i], l->type[i], ii, &bi, NULL};
+        vk.UpdateDescriptorSets(gpu.dev, 1, &w, 0, NULL);
+    }
+    return true;
+}

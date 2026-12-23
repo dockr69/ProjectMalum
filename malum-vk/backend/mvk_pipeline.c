@@ -1,0 +1,335 @@
+/* Render pipelines. Most of Metal's state is dynamic in Vulkan; what is not makes a variant (mvk_variant_key). */
+#include "mvk.h"
+#include "vk_internal_exts.h"
+#include "compiler/nir/nir.h"
+
+/* The translator and Mesa's NIR passes for it are used by one thread at a time, as in the V3D back end. */
+static pthread_mutex_t translator = PTHREAD_MUTEX_INITIALIZER;
+
+static const struct mf_air_constants *constants(const struct mfcs_constants *in,
+                                                struct mf_air_constants *out) {
+    if (!in || !(in->set[0] | in->set[1])) return NULL;
+    memset(out, 0, sizeof *out);
+    for (unsigned i = 0; i < MF_AIR_MAX_FUNCTION_CONSTANTS; i++)
+        if (in->set[i / 64] >> i % 64 & 1) mf_air_constant_set(out, i, in->bytes[i], MF_AIR_FC_BYTES);
+    return out;
+}
+static bool translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *d, char *err,
+                      size_t err_size) {
+    struct mf_air_varyings *vary = calloc(1, sizeof *vary);
+    struct mf_air_constants c;
+    if (!vary) return mvk_fail(err, err_size, "no memory");
+    pthread_mutex_lock(&translator);
+    /* one table for both: it says which varying of the vertex function is which of the fragment function */
+    p->stage[0].nir =
+        mf_air_to_nir_linked(NULL, d->vs_bitcode, d->vs_size, d->vs_name, constants(d->vs_constants, &c),
+                             (const struct mf_air_linked_function *)d->vs_linked, d->vs_linked_count, vary,
+                             &p->stage[0].info, err, err_size);
+    if (p->stage[0].nir && d->fs_bitcode && d->rasterization_enabled)
+        p->stage[1].nir =
+            mf_air_to_nir_linked(NULL, d->fs_bitcode, d->fs_size, d->fs_name, constants(d->fs_constants, &c),
+                                 (const struct mf_air_linked_function *)d->fs_linked, d->fs_linked_count,
+                                 vary, &p->stage[1].info, err, err_size);
+    pthread_mutex_unlock(&translator);
+    free(vary);
+    return p->stage[0].nir && (p->stage[1].nir || !d->fs_bitcode || !d->rasterization_enabled);
+}
+static bool check(struct mfrp_pipeline *p, char *err, size_t err_size) {
+    const struct mfrp_pipeline_desc *d = &p->d;
+    const struct mf_air_info *vs = &p->stage[0].info, *fs = &p->stage[1].info;
+    if (vs->stage != MESA_SHADER_VERTEX || (p->stage[1].nir && fs->stage != MESA_SHADER_FRAGMENT))
+        return mvk_fail(err, err_size, "not a vertex and a fragment function");
+    if (d->sample_count > 1) return mvk_fail(err, err_size, "multisampling is not supported yet");
+    if (vs->writes_layer) return mvk_fail(err, err_size, "layered rendering is not supported yet");
+    if (p->stage[0].nir->info.writes_memory && d->rasterization_enabled && vs->vs_output_mask)
+        return mvk_fail(err, err_size,
+                        "a vertex function without a position can only be used with rasterization off");
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
+        const struct mfrp_color_desc *c = &d->color[i];
+        if (!c->pixel_format) continue;
+        const struct mvk_format *f = mvk_format(c->pixel_format);
+        if (!f || f->aspect != VK_IMAGE_ASPECT_COLOR_BIT || f->block != 1)
+            return mvk_fail(err, err_size, "colour attachment %u: pixel format %u is not supported", i,
+                            c->pixel_format);
+        if (c->src_rgb > 18 || c->dst_rgb > 18 || c->src_a > 18 || c->dst_a > 18 || c->op_rgb > 4 ||
+            c->op_a > 4)
+            return mvk_fail(err, err_size, "colour attachment %u: unknown blend factor or operation", i);
+    }
+    for (unsigned i = 0; i < 8; i++)
+        if (fs->fb_fetch_mask >> i & 1 && (i >= MFRP_MAX_RTS || !d->color[i].pixel_format))
+            return mvk_fail(err, err_size, "reads colour attachment %u, which the pipeline does not have", i);
+    if (d->depth_format && d->stencil_format && d->depth_format != d->stencil_format)
+        return mvk_fail(err, err_size, "depth and stencil in different textures (%u, %u) are not supported",
+                        d->depth_format, d->stencil_format);
+    if (d->depth_format &&
+        (!mvk_format(d->depth_format) || !(mvk_format(d->depth_format)->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)))
+        return mvk_fail(err, err_size, "depth format %u is not supported", d->depth_format);
+    if (d->stencil_format && (!mvk_format(d->stencil_format) ||
+                              !(mvk_format(d->stencil_format)->aspect & VK_IMAGE_ASPECT_STENCIL_BIT)))
+        return mvk_fail(err, err_size, "stencil format %u is not supported", d->stencil_format);
+    if (!vs->vertex_input_mask) return true;
+    if (!d->has_vertex_desc)
+        return mvk_fail(err, err_size, "[[stage_in]] attributes, but the pipeline has no vertex descriptor");
+    for (unsigned i = 0; i < MFRP_MAX_ATTRS; i++) {
+        if (!(vs->vertex_input_mask >> i & 1)) continue;
+        const struct mfrp_vertex_attr *a = &d->attr[i];
+        if (!mvk_vertex_format(a->format, 0) || !mvk_format_fetched(mvk_vertex_format(a->format, 1)) ||
+            a->buffer >= MFCS_MAX_BUFFERS)
+            return mvk_fail(err, err_size, "vertex attribute %u: format %u is not supported", i, a->format);
+        if (d->layout[a->buffer].step_function > 2)
+            return mvk_fail(err, err_size, "vertex attribute %u: per-patch data is not supported", i);
+        p->vertex_buffers |= 1u << a->buffer;
+    }
+    return true;
+}
+void mfrp_pipeline_destroy(struct mfrp_pipeline *p) {
+    if (!p) return;
+    for (struct mvk_variant *v = p->variants, *n; v; v = n) {
+        n = v->next;
+        vk.DestroyPipeline(gpu.dev, v->pipeline, NULL);
+        vk.DestroyPipelineLayout(gpu.dev, v->layout, NULL);
+        vk.DestroyDescriptorSetLayout(gpu.dev, v->set[0].dsl, NULL);
+        vk.DestroyDescriptorSetLayout(gpu.dev, v->set[1].dsl, NULL);
+        free(v);
+    }
+    ralloc_free(p->stage[0].nir);
+    ralloc_free(p->stage[1].nir);
+    free(p);
+}
+struct mfrp_pipeline *mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_size) {
+    if (!mvk_open(err, err_size)) return NULL;
+    struct mfrp_pipeline *p = calloc(1, sizeof *p);
+    if (!p) return mvk_fail(err, err_size, "no memory"), NULL;
+    snprintf(p->name, sizeof p->name, "%s / %s", d->vs_name, d->fs_bitcode && d->fs_name ? d->fs_name : "-");
+    p->d = *d;
+    /* the caller's memory */
+    p->d.vs_bitcode = p->d.fs_bitcode = p->d.vs_name = p->d.fs_name = NULL;
+    p->d.vs_linked = p->d.fs_linked = NULL;
+    p->d.vs_constants = p->d.fs_constants = NULL;
+    char why[400] = "";
+    if (translate(p, d, why, sizeof why) && check(p, why, sizeof why)) return p;
+    mvk_fail(err, err_size, "%s: %s", p->name, why);
+    mfrp_pipeline_destroy(p);
+    return NULL;
+}
+
+/* --- variants ------------------------------------------------------------ */
+static VkBlendFactor factor(uint8_t m) {
+    static const VkBlendFactor f[] = {VK_BLEND_FACTOR_ZERO,
+                                      VK_BLEND_FACTOR_ONE,
+                                      VK_BLEND_FACTOR_SRC_COLOR,
+                                      VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR,
+                                      VK_BLEND_FACTOR_SRC_ALPHA,
+                                      VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA,
+                                      VK_BLEND_FACTOR_DST_COLOR,
+                                      VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR,
+                                      VK_BLEND_FACTOR_DST_ALPHA,
+                                      VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA,
+                                      VK_BLEND_FACTOR_SRC_ALPHA_SATURATE,
+                                      VK_BLEND_FACTOR_CONSTANT_COLOR,
+                                      VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR,
+                                      VK_BLEND_FACTOR_CONSTANT_ALPHA,
+                                      VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA,
+                                      VK_BLEND_FACTOR_SRC1_COLOR,
+                                      VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR,
+                                      VK_BLEND_FACTOR_SRC1_ALPHA,
+                                      VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA};
+    return f[m];
+}
+static VkColorComponentFlags write_mask(uint8_t m) {
+    return (m & 8 ? VK_COLOR_COMPONENT_R_BIT : 0) | (m & 4 ? VK_COLOR_COMPONENT_G_BIT : 0) |
+           (m & 2 ? VK_COLOR_COMPONENT_B_BIT : 0) | (m & 1 ? VK_COLOR_COMPONENT_A_BIT : 0);
+}
+static uint32_t vertex_input(const struct mfrp_pipeline *p, VkVertexInputAttributeDescription *a) {
+    uint32_t n = 0;
+    nir_foreach_variable_with_modes(v, p->stage[0].nir, nir_var_shader_in) {
+        const int i = v->data.location - VERT_ATTRIB_GENERIC0;
+        if (i < 0 || i >= MFRP_MAX_ATTRS || !(p->stage[0].info.vertex_input_mask >> i & 1)) continue;
+        const enum glsl_base_type t = glsl_get_base_type(v->type);
+        const unsigned wants = glsl_base_type_is_integer(t) ? glsl_unsigned_base_type_of(t) != t ? 2 : 1 : 0;
+        const struct mfrp_vertex_attr *d = &p->d.attr[i];
+        a[n++] = (VkVertexInputAttributeDescription){(uint32_t)i, d->buffer,
+                                                     mvk_vertex_format(d->format, wants), d->offset};
+    }
+    return n;
+}
+static bool build(const struct mfrp_pipeline *p, struct mvk_variant *v, nir_shader *nir[2], char *err,
+                  size_t err_size) {
+    const struct mfrp_pipeline_desc *d = &p->d;
+    static const VkShaderStageFlagBits stages[2] = {VK_SHADER_STAGE_VERTEX_BIT, VK_SHADER_STAGE_FRAGMENT_BIT};
+    VkPipelineShaderStageNirCreateInfoMESA nc[2];
+    VkPipelineShaderStageCreateInfo st[2];
+    uint32_t count = 0;
+    for (unsigned i = 0; i < 2; i++) {
+        VkDescriptorSetLayoutBinding b[AIR_VK_BINDINGS];
+        uint32_t n = 0;
+        if (p->stage[i].nir) {
+            nir[i] = nir_shader_clone(NULL, p->stage[i].nir);
+            if (!air_vk_lower(nir[i], i, 1, v->key.storage[i], &v->set[i].layout))
+                return mvk_fail(err, err_size, "%s", v->set[i].layout.unsupported);
+            n = air_vk_bindings(&v->set[i].layout, stages[i], b);
+            nc[count] = (VkPipelineShaderStageNirCreateInfoMESA){
+                VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_NIR_CREATE_INFO_MESA, NULL, nir[i]};
+            st[count] = (VkPipelineShaderStageCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+                                                          &nc[count],
+                                                          0,
+                                                          stages[i],
+                                                          VK_NULL_HANDLE,
+                                                          "main",
+                                                          NULL};
+            count++;
+        }
+        MVK_TRY(vk.CreateDescriptorSetLayout(
+                    gpu.dev,
+                    &(VkDescriptorSetLayoutCreateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+                                                       .bindingCount = n, .pBindings = b},
+                    NULL, &v->set[i].dsl),
+                err, err_size);
+    }
+    const VkDescriptorSetLayout dsl[2] = {v->set[0].dsl, v->set[1].dsl};
+    MVK_TRY(
+        vk.CreatePipelineLayout(gpu.dev,
+                                &(VkPipelineLayoutCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+                                                              .setLayoutCount = 2, .pSetLayouts = dsl},
+                                NULL, &v->layout),
+        err, err_size);
+
+    VkVertexInputAttributeDescription va[MFRP_MAX_ATTRS];
+    VkVertexInputBindingDescription vb[MFCS_MAX_BUFFERS];
+    VkVertexInputBindingDivisorDescriptionEXT vd[MFCS_MAX_BUFFERS];
+    uint32_t bindings = 0, divisors = 0;
+    for (uint32_t i = 0; i < MFCS_MAX_BUFFERS; i++) {
+        if (!(p->vertex_buffers >> i & 1)) continue;
+        const bool instance = d->layout[i].step_function == 2;
+        vb[bindings++] = (VkVertexInputBindingDescription){
+            i, 0, instance ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+        if (instance && d->layout[i].step_rate > 1)
+            vd[divisors++] = (VkVertexInputBindingDivisorDescriptionEXT){i, d->layout[i].step_rate};
+    }
+    const VkPipelineVertexInputDivisorStateCreateInfoEXT dv = {
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT, NULL, divisors, vd};
+    const VkPipelineVertexInputStateCreateInfo vi = {
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        divisors ? &dv : NULL,
+        0,
+        bindings,
+        vb,
+        vertex_input(p, va),
+        va};
+    static const VkPrimitiveTopology class[] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST,
+                                                VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                                                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST};
+    const VkPipelineInputAssemblyStateCreateInfo ia = {
+        VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = class[v->key.topology]};
+    const VkPipelineViewportStateCreateInfo vp = {VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+                                                  .viewportCount = 1, .scissorCount = 1};
+    const VkPipelineRasterizationStateCreateInfo rs = {
+        VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .depthClampEnable = v->key.depth_clamp,
+        .rasterizerDiscardEnable = !d->rasterization_enabled,
+        .polygonMode = v->key.lines ? VK_POLYGON_MODE_LINE : VK_POLYGON_MODE_FILL, .lineWidth = 1};
+    const VkPipelineMultisampleStateCreateInfo ms = {VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+                                                     .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+                                                     .alphaToCoverageEnable = d->alpha_to_coverage,
+                                                     .alphaToOneEnable = d->alpha_to_one};
+    const VkPipelineDepthStencilStateCreateInfo ds = {
+        VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState ba[MFRP_MAX_RTS];
+    VkFormat cf[MFRP_MAX_RTS];
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
+        const struct mfrp_color_desc *c = &d->color[i];
+        cf[i] = c->pixel_format ? mvk_format(c->pixel_format)->vk : VK_FORMAT_UNDEFINED;
+        /* A target the function does not write keeps its contents. */
+        const bool writes = p->stage[1].nir && p->stage[1].info.render_target_mask >> i & 1;
+        ba[i] = (VkPipelineColorBlendAttachmentState){
+            c->blend != 0,      factor(c->src_rgb),
+            factor(c->dst_rgb), (VkBlendOp)c->op_rgb, /* the same numbers */
+            factor(c->src_a),   factor(c->dst_a),
+            (VkBlendOp)c->op_a, writes ? write_mask(c->write_mask) : 0};
+    }
+    const VkPipelineColorBlendStateCreateInfo bs = {
+        VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        .flags = v->set[1].layout.color_reads
+                     ? VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT
+                     : 0,
+        .attachmentCount = MFRP_MAX_RTS, .pAttachments = ba};
+    static const VkDynamicState dynamic[] = {
+        VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_BLEND_CONSTANTS,
+        VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_DEPTH_BIAS_ENABLE, VK_DYNAMIC_STATE_DEPTH_BOUNDS,
+        VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_COMPARE_OP,
+        VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE, VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE, VK_DYNAMIC_STATE_CULL_MODE,
+        VK_DYNAMIC_STATE_FRONT_FACE, VK_DYNAMIC_STATE_STENCIL_COMPARE_MASK,
+        VK_DYNAMIC_STATE_STENCIL_WRITE_MASK, VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_STENCIL_OP,
+        VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE, VK_DYNAMIC_STATE_PRIMITIVE_TOPOLOGY,
+        VK_DYNAMIC_STATE_PRIMITIVE_RESTART_ENABLE,
+        /* last: only with vertex buffers */
+        VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE};
+    const VkPipelineDynamicStateCreateInfo dy = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+                                                 .dynamicStateCount =
+                                                     sizeof dynamic / sizeof *dynamic - (bindings ? 0 : 1),
+                                                 .pDynamicStates = dynamic};
+    const VkPipelineRenderingCreateInfo rc = {
+        VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, .colorAttachmentCount = MFRP_MAX_RTS,
+        .pColorAttachmentFormats = cf,
+        .depthAttachmentFormat = d->depth_format ? mvk_format(d->depth_format)->vk : VK_FORMAT_UNDEFINED,
+        .stencilAttachmentFormat =
+            d->stencil_format ? mvk_format(d->stencil_format)->vk : VK_FORMAT_UNDEFINED};
+    const VkGraphicsPipelineCreateInfo gi = {VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+                                             &rc,
+                                             .stageCount = count,
+                                             .pStages = st,
+                                             .pVertexInputState = &vi,
+                                             .pInputAssemblyState = &ia,
+                                             .pViewportState = &vp,
+                                             .pRasterizationState = &rs,
+                                             .pMultisampleState = &ms,
+                                             .pDepthStencilState = &ds,
+                                             .pColorBlendState = &bs,
+                                             .pDynamicState = &dy,
+                                             .layout = v->layout};
+    MVK_TRY(vk.CreateGraphicsPipelines(gpu.dev, VK_NULL_HANDLE, 1, &gi, NULL, &v->pipeline), err, err_size);
+    return true;
+}
+const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct mvk_variant_key *key,
+                                          char *err, size_t err_size) {
+    pthread_mutex_lock(&translator);
+    struct mvk_variant *v = p->variants;
+    while (v && memcmp(&v->key, key, sizeof *key))
+        v = v->next;
+    if (!v && !(v = calloc(1, sizeof *v)))
+        mvk_fail(err, err_size, "no memory");
+    else if (!v->pipeline) {
+        nir_shader *nir[2] = {NULL, NULL};
+        char why[300] = "";
+        memcpy(&v->key, key, sizeof *key);
+        const bool ok = build(p, v, nir, why, sizeof why);
+        ralloc_free(nir[0]);
+        ralloc_free(nir[1]);
+        if (ok) {
+            v->next = p->variants;
+            p->variants = v;
+        } else {
+            mvk_fail(err, err_size, "%s: %s", p->name, why);
+            vk.DestroyPipelineLayout(gpu.dev, v->layout, NULL);
+            vk.DestroyDescriptorSetLayout(gpu.dev, v->set[0].dsl, NULL);
+            vk.DestroyDescriptorSetLayout(gpu.dev, v->set[1].dsl, NULL);
+            free(v);
+            v = NULL;
+        }
+    }
+    pthread_mutex_unlock(&translator);
+    return v;
+}
+
+/* --- questions the plug-in asks ------------------------------------------ */
+int mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p) {
+    return p->stage[0].nir->info.writes_memory || (p->stage[1].nir && p->stage[1].nir->info.writes_memory);
+}
+int mfrp_pipeline_indirect(const struct mfrp_pipeline *p, unsigned stage, unsigned i, unsigned *slot,
+                           unsigned *buffer, unsigned *id) {
+    if (stage > 1 || !p->stage[stage].nir || i >= p->stage[stage].info.indirect_count) return 0;
+    const struct mf_air_indirect *e = &p->stage[stage].info.indirect[i];
+    *slot = e->slot;
+    *buffer = e->buffer;
+    *id = e->id;
+    return 1;
+}

@@ -169,7 +169,8 @@ static bool vulkan(struct cmp_case *c, nir_shader *own, const struct mf_air_info
         dev, &(VkDescriptorSetAllocateInfo){VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, dp, 1, &dl},
         &ds));
     for (uint32_t i = 0; i < n; i++) {
-        const uint32_t b = bi[i].binding;
+        const uint32_t b =
+            bi[i].binding < AIR_VK_SHADOW ? bi[i].binding : bi[i].binding - AIR_VK_SHADOW + AIR_VK_SAMPLER;
         VkDescriptorImageInfo ii = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo bu = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         if (b < AIR_VK_TEXTURE)
@@ -186,8 +187,16 @@ static bool vulkan(struct cmp_case *c, nir_shader *own, const struct mf_air_info
             return false;
         } else
             ii.imageView = rt[b - AIR_VK_COLOR].v;
-        VkWriteDescriptorSet w = {
-            VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, NULL, ds, b, 0, 1, bi[i].descriptorType, &ii, &bu, NULL};
+        VkWriteDescriptorSet w = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                                  NULL,
+                                  ds,
+                                  bi[i].binding,
+                                  0,
+                                  1,
+                                  bi[i].descriptorType,
+                                  &ii,
+                                  &bu,
+                                  NULL};
         vkUpdateDescriptorSets(dev, 1, &w, 0, NULL);
     }
     VkPipelineShaderStageNirCreateInfoMESA nc[2] = {

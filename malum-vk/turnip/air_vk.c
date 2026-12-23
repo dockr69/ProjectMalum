@@ -94,9 +94,17 @@ static bool intrinsic(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i) {
     case nir_intrinsic_load_deref: {
         /* [[position]] of a fragment function: an input on V3D, a system value here */
         const nir_variable *v = nir_intrinsic_get_var(i, 0);
-        if (b->shader->info.stage != MESA_SHADER_FRAGMENT || !v || v->data.mode != nir_var_shader_in ||
-            v->data.location != VARYING_SLOT_POS)
+        if (b->shader->info.stage != MESA_SHADER_FRAGMENT || !v || v->data.mode != nir_var_shader_in)
             return false;
+        if (v->data.location == VARYING_SLOT_PNTC && i->def.num_components == 2) {
+            /* air2nir.c turns y round, which grows the other way on V3D: so it gets what it expects */
+            b->cursor = nir_after_instr(&i->instr);
+            nir_def *p =
+                nir_vec2(b, nir_channel(b, &i->def, 0), nir_fsub_imm(b, 1.0, nir_channel(b, &i->def, 1)));
+            nir_def_rewrite_uses_after(&i->def, p);
+            return true;
+        }
+        if (v->data.location != VARYING_SLOT_POS) return false;
         nir_def_replace(&i->def, nir_trim_vector(b, nir_load_frag_coord(b), i->def.num_components));
         return true;
     }
@@ -165,13 +173,24 @@ static bool lower(nir_builder *b, nir_instr *in, void *data) {
                           resource(c, b, AIR_VK_TEXTURE + t->texture_index,
                                    glsl_texture_type(t->sampler_dim, t->is_array, base), nir_var_uniform, 0));
     if (nir_tex_instr_need_sampler(t)) {
-        if (!take(c, AIR_VK_SAMPLER, t->sampler_index, 32, VK_DESCRIPTOR_TYPE_SAMPLER)) return false;
+        const unsigned kind = t->is_shadow ? AIR_VK_SHADOW : AIR_VK_SAMPLER;
+        if (!take(c, kind, t->sampler_index, 32, VK_DESCRIPTOR_TYPE_SAMPLER)) return false;
         nir_tex_instr_add_src(
             t, nir_tex_src_sampler_deref,
-            resource(c, b, AIR_VK_SAMPLER + t->sampler_index, glsl_bare_sampler_type(), nir_var_uniform, 0));
+            resource(c, b, kind + t->sampler_index, glsl_bare_sampler_type(), nir_var_uniform, 0));
     }
     t->texture_index = t->sampler_index = 0;
     return true;
+}
+/* [[color(n), index(1)]]: air2nir.c gives both outputs the location n. The second one is index 1. */
+static void number_outputs(nir_shader *s) {
+    uint32_t seen = 0;
+    nir_foreach_shader_out_variable(v, s) {
+        if (v->data.location < FRAG_RESULT_DATA0 || v->data.location >= FRAG_RESULT_DATA0 + 8) continue;
+        const uint32_t bit = 1u << (v->data.location - FRAG_RESULT_DATA0);
+        v->data.index = (seen & bit) != 0;
+        seen |= bit;
+    }
 }
 bool air_vk_lower(nir_shader *s, uint32_t set, uint32_t samples, uint32_t storage,
                   struct air_vk_layout *out) {
@@ -184,6 +203,7 @@ bool air_vk_lower(nir_shader *s, uint32_t set, uint32_t samples, uint32_t storag
     NIR_PASS(_, s, nir_opt_constant_folding);
     nir_shader_intrinsics_pass(s, survey, nir_metadata_all, &c);
     nir_shader_instructions_pass(s, lower, nir_metadata_control_flow, &c);
+    if (s->info.stage == MESA_SHADER_FRAGMENT) number_outputs(s);
     NIR_PASS(_, s, nir_opt_dce); /* the derefs of a replaced position input */
     NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_in, NULL);
     nir_shader_gather_info(s, nir_shader_get_entrypoint(s));

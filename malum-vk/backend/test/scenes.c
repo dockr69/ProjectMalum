@@ -1,0 +1,708 @@
+/* The scenes */
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include "scene.h"
+
+enum {
+    W = 32,
+    H = 32,
+    BGRA8 = 80,
+    RGBA8 = 70,
+    RGBA16F = 115,
+    RGBA32F = 125,
+    D32F = 252,
+    S8 = 253,
+    D32FS8 = 260
+};
+struct vertex {
+    float position[4], color[4];
+};
+
+static uint32_t noise(uint32_t i) {
+    i = (i ^ 61) ^ (i >> 16);
+    i *= 9;
+    i ^= i >> 4;
+    i *= 0x27d4eb2d;
+    return i ^ (i >> 15);
+}
+static uint32_t memory(const void *data, uint32_t size) {
+    const uint32_t h = ++s.memories;
+    s.memory[h] = (struct memory){malloc(size), size};
+    if (data)
+        memcpy(s.memory[h].data, data, size);
+    else
+        memset(s.memory[h].data, 0x5a, size);
+    return h;
+}
+static void clear(void) {
+    for (unsigned i = 1; i <= s.memories; i++)
+        free(s.memory[i].data);
+    memset(&s, 0, sizeof s);
+}
+static unsigned pixel_bytes(uint32_t f) {
+    return f == D32F  ? 4
+           : f == S8  ? 1
+           : f == 250 ? 2
+           : f < 20   ? 1
+           : f < 50   ? 2
+           : f < 100  ? 4
+           : f < 120  ? 8
+                      : 16;
+}
+/* a texture in memory of its own, with some bytes before it and at the end of each row */
+static struct mfcs_texture texture(uint32_t format, uint32_t w, uint32_t h, uint32_t layers) {
+    struct mfcs_texture t = {
+        .offset = 256, .width = w, .height = h, .pixel_format = format, .layers = layers};
+    t.pitch = format == D32FS8 ? w * 5 : (w * pixel_bytes(format) + 255) & ~255u;
+    t.handle = memory(NULL, t.offset + t.pitch * h * (layers ? layers : 1) + 256);
+    return t;
+}
+static struct mfrp_attachment attachment(const struct mfcs_texture *t, uint8_t load) {
+    return (struct mfrp_attachment){.pixel_format = t->pixel_format,
+                                    .handle = t->handle,
+                                    .offset = t->offset,
+                                    .width = t->width,
+                                    .height = t->height,
+                                    .pitch = t->pitch,
+                                    .load = load,
+                                    .store = 1,
+                                    .clear = {0.25, 0.5, 0.75, 1}};
+}
+/* texels a shader can tell apart; floats stay between 0 and 1 */
+static void paint(const struct mfcs_texture *t) {
+    uint8_t *p = s.memory[t->handle].data;
+    const unsigned n = pixel_bytes(t->pixel_format);
+    const bool f32 =
+        t->pixel_format == 55 || t->pixel_format == 105 || t->pixel_format == 125 || t->pixel_format == D32F;
+    const bool f16 = t->pixel_format == 25 || t->pixel_format == 65 || t->pixel_format == 115;
+    for (uint32_t i = t->offset; i + n <= s.memory[t->handle].size; i += f32 ? 4 : f16 ? 2 : 1) {
+        const uint32_t v = noise(i);
+        const float f = (float)(v & 1023) / 1024;
+        const uint16_t half = 0x3000 + (v & 0x7ff);
+        if (f32)
+            memcpy(p + i, &f, 4);
+        else if (f16)
+            memcpy(p + i, &half, 2);
+        else
+            p[i] = (uint8_t)v;
+    }
+}
+static void target(unsigned i, uint32_t format, uint8_t load) {
+    const struct mfcs_texture t = texture(format, W, H, 0);
+    if (load == 1) paint(&t);
+    s.pass.color[i] = attachment(&t, load);
+    s.pass.width = W;
+    s.pass.height = H;
+    s.written[s.textures++] = t;
+    for (unsigned k = 0; k < PIPELINES; k++) {
+        s.pipeline[k].color[i].pixel_format = format;
+        s.pipeline[k].color[i].write_mask = 15;
+        s.pipeline[k].color[i].src_rgb = s.pipeline[k].color[i].src_a = 1;
+    }
+}
+static void depth(uint32_t format, uint8_t load) {
+    const struct mfcs_texture t = texture(format, W, H, 0);
+    uint8_t *p = s.memory[t.handle].data + t.offset;
+    const unsigned row = format == D32FS8 ? t.pitch / 5 * 4 : t.pitch;
+    for (unsigned y = 0; y < H; y++)
+        for (unsigned x = 0; x < W; x++) {
+            const float z = (float)x / W;
+            const uint16_t z16 = (uint16_t)(z * 65535);
+            if (format == S8) p[y * row + x] = (uint8_t)(x + y);
+            if (format == 250) memcpy(p + y * row + x * 2, &z16, 2);
+            if (format == D32F || format == D32FS8) memcpy(p + y * row + x * 4, &z, 4);
+            if (format == D32FS8) p[H * row + y * W + x] = (uint8_t)(x + y);
+        }
+    struct mfrp_attachment a = attachment(&t, load);
+    a.clear[0] = 0.5;
+    a.clear[1] = 7;
+    const bool z = format != S8, st = format == S8 || format == D32FS8;
+    if (z) s.pass.depth = a;
+    if (st) s.pass.stencil = a;
+    for (unsigned k = 0; k < PIPELINES; k++) {
+        if (z) s.pipeline[k].depth_format = format;
+        if (st) s.pipeline[k].stencil_format = format;
+    }
+    s.written[s.textures++] = t;
+}
+/* buffer 1, four vertices of two float4 */
+static void vertices(unsigned pipeline) {
+    struct mfrp_pipeline_desc *d = &s.pipeline[pipeline];
+    d->has_vertex_desc = 1;
+    d->attr[0] = (struct mfrp_vertex_attr){31, 1, 0};
+    d->attr[1] = (struct mfrp_vertex_attr){31, 1, 16};
+    d->layout[1] = (struct mfrp_vertex_layout){sizeof(struct vertex), 1, 1};
+}
+static void begin(const char *name, const char *vs, const char *fs) {
+    clear();
+    snprintf(s.name, sizeof s.name, "%s", name);
+    for (unsigned k = 0; k < PIPELINES; k++)
+        s.pipeline[k].rasterization_enabled = 1;
+    s.pipeline[0].vs_name = vs;
+    s.pipeline[0].fs_name = fs;
+}
+static struct mfrp_draw_state *draw(uint8_t primitive, uint32_t first, uint32_t count) {
+    struct mfrp_draw_state *st = &s.draw[s.draws].st;
+    st->viewport[2] = W;
+    st->viewport[3] = H;
+    st->viewport[5] = 1;
+    st->depth_compare = 7;
+    s.draw[s.draws].d = (struct mfrp_draw){
+        .primitive = primitive, .vertex_start = first, .vertex_count = count, .instance_count = 1};
+    s.draws++;
+    return st;
+}
+/* two triangles that overlap; pixel-exact edges, z from 0.1 to 0.9 */
+static const struct vertex quads[12] = {
+    {{-1, -1, 0.1f, 1}, {1, 0, 0, 1}},           {{0.5f, -1, 0.9f, 1}, {0, 1, 0, 0.5f}},
+    {{-1, 0.5f, 0.1f, 1}, {0, 0, 1, 0.25f}},     {{0.5f, 0.5f, 0.9f, 1}, {1, 1, 1, 0.75f}},
+    {{-0.5f, -0.5f, 0.8f, 1}, {1, 1, 0, 0.5f}},  {{1, -0.5f, 0.2f, 1}, {0, 1, 1, 1}},
+    {{-0.5f, 1, 0.8f, 1}, {1, 0, 1, 0.5f}},      {{1, 1, 0.2f, 1}, {0.2f, 0.4f, 0.6f, 0.8f}},
+    {{-0.75f, 0.75f, 0.5f, 1}, {1, 0.5f, 0, 1}}, {{0.75f, 0.75f, 0.5f, 1}, {0, 0.5f, 1, 1}},
+    {{0, -0.75f, 0.5f, 1}, {0.5f, 1, 0, 1}},     {{0.75f, -0.75f, 0.5f, 1}, {0.5f, 0, 1, 1}}};
+static struct mfrp_draw_state *quad(unsigned which) {
+    static uint32_t h;
+    if (!s.draws) h = memory(quads, sizeof quads);
+    struct mfrp_draw_state *st = draw(4, which * 4, 4);
+    st->vs.buffers[1].handle = h;
+    return st;
+}
+/* a scene with both quads on one target */
+static void simple(const char *name, const char *vs, const char *fs, uint32_t format, uint8_t load) {
+    begin(name, vs, fs);
+    target(0, format, load);
+    vertices(0);
+}
+
+static void basics(void) {
+    simple("clear", "v_plain", "f_color", BGRA8, 2);
+    quad(0);
+    scene_check();
+    simple("load", "v_plain", "f_color", BGRA8, 1);
+    quad(1);
+    scene_check();
+    simple("two targets", "v_plain", "f_two", BGRA8, 2);
+    target(1, RGBA16F, 1);
+    quad(0);
+    quad(1);
+    scene_check();
+    simple("a target the function does not write", "v_plain", "f_color", BGRA8, 2);
+    target(1, RGBA16F, 1);
+    quad(0);
+    scene_check();
+    simple("smaller pass", "v_plain", "f_color", BGRA8, 1);
+    s.pass.width = 20;
+    s.pass.height = 12;
+    quad(0);
+    scene_check();
+    simple("triangle", "v_plain", "f_color", RGBA32F, 2);
+    s.edge = 12;
+    quad(2);
+    s.draw[0].d.primitive = 3;
+    s.draw[0].d.vertex_count = 3;
+    scene_check();
+    simple("lines filled", "v_plain", "f_color", BGRA8, 2);
+    s.edge = 70;
+    quad(0)->fill_lines = 1;
+    scene_check();
+    simple("discard", "v_plain", "f_discard", BGRA8, 2);
+    quad(0);
+    scene_check();
+    for (unsigned i = 0; i < 6; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "cull %u winding %u", i % 3, i / 3);
+        simple(n, "v_plain", "f_facing", BGRA8, 2);
+        for (unsigned k = 0; k < 2; k++) {
+            struct mfrp_draw_state *st = quad(k);
+            st->cull_mode = i % 3;
+            st->winding = i / 3;
+        }
+        /* the second one turned round by its order */
+        s.draw[1].d.primitive = 3;
+        s.draw[1].d.vertex_start = 5;
+        s.draw[1].d.vertex_count = 3;
+        s.edge = 40;
+        scene_check();
+    }
+    simple("scissor", "v_plain", "f_color", BGRA8, 2);
+    struct mfrp_draw_state *st = quad(0);
+    st->has_scissor = 1;
+    st->scissor[0] = 3, st->scissor[1] = 5, st->scissor[2] = 11, st->scissor[3] = 14;
+    scene_check();
+    simple("viewport", "v_plain", "f_color", BGRA8, 2);
+    depth(D32F, 2);
+    st = quad(0);
+    st->viewport[0] = 8, st->viewport[1] = 4, st->viewport[2] = 16, st->viewport[3] = 24;
+    st->viewport[4] = 0.25, st->viewport[5] = 0.5;
+    st->depth_write = 1;
+    scene_check();
+    simple("viewport of negative height", "v_plain", "f_facing", BGRA8, 2);
+    st = quad(0);
+    st->viewport[1] = H, st->viewport[3] = -H;
+    st->cull_mode = 2;
+    st->winding = 1;
+    scene_check();
+    begin("no vertex buffers", "v_full", "f_color");
+    target(0, RGBA16F, 0);
+    draw(3, 0, 3);
+    scene_check();
+}
+static void blending(void) {
+    /* blend factors, for colour and alpha, and operations */
+    for (unsigned i = 0; i < 19 + 19 + 5; i++) {
+        char n[64];
+        const unsigned src = i < 19   ? i
+                             : i < 38 ? 1
+                                      : 4,
+                       dst = i < 19   ? 5
+                             : i < 38 ? i - 19
+                                      : 8,
+                       op = i < 38 ? 0 : i - 38;
+        snprintf(n, sizeof n, "blend %u %u op %u", src, dst, op);
+        const bool dual = src > 14 || dst > 14;
+        simple(n, "v_plain", dual ? "f_dual" : "f_color", RGBA16F, 1);
+        struct mfrp_color_desc *c = &s.pipeline[0].color[0];
+        c->blend = 1;
+        c->src_rgb = src, c->dst_rgb = dst, c->op_rgb = op;
+        c->src_a = dst, c->dst_a = src, c->op_a = op;
+        for (unsigned k = 0; k < 2; k++) {
+            struct mfrp_draw_state *st = quad(k);
+            const float b[4] = {0.2f, 0.4f, 0.6f, 0.8f};
+            st->has_blend_color = 1;
+            memcpy(st->blend_color, b, sizeof b);
+        }
+        scene_check();
+    }
+    for (unsigned m = 1; m < 16; m += m) {
+        char n[64];
+        snprintf(n, sizeof n, "write mask %u", m);
+        simple(n, "v_plain", "f_color", BGRA8, 1);
+        s.pipeline[0].color[0].write_mask = m;
+        quad(0);
+        scene_check();
+    }
+    simple("framebuffer fetch", "v_plain", "f_fetch", BGRA8, 1);
+    quad(0);
+    quad(1);
+    quad(0);
+    scene_check();
+}
+static void depth_and_stencil(void) {
+    static const uint32_t formats[] = {D32F, 250, D32FS8};
+    for (unsigned i = 0; i < 24; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "depth %u compare %u", formats[i / 8], i % 8);
+        simple(n, "v_plain", "f_color", BGRA8, 2);
+        depth(formats[i / 8], 1);
+        s.edge = 32; /* equal depths where the two meet */
+        struct mfrp_draw_state *st = quad(0);
+        st->depth_compare = i % 8;
+        st->depth_write = i % 3 != 0;
+        if (i % 8 == 2)
+            st->depth_compare = 2, s.pass.depth.load = 2, s.pass.depth.clear[0] = 0.5, s.edge = 34;
+        scene_check();
+    }
+    simple("depth from the function", "v_plain", "f_depth", BGRA8, 2);
+    depth(D32F, 1);
+    struct mfrp_draw_state *st = quad(0);
+    st->depth_compare = 4;
+    st->depth_write = 1;
+    scene_check();
+    simple("depth only", "v_plain", NULL, BGRA8, 1);
+    s.pass.color[0].handle = 0;
+    s.pass.color[0].pixel_format = s.pipeline[0].color[0].pixel_format = 0;
+    s.written[0] = s.written[--s.textures];
+    depth(D32F, 2);
+    quad(0)->depth_write = 1;
+    scene_check();
+    for (unsigned i = 0; i < 3; i++) {
+        simple(i == 0   ? "depth bias"
+               : i == 1 ? "depth bias clamped"
+                        : "depth clamp",
+               "v_plain", "f_color", BGRA8, 2);
+        depth(D32F, 2);
+        st = quad(0);
+        st->depth_write = 1;
+        if (i < 2) st->depth_bias = 1000, st->depth_slope = 2;
+        if (i == 1) st->depth_bias_clamp = 0.03f;
+        if (i == 2) {
+            /* z from -0.5 to 1.5 */
+            struct vertex v[4];
+            memcpy(v, quads, sizeof v);
+            v[0].position[2] = v[2].position[2] = -0.5f;
+            v[1].position[2] = v[3].position[2] = 1.5f;
+            memcpy(s.memory[s.memories].data, v, sizeof v);
+            st->depth_clamp = 1;
+        }
+        scene_check();
+    }
+    simple("depth clipped", "v_plain", "f_color", BGRA8, 2);
+    depth(D32F, 2);
+    quad(0)->depth_write = 1;
+    ((struct vertex *)s.memory[s.memories].data)[1].position[2] = 1.5f;
+    ((struct vertex *)s.memory[s.memories].data)[3].position[2] = 1.5f;
+    s.edge = 40;
+    scene_check();
+    for (unsigned i = 0; i < 8 + 8 + 2; i++) {
+        char n[64];
+        const uint32_t f = i & 1 ? D32FS8 : S8;
+        snprintf(n, sizeof n,
+                 i < 8    ? "stencil %u compare %u"
+                 : i < 16 ? "stencil %u operation %u"
+                          : "stencil %u masks %u",
+                 f, i % 8);
+        simple(n, "v_plain", "f_facing", BGRA8, 2);
+        depth(f, i == 16 ? 2 : 1);
+        for (unsigned k = 0; k < 2; k++) {
+            st = quad(k);
+            st->stencil_enabled = 1;
+            st->stencil_ref_front = 20;
+            st->stencil_ref_back = 30;
+            if (f == D32FS8) st->depth_compare = 3;
+            const struct mfrp_stencil_face a = {i < 8 ? i : 1,         i >= 8 && i < 16 ? i - 8 : 2, 5, 3,
+                                                i >= 16 ? 0x1c : 0xff, i >= 16 ? 0x0f : 0xff};
+            const struct mfrp_stencil_face b = {
+                i < 8 ? 7 - i : 6, 4, i >= 8 && i < 16 ? i - 8 : 6, 7, 0xff, 0xf0};
+            st->stencil_front = k ? b : a;
+            st->stencil_back = k ? a : b;
+        }
+        s.edge = 32;
+        scene_check();
+    }
+}
+static void vertex_fetch(void) {
+    static const uint8_t primitives[] = {0, 1, 2, 3, 4};
+    for (unsigned i = 0; i < 15; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "primitive %u %s", primitives[i % 5],
+                 i < 5    ? "plain"
+                 : i < 10 ? "16-bit"
+                          : "32-bit");
+        simple(n, primitives[i % 5] ? "v_plain" : "v_point", primitives[i % 5] ? "f_color" : "f_point",
+               RGBA16F, 2);
+        s.pipeline[0].topology_class = i % 5 == 0 ? 1 : i % 5 < 3 ? 2 : 3;
+        quad(0);
+        struct mfrp_draw *d = &s.draw[0].d;
+        d->primitive = primitives[i % 5];
+        d->vertex_count = 12;
+        s.edge = i % 5 == 0 ? 0 : i % 5 < 3 ? 60 : 40;
+        if (i >= 5) {
+            /* the largest index cuts strips; in lists it is a vertex, so they do not get one */
+            const bool strip = i % 5 == 2 || i % 5 == 4;
+            uint16_t a[14] = {99, 0, 1, 2, 3, strip ? 0xffff : 4, 4, 5, 6, 7, 8, 9, 10, 11};
+            uint32_t b[14];
+            for (unsigned k = 0; k < 14; k++)
+                b[k] = a[k] == 0xffff ? ~0u : a[k];
+            d->indexed = 1;
+            d->index_type = i >= 10;
+            d->index.handle = i >= 10 ? memory(b, sizeof b) : memory(a, sizeof a);
+            d->vertex_start = 1;
+        }
+        scene_check();
+    }
+    simple("base vertex and instance", "v_uniform", "f_color", RGBA16F, 2);
+    struct mfrp_draw_state *st = quad(0);
+    static const float uniform[8] = {0.5f, 0.75f, 1, 1, 0.125f, 0.25f, 0, 0};
+    const uint16_t index[6] = {0, 1, 2, 2, 1, 3};
+    st->vs.buffers[5] = (struct mfcs_buffer){.bytes = uniform, .bytes_len = sizeof uniform};
+    s.draw[0].d = (struct mfrp_draw){.primitive = 3,
+                                     .vertex_count = 6,
+                                     .instance_count = 3,
+                                     .base_instance = 2,
+                                     .indexed = 1,
+                                     .base_vertex = 4};
+    s.draw[0].d.index.handle = memory(index, sizeof index);
+    scene_check();
+    for (unsigned i = 0; i < 3; i++) {
+        simple(i == 0   ? "per instance"
+               : i == 1 ? "per second instance"
+                        : "dynamic stride",
+               "v_instanced", "f_color", RGBA16F, 2);
+        static const float offsets[8][4] = {{0, 0},    {0.25f, 0.25f}, {0.5f, 0},
+                                            {0, 0.5f}, {0.25f, 0},     {0.5f, 0.5f}};
+        static const float color[8] = {0.5f, 1, 0.25f, 1, 9, 9, 9, 9};
+        struct mfrp_pipeline_desc *d = &s.pipeline[0];
+        d->attr[2] = (struct mfrp_vertex_attr){29, 2, 0};
+        d->attr[3] = (struct mfrp_vertex_attr){31, 3, 0};
+        d->layout[2] = (struct mfrp_vertex_layout){i == 2 ? MFRP_STRIDE_DYNAMIC : 16, 2, i == 1 ? 2 : 1};
+        d->layout[3] = (struct mfrp_vertex_layout){16, 0, 1};
+        st = quad(0);
+        st->vs.buffers[2].handle = memory(offsets, sizeof offsets);
+        st->vs.buffers[3].handle = memory(color, sizeof color);
+        if (i == 2) st->vs.buffers[2].attr_stride = 32;
+        s.draw[0].d.instance_count = 3;
+        s.draw[0].d.base_instance = i == 2 ? 0 : 1;
+        scene_check();
+    }
+    simple("vertices and uniforms as bytes", "v_uniform", "f_uniform", RGBA16F, 2);
+    st = quad(0);
+    st->vs.buffers[1] = (struct mfcs_buffer){.bytes = quads, .bytes_len = sizeof quads};
+    st->vs.buffers[5] = st->fs.buffers[0] =
+        (struct mfcs_buffer){.bytes = uniform, .bytes_len = sizeof uniform};
+    scene_check();
+    for (unsigned i = 0; i < 3; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "uniforms at offset %u", 16 << i * 2);
+        simple(n, "v_uniform", "f_uniform", RGBA16F, 2);
+        float data[128];
+        for (unsigned k = 0; k < 128; k++)
+            data[k] = (float)(noise(k) & 255) / 256;
+        st = quad(0);
+        st->vs.buffers[5].handle = st->fs.buffers[0].handle = memory(data, sizeof data);
+        st->vs.buffers[5].offset = 16u << i * 2;
+        st->fs.buffers[0].offset = 32;
+        scene_check();
+    }
+    for (unsigned f = 1; f < 56; f++) {
+        static const uint8_t integer[] = {1, 2, 3, 13, 14, 15, 36, 37, 38, 39, 45, 49},
+                             sign[] = {4, 5, 6, 16, 17, 18, 32, 33, 34, 35, 46, 50};
+        const char *vs = "v_attribute_float";
+        for (unsigned k = 0; k < sizeof integer; k++) {
+            if (integer[k] == f) vs = "v_attribute_uint";
+            if (sign[k] == f) vs = "v_attribute_int";
+        }
+        if (f == 43 || f == 44 || f == 55) continue; /* no such formats; 55: Lavapipe cannot fetch RGB9E5 */
+        char n[64];
+        snprintf(n, sizeof n, "vertex format %u", f);
+        begin(n, vs, "f_value");
+        target(0, RGBA32F, 2);
+        s.pipeline[0].has_vertex_desc = 1;
+        s.pipeline[0].attr[0] = (struct mfrp_vertex_attr){f, 0, 4};
+        s.pipeline[0].layout[0] = (struct mfrp_vertex_layout){24, 1, 1};
+        uint8_t data[24 * 4];
+        for (unsigned k = 0; k < sizeof data; k++)
+            data[k] = (uint8_t)noise(k + f);
+        for (unsigned k = 0; k < 4; k++) {
+            const float v[4] = {(float)k + 0.5f, -3, 1e6f, 0.125f};
+            if (f >= 28 && f < 32) memcpy(data + k * 24 + 4, v, 16);
+        }
+        draw(4, 0, 4)->vs.buffers[0].handle = memory(data, sizeof data);
+        scene_check();
+    }
+    begin("vertex function that only stores", "v_store", NULL);
+    target(0, RGBA8, 2);
+    s.pipeline[0].rasterization_enabled = 0;
+    float in[32];
+    for (unsigned k = 0; k < 32; k++)
+        in[k] = (float)k;
+    st = draw(0, 1, 6);
+    st->vs.buffers[0].handle = memory(in, sizeof in);
+    st->vs.buffers[1].handle = memory(NULL, sizeof in);
+    scene_check();
+}
+struct probe {
+    float scale[2], offset[2], lod, layer;
+};
+static struct mfrp_draw_state *sample(const char *name, const char *fs, const struct mfcs_texture *t,
+                                      const struct mfcs_sampler *q, const struct probe *p) {
+    s.pipeline[0].fs_name = fs;
+    snprintf(s.name, sizeof s.name, "%s", name);
+    struct mfrp_draw_state *st = draw(3, 0, 3);
+    st->fs.textures[0] = *t;
+    st->fs.samplers[0] = *q;
+    st->fs.buffers[0] = (struct mfcs_buffer){.bytes = p, .bytes_len = sizeof *p};
+    return st;
+}
+static void sampling(void) {
+    static struct probe p = {{3, 3}, {-1, -1}, 0, 0};
+    const struct mfcs_sampler nearest = {.valid = 1, .normalized = 1};
+    char n[96];
+    /* address modes with both filters, with alpha and without; the exact texel at a boundary may differ */
+    for (unsigned i = 0; i < 6 * 2 * 2; i++) {
+        const uint32_t format = i >= 12 ? 65 : RGBA8;
+        snprintf(n, sizeof n, "sampler address %u %s format %u", i % 6, i / 6 & 1 ? "linear" : "nearest",
+                 format);
+        begin(n, "v_full", NULL);
+        target(0, RGBA16F, 0);
+        const struct mfcs_texture t = texture(format, 16, 8, 0);
+        paint(&t);
+        struct mfcs_sampler q = nearest;
+        q.addr_s = i % 6;
+        q.addr_t = (i + 1) % 6;
+        q.min_linear = q.mag_linear = i / 6 & 1;
+        q.border = i % 3;
+        s.edge = i / 6 & 1 ? 0 : 64;
+        sample(n, "f_sample", &t, &q, &p);
+        scene_check();
+    }
+    for (unsigned i = 0; i < 4; i++) {
+        snprintf(n, sizeof n, i < 3 ? "border colour %u" : "clamp to zero, border colour 1", i);
+        begin(n, "v_full", NULL);
+        target(0, RGBA16F, 0);
+        const struct mfcs_texture t = texture(RGBA8, 16, 8, 0);
+        paint(&t);
+        struct mfcs_sampler q = nearest;
+        q.addr_s = q.addr_t = i < 3 ? MFCS_ADDR_CLAMP_BORDER : MFCS_ADDR_CLAMP_ZERO;
+        q.border = i % 3 + (i == 3);
+        s.edge = 64;
+        sample(n, "f_sample", &t, &q, &p);
+        scene_check();
+    }
+    begin("inline sampler", "v_full", NULL);
+    target(0, RGBA16F, 0);
+    struct mfcs_texture t = texture(RGBA8, 16, 8, 0);
+    paint(&t);
+    sample("inline sampler", "f_sample_inline", &t, &(struct mfcs_sampler){0}, &p);
+    scene_check();
+    static struct probe one = {{1, 1}, {0, 0}, 0, 0};
+    static struct probe pixels = {{16, 8}, {0, 0}, 0, 0};
+    begin("", "v_full", NULL);
+    target(0, RGBA16F, 0);
+    t = texture(RGBA8, 16, 8, 0);
+    paint(&t);
+    s.slack = 0.01f;
+    sample("pixel coordinates", "f_sample", &t,
+           &(struct mfcs_sampler){.valid = 1, .min_linear = 1, .mag_linear = 1}, &pixels);
+    scene_check();
+    /* 0: zero, 1: one, 2 to 5: red to alpha */
+    static const uint32_t swizzles[] = {0x02030405, 0x01000304, 0x05050505, 0x01040302};
+    for (unsigned i = 0; i < 4; i++) {
+        snprintf(n, sizeof n, "swizzle %08x", swizzles[i]);
+        begin(n, "v_full", NULL);
+        target(0, RGBA16F, 0);
+        t = texture(i == 2 ? D32F : BGRA8, 16, 8, 0);
+        paint(&t);
+        t.swizzle = swizzles[i];
+        if (i == 2) t.swizzle = 0;
+        sample(n, "f_sample", &t, &nearest, &one);
+        scene_check();
+    }
+    /* mipmaps */
+    for (unsigned i = 0; i < 9; i++) {
+        static struct probe mip;
+        mip = (struct probe){{1, 1}, {0, 0}, 0.4f * (float)i, 0};
+        snprintf(n, sizeof n, "level %.1f filter %u", 0.4 * i, i % 3);
+        begin(n, "v_full", NULL);
+        target(0, RGBA16F, 0);
+        t = (struct mfcs_texture){
+            .width = 32, .height = 16, .pitch = 256, .pixel_format = RGBA8, .levels = 4};
+        uint32_t end = 256 * 16;
+        for (unsigned l = 1; l < 4; l++) {
+            t.level_offset[l] = end;
+            t.level_pitch[l] = 256;
+            end += 256 * (16 >> l);
+        }
+        t.handle = memory(NULL, end);
+        paint(&t);
+        struct mfcs_sampler q = {.valid = 1, .normalized = 1, .min_linear = 1, .mag_linear = 1, .mip = i % 3};
+        if (i > 6) q.lod_clamp = 1, q.lod_min = 1, q.lod_max = 1.4f;
+        s.slack = 0.01f;
+        s.edge = 2;
+        sample(n, "f_sample_level", &t, &q, &mip);
+        scene_check();
+    }
+    static const struct {
+        const char *name, *fs;
+        uint8_t kind;
+        uint32_t w, layers;
+        float layer;
+    } kinds[] = {{"array", "f_sample_array", MFCS_TEX_2D_ARRAY, 16, 4, 2},
+                 {"array, past the end", "f_sample_array", MFCS_TEX_2D_ARRAY, 16, 4, 9},
+                 {"3D", "f_sample_3d", MFCS_TEX_3D, 16, 4, 0.4f},
+                 {"cube +x", "f_sample_cube", MFCS_TEX_CUBE, 16, 6, 0},
+                 {"cube -z", "f_sample_cube", MFCS_TEX_CUBE, 16, 6, 1},
+                 {"cube +y", "f_sample_cube", MFCS_TEX_CUBE, 16, 6, 2}};
+    for (unsigned i = 0; i < 6; i++) {
+        static struct probe k;
+        k = one;
+        k.layer = kinds[i].layer;
+        begin(kinds[i].name, "v_full", NULL);
+        target(0, RGBA16F, 0);
+        t = texture(RGBA8, kinds[i].w, kinds[i].w, kinds[i].layers);
+        t.kind = kinds[i].kind;
+        paint(&t);
+        const struct mfcs_sampler q = {
+            .valid = 1, .normalized = 1, .min_linear = 1, .mag_linear = 1, .addr_s = 0, .addr_t = 0};
+        /* the filter across a cube's edges is the GPU's own */
+        s.edge = kinds[i].kind == MFCS_TEX_CUBE ? 130 : 0;
+        s.slack = 0.01f;
+        sample(kinds[i].name, kinds[i].fs, &t, &q, &k);
+        scene_check();
+    }
+    for (unsigned c = 1; c < 8; c++) {
+        snprintf(n, sizeof n, "sample compare %u", c);
+        begin(n, "v_full", NULL);
+        target(0, RGBA16F, 0);
+        t = texture(D32F, 32, 32, 0);
+        paint(&t);
+        struct mfcs_sampler q = nearest;
+        q.compare = c;
+        sample(n, "f_compare", &t, &q, &one);
+        scene_check();
+    }
+}
+static void formats(void) {
+    /* not 11 and 31, 8-bit sRGB with fewer than four channels: Lavapipe lacks them */
+    static const uint32_t real[] = {1,  10, 12, 20, 22, 25, 30, 32, 55,  60,  62,  65,  70,
+                                    71, 72, 80, 81, 90, 92, 93, 94, 105, 110, 112, 115, 125},
+                          whole[] = {13, 23, 33, 53, 63, 73, 91, 103, 113, 123},
+                          sign[] = {14, 24, 34, 54, 64, 74, 104, 114, 124};
+    const unsigned nr = sizeof real / 4, nw = sizeof whole / 4, ns = sizeof sign / 4;
+    for (unsigned i = 0; i < 2 * (nr + nw + ns); i++) {
+        const unsigned k = i / 2;
+        const uint32_t f = k < nr ? real[k] : k < nr + nw ? whole[k - nr] : sign[k - nr - nw];
+        const char *type = k < nr ? "f" : k < nr + nw ? "u" : "i";
+        char n[64];
+        if (i & 1) {
+            if (f == 93) continue; /* Lavapipe cannot draw to it */
+            snprintf(n, sizeof n, "draw to format %u", f);
+            begin(n, "v_full", *type == 'f' ? "f_color" : *type == 'u' ? "f_out_uint" : "f_out_int");
+            target(0, f, 2);
+            for (unsigned c = 0; c < 4; c++)
+                if (*type != 'f') s.pass.color[0].clear[c] = c + 3;
+            draw(3, 0, 3)->viewport[2] = 16;
+        } else {
+            snprintf(n, sizeof n, "read format %u", f);
+            begin(n, "v_full", *type == 'f' ? "f_read" : *type == 'u' ? "f_read_uint" : "f_read_int");
+            target(0, RGBA32F, 0);
+            const struct mfcs_texture t = texture(f, W, H, 0);
+            paint(&t);
+            draw(3, 0, 3)->fs.textures[0] = t;
+        }
+        scene_check();
+    }
+}
+static void inside_a_pass(void) {
+    simple("barrier", "v_plain", "f_color", BGRA8, 2);
+    s.pipeline[1].vs_name = "v_full";
+    s.pipeline[1].fs_name = "f_read";
+    target(1, RGBA16F, 2);
+    s.pipeline[0].fs_name = "f_two";
+    quad(0);
+    quad(1);
+    s.pipeline[1].color[1].write_mask = 0;
+    struct mfrp_draw_state *st = draw(3, 0, 3);
+    s.draw[2].pipeline = 1;
+    s.draw[2].barrier = true;
+    st->fs.textures[0] = s.written[1];
+    st->has_scissor = 1;
+    st->scissor[2] = 16, st->scissor[3] = 32;
+    scene_check();
+    simple("texture write", "v_plain", "f_write", BGRA8, 2);
+    st = quad(0);
+    st->fs.textures[1] = s.written[s.textures++] = texture(RGBA16F, W, H, 0);
+    scene_check();
+    simple("texture write, then read", "v_plain", "f_write", BGRA8, 2);
+    s.pipeline[1].vs_name = "v_full";
+    s.pipeline[1].fs_name = "f_read";
+    st = quad(0);
+    const struct mfcs_texture t = texture(RGBA8, W, H, 0);
+    st->fs.textures[1] = s.written[s.textures++] = t;
+    st = draw(3, 0, 3);
+    s.draw[1].pipeline = 1;
+    s.draw[1].barrier = true;
+    st->fs.textures[0] = t;
+    scene_check();
+}
+void scenes(void) {
+    basics();
+    blending();
+    depth_and_stencil();
+    vertex_fetch();
+    sampling();
+    formats();
+    inside_a_pass();
+    clear();
+}

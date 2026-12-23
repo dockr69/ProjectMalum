@@ -1,0 +1,294 @@
+/* The Vulkan device, buffers, memory for a pass's uploads, command buffers */
+#include "mvk.h"
+#include <stdarg.h>
+
+struct mvk_functions vk;
+struct mvk_gpu gpu = {.lock = PTHREAD_MUTEX_INITIALIZER};
+static VkPhysicalDevice pd;
+static PFN_vkGetPhysicalDeviceFormatProperties2 format_properties;
+/* The driver is linked in; this is its only entry point. */
+PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
+
+int mvk_fail(char *err, size_t err_size, const char *format, ...) {
+    va_list a;
+    va_start(a, format);
+    if (err && err_size) vsnprintf(err, err_size, format, a);
+    va_end(a);
+    return 0;
+}
+const struct nir_shader_compiler_options *mf_nir_options(struct mf_device *d) {
+    (void)d;
+    return air_vk_nir_options(gpu.dev);
+}
+static bool open_locked(char *err, size_t err_size) {
+    static VkInstance inst; /* kept after a failure: the next try goes on with it */
+#define INSTANCE(n) const PFN_vk##n n = (PFN_vk##n)vk_icdGetInstanceProcAddr(inst, "vk" #n)
+    if (!inst) {
+        INSTANCE(CreateInstance);
+        const VkApplicationInfo a = {VK_STRUCTURE_TYPE_APPLICATION_INFO, .apiVersion = VK_API_VERSION_1_3};
+        MVK_TRY(CreateInstance(
+                    &(VkInstanceCreateInfo){VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &a},
+                    NULL, &inst),
+                err, err_size);
+    }
+    INSTANCE(EnumeratePhysicalDevices);
+    INSTANCE(GetPhysicalDeviceFeatures2);
+    INSTANCE(GetPhysicalDeviceProperties);
+    INSTANCE(GetPhysicalDeviceMemoryProperties);
+    INSTANCE(GetDeviceProcAddr);
+    INSTANCE(CreateDevice);
+    format_properties = (PFN_vkGetPhysicalDeviceFormatProperties2)vk_icdGetInstanceProcAddr(
+        inst, "vkGetPhysicalDeviceFormatProperties2");
+#undef INSTANCE
+    uint32_t n = 1;
+    const VkResult found = EnumeratePhysicalDevices(inst, &n, &pd);
+    if ((found != VK_SUCCESS && found != VK_INCOMPLETE) || !n) return mvk_fail(err, err_size, "no GPU");
+    VkPhysicalDeviceProperties p;
+    GetPhysicalDeviceProperties(pd, &p);
+    gpu.uniform_align = p.limits.minUniformBufferOffsetAlignment;
+    gpu.uniform_range = p.limits.maxUniformBufferRange;
+    gpu.storage_align = p.limits.minStorageBufferOffsetAlignment;
+    VkPhysicalDeviceMemoryProperties m;
+    GetPhysicalDeviceMemoryProperties(pd, &m);
+    /* The plug-in writes and reads buffers directly; memory the CPU caches is the better choice for that. */
+    const VkMemoryPropertyFlags seen =
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    int best = -1;
+    for (uint32_t i = 0; i < m.memoryTypeCount; i++) {
+        const VkMemoryPropertyFlags f = m.memoryTypes[i].propertyFlags;
+        if ((f & seen) == seen && (best < 0 || f & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)) best = (int)i;
+    }
+    if (best < 0) return mvk_fail(err, err_size, "no memory both the CPU and the GPU see");
+    gpu.memory_type = (uint32_t)best;
+
+    /* everything the driver has: what the back end needs is checked below */
+    VkPhysicalDeviceRobustness2FeaturesEXT ro2 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+    VkPhysicalDeviceMaintenance5FeaturesKHR m5 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR, &ro2};
+    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT dv = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT, &m5};
+    VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT order = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_FEATURES_EXT, &dv};
+    VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR read = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_LOCAL_READ_FEATURES_KHR, &order};
+    VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES, &read};
+    VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+    VkPhysicalDeviceVulkan11Features f11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &f12};
+    VkPhysicalDeviceFeatures2 f = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f11};
+    GetPhysicalDeviceFeatures2(pd, &f);
+    const struct {
+        VkBool32 has;
+        const char *name;
+    } needs[] = {{ro2.nullDescriptor, "nullDescriptor"},
+                 {m5.maintenance5, "maintenance5"},
+                 {dv.vertexAttributeInstanceRateDivisor, "vertexAttributeInstanceRateDivisor"},
+                 {order.rasterizationOrderColorAttachmentAccess, "rasterizationOrderColorAttachmentAccess"},
+                 {read.dynamicRenderingLocalRead, "dynamicRenderingLocalRead"},
+                 {f13.dynamicRendering, "dynamicRendering"},
+                 {f13.synchronization2, "synchronization2"},
+                 {f12.samplerMirrorClampToEdge, "samplerMirrorClampToEdge"},
+                 {f.features.dualSrcBlend, "dualSrcBlend"},
+                 {f.features.independentBlend, "independentBlend"}};
+    for (unsigned i = 0; i < sizeof needs / sizeof *needs; i++)
+        if (!needs[i].has) return mvk_fail(err, err_size, "the GPU driver lacks %s", needs[i].name);
+    ro2.robustBufferAccess2 = ro2.robustImageAccess2 = VK_FALSE;
+    static const char *const ext[] = {
+        "VK_EXT_robustness2", "VK_KHR_maintenance5", "VK_EXT_vertex_attribute_divisor",
+        "VK_EXT_rasterization_order_attachment_access", "VK_KHR_dynamic_rendering_local_read"};
+    const float priority = 1;
+    const VkDeviceQueueCreateInfo q = {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1,
+                                       .pQueuePriorities = &priority};
+    VkDevice dev;
+    MVK_TRY(CreateDevice(pd,
+                         &(VkDeviceCreateInfo){VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &f, 0, 1, &q, 0, NULL,
+                                               sizeof ext / sizeof *ext, ext, NULL},
+                         NULL, &dev),
+            err, err_size);
+#define F(n)                                                                                                 \
+    vk.n = (PFN_vk##n)GetDeviceProcAddr(dev, "vk" #n);                                                       \
+    if (!vk.n) return mvk_fail(err, err_size, "the GPU driver lacks vk" #n);
+    MVK_FUNCTIONS(F)
+#undef F
+    vk.GetDeviceQueue(dev, 0, 0, &gpu.queue);
+    gpu.dev = dev;
+    return true;
+}
+bool mvk_open(char *err, size_t err_size) {
+    pthread_mutex_lock(&gpu.lock);
+    const bool ok = gpu.dev || open_locked(err, err_size);
+    pthread_mutex_unlock(&gpu.lock);
+    return ok;
+}
+bool mvk_format_supported(VkFormat f, VkFormatFeatureFlags2 needs) {
+    VkFormatProperties3 p3 = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 p = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &p3};
+    format_properties(pd, f, &p);
+    return (p3.optimalTilingFeatures & needs) == needs;
+}
+
+bool mvk_format_fetched(VkFormat f) {
+    VkFormatProperties2 p = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
+    format_properties(pd, f, &p);
+    return p.formatProperties.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT;
+}
+
+/* --- buffers ------------------------------------------------------------- */
+static struct mvk_bo *table; /* handle - 1 */
+static uint32_t table_size;
+
+static bool allocate(uint64_t size, struct mvk_bo *bo) {
+    *bo = (struct mvk_bo){.size = size};
+    const VkBufferCreateInfo ci = {
+        VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size,
+        .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                 VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT};
+    if (vk.CreateBuffer(gpu.dev, &ci, NULL, &bo->buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements r;
+    vk.GetBufferMemoryRequirements(gpu.dev, bo->buffer, &r);
+    const VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, r.size, gpu.memory_type};
+    if (r.memoryTypeBits >> gpu.memory_type & 1 &&
+        vk.AllocateMemory(gpu.dev, &ai, NULL, &bo->memory) == VK_SUCCESS &&
+        vk.BindBufferMemory(gpu.dev, bo->buffer, bo->memory, 0) == VK_SUCCESS &&
+        vk.MapMemory(gpu.dev, bo->memory, 0, VK_WHOLE_SIZE, 0, &bo->map) == VK_SUCCESS)
+        return true;
+    vk.DestroyBuffer(gpu.dev, bo->buffer, NULL);
+    vk.FreeMemory(gpu.dev, bo->memory, NULL);
+    return false;
+}
+uint32_t mvk_bo_create(uint64_t size) {
+    struct mvk_bo bo;
+    if (!size || !mvk_open(NULL, 0) || !allocate(size, &bo)) return 0;
+    memset(bo.map, 0, size); /* another process's data must not be seen, as from the V3D's kernel driver */
+    pthread_mutex_lock(&gpu.lock);
+    uint32_t i = 0;
+    while (i < table_size && table[i].buffer)
+        i++;
+    if (i == table_size) {
+        const uint32_t more = table_size ? table_size * 2 : 256;
+        struct mvk_bo *t = realloc(table, more * sizeof *t);
+        if (!t) {
+            pthread_mutex_unlock(&gpu.lock);
+            vk.DestroyBuffer(gpu.dev, bo.buffer, NULL);
+            vk.FreeMemory(gpu.dev, bo.memory, NULL);
+            return 0;
+        }
+        memset(t + table_size, 0, (more - table_size) * sizeof *t);
+        table = t;
+        table_size = more;
+    }
+    table[i] = bo;
+    pthread_mutex_unlock(&gpu.lock);
+    return i + 1;
+}
+bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo) {
+    pthread_mutex_lock(&gpu.lock);
+    const bool ok = handle && handle <= table_size && table[handle - 1].buffer;
+    if (ok) *bo = table[handle - 1];
+    pthread_mutex_unlock(&gpu.lock);
+    return ok;
+}
+void mvk_bo_release(uint32_t handle) {
+    struct mvk_bo bo;
+    if (!mvk_bo_get(handle, &bo)) return;
+    pthread_mutex_lock(&gpu.lock);
+    memset(&table[handle - 1], 0, sizeof *table);
+    pthread_mutex_unlock(&gpu.lock);
+    vk.DestroyBuffer(gpu.dev, bo.buffer, NULL);
+    vk.FreeMemory(gpu.dev, bo.memory, NULL);
+}
+
+/* --- what a pass uses ---------------------------------------------------- */
+bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size) {
+    memset(u, 0, sizeof *u);
+    if (!mvk_open(err, err_size)) return false;
+    MVK_TRY(vk.CreateCommandPool(gpu.dev,
+                                 &(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+                                                            .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT},
+                                 NULL, &u->pool),
+            err, err_size);
+    return true;
+}
+void mvk_use_end(struct mvk_use *u) {
+    for (struct mvk_object *o = u->objects, *n; o; o = n) {
+        n = o->next;
+        vk.DestroyImageView(gpu.dev, o->view, NULL);
+        vk.DestroyImage(gpu.dev, o->image, NULL);
+        vk.FreeMemory(gpu.dev, o->memory, NULL);
+        vk.DestroyDescriptorPool(gpu.dev, o->pool, NULL);
+        free(o);
+    }
+    for (struct mvk_block *b = u->upload, *n; b; b = n) {
+        n = b->next;
+        vk.DestroyBuffer(gpu.dev, b->bo.buffer, NULL);
+        vk.FreeMemory(gpu.dev, b->bo.memory, NULL);
+        free(b);
+    }
+    if (u->pool) vk.DestroyCommandPool(gpu.dev, u->pool, NULL);
+    memset(u, 0, sizeof *u);
+}
+struct mvk_object *mvk_use_object(struct mvk_use *u) {
+    struct mvk_object *o = calloc(1, sizeof *o);
+    if (!o) return NULL;
+    o->next = u->objects;
+    return u->objects = o;
+}
+VkCommandBuffer mvk_use_commands(struct mvk_use *u) {
+    VkCommandBuffer cb;
+    if (vk.AllocateCommandBuffers(
+            gpu.dev,
+            &(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, u->pool,
+                                           VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1},
+            &cb) != VK_SUCCESS ||
+        vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+                                      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return cb;
+}
+void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_t *offset) {
+    const uint64_t align = 256;
+    struct mvk_block *b = u->upload;
+    if (!b || b->used + size > b->bo.size) {
+        b = calloc(1, sizeof *b);
+        if (!b || !allocate(size > 65536 ? size : 65536, &b->bo)) {
+            free(b);
+            return NULL;
+        }
+        b->next = u->upload;
+        u->upload = b;
+    }
+    *buffer = b->bo.buffer;
+    *offset = b->used;
+    b->used = (b->used + size + align - 1) & ~(align - 1);
+    return (uint8_t *)b->bo.map + *offset;
+}
+bool mvk_run(VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size) {
+    for (uint32_t i = 0; i < count; i++)
+        MVK_TRY(vk.EndCommandBuffer(cb[i]), err, err_size);
+    VkFence done;
+    MVK_TRY(vk.CreateFence(gpu.dev, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &done),
+            err, err_size);
+    pthread_mutex_lock(&gpu.lock);
+    VkResult r = vk.QueueSubmit(
+        gpu.queue, 1,
+        &(VkSubmitInfo){VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = count, .pCommandBuffers = cb},
+        done);
+    pthread_mutex_unlock(&gpu.lock);
+    /* The driver ends a job that hangs, so there is an answer in the end. */
+    if (r == VK_SUCCESS) r = vk.WaitForFences(gpu.dev, 1, &done, VK_TRUE, UINT64_MAX);
+    vk.DestroyFence(gpu.dev, done, NULL);
+    return r == VK_SUCCESS || mvk_fail(err, err_size, "the GPU did not run the job: VkResult %d", r);
+}
+void mvk_barrier(VkCommandBuffer cb) {
+    const VkMemoryBarrier2 all = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                  NULL,
+                                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+                                  VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_WRITE_BIT,
+                                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+                                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT |
+                                      VK_ACCESS_2_HOST_READ_BIT};
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO, .memoryBarrierCount = 1,
+                                                   .pMemoryBarriers = &all});
+}
