@@ -319,17 +319,29 @@ static void dump_firmware_dtb(efi_file *root) {
     out(" bytes) saved to \\malum\\fw.dtb\n");
 }
 
+/* QEMU-only test hook: read DS after ExitBootServices as on the board, and take it as 0. */
+#ifdef MQ8B_TEST_LATE_DS
+#define TEST_LATE_DS 1
+#else
+#define TEST_LATE_DS 0
+#endif
+
 /* Gate G8: XNU makes the virtual timer (INTID 27) a Group 0 interrupt and takes it as FIQ (pe_fiq.c:
  * GICR_IGROUPR0, ICC_IGRPEN0_EL1). Non-secure software can do that only if the GIC has a single security
  * state, GICD_CTLR.DS = 1; in the Non-secure view of a GIC with DS = 0 that bit reads as 0. Read-only.
- * Returns DS (0 or 1), or -1 if it could not be read. */
-static int report_gic_security(const struct cpu_ids *ids) {
+ * Returns DS (0 or 1), or -1 if it could not be read. At EL1 before ExitBootServices (Radxa's BIOS) *late_gicd is
+ * the distributor for late_gic_relay(). */
+static int report_gic_security(const struct cpu_ids *ids, uint64_t *late_gicd) {
     uint32_t size;
-    const char *why = "not at EL2 (gate G1), so a hypervisor may own the GIC";
+    const char *why = NULL;
     uint64_t gicd = 0;
-    const uint8_t *fdt = NULL;
-    if (ids->current_el == 2) fdt = firmware_dtb(&size, &why);
+    const uint8_t *fdt = firmware_dtb(&size, &why);
     if (fdt) why = mq8b_fdt_gicv3_dist(fdt, size, &gicd);
+    *late_gicd = 0;
+    if (!why && (ids->current_el != 2 || TEST_LATE_DS)) {
+        *late_gicd = gicd;
+        why = "not at EL2 (gate G1), so a hypervisor may own the GIC; read after ExitBootServices";
+    }
     if (why) {
         out("[Q8B] G8 not checked: ");
         out(why);
@@ -358,11 +370,19 @@ static uint32_t gic_relay_on(uint32_t mode, int ds) {
     else if (mode == MQ8B_RELAY_FORCE)
         out(" (bundle: force)");
     else if (ds < 0)
-        out(" (bundle: auto, DS unknown; XNU's timer FIQ may not arrive)");
+        out(" (bundle: auto, DS unknown so far)");
     else
         out(" (bundle: auto)");
     out("\n");
     return on;
+}
+
+/* Gate G8 once more, at EL2 after ExitBootServices, for firmware that runs UEFI at EL1: turns the relay on for
+ * DS = 0. No console here; the stub prints "G8 GIC relay cpu=0 on". */
+static void late_gic_relay(struct mq8b_handoff *ho, uint64_t gicd) {
+    const uint32_t ds = TEST_LATE_DS ? 0 : (*(volatile const uint32_t *)(uintptr_t)gicd >> 6) & 1U;
+    ho->gic_ds = ds;
+    ho->gic_relay = !ds;
 }
 
 static int same_text(const char *a, const char *b) {
@@ -592,7 +612,8 @@ static efi_status probe(efi_file *root, const struct cpu_ids *ids) {
     g10_eth_inventory(eth, 0);
     /* G8 reads MMIO the firmware may not have mapped; save everything gathered so far first */
     save_log(root, u"\\malum\\probe.txt");
-    report_gic_security(ids);
+    uint64_t late_gicd;
+    report_gic_security(ids, &late_gicd);
     save_log(root, u"\\malum\\probe.txt");
     report_smmu(ids);
     save_log(root, u"\\malum\\probe.txt");
@@ -700,7 +721,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         out("[Q8B] ERROR: gate G1 or G2 failed; not booting\n");
         return EFI_UNSUPPORTED;
     }
-    int gic_ds = report_gic_security(ids);
+    uint64_t late_gicd;
+    int gic_ds = report_gic_security(ids, &late_gicd);
     struct mq8b_bundle_header h = mq8b_header(bundle);
     uint32_t relay = gic_relay_on(h.gic_relay, gic_ds);
     g10_pci_census();
@@ -823,8 +845,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
         .wdt_base = h.wdt_base,
         .wdt_mode = h.wdt_mode,
         .cpu_aff_shift = h.cpu_aff_shift,
-        .gicr_base = relay ? h.gicr_base : 0,
-        .gicr_size = relay ? h.gicr_size : 0,
+        .gicr_base = h.gicr_base,
+        .gicr_size = h.gicr_size,
         .gic_relay = relay,
         .gic_ds = gic_ds == 1,
         .pcie_smmu_base = h.pcie_smmu_base,
@@ -880,6 +902,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
      * memory the kernel has already written. */
     if (q8b_current_el() == 1 && gunyah_exit) q8b_gunyah_exit(); /* the firmware did not hand EL2 over */
     if (q8b_current_el() != 2) q8b_reset_system(g_st->runtime_services, 2); /* stub cannot run: power off */
+    if (h.gic_relay == MQ8B_RELAY_AUTO && late_gicd) late_gic_relay(ho, late_gicd);
     clean_inval_to_poc(stub_pa, stub_bytes);
     clean_inval_to_poc(rt.phys_base, h.mem_size);
     __asm__ volatile("ic iallu\ndsb sy\nisb" ::: "memory");

@@ -10,6 +10,9 @@
 #define ICC_EOIR0 "S3_0_C12_C8_1"
 #define ICC_IAR1 "S3_0_C12_C12_0"
 #define ICC_EOIR1 "S3_0_C12_C12_1"
+#define ICC_AP1R0 "S3_0_C12_C9_0"
+#define ICC_HPPIR1 "S3_0_C12_C12_2"
+#define ICC_RPR "S3_0_C12_C11_3"
 #define ICC_DIR "S3_0_C12_C11_1"
 #define ICC_SGI1R "S3_0_C12_C11_5"
 #define ICC_PMR "S3_0_C4_C6_0"
@@ -47,7 +50,12 @@
 #define GICR_TYPER_VLPIS (1U << 1)
 #define GICR_TYPER_LAST (1U << 4)
 #define GICR_SGI 0x10000U /* SGI_base frame */
+#define GICR_IGROUPR0 0x080U
 #define GICR_ISENABLER0 0x100U
+#define GICR_ISPENDR0 0x200U
+#define GICR_ICPENDR0 0x280U
+#define GICR_ISACTIVER0 0x300U
+#define GICR_ICACTIVER0 0x380U
 #define GICR_IPRIORITYR 0x400U
 
 #define QUEUE_LEN 32U
@@ -55,6 +63,8 @@
 struct vgic_cpu {
     uint32_t queue[QUEUE_LEN]; /* intid | 1 << 31 for Group 0 */
     uint32_t head, count;
+    uint64_t frame;               /* this CPU's redistributor */
+    struct mq8b_vgic_state found; /* as the firmware left it */
 };
 
 static struct vgic_cpu g_vgic[MQ8B_VGIC_MAX_CPUS];
@@ -109,6 +119,32 @@ static uint64_t affinity(uint64_t mpidr) {
     return (mpidr & 0xffffffULL) | ((mpidr >> 8) & 0xff000000ULL); /* Aff3.Aff2.Aff1.Aff0 */
 }
 
+void mq8b_vgic_read_state(uint32_t cpu, struct mq8b_vgic_state *s) {
+    const uint64_t sgi = g_vgic[cpu < MQ8B_VGIC_MAX_CPUS ? cpu : 0].frame + GICR_SGI;
+    uint64_t v;
+    s->group = rd32(sgi + GICR_IGROUPR0);
+    s->enabled = rd32(sgi + GICR_ISENABLER0);
+    s->pending = rd32(sgi + GICR_ISPENDR0);
+    s->active = rd32(sgi + GICR_ISACTIVER0);
+    s->prio24 = rd32(sgi + GICR_IPRIORITYR + 24U);
+    SYSREG_RD(ICC_RPR, v);
+    s->running_prio = (uint32_t)v;
+    SYSREG_RD(ICC_AP1R0, v);
+    s->active_prios = (uint32_t)v;
+    SYSREG_RD(ICC_HPPIR1, v);
+    s->highest_pending = (uint32_t)v;
+}
+
+const struct mq8b_vgic_state *mq8b_vgic_found(uint32_t cpu) {
+    return &g_vgic[cpu < MQ8B_VGIC_MAX_CPUS ? cpu : 0].found;
+}
+
+int mq8b_vgic_virtual_pending(void) {
+    for (uint32_t i = 0; i < g_list_regs; ++i)
+        if (lr_access(i, 0, 0) & LR_PENDING) return 1;
+    return 0;
+}
+
 const char *mq8b_vgic_init_cpu(uint32_t cpu, uint64_t mpidr, uint64_t gicr_base, uint64_t gicr_size,
                                int group0) {
     if (cpu >= MQ8B_VGIC_MAX_CPUS) return "CPU index out of range";
@@ -125,6 +161,14 @@ const char *mq8b_vgic_init_cpu(uint32_t cpu, uint64_t mpidr, uint64_t gicr_base,
         off += (lo & GICR_TYPER_VLPIS) ? 0x40000ULL : 0x20000ULL;
     }
     if (!frame) return "no redistributor frame matches this CPU's MPIDR";
+
+    /* The firmware's hypervisor may have left with an interrupt it took still active: the redistributor then never
+     * signals that one again, and an active priority holds back all others. Nobody will finish them: clear both. */
+    g_vgic[cpu].frame = frame;
+    mq8b_vgic_read_state(cpu, &g_vgic[cpu].found);
+    wr32(frame + GICR_SGI + GICR_ICACTIVER0, 0xffffffffU);
+    wr32(frame + GICR_SGI + GICR_ICPENDR0, 0xffffffffU);
+    SYSREG_WR(ICC_AP1R0, 0);
 
     uint64_t vtr;
     SYSREG_RD(ICH_VTR, vtr);

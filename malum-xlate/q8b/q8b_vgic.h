@@ -15,6 +15,17 @@
 
 #define MQ8B_VGIC_MAX_CPUS 8U
 
+/* This CPU's SGIs and PPIs (GICR_*R0) and its physical CPU interface, for reports. */
+struct mq8b_vgic_state {
+    uint32_t group, enabled, pending, active, prio24; /* prio24: priorities of INTIDs 24-27 */
+    uint32_t running_prio, active_prios, highest_pending;
+};
+void mq8b_vgic_read_state(uint32_t cpu, struct mq8b_vgic_state *s);
+/* The state mq8b_vgic_init_cpu found before it cleared what the firmware had left active or pending. */
+const struct mq8b_vgic_state *mq8b_vgic_found(uint32_t cpu);
+/* 1 if a list register holds a pending interrupt for XNU. */
+int mq8b_vgic_virtual_pending(void);
+
 /* Prepares this CPU: finds its redistributor frame in [gicr_base, gicr_base + gicr_size) by MPIDR
  * affinity, enables the maintenance PPI there, sets up the physical CPU interface for EL2 (PMR, EOImode 1,
  * Group 1 enable, Group 0 enable only if group0 is nonzero) and enables the virtual CPU interface.

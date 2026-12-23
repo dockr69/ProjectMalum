@@ -36,12 +36,13 @@ def run(cmd: list[str]) -> None:
 
 
 def build_stub(out: Path, clang: str, objcopy: str, defines: tuple[str, ...] = ()) -> tuple[Path, Path]:
-    """defines: extra -D flags for QEMU-only test builds (MQ8B_TEST_*); never set for the board."""
+    """defines: extra -D flags: MQ8B_TEST_* (QEMU only, never for the board), MQ8B_IDLE_DIAG (--idle-diag)."""
     bins = []
     for base in STUB_BASES:
         elf = out / f"malum_el2_q8b_{base:x}.elf"
         run([clang, "--target=aarch64-none-elf", "-ffreestanding", "-nostdlib", "-Os", *WARN,
-             "-march=armv8.2-a", "-mgeneral-regs-only", "-DTARGET_Q8B", *(f"-D{d}" for d in defines),
+             # the stub runs with its MMU off, where an unaligned access faults
+             "-march=armv8.2-a", "-mgeneral-regs-only", "-mstrict-align", "-DTARGET_Q8B", *(f"-D{d}" for d in defines),
              f"-I{XLATE_DIR}",
              "-fuse-ld=lld", "-Wl,--build-id=none", "-Wl,--fatal-warnings",
              f"-Wl,--defsym=MALUM_EL2_BASE={base:#x}", f"-Wl,-T,{XLATE_DIR / 'malum_el2.ld'}",
@@ -77,10 +78,11 @@ def build_efi(out: Path, clang: str, lld_link: str, sources: list[str], name: st
 
 
 def build_loader(out: Path, clang: str, lld_link: str, min_phys: int = 0, test_eth_id: int = 0,
-                 test_eth_bar0: int = 1) -> Path:
-    """min_phys, test_eth_*: QEMU-only test hooks (MQ8B_TEST_MIN_PHYS, MQ8B_TEST_ETH_*); never set for the board."""
+                 test_eth_bar0: int = 1, test_late_ds: bool = False) -> Path:
+    """min_phys, test_*: QEMU-only test hooks (MQ8B_TEST_*); never set for the board."""
     defines = ((f"MQ8B_TEST_MIN_PHYS={min_phys:#x}ULL",) if min_phys else ()) + \
-        ((f"MQ8B_TEST_ETH_ID={test_eth_id:#x}U", f"MQ8B_TEST_ETH_BAR0={test_eth_bar0}U") if test_eth_id else ())
+        ((f"MQ8B_TEST_ETH_ID={test_eth_id:#x}U", f"MQ8B_TEST_ETH_BAR0={test_eth_bar0}U") if test_eth_id else ()) + \
+        (("MQ8B_TEST_LATE_DS",) if test_late_ds else ())
     efi = build_efi(out, clang, lld_link, ["efi_loader.c", "efi_out.c", "efi_pci.c", "efi_rproc.c", "q8b_layout.c",
                                            "efi_jump.S"], "BOOTAA64.EFI", defines=defines)
     print(f"[Q8B] UEFI loader {efi} ({efi.stat().st_size} bytes)")
@@ -91,10 +93,13 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--llvm-bin", type=Path, help="directory with clang, lld-link and llvm-objcopy")
     ap.add_argument("--out", type=Path, default=Path("build/q8b"), help="output directory (default build/q8b)")
+    ap.add_argument("--idle-diag", action="store_true",
+                    help="diagnostic EL2 stub: reports the timer and GIC state when XNU idles and no timer arrives")
     args = ap.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     clang = find_tool("clang", args.llvm_bin)
-    build_stub(args.out, clang, find_tool("llvm-objcopy", args.llvm_bin))
+    build_stub(args.out, clang, find_tool("llvm-objcopy", args.llvm_bin),
+               ("MQ8B_IDLE_DIAG",) if args.idle_diag else ())
     build_loader(args.out, clang, find_tool("lld-link", args.llvm_bin))
 
 

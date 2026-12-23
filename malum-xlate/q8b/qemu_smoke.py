@@ -246,6 +246,20 @@ def el1_run(esp: Path, work: Path, c: Checks) -> None:
     c.check(rc == 0, "el1: the loader powers the machine off (ResetSystem), QEMU exited cleanly")
 
 
+def late_ds_run(esp: Path, work: Path, payload: bytes, el2: tuple[Path, Path], c: Checks) -> None:
+    """Gate G8 read only after ExitBootServices, as under Radxa's BIOS, with DS taken as 0 (loader test hook)."""
+    bundle = q8b_bundle.build(el2_elf=el2[0].read_bytes(), el2_bin=el2[1].read_bytes(), kernel=payload,
+                              entry_offset=0, console=f"pl011:{PL011:#x}", mem_size=q8b_bundle.DEFAULT_MEM_SIZE,
+                              cmdline="-v serial=3", gic_relay="auto:0x80a0000:0xf60000")
+    (esp / "malum" / "bundle.bin").write_bytes(bundle)
+    out, rc = run_qemu(esp, work, expect_exit=True, writable_esp=True, acpi=False)
+    (work / "late-ds-serial.log").write_text(out)
+    c.check("[Q8B] G8 GIC relay off (bundle: auto, DS unknown so far)" in out, "late DS: unknown before ExitBootServices")
+    c.check(re.search(r"\[Q8B-EL2\] G8 GIC relay cpu=0x0+ on, .*\(Group 1 only\)", out) is not None,
+            "late DS: the relay is on after ExitBootServices")
+    c.check("[EL2] PSCI SYSTEM_OFF" in out and rc == 0, "late DS: the payload still boots and powers off")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--llvm-bin", type=Path)
@@ -289,6 +303,10 @@ def main() -> int:
                                          test_eth_id=ETH_STANDIN64_ID, test_eth_bar0=0)
         shutil.copyfile(eth_efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
         eth64_run(esp, work, c)
+        late_efi = build_q8b.build_loader(out / "eth", clang, build_q8b.find_tool("lld-link", args.llvm_bin),
+                                          test_late_ds=True)
+        shutil.copyfile(late_efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
+        late_ds_run(esp, work, (out / "qemu_payload.bin").read_bytes(), el2, c)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True)
     print(f"[smoke] {'ALL PASSED' if not c.failed else f'{c.failed} CHECK(S) FAILED'}")

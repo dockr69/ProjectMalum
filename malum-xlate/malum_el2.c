@@ -509,6 +509,25 @@ static void el2_handle_wfx(TrapFrame *tf, uint32_t iss) {
 #endif /* TARGET_PI5 */
 
 #ifdef TARGET_Q8B
+static void q8b_gic_state_print(const char *what, const struct mq8b_vgic_state *s) {
+    /* arrays, not pointers: the stub is position-independent */
+    static const char names[8][12] = {" group=",  " enabled=", " pending=", " active=",
+                                      " prio24=", " RPR=",     " AP1R0=",   " HPPIR1="};
+    const uint32_t v[] = {s->group,  s->enabled,      s->pending,      s->active,
+                          s->prio24, s->running_prio, s->active_prios, s->highest_pending};
+    uart_puts(EL2_TAG);
+    uart_puts(what);
+    for (uint32_t i = 0; i < 8u; ++i) {
+        uart_puts(names[i]);
+        uart_hex(v[i]);
+    }
+    uart_puts("\n");
+}
+
+#ifdef MQ8B_IDLE_DIAG
+#include "q8b/q8b_idle_diag.inc"
+#endif
+
 /* Gate G8 fallback: route this CPU's physical IRQs and FIQs to EL2 and relay them through the virtual CPU
  * interface (q8b/q8b_vgic.h). On failure the CPU keeps native delivery and the reason is printed. */
 static void el2_gic_relay_cpu(uint64_t cpu_id, uint64_t hcr) {
@@ -521,6 +540,9 @@ static void el2_gic_relay_cpu(uint64_t cpu_id, uint64_t hcr) {
                                          (int)g_handoff.gic_ds);
     if (!err) {
         hcr |= HCR_IMO | HCR_FMO;
+#ifdef MQ8B_IDLE_DIAG
+        hcr |= HCR_TWI;
+#endif
         if (cpu_id < MAX_CPUS) g_relay_hcr[cpu_id] = hcr;
         __asm__ volatile("msr hcr_el2, %0\nisb" ::"r"(hcr) : "memory");
     }
@@ -536,6 +558,7 @@ static void el2_gic_relay_cpu(uint64_t cpu_id, uint64_t hcr) {
         uart_puts(g_handoff.gic_ds ? " (Group 0 physical)" : " (Group 1 only)");
     }
     uart_puts("\n");
+    if (!err) q8b_gic_state_print("G8 found", mq8b_vgic_found((uint32_t)cpu_id));
     con_unlock();
 }
 #endif
@@ -749,6 +772,13 @@ void el2_handle_sync(TrapFrame *tf) {
 #ifdef TARGET_PI5
     if (ec == 0x01u) {
         el2_handle_wfx(tf, iss);
+        return;
+    }
+#endif
+
+#ifdef MQ8B_IDLE_DIAG
+    if (ec == 0x01u) {
+        idle_diag_wfi(tf);
         return;
     }
 #endif
