@@ -33,7 +33,8 @@ static int pci_bar_attr(efi_pci_io *io, uint8_t index, uint64_t *base, uint64_t 
 }
 
 /* "[Q8B] G10 <what> SSSS:BB:DD.F VVVV:DDDD" */
-static void out_pci_function(const char *what, uint64_t seg, uint64_t bus, uint64_t dev, uint64_t fn, uint32_t id) {
+static void out_pci_function(const char *what, uint64_t seg, uint64_t bus, uint64_t dev, uint64_t fn,
+                             uint32_t id) {
     out("[Q8B] G10 ");
     out(what);
     out(" ");
@@ -50,6 +51,20 @@ static void out_pci_function(const char *what, uint64_t seg, uint64_t bus, uint6
     out_hexw(id >> 16, 4);
 }
 
+/* GetBarAttributes' number for the BAR in register `index`: edk2 numbers the BARs, and a 64-bit one takes two
+ * registers but one number (the TC956x's BAR4 behind 64-bit BARs 0 and 2 is number 2). -1 if `index` is the upper
+ * half of a 64-bit BAR or config space cannot be read. */
+static int pci_bar_number(efi_pci_io *io, uint32_t index) {
+    int number = 0;
+    uint32_t reg = 0;
+    for (; reg < index; ++number) {
+        uint32_t v = 0;
+        if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x10U + 4U * reg, 1, &v)) return -1;
+        reg += (v & 7U) == 4U ? 2U : 1U; /* memory BAR, type 64-bit */
+    }
+    return reg == index ? number : -1;
+}
+
 /* Memory BAR `index` as a CPU address, checked against config space; prints " BARn=… size=… xlat=…" or why it
  * is unusable (then returns -1 and the caller skips the function). */
 static int pci_mem_bar(efi_pci_io *io, uint8_t index, uint64_t *cpu, uint64_t *size) {
@@ -58,7 +73,9 @@ static int pci_mem_bar(efi_pci_io *io, uint8_t index, uint64_t *cpu, uint64_t *s
     const uint32_t cfg = 0x10U + 4U * index;
     char name[] = " BAR0";
     name[4] = (char)('0' + index);
-    if (pci_bar_attr(io, index, &reported, size, &xlat) || io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, cfg, 1, &cfg_lo) ||
+    const int number = pci_bar_number(io, index);
+    if (number < 0 || pci_bar_attr(io, (uint8_t)number, &reported, size, &xlat) ||
+        io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, cfg, 1, &cfg_lo) ||
         io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, cfg + 4U, 1, &cfg_hi)) {
         out(name);
         out(" not a memory BAR: skipped\n");
@@ -111,7 +128,8 @@ static efi_handle *pci_handles(uint64_t *count) {
  * only, through EFI_PCI_IO, so only functions UEFI enumerated are touched. */
 static void out_pcie_link(efi_pci_io *io) {
     uint32_t v = 0;
-    if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &v) || !(v & (1U << 20))) return; /* no capability list */
+    if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &v) || !(v & (1U << 20)))
+        return; /* no capability list */
     if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x34, 1, &v)) return;
     uint32_t ptr = v & 0xfcU;
     for (int guard = 0; ptr >= 0x40U && guard < 48; ++guard) {
@@ -138,7 +156,8 @@ void g10_pci_census(void) {
         uint64_t seg, bus, dev, fn;
         if (g_bs->handle_protocol(handles[i], &kPciIoGuid, (void **)&io) ||
             io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x00, 1, &id) ||
-            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x08, 1, &class_rev) || io->get_location(io, &seg, &bus, &dev, &fn))
+            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x08, 1, &class_rev) ||
+            io->get_location(io, &seg, &bus, &dev, &fn))
             continue;
         out_pci_function("PCI", seg, bus, dev, fn, id);
         out(" class ");
@@ -162,12 +181,17 @@ size_t g10_nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_first) 
         if (g_bs->handle_protocol(handles[i], &kPciIoGuid, (void **)&io) ||
             io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x08, 1, &class_rev) || (class_rev >> 8) != 0x010802)
             continue;
-        if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x00, 1, &id) || io->get_location(io, &seg, &bus, &dev, &fn)) {
+        if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x00, 1, &id) ||
+            io->get_location(io, &seg, &bus, &dev, &fn)) {
             out("[Q8B] G10 NVMe controller with unreadable ID or location skipped\n");
             continue;
         }
-        struct mq8b_nvme c = {.seg = (uint32_t)seg, .bus = (uint32_t)bus, .dev = (uint32_t)dev, .fn = (uint32_t)fn,
-                              .vendor = (uint16_t)id, .device = (uint16_t)(id >> 16)};
+        struct mq8b_nvme c = {.seg = (uint32_t)seg,
+                              .bus = (uint32_t)bus,
+                              .dev = (uint32_t)dev,
+                              .fn = (uint32_t)fn,
+                              .vendor = (uint16_t)id,
+                              .device = (uint16_t)(id >> 16)};
         out_pci_function("NVMe", seg, bus, dev, fn, id);
         if (pci_mem_bar(io, 0, &c.bar0, &c.bar0_size)) continue;
         if (enable_first && n == 0 && pci_enable(io)) continue;
@@ -180,10 +204,11 @@ size_t g10_nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_first) 
 }
 
 /* QEMU-only test hook: QEMU cannot present 1179:0220, so qemu_smoke builds a loader that takes
- * virtio-rng-pci,disable-legacy=on (1af4:1044, memory BARs 1 and 4) as the stand-in. Never set for the board. */
+ * virtio-rng-pci,disable-legacy=on (1af4:1044, memory BARs 1 and 4) or an NVMe controller (64-bit BAR 0, BAR 4) as
+ * the stand-in. Never set for the board. */
 #ifdef MQ8B_TEST_ETH_ID
 #define ETH_ID MQ8B_TEST_ETH_ID
-#define ETH_BAR0 1U
+#define ETH_BAR0 MQ8B_TEST_ETH_BAR0
 #else
 #define ETH_ID 0x02201179U /* Toshiba TC956x eMAC, device 0x0220 */
 #define ETH_BAR0 0U
@@ -209,8 +234,10 @@ unsigned g10_eth_inventory(struct mq8b_eth eth[2], int enable) {
             out(" not eMAC0/eMAC1 or seen twice: skipped\n");
             continue;
         }
-        struct mq8b_eth e = {.seg = (uint32_t)seg, .bus = (uint32_t)bus, .dev = (uint32_t)dev, .fn = (uint32_t)fn};
-        if (pci_mem_bar(io, ETH_BAR0, &e.bar0, &e.bar0_size) || pci_mem_bar(io, 4, &e.bar4, &e.bar4_size)) continue;
+        struct mq8b_eth e = {
+            .seg = (uint32_t)seg, .bus = (uint32_t)bus, .dev = (uint32_t)dev, .fn = (uint32_t)fn};
+        if (pci_mem_bar(io, ETH_BAR0, &e.bar0, &e.bar0_size) || pci_mem_bar(io, 4, &e.bar4, &e.bar4_size))
+            continue;
         if (enable && pci_enable(io)) continue;
         out("\n");
         eth[fn] = e;

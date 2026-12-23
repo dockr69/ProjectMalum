@@ -203,6 +203,21 @@ ETH_STANDIN_ID = 0x10441AF4
 ETH_STANDIN = ("-device", "virtio-rng-pci,disable-legacy=on,addr=0x5.0x0,multifunction=on",
                "-device", "virtio-rng-pci,disable-legacy=on,addr=0x5.0x1")
 
+# The TC956x's BARs are 64-bit, and UEFI's GetBarAttributes counts such a BAR once although it takes two
+# registers. An NVMe controller with its MSI-X table in BAR4 behind a 64-bit BAR0 has that layout.
+ETH_STANDIN64_ID = 0x00101B36
+ETH_STANDIN64 = ("-device", "nvme,serial=bars,msix-exclusive-bar=on,addr=0x5.0x0")
+
+
+def eth64_run(esp: Path, work: Path, c: Checks) -> None:
+    """Gate G10 Ethernet finds BAR4 behind a 64-bit BAR0."""
+    out, _ = run_qemu(esp, work, expect_exit=True, writable_esp=True, extra=ETH_STANDIN64)
+    (work / "eth64-serial.log").write_text(out)
+    c.check(re.search(r"\[Q8B\] G10 Ethernet [0-9a-f]{4}:[0-9a-f]{2}:05\.0 1b36:0010 "
+                      r"BAR0=0x[0-9a-f]+ size=0x0*2000 xlat=0x0+ BAR4=0x[0-9a-f]+ size=0x0*[1-9a-f][0-9a-f]* "
+                      r"xlat=0x0+ -> handed to XNU", out) is not None,
+            "eth64: G10 finds BAR4 behind a 64-bit BAR0")
+
 
 def eth_run(esp: Path, work: Path, c: Checks) -> None:
     """Gate G10 Ethernet with a loader built for the stand-in (esp holds a bundle): both functions listed with
@@ -269,6 +284,10 @@ def main() -> int:
                                          test_eth_id=ETH_STANDIN_ID)
         shutil.copyfile(eth_efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
         eth_run(esp, work, c)
+        eth_efi = build_q8b.build_loader(out / "eth", clang, build_q8b.find_tool("lld-link", args.llvm_bin),
+                                         test_eth_id=ETH_STANDIN64_ID, test_eth_bar0=0)
+        shutil.copyfile(eth_efi, esp / "EFI" / "BOOT" / "BOOTAA64.EFI")
+        eth64_run(esp, work, c)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True)
     print(f"[smoke] {'ALL PASSED' if not c.failed else f'{c.failed} CHECK(S) FAILED'}")

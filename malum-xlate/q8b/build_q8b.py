@@ -76,10 +76,11 @@ def build_efi(out: Path, clang: str, lld_link: str, sources: list[str], name: st
     return efi
 
 
-def build_loader(out: Path, clang: str, lld_link: str, min_phys: int = 0, test_eth_id: int = 0) -> Path:
-    """min_phys, test_eth_id: QEMU-only test hooks (MQ8B_TEST_MIN_PHYS, MQ8B_TEST_ETH_ID); never set for the board."""
+def build_loader(out: Path, clang: str, lld_link: str, min_phys: int = 0, test_eth_id: int = 0,
+                 test_eth_bar0: int = 1) -> Path:
+    """min_phys, test_eth_*: QEMU-only test hooks (MQ8B_TEST_MIN_PHYS, MQ8B_TEST_ETH_*); never set for the board."""
     defines = ((f"MQ8B_TEST_MIN_PHYS={min_phys:#x}ULL",) if min_phys else ()) + \
-        ((f"MQ8B_TEST_ETH_ID={test_eth_id:#x}U",) if test_eth_id else ())
+        ((f"MQ8B_TEST_ETH_ID={test_eth_id:#x}U", f"MQ8B_TEST_ETH_BAR0={test_eth_bar0}U") if test_eth_id else ())
     efi = build_efi(out, clang, lld_link, ["efi_loader.c", "efi_out.c", "efi_pci.c", "efi_rproc.c", "q8b_layout.c",
                                            "efi_jump.S"], "BOOTAA64.EFI", defines=defines)
     print(f"[Q8B] UEFI loader {efi} ({efi.stat().st_size} bytes)")
