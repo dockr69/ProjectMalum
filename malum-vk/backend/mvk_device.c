@@ -279,21 +279,100 @@ bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size) {
             err, err_size);
     return true;
 }
+/* The oldest is freed first. */
+enum { SPARES = 64, SPARE_BLOCKS = 32, BLOCK = 65536 };
+static const uint64_t spare_bytes = 256ull << 20;
+static struct {
+    pthread_mutex_t lock;
+    struct spare {
+        VkDeviceMemory memory;
+        uint64_t size;
+        uint32_t type;
+    } spare[SPARES];
+    uint32_t count, blocks;
+    uint64_t bytes;
+    struct mvk_block *block; /* of BLOCK bytes */
+} kept = {.lock = PTHREAD_MUTEX_INITIALIZER};
+
+static struct spare take(uint32_t i) { /* with the lock */
+    const struct spare s = kept.spare[i];
+    kept.count--;
+    kept.bytes -= s.size;
+    memmove(&kept.spare[i], &kept.spare[i + 1], (kept.count - i) * sizeof s);
+    return s;
+}
+VkDeviceMemory mvk_memory_get(uint64_t *size, uint32_t type) {
+    /* four sizes per power of two: a window that is being resized finds some too */
+    uint64_t step = 4096;
+    while (step * 8 < *size)
+        step *= 2;
+    *size = (*size + step - 1) & ~(step - 1);
+    VkDeviceMemory m = VK_NULL_HANDLE;
+    pthread_mutex_lock(&kept.lock);
+    for (uint32_t i = kept.count; i-- && !m;)
+        if (kept.spare[i].size == *size && kept.spare[i].type == type) m = take(i).memory;
+    pthread_mutex_unlock(&kept.lock);
+    const VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, *size, type};
+    return m || vk.AllocateMemory(gpu.dev, &ai, NULL, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
+}
+void mvk_memory_put(VkDeviceMemory memory, uint64_t size, uint32_t type) {
+    if (!memory) return;
+    if (size > spare_bytes / 4) {
+        vk.FreeMemory(gpu.dev, memory, NULL);
+        return;
+    }
+    VkDeviceMemory old[SPARES];
+    uint32_t n = 0;
+    pthread_mutex_lock(&kept.lock);
+    while (kept.count == SPARES || kept.bytes + size > spare_bytes)
+        old[n++] = take(0).memory;
+    kept.spare[kept.count++] = (struct spare){memory, size, type};
+    kept.bytes += size;
+    pthread_mutex_unlock(&kept.lock);
+    while (n)
+        vk.FreeMemory(gpu.dev, old[--n], NULL);
+}
+static struct mvk_block *block_get(uint64_t size) {
+    struct mvk_block *b = NULL;
+    if (size <= BLOCK) {
+        size = BLOCK;
+        pthread_mutex_lock(&kept.lock);
+        b = kept.block;
+        if (b) kept.block = b->next, kept.blocks--;
+        pthread_mutex_unlock(&kept.lock);
+    }
+    if (b) {
+        b->used = 0;
+        return b;
+    }
+    b = calloc(1, sizeof *b);
+    if (b && allocate(size, &b->bo)) return b;
+    free(b);
+    return NULL;
+}
+static void block_put(struct mvk_block *b) {
+    pthread_mutex_lock(&kept.lock);
+    const bool keep = b->bo.size == BLOCK && kept.blocks < SPARE_BLOCKS;
+    if (keep) b->next = kept.block, kept.block = b, kept.blocks++;
+    pthread_mutex_unlock(&kept.lock);
+    if (keep) return;
+    vk.DestroyBuffer(gpu.dev, b->bo.buffer, NULL);
+    vk.FreeMemory(gpu.dev, b->bo.memory, NULL);
+    free(b);
+}
 void mvk_use_end(struct mvk_use *u) {
     for (struct mvk_object *o = u->objects, *n; o; o = n) {
         n = o->next;
         vk.DestroyImageView(gpu.dev, o->view, NULL);
         vk.DestroyImage(gpu.dev, o->image, NULL);
-        vk.FreeMemory(gpu.dev, o->memory, NULL);
+        mvk_memory_put(o->memory, o->size, o->type);
         vk.DestroyDescriptorPool(gpu.dev, o->pool, NULL);
         vk.DestroyQueryPool(gpu.dev, o->queries, NULL);
         free(o);
     }
     for (struct mvk_block *b = u->upload, *n; b; b = n) {
         n = b->next;
-        vk.DestroyBuffer(gpu.dev, b->bo.buffer, NULL);
-        vk.FreeMemory(gpu.dev, b->bo.memory, NULL);
-        free(b);
+        block_put(b);
     }
     if (u->pool) vk.DestroyCommandPool(gpu.dev, u->pool, NULL);
     for (struct mvk_hold *h = u->holds, *n; h; h = n) {
@@ -354,11 +433,8 @@ void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_
     const uint64_t align = 256;
     struct mvk_block *b = u->upload;
     if (!b || b->used + size > b->bo.size) {
-        b = calloc(1, sizeof *b);
-        if (!b || !allocate(size > 65536 ? size : 65536, &b->bo)) {
-            free(b);
-            return NULL;
-        }
+        b = block_get(size);
+        if (!b) return NULL;
         b->next = u->upload;
         u->upload = b;
     }

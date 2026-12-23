@@ -161,11 +161,11 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     if (vk.CreateImage(gpu.dev, &ci, NULL, &o->image) != VK_SUCCESS) goto memory;
     VkMemoryRequirements r;
     vk.GetImageMemoryRequirements(gpu.dev, o->image, &r);
-    const uint32_t type =
+    o->size = r.size;
+    o->type =
         r.memoryTypeBits >> gpu.memory_type & 1 ? gpu.memory_type : (uint32_t)__builtin_ctz(r.memoryTypeBits);
-    if (vk.AllocateMemory(gpu.dev,
-                          &(VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, r.size, type},
-                          NULL, &o->memory) != VK_SUCCESS ||
+    o->memory = mvk_memory_get(&o->size, o->type);
+    if (!o->memory ||
         vk.BindImageMemory(gpu.dev, o->image, o->memory, 0) != VK_SUCCESS)
         goto memory;
     *i = (struct mvk_image){list->first, *t, f, usage, o->image, bo.buffer, base, false};

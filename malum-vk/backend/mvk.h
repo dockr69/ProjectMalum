@@ -109,7 +109,9 @@ struct mvk_use {
         struct mvk_object *next;
         VkImage image;
         VkImageView view;
-        VkDeviceMemory memory;
+        VkDeviceMemory memory; /* from mvk_memory_get */
+        uint64_t size;
+        uint32_t type;
         VkDescriptorPool pool;
         VkQueryPool queries;
     } *objects;
@@ -118,6 +120,10 @@ struct mvk_use {
 };
 bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size);
 void mvk_use_end(struct mvk_use *u);
+/* Memory for an image that lives as long as its pass; what is there from before is undefined. The driver takes long
+ * to map and unmap memory for the GPU, so some is kept for the next pass. *size: rounded up. */
+VkDeviceMemory mvk_memory_get(uint64_t *size, uint32_t type);
+void mvk_memory_put(VkDeviceMemory memory, uint64_t size, uint32_t type); /* the GPU is done with it */
 struct mvk_object *mvk_use_object(struct mvk_use *u);
 /* A buffer for commands: every one they name must come from here. false: no such buffer, or no memory */
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
