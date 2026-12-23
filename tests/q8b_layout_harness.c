@@ -231,6 +231,17 @@ int main(int argc, char **argv) {
             printf("%s 0x%llx\n", r == MQ8B_BAR_OK ? "ok" : "corrected", (unsigned long long)cpu);
         return 0;
     }
+    if (argc == 4 + (int)MQ8B_ATU_WORDS && !strcmp(argv[1], "atu")) {
+        uint32_t w[MQ8B_ATU_WORDS];
+        struct mq8b_atu r;
+        for (unsigned i = 0; i < MQ8B_ATU_WORDS; ++i)
+            w[i] = (uint32_t)num(argv[4 + i]);
+        if (mq8b_atu_decode(w, &r))
+            printf("0x%llx\n", (unsigned long long)mq8b_atu_cpu(&r, num(argv[2]), num(argv[3])));
+        else
+            printf("off\n");
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "gbpa_write")) {
         printf("0x%x\n", mq8b_gbpa_bypass_write((uint32_t)num(argv[2]), num(argv[3]) ? SMMU_GBPA_ABORT : 0u));
         return 0;

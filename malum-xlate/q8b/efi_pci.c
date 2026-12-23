@@ -65,6 +65,62 @@ static int pci_bar_number(efi_pci_io *io, uint32_t index) {
     return reg == index ? number : -1;
 }
 
+/* The iATUs of the SC8280XP's PCIe controllers with something behind them on the Q8B (board DTB, reg "atu"), by the
+ * segment number Radxa's UEFI gives them. The firmware is using these links, so the registers are reachable. */
+#define SC8280XP_ROOT_PORT 0x010e17cbU
+static uint64_t pci_atu_base(uint64_t seg) {
+    return seg == 2 ? 0x3c001000ULL : seg == 4 ? 0x30001000ULL : 0; /* pcie2a (M.2), pcie4 (QPS615) */
+}
+
+/* 1 if UEFI enumerated an SC8280XP root port as function 0 of this segment: then it is the board, not QEMU. */
+static int pci_is_sc8280xp(uint64_t want) {
+    static int known[8]; /* 0: not looked yet, 1: no, 2: yes */
+    if (want >= 8U) return 0;
+    if (known[want]) return known[want] == 2;
+    uint64_t count = 0;
+    efi_handle *handles = 0;
+    if (g_bs->locate_handle_buffer(EFI_LOCATE_BY_PROTOCOL, &kPciIoGuid, 0, &count, &handles)) return 0;
+    known[want] = 1;
+    for (uint64_t i = 0; i < count; ++i) {
+        efi_pci_io *io;
+        uint32_t id;
+        uint64_t seg, bus, dev, fn;
+        if (!g_bs->handle_protocol(handles[i], &kPciIoGuid, (void **)&io) &&
+            !io->get_location(io, &seg, &bus, &dev, &fn) && seg == want && bus == 0 && dev == 0 && fn == 0 &&
+            !io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x00, 1, &id) && id == SC8280XP_ROOT_PORT)
+            known[want] = 2;
+    }
+    g_bs->free_pool(handles);
+    return known[want] == 2;
+}
+
+/* Radxa's UEFI reports bus addresses with translation 0, but the controllers map them elsewhere for the CPU (the
+ * M.2 slot: bus 0x40000000 is CPU 0x510000000), and an access to the bus address itself stops the SoC. Takes the
+ * mapping from the controller. 0 if *cpu is right or was corrected, -1 if no window reaches it. */
+static int pci_bus_to_cpu(efi_pci_io *io, uint64_t *cpu, uint64_t size) {
+    uint64_t seg, bus, dev, fn;
+    if (io->get_location(io, &seg, &bus, &dev, &fn)) return -1;
+    const uint64_t atu = pci_atu_base(seg);
+    if (!atu || !pci_is_sc8280xp(seg)) return 0;
+    for (uint32_t n = 0; n < MQ8B_ATU_REGIONS; ++n) {
+        uint32_t w[MQ8B_ATU_WORDS];
+        struct mq8b_atu r;
+        for (uint32_t i = 0; i < MQ8B_ATU_WORDS; ++i)
+            w[i] = *(volatile const uint32_t *)(uintptr_t)(atu + n * MQ8B_ATU_STRIDE + 4U * i);
+        if (!mq8b_atu_decode(w, &r)) continue;
+        out_kv(" [iATU ", r.base);
+        out_kv("..", r.limit);
+        out_kv(" -> bus ", r.target);
+        out("]");
+        const uint64_t at = mq8b_atu_cpu(&r, *cpu, size);
+        if (at) {
+            *cpu = at;
+            return 0;
+        }
+    }
+    return -1;
+}
+
 /* Memory BAR `index` as a CPU address, checked against config space; prints " BARn=… size=… xlat=…" or why it
  * is unusable (then returns -1 and the caller skips the function). */
 static int pci_mem_bar(efi_pci_io *io, uint8_t index, uint64_t *cpu, uint64_t *size) {
@@ -95,6 +151,12 @@ static int pci_mem_bar(efi_pci_io *io, uint8_t index, uint64_t *cpu, uint64_t *s
         return -1;
     }
     if (bar == MQ8B_BAR_CORRECTED) out(" (AddrRangeMin was the device address: corrected)");
+    if (pci_bus_to_cpu(io, cpu, *size)) {
+        out(name);
+        out_kv(" bus ", *cpu);
+        out(": no window of the PCIe controller reaches it: skipped\n");
+        return -1;
+    }
     out(name);
     out_kv("=", *cpu);
     out_kv(" size=", *size);

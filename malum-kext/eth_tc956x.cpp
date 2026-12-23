@@ -6,6 +6,7 @@
 
 #include "eth_tc956x.hpp"
 #include "q8b_devtree.hpp"
+#include "q8b_pcie.hpp"
 #include "qep8121_phy.hpp"
 #include "tc956x_mac.hpp"
 #include "vma2_kpi.hpp"
@@ -167,6 +168,8 @@ bool backend(eth::EthHw &out) noexcept {
             klog("[Q8B-ETH] function %u BAR0 0x%llx size 0x%llx BAR4 0x%llx size 0x%llx\n", f, g_fn[f].bar0,
                  g_fn[f].bar0_size, g_fn[f].bar4, g_fn[f].bar4_size);
     }
+    /* both functions sit behind the same controller */
+    if (!q8b_pcie::reachable("[Q8B-ETH]", g_fn[0].bar4 ? g_fn[0].bar4 : g_fn[1].bar4)) return false;
     out = eth::EthHw{nullptr, 2, present, read_mac, init, link, tx_room, tx, reclaim, rx, filter, stop};
     return true;
 }

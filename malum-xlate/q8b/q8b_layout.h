@@ -147,4 +147,18 @@ uint32_t mq8b_smmuv3_global(uint32_t cr0, uint32_t gbpa);
 enum { MQ8B_BAR_OK = 0, MQ8B_BAR_CORRECTED = 1, MQ8B_BAR_MISMATCH = -1 };
 int mq8b_bar0_cpu(uint32_t cfg_lo, uint32_t cfg_hi, uint64_t range_min, uint64_t xlat, uint64_t *cpu);
 
+/* An outbound window of a DesignWare PCIe controller (iATU, "unrolled" registers): CPU addresses base..limit reach
+ * the bus from target on. */
+#define MQ8B_ATU_REGIONS 8U
+#define MQ8B_ATU_STRIDE 0x200U /* outbound region n at n * stride, words 0..8 as below */
+#define MQ8B_ATU_WORDS 9U
+struct mq8b_atu {
+    uint64_t base, limit, target;
+};
+/* Decodes CTRL1, CTRL2, LOWER/UPPER_BASE, LOWER_LIMIT, LOWER/UPPER_TARGET, (CTRL3), UPPER_LIMIT; 1 if the region is
+ * an enabled memory window. */
+int mq8b_atu_decode(const uint32_t w[MQ8B_ATU_WORDS], struct mq8b_atu *r);
+/* The CPU address of bus addresses [bus, bus + size) through region r; 0 if it does not cover them. */
+uint64_t mq8b_atu_cpu(const struct mq8b_atu *r, uint64_t bus, uint64_t size);
+
 #endif

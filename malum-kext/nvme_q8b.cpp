@@ -9,6 +9,7 @@
 #include "nvme_q8b.hpp"
 #include "nvme_core.hpp"
 #include "q8b_devtree.hpp"
+#include "q8b_pcie.hpp"
 #include "vma2_kpi.hpp"
 
 namespace malum::nvme_q8b {
@@ -60,6 +61,7 @@ bool register_nvme() noexcept {
         klog("[Q8B-NVME] BAR0 0x%llx size 0x%llx is unusable\n", reg[0], reg[1]);
         return false;
     }
+    if (!q8b_pcie::reachable("[Q8B-NVME]", reg[0])) return false;
     if (!register_classes()) {
         klog("[Q8B-NVME] OSMetaClass registration failed\n");
         return false;

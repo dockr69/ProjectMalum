@@ -583,6 +583,20 @@ int mq8b_bar0_cpu(uint32_t cfg_lo, uint32_t cfg_hi, uint64_t range_min, uint64_t
     return xlat && range_min == device ? MQ8B_BAR_CORRECTED : MQ8B_BAR_MISMATCH;
 }
 
+int mq8b_atu_decode(const uint32_t w[MQ8B_ATU_WORDS], struct mq8b_atu *r) {
+    r->base = (uint64_t)w[3] << 32 | w[2];
+    /* the upper limit register counts only with CTRL1.INCREASE_REGION_SIZE (bit 13) */
+    r->limit = ((w[0] & (1u << 13)) ? (uint64_t)w[8] << 32 : r->base & ~0xffffffffULL) | w[4];
+    r->target = (uint64_t)w[6] << 32 | w[5];
+    return (w[1] >> 31) && (w[0] & 0x1fu) == 0 && r->limit > r->base;
+}
+
+uint64_t mq8b_atu_cpu(const struct mq8b_atu *r, uint64_t bus, uint64_t size) {
+    const uint64_t length = r->limit - r->base + 1u;
+    if (size == 0 || bus < r->target || size > length || bus - r->target > length - size) return 0;
+    return r->base + (bus - r->target);
+}
+
 uint32_t mq8b_smmuv3_global(uint32_t cr0, uint32_t gbpa) {
     if (cr0 & SMMUV3_CR0_SMMUEN) return MQ8B_SMMU_TRANSLATE;
     return (gbpa & SMMUV3_GBPA_ABORT) ? MQ8B_SMMU_FAULT : MQ8B_SMMU_BYPASS;

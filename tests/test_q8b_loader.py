@@ -321,6 +321,25 @@ class TestBar0Address(HarnessTestCase):
         xlat = (0x40000000 - 0x410000000) % 2**64
         self.assertEqual(self.bar0(0x40100004, 0, 0x40100000, xlat), "corrected 0x410100000")
 
+    # CTRL1, CTRL2, LOWER/UPPER_BASE, LOWER_LIMIT, LOWER/UPPER_TARGET, CTRL3, UPPER_LIMIT: the board DTB's window
+    ATU = (0, 0x80000000, 0x10000000, 5, 0x1FFFFFFF, 0x40000000, 0, 0, 5)
+
+    def atu(self, bus: int, size: int, words: tuple[int, ...]) -> str:
+        return self.run_harness("atu", hex(bus), hex(size), *map(hex, words))
+
+    def test_atu_window_gives_the_cpu_address(self) -> None:
+        self.assertEqual(self.atu(0x40000000, 0x4000, self.ATU), "0x510000000")
+        self.assertEqual(self.atu(0x4FFFC000, 0x4000, self.ATU), "0x51fffc000")
+        big = (1 << 13, 0x80000000, 0, 5, 0xFFFFFFFF, 0x40000000, 0, 0, 6)  # past 4 GiB: UPPER_LIMIT counts
+        self.assertEqual(self.atu(0x140000000, 0x1000, big), "0x600000000")
+
+    def test_atu_outside_or_unusable_window(self) -> None:
+        self.assertEqual(self.atu(0x3FFFF000, 0x1000, self.ATU), "0x0")
+        self.assertEqual(self.atu(0x4FFFF000, 0x2000, self.ATU), "0x0")  # runs past the end
+        self.assertEqual(self.atu(0x50000000, 0x1000, self.ATU), "0x0")
+        self.assertEqual(self.atu(0x40000000, 0x1000, (0, 0, *self.ATU[2:])), "off")
+        self.assertEqual(self.atu(0x40000000, 0x1000, (4, *self.ATU[1:])), "off")  # config space, not memory
+
     def test_32bit_bar_ignores_the_next_dword(self) -> None:
         self.assertEqual(self.bar0(0x40100000, 0xDEAD, 0x40100000, 0), "ok 0x40100000")
 

@@ -1,0 +1,41 @@
+#pragma once
+/* Is the PCIe controller behind a BAR on? The SC8280XP never answers an access to a controller without power or
+ * clocks, or to a device whose link is down, and the whole SoC stops. So the NVMe and Ethernet drivers ask here
+ * before their first BAR access. Facts: gcc-sc8280xp.c (GDSCR bit 31 PWR_ON, CBCR bit 31 CLK_OFF, the same
+ * offsets for both controllers) and the board DTB (dbi, windows). Free of kernel calls (host-tested);
+ * q8b_pcie.hpp does the reads. */
+#include <stdint.h>
+
+namespace malum::q8b_pcie {
+
+struct Controller {
+    const char *name;
+    uint64_t gcc;    /* its register block in GCC, physical */
+    uint64_t dbi;    /* the root port's config space */
+    uint64_t window; /* CPU addresses of its memory windows, 1 GiB from here */
+};
+inline constexpr uint64_t kWindowSize = 0x40000000;
+inline constexpr Controller kControllers[] = {
+    {"pcie2a (M.2)", 0x0019d000, 0x3c000000, 0x500000000},
+    {"pcie4 (Ethernet)", 0x0016b000, 0x30000000, 0x400000000},
+};
+inline constexpr uint32_t kGdscr = 0x04, kSlaveQ2aCbcr = 0x10, kSlaveCbcr = 0x14, kCfgCbcr = 0x24, kAuxCbcr = 0x28;
+inline constexpr uint32_t kLinkStatus = 0x80; /* DesignWare: PCIe capability at 0x70, link control/status at + 0x10 */
+
+/* nullptr for an address outside both windows. */
+constexpr const Controller *controller_of(uint64_t cpu) noexcept {
+    for (const Controller &c : kControllers)
+        if (cpu >= c.window && cpu - c.window < kWindowSize) return &c;
+    return nullptr;
+}
+
+/* Bit 0: no power, 1..4: slave_q2a, slave, cfg, aux clock off. */
+constexpr uint32_t power_problems(uint32_t gdscr, uint32_t q2a, uint32_t slave, uint32_t cfg, uint32_t aux) noexcept {
+    return ((gdscr >> 31) ^ 1u) | (q2a >> 31) << 1 | (slave >> 31) << 2 | (cfg >> 31) << 3 | (aux >> 31) << 4;
+}
+
+constexpr bool link_up(uint32_t link_status) noexcept {
+    return link_status != 0xffffffffu && (link_status >> 29 & 1u); /* data link layer active */
+}
+
+} // namespace malum::q8b_pcie
