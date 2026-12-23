@@ -807,6 +807,11 @@ bool recovery_after_hang() {
     g.cp_runs = false; /* the CP stops: the job never finishes */
     CHECK(s.submit(c, aq::SubmitReq{&r, 1, &dst, 1}, fence) == svc::kOk && s.poll(c, fence) == svc::kAgain);
     s.hang();
+    /* the report only reads, and no GPU register without GX (that access can stop the SoC) */
+    const uint32_t writes = g.writes;
+    g_h.report(g_h.ctx);
+    CHECK(logged("[Q8B-GPU] hang: fence") && logged("CP_IB1_BASE") && logged("hang: SMMU bank 0"));
+    CHECK(g.writes == writes);
     CHECK(s.may_reset());
     const size_t dmas = g.dma.size();
     const uint32_t smrs = valid_smrs();
@@ -839,6 +844,17 @@ bool recovery_after_hang() {
     CHECK(s.poll(d, next) == svc::kOk && gpu_word(dst_iova) == 0x0bad600d); /* the GPU works again */
     CHECK(s.close(c) == svc::kOk && s.close(d) == svc::kOk);
     s.shutdown();
+    return true;
+}
+
+/* With GX off the report leaves the GPU window alone. */
+bool report_without_gx() {
+    const Env e = env();
+    g_h = Handoff{};
+    CHECK(run(e, fw(), Request{9, true}, &g_h).reached == 9 && g_h.report);
+    reg(Win::Gpucc, 0x100c) &= ~0x80000000u;
+    g_h.report(g_h.ctx);
+    CHECK(logged("[Q8B-GPU] hang: GX is off") && !logged("CP_IB1_BASE"));
     return true;
 }
 
@@ -936,6 +952,7 @@ const Scenario kScenarios[] = {
     {"recovery_after_hang", recovery_after_hang},
     {"recovery_failure_is_reported", recovery_failure_is_reported},
     {"recovery_gx_stuck_on", recovery_gx_stuck_on},
+    {"report_without_gx", report_without_gx},
     {"no_request_touches_nothing", no_request_touches_nothing},
     {"service_on_bringup", service_on_bringup},
     {"step_out_of_range", step_out_of_range},

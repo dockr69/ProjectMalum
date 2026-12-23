@@ -276,7 +276,7 @@ class TestGpuSpike(unittest.TestCase):
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("FAIL", r.stdout)
-        self.assertEqual(r.stdout.count("PASS "), 32, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 33, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")

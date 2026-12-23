@@ -107,12 +107,13 @@ int step_draw(State &s) noexcept;     /* 12 */
 
 /* Shared by steps 6-10 (gpu_spike_cp.cpp): a fresh buffer mapped in the GPU bank's kernel half (logs `what`
  * with the failing stage and error), the write pointer to the CP with a bounded drain, the CP status dump. */
-/* After a failed step from 4 on: each context bank's fault status, and for a fault its address and syndrome. */
+/* After a failed step from 4 on (0: after a hang): each context bank's fault status, and for a fault its address and syndrome. */
 void smmu_report(const State &s, uint32_t step) noexcept;
 /* For the service handoff (gpu_spike_mem.cpp): bank-0 TLB flush, CPU TTBR0 switch, plain write-pointer kick. */
 int handoff_flush(void *ctx, int bank) noexcept;
 int handoff_set_ttbr0(void *ctx, uint64_t table) noexcept;
 void handoff_kick(void *ctx, uint32_t wptr) noexcept;
+void handoff_report(void *ctx) noexcept; /* gpu_spike_cp.cpp */
 /* The recovery's stop (gpu_spike_recover.cpp): everything before the re-run of steps 2-9. Logs what did not
  * settle and goes on, as upstream does; only GPU-window accesses need GX on and are skipped without it. */
 void force_off(State &s) noexcept;

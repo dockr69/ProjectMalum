@@ -77,6 +77,9 @@ struct Handoff {
      * TTBR0 at the empty table and an empty ring. kOk, or the failing step's error: the GPU is then stopped and
      * stays so (a reboot brings it back). Every wait is bounded. */
     int (*recover)(void *ctx, uint32_t fence);
+    /* After a declared hang, before anything is stopped: logs the fence, the ring and IB pointers, the CP's and
+     * RBBM's error registers and the SMMU banks' faults. Reads only; GPU registers only with GX on. */
+    void (*report)(void *ctx);
 };
 
 /* `out`, when given, is filled only by a run with req.last_step == 9 that passed it: later steps leave

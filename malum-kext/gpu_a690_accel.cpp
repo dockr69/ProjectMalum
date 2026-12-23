@@ -154,6 +154,10 @@ void q_delay(void *, uint32_t us) noexcept { kpi_IODelay(us); }
 int q_set_ttbr0(void *, uint64_t table) noexcept { return g_h.set_ttbr0(g_h.ctx, table); }
 
 bool g_cp_switch;    /* the CP switches tables (the SCM aperture was granted) */
+/* boot-arg malum_gpu_recover=1. Off by default: on the board (2026-12-23) stopping a hung GPU reset the SoC into its
+ * crash-dump mode, so a hung GPU is reported and left alone, submissions stay stopped until a reboot. */
+bool g_reset_wanted;
+bool g_root_only; /* boot-arg malum_gpu_root=1: only root may open the GPU, for tests without WindowServer */
 bool g_reset_failed; /* a GPU reset did not bring the GPU back: it stays stopped until a reboot */
 bool scm_gpu_aperture() noexcept;
 
@@ -162,7 +166,7 @@ bool scm_gpu_aperture() noexcept;
  * holds the lock for its whole (bounded) run: every client call waits, which a stopped GPU makes them do anyway.
  * A reset that fails is final; one more within the revive window is refused (Service::may_reset). */
 void try_reset() noexcept {
-    if (g_reset_failed || !g_h.recover || !g_svc->may_reset()) return;
+    if (!g_reset_wanted || g_reset_failed || !g_h.recover || !g_svc->may_reset()) return;
     const uint32_t keep = g_svc->reset_begin();
     klog("[Q8B-GPU] GPU reset: work after fence %u is lost\n", g_queue->completed());
     int rc = g_h.recover(g_h.ctx, keep);
@@ -186,9 +190,12 @@ void tick() noexcept {
         for (const SlotOwner &o : g_owner)
             if (o.proc && o.client == g_svc->culprit() && !proc_banned(o.proc))
                 g_banned[g_nbanned++ % kBannedTasks] = o.proc;
-    if (!was_dead && g_queue->dead())
-        klog("[Q8B-GPU] no fence progress for %u ms with work queued: GPU declared hung, submissions stopped\n",
-             a690svc::kHangUs / 1000u);
+    if (!was_dead && g_queue->dead()) {
+        klog("[Q8B-GPU] no fence progress for %u ms with work queued (client 0x%x): GPU declared hung, submissions "
+             "stopped%s\n",
+             a690svc::kHangUs / 1000u, g_svc->culprit(), g_reset_wanted ? "" : " until a reboot");
+        if (g_h.report) g_h.report(g_h.ctx);
+    }
     if (was_dead && !g_queue->dead()) klog("[Q8B-GPU] the hung job finished after all: submissions resumed\n");
     if (g_queue->dead()) try_reset();
 }
@@ -291,6 +298,8 @@ void dtor_noop(void *) noexcept {}
 IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t type, OSDictionary *props,
                             IOUserClient **handler) noexcept {
     if (!handler) return kIOReturnBadArgument;
+    const uint32_t uid = kpi_kauth_getuid();
+    if (g_root_only && uid != 0) return kIOReturnNotPrivileged;
     void *mem = kpi_IOMallocData(kUcInstanceSize);
     if (!mem) return kIOReturnNoMemory;
     mem_zero(mem, kUcInstanceSize);
@@ -310,6 +319,9 @@ IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t ty
             owner_of(client) = SlotOwner{client, proc};
         }
         kpi_IOLockUnlock(g_lock);
+        char name[33] = {};
+        kpi_proc_selfname(name, sizeof(name));
+        klog("[Q8B-GPU] client 0x%x opened by %s (uid %u, rc %d)\n", client, name, uid, orc);
         rc = IOReturn(a690uc::to_ioreturn(orc));
     }
     if (rc == kIOReturnSuccess && kpi_IOService_attach(uc, static_cast<IOService *>(self)) &&
@@ -381,6 +393,11 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     g_h = h;
     int want_cp = 0;
     (void)kpi_PE_parse_boot_argn("malum_gpu_cp_switch", &want_cp, sizeof(want_cp));
+    int want_reset = 0, root_only = 0;
+    (void)kpi_PE_parse_boot_argn("malum_gpu_recover", &want_reset, sizeof(want_reset));
+    (void)kpi_PE_parse_boot_argn("malum_gpu_root", &root_only, sizeof(root_only));
+    g_reset_wanted = want_reset == 1;
+    g_root_only = root_only == 1;
     const bool cp_switch = want_cp == 1 && scm_gpu_aperture();
     g_cp_switch = cp_switch;
     klog("[Q8B-GPU] client table switches by the %s\n", cp_switch ? "CP on the ring" : "CPU with the GPU idle");
