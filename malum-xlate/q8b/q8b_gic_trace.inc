@@ -1,28 +1,45 @@
 /* Q8B EL2 stub, diagnostic builds only (build_q8b.py --idle-diag): logs every GIC register access of XNU before
  * it is carried out, so an access the board never answers is the last thing on the console. Stage 2 maps all
- * memory 1:1 except the 2 MiB block that holds GICD, GITS and GICR; those accesses trap and are done here. */
+ * XNU's memory 1:1 and nothing else; every other access traps and is done here. */
 #define HCR_VM (1ULL << 0)
 #define S2_BLOCK 0x7fdULL /* AF, inner shareable, read/write, stage 1's memory type, block */
-#define S2_TABLES 3U      /* two concatenated level 1 tables (40-bit IPA), one level 2 table for the first GiB */
+#define S2_TABLES 6U      /* two concatenated level 1 tables (40-bit IPA), level 2 and 3 for both ends of the memory */
 #define GIC_TRACE_LINES 600U
 
 static uint8_t g_s2_space[(S2_TABLES + 2U) * 4096U];
 static uint64_t g_trace_addr, g_trace_value;
 static uint32_t g_trace_write, g_trace_lines, g_trace_dots;
 
-/* Returns the HCR_EL2 bit to add, 0 if the GIC is not where the trace can cover it. */
+/* Entry of `table` at `index` for the 1:1 range [lo, hi): a block or page if the range covers it, the table
+ * `next` if it covers a part, otherwise invalid. */
+static uint64_t s2_entry(uint64_t va, uint64_t size, uint64_t lo, uint64_t hi, uint64_t next) {
+    if (va >= hi || va + size <= lo) return 0;
+    if (va >= lo && va + size <= hi) return va | (size == 0x1000ULL ? S2_BLOCK | 2ULL : S2_BLOCK);
+    return next | 3ULL;
+}
+
+/* XNU reaches only its own memory: a speculative access of the CPU cannot leave it either. Everything else
+ * traps, is logged and done here. Returns the HCR_EL2 bit to add. */
 static uint64_t gic_trace_init(void) {
-    const uint64_t gic = g_handoff.gicr_base & ~0x1fffffULL;
-    if (gic == 0 || gic >= (1ULL << 30)) return 0;
+    const uint64_t lo = g_handoff.phys_base, hi = lo + g_handoff.mem_size;
     const uint64_t base = ((uint64_t)(uintptr_t)g_s2_space + 0x1fffULL) & ~0x1fffULL;
-    volatile uint64_t *l1 = (volatile uint64_t *)(uintptr_t)base;
-    volatile uint64_t *l2 = l1 + 1024;
     for (uint64_t a = base; a < base + S2_TABLES * 4096ULL; a += 64ULL)
         __asm__ volatile("dc civac, %0" ::"r"(a) : "memory");
     __asm__ volatile("dsb sy");
-    for (uint64_t i = 0; i < 1024ULL; ++i) l1[i] = (i << 30) | S2_BLOCK;
-    for (uint64_t i = 0; i < 512ULL; ++i) l2[i] = (i << 21) == gic ? 0ULL : (i << 21) | S2_BLOCK;
-    l1[0] = (uint64_t)(uintptr_t)l2 | 3ULL;
+    volatile uint64_t *l1 = (volatile uint64_t *)(uintptr_t)base;
+    /* pages 2 and 3: level 2 and 3 for the start of the range, 4 and 5: for its end */
+    for (uint64_t i = 0; i < 1024ULL; ++i)
+        l1[i] = s2_entry(i << 30, 1ULL << 30, lo, hi, base + (i == lo >> 30 ? 0x2000ULL : 0x4000ULL));
+    for (uint64_t e = 0; e < 2ULL; ++e) {
+        const uint64_t at = e ? hi - 1ULL : lo, l2 = base + 0x2000ULL + e * 0x2000ULL;
+        const uint64_t gib = at & ~0x3fffffffULL, mib2 = at & ~0x1fffffULL;
+        for (uint64_t i = 0; i < 512ULL; ++i) {
+            const uint64_t va = gib + (i << 21);
+            const uint64_t l3 = base + (va == (lo & ~0x1fffffULL) ? 0x3000ULL : 0x5000ULL);
+            ((volatile uint64_t *)l2)[i] = s2_entry(va, 1ULL << 21, lo, hi, l3);
+            ((volatile uint64_t *)(l2 + 0x1000ULL))[i] = s2_entry(mib2 + (i << 12), 0x1000ULL, lo, hi, 0);
+        }
+    }
     /* 40-bit IPA and PA, 4 KiB granule, walk from level 1, non-cacheable walks (written with the MMU off) */
     const uint64_t vtcr = (1ULL << 31) | (2ULL << 16) | (1ULL << 6) | 24ULL;
     __asm__ volatile("dsb sy\n msr vtcr_el2, %0\n msr vttbr_el2, %1\n isb" ::"r"(vtcr), "r"(base));
@@ -74,12 +91,34 @@ static int gic_trace_abort(TrapFrame *tf, uint64_t iss, uint64_t far) {
     uint64_t hpfar;
     __asm__ volatile("mrs %0, hpfar_el2" : "=r"(hpfar));
     const uint64_t pa = ((hpfar & 0xfffffffff0ULL) << 8) | (far & 0xfffULL);
-    if ((iss & (1ULL << 7)) || (pa >> 21) != (g_handoff.gicr_base >> 21)) return 0;
+    if ((iss & (1ULL << 7)) || (pa >= g_handoff.phys_base && pa < g_handoff.phys_base + g_handoff.mem_size)) return 0;
     if (!(iss & (1ULL << 24)) && (iss = gic_trace_decode(tf, iss)) == 0) return 0;
     const uint32_t bytes = 1u << ((iss >> 22) & 3u), rt = (uint32_t)(iss >> 16) & 31u, write = (iss >> 6) & 1u;
     uint64_t v = write && rt < 31u ? tf->x[rt] : 0ULL;
     if (bytes < 8u) v &= (1ULL << (8u * bytes)) - 1ULL;
     con_lock();
+    if ((pa >> 21) != (g_handoff.gicr_base >> 21)) {
+        /* Not the GIC: the kernel has no other device, so this address is meant for Apple's virtual machine. It is
+         * a Qualcomm register here: name the code, do not touch it, answer as QEMU does. */
+        uart_puts(write ? "\n!stray W" : "\n!stray R");
+        uart_putc((char)('0' + bytes));
+        uart_puts(" ");
+        uart_hex(pa);
+        step_hex(v);
+        step_hex(tf->elr);
+        step_hex(tf->x[30]);
+        uint64_t next, lr, fp = tf->x[29];
+        for (uint32_t i = 0; i < 6u && sample_read64(fp, &next) && sample_read64(fp + 8ULL, &lr) && next > fp; ++i) {
+            step_hex(lr);
+            fp = next;
+        }
+        uart_puts("\n");
+        con_unlock();
+        /* as in QEMU, where XNU is known to boot: 0 from the string registers at 0x400000, all ones elsewhere */
+        if (!write && rt < 31u) tf->x[rt] = pa < 0x8000000ULL ? 0ULL : bytes < 8u ? (1ULL << (8u * bytes)) - 1ULL : ~0ULL;
+        tf->elr += 4ULL;
+        return 1;
+    }
     gic_trace_line(write, pa, bytes, v);
     __asm__ volatile("dsb sy");
     if (write) {

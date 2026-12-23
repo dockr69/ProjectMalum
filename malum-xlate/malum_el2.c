@@ -829,6 +829,7 @@ void el2_handle_sync(TrapFrame *tf) {
         idle_diag_wfi(tf);
         return;
     }
+    if (ec == 0x16u || ec == 0x17u) diag_call(ec, tf);
     if (ec == 0x24u && gic_trace_abort(tf, iss | (esr & (1ULL << 24)), far)) return;
 #endif
 

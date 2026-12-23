@@ -1,13 +1,13 @@
 /* Q8B EL2 stub, diagnostic builds only (build_q8b.py --idle-diag): says where XNU hangs.
- * 1. EL2's own timer stops XNU every millisecond from four seconds on, whatever XNU masks, and prints where it is.
+ * 1. EL2's own timer stops XNU every STEP_US from STEP_START_MS on, whatever XNU masks, and prints where it is.
  * 2. XNU's idle WFI traps here (HCR_EL2.TWI) and is waited out by polling. If its virtual timer expired a second
  * ago, or nothing at all happened for ten, the state of the timer and the interrupt controller is printed.
  * Included by malum_el2.c after the console; needs the GIC relay. */
 #define IDLE_DIAG_REPORTS 4U
-#define STEP_START_MS 4000ULL
-#define STEP_US 1000ULL
-#define STEP_REPORTS 20000U
-#define STEP_FRAMES 5U
+#define STEP_START_MS 20000ULL
+#define STEP_US 1000000ULL
+#define STEP_REPORTS 60U
+#define STEP_FRAMES 8U
 
 static uint32_t g_idle_reports;
 
@@ -71,6 +71,17 @@ static uint64_t hz_of(uint64_t ms) {
 static void step_hex(uint64_t v) {
     uart_putc(' ');
     for (int s = 28; s >= 0; s -= 4) uart_putc("0123456789abcdef"[(v >> s) & 15ULL]);
+}
+
+/* Every HVC and SMC but the console's, before it is carried out. */
+static void diag_call(uint32_t ec, const TrapFrame *tf) {
+    if (tf->x[0] == MALUM_HVC_CONSOLE_PUTC || tf->x[0] == MALUM_HVC_CONSOLE_GETC) return;
+    con_lock();
+    uart_puts(ec == 0x17u ? "\n!smc" : "\n!hvc");
+    for (uint32_t i = 0; i < 4u; ++i) step_hex(tf->x[i]);
+    step_hex(tf->elr);
+    uart_puts("\n");
+    con_unlock();
 }
 
 static void sample_arm(uint64_t ticks) {
