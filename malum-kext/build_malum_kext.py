@@ -137,6 +137,7 @@ SOURCES_Q8B = ["kext_runtime.cpp", "osmetaclass_lock.cpp", "nvme_core.cpp", "nvm
                "gpu_a690_cs.cpp", "gpu_spike_cs.cpp", "gpu_a690_draw.cpp", "gpu_spike_draw.cpp", "gpu_spike_recover.cpp", "gpu_spike_irq.cpp",
                "gpu_a690_vm.cpp", "gpu_a690_queue.cpp", "gpu_a690_service.cpp", "gpu_a690_uc.cpp",
                "gpu_a690_accel.cpp", "gpu_a690_spike.cpp", "q8b_thermal.cpp", "q8b_thermal_kext.cpp",
+               "q8b_fan.cpp", "q8b_fan_kext.cpp",
                "q8b_regdump.cpp", "q8b_disp_probe.cpp", "q8b_smem.cpp", "q8b_adsp_probe.cpp",
                "cpu_accel_proto.cpp", "q8b_cpu_accel.cpp",
                "q8b_usb_host.cpp", "usb_host_q8b.cpp", "xhci_rp1.cpp", "usb_storage_rp1.cpp", "boot_device_q8b.cpp", "shutdown_q8b.cpp",

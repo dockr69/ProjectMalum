@@ -2,8 +2,10 @@
  * temperatures every second on a thread of its own. At the critical limit it asks PSCI for SYSTEM_OFF (the EL2
  * stub passes 0x84000008 on to the firmware) and retries every poll if that returns.
  * While the GPU zones are hot (85 C, off under 80 C) gpu_hot() is true and the GPU service delays each submission.
+ * Each poll also sets the fan speed (q8b_fan_kext.cpp).
  * Boot-args: malum_thermal=0 turns it off; malum_thermal_crit=<C> lowers the limit (40..105, to test the path).
  */
+#include "q8b_fan_kext.hpp"
 #include "q8b_thermal.hpp"
 #include "q8b_thermal_kext.hpp"
 #include "shutdown_q8b.hpp"
@@ -20,6 +22,7 @@ struct Maps {
 };
 Maps g_maps;
 Guard g_guard;
+int g_crit = kCritDefault;
 bool g_started = false;
 bool g_gpu_hot = false; /* written by the guard's thread, read by the GPU service */
 
@@ -45,8 +48,10 @@ uint64_t psci_system_off() noexcept {
 }
 
 void run(void *) noexcept {
+    q8b_fan_kext::start(g_crit); /* here, not in start(): boot does not wait for the SPMI arbiter */
     for (;;) {
         const Action a = g_guard.poll();
+        q8b_fan_kext::poll(g_guard.complete(), g_guard.hottest());
         __atomic_store_n(&g_gpu_hot, g_guard.gpu_hot(), __ATOMIC_RELAXED);
         if (a == Action::PowerOff) {
             shutdown_q8b::quiesce_all("thermal power-off"); /* once: the NVMe write cache to flash first */
@@ -78,7 +83,8 @@ bool start() noexcept {
     for (uint32_t i = 0; i < 2; ++i)
         if (!g_maps.epss[i].map(kEpss[i], kEpssSize)) klog("[Q8B-CPU] mapping EPSS domain %u failed\n", i);
     report_cpu(kBus);
-    if (g_guard.start(kBus, crit_from_bootarg(crit)) == 0u) return false;
+    g_crit = crit_from_bootarg(crit);
+    if (g_guard.start(kBus, g_crit) == 0u) return false;
     return kpi_IOCreateThread(run, nullptr) != nullptr;
 }
 

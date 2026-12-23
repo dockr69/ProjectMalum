@@ -81,6 +81,8 @@ public:
     /* One poll; PowerOff once the hottest sensor stayed at or above the limit for kCritPolls polls. */
     Action poll() noexcept;
     int hottest() const noexcept { return hot_; }
+    /* the last poll got a plausible value from every watched sensor, and every controller is watched */
+    bool complete() const noexcept { return complete_; }
     /* GPU zones at 85 C or more, until they are under 80 C again */
     bool gpu_hot() const noexcept { return gpu_hot_; }
     uint32_t watched() const noexcept { return watched_; }
@@ -90,7 +92,7 @@ private:
     uint32_t mask_[kNumBlocks]{};
     uint32_t watched_ = 0, over_ = 0, polls_ = 0, bad_ = 0;
     int crit_ = kCritDefault, hot_ = 0;
-    bool warned_ = false, gpu_hot_ = false;
+    bool warned_ = false, gpu_hot_ = false, complete_ = false;
 };
 
 /* EPSS state of one domain, decoded. */
