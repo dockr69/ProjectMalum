@@ -136,10 +136,10 @@ static void display(void) {
 
     const uint64_t direct[5] = {3, 9, 1920, 1080, 7680};
     count = 4;
-    assert(rv_gpu_scanout_direct(7, direct, out, &count) == KERN_SUCCESS && out[3] == 103);
+    assert(rv_gpu_scanout_direct(7, direct, 5, out, &count) == KERN_SUCCESS && out[3] == 103);
     expect(MALUM_DIRECT_SCANOUT, 5, 4);
     assert(!memcmp(last.in, direct, sizeof direct));
-    rv_gpu_scanout_direct(7, direct, NULL, NULL);
+    rv_gpu_scanout_direct(7, direct, 5, NULL, NULL);
     expect(MALUM_DIRECT_SCANOUT, 5, 0);
 
     const uint64_t shown[3] = {9, 5, 7680};
@@ -159,7 +159,7 @@ static void refusals(void) {
     assert(rv_gpu_bo_create(7, in, out, &count) == answer && rv_gpu_bo_map(7, 5, &address, &size) == answer);
     assert(rv_gpu_bo_unmap(7, 5, 0x4000) == answer && !rv_gpu_import_surface(7, 9, &handle, &va));
     assert(rv_gpu_scanout_acquire(7, in, 2, out, &count) == answer);
-    assert(rv_gpu_scanout_direct(7, in, out, &count) == answer && rv_gpu_scanout_register(7, in) == answer);
+    assert(rv_gpu_scanout_direct(7, in, 5, out, &count) == answer && rv_gpu_scanout_register(7, in) == answer);
     count = 1;
     RvGpuCopy copy;
     rv_gpu_copy_set(&copy, 0, 0, 0, 0, 0, 0);
