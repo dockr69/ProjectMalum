@@ -37,7 +37,7 @@ a = [x for i, x in enumerate(a) if i not in drop and x != "-MD"]
 a += ["-w", "-I" + repo + "/malum-air2v3d/runtime", "-I" + repo + "/malum-metal/v3d", "-I" + llvm, "-I" + b + "/../mesa/src/compiler/nir",
       "-I" + b + "/src/compiler/nir"]
 objs = []
-for src in (here + "/air_compare.c", here + "/air_vk.c", here + "/air_vk_options_lvp.c", repo + "/malum-air2v3d/runtime/air2nir.c"):
+for src in (here + "/air_compare.c", here + "/air_compare_vk.c", here + "/air_compare_compute.c", here + "/air_vk.c", here + "/air_vk_compute.c", here + "/air_vk_options_lvp.c", repo + "/malum-air2v3d/runtime/air2nir.c"):
     objs.append(o + "/" + src.rsplit("/", 1)[1] + ".o")
     subprocess.run(a + ["-c", src, "-o", objs[-1]], cwd=cc["directory"], check=True)
 objs.append(o + "/metal.o")

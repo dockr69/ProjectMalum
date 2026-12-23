@@ -284,15 +284,16 @@ limit. Whether the system ever asks for such a set is not known.
 
 ## Picture comparison with Apple's Metal
 
-`malum-vk/turnip/build_air_compare.sh` draws the system's own vertex and fragment functions twice, with Apple's Metal
+`malum-vk/turnip/build_air_compare.sh` runs the system's own vertex, fragment and compute functions twice, with Apple's Metal
 on the Mac's GPU and with `air2nir` -> `air_vk` -> Lavapipe, from the same inputs, and compares every value
 (tolerance 0.01 + 1 %). Each library runs with uniform buffers and again with all constant buffers as storage buffers.
-Fragment functions run with 3 sets of values, vertex functions with 12.
+Fragment functions run with 3 sets of values, vertex functions with 12, kernels with 6 (3 sets of values, each with
+whole threadgroups and with an uneven grid).
 
 | Library | Same | Different | Skipped | Drew nothing |
 |---|---|---|---|---|
 | SkyLight | 332 | 0 | 4 | 6 |
-| QuartzCore | 1674 | 0 | 36 | 108 |
+| QuartzCore | 2058 | 0 | 288 | 120 |
 
 These are runs (function x set x buffer path), not functions. Without any evidence, because nothing is drawn with any
 set: `InPlaceColorOrClampEDR`, `fixed_vert_lpf_gen`, `fixed_vert_lph_gen`, `stroke_line_vert_lpf`,
@@ -310,5 +311,32 @@ offset off by 4 (1031 runs differ).
 
 **For the back end:** Metal's clip space has y up. A Metal vertex function needs a Vulkan viewport of negative height.
 
-Not covered: compute functions, function variants other than the ones the harness picks, the code Turnip's compiler
+### Kernels
+
+`air_vk_lower_compute` (`air_vk_compute.c`) needs the dispatch before it can build the pipeline: threads per
+threadgroup, imageblock size, lengths of the threadgroup buffers, and whether the grid is uneven. The comparison looks
+at every texture (all mip levels) and every buffer the kernel may write.
+
+What the back end has to do:
+
+- One pipeline per kernel **and** those values. An uneven grid (`dispatchThreads:` not a multiple of the group) is a
+  separate variant; it rounds the group count up and passes the grid as 12 bytes of push constants.
+- An imageblock is shared memory. With an uneven grid it is cleared first: Metal's imageblock is 0 where no thread
+  runs, and a slice write copies those pixels too.
+- A texture whose mip level the kernel computes takes 16 storage image descriptors, one per level.
+
+Kernels skipped: the 13 tile functions, and the 8 with SIMD functions (`compute_simd_blur_*`, `compute_apl_fast`),
+which are built for 16 lanes while Lavapipe has 4. `backdrop_capture_compute_tile_*` is the same but proves little: it
+draws a list of rectangles from an untyped buffer, which the harness leaves out, so it only copies the target.
+
+Changing the lowering on purpose is found: grid from the group count, group size of the last group
+slice rows and columns swapped, imageblock not cleared, threads past the grid writing (12 to 81 runs differ).
+
+Two of QuartzCore's kernels are only defined for some inputs, so the harness keeps to those:
+`variable_blur_downsample_compute` has a data race if a threadgroup has an odd width, and
+`variable_blur_copy_base_mip_compute` writes level `dst_1_level - 1`.
+
+### Limits
+
+Not covered: function variants other than the ones the harness picks, the code Turnip's compiler
 makes, and the A690.

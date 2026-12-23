@@ -55,11 +55,49 @@ static void put(uint8_t *p, char kind, unsigned size, unsigned seed, uint32_t in
     }
 }
 static unsigned seed;
+static bool kernel;
+/* Members of QuartzCore's tile kernels that must fit the dispatch, or the kernel does nothing sensible: the threadgroup,
+ * the part of the target to draw, source and target mip level and size. */
+static void tune(uint8_t *p, const char *name) {
+    static const struct {
+        const char *name;
+        uint8_t kind, n; /* s: 16-bit, i: 32-bit, f: float */
+        float v[4];
+    } k[] = {{"group_size", 's', 2, {CMP_TILE, CMP_TILE}},
+             {"tg_bounds", 'i', 4, {5, 3, 59, 57}},
+             {"tg_offset_x", 'i', 1, {0}},
+             {"tg_offset_y", 'i', 1, {0}},
+             {"dst_vertex_to_tex_scale", 'f', 2, {1.f / CMP_OUT, 1.f / CMP_OUT}},
+             {"dst_vertex_to_tex_offset", 'f', 2, {0, 0}},
+             {"tex_mat", 'f', 4, {0.9f, 0.8f, 0.03f, 0.05f}},
+             {"src_size", 'f', 2, {CMP_TEX, CMP_TEX}},
+             {"src_level", 's', 1, {0}},
+             {"dst_level", 's', 1, {1}},
+             {"dst_w", 's', 1, {CMP_OUT / 2}},
+             {"dst_h", 's', 1, {CMP_OUT / 2}},
+             {"dst_dx", 'f', 1, {2.f / CMP_OUT}},
+             {"dst_dy", 'f', 1, {2.f / CMP_OUT}},
+             {"tex_coord_base", 's', 2, {0, 0}},
+             {"tex_coord_clamp", 's', 4, {0, 0, CMP_TEX - 1, CMP_TEX - 1}},
+             {"dst_0_size", 's', 2, {CMP_OUT, CMP_OUT}},
+             {"dst_1_size", 's', 2, {CMP_OUT / 2, CMP_OUT / 2}},
+             {"dst_1_level", 's', 1, {1}}};
+    for (unsigned i = 0; i < sizeof k / sizeof *k; i++)
+        for (unsigned j = 0; !strcmp(name, k[i].name) && j < k[i].n; j++) {
+            const uint16_t s = (uint16_t)k[i].v[j];
+            const int32_t v = (int32_t)k[i].v[j];
+            if (k[i].kind == 's') memcpy(p + j * 2, &s, 2);
+            if (k[i].kind == 'i') memcpy(p + j * 4, &v, 4);
+            if (k[i].kind == 'f') memcpy(p + j * 4, &k[i].v[j], 4);
+        }
+}
 static void fill(uint8_t *base, size_t off, MTLDataType t, MTLStructType *s, MTLArrayType *a) {
     if (off >= CMP_BUF - 64) return;
     if (t == MTLDataTypeStruct) {
-        for (MTLStructMember *m in s.members)
+        for (MTLStructMember *m in s.members) {
             fill(base, off + m.offset, m.dataType, m.structType, m.arrayType);
+            if (kernel && off + m.offset < CMP_BUF - 64) tune(base + off + m.offset, m.name.UTF8String);
+        }
     } else if (t == MTLDataTypeArray) {
         for (NSUInteger i = 0; i < a.arrayLength; i++)
             fill(base, off + i * a.stride, a.elementType, a.elementStructType, a.elementArrayType);
@@ -324,6 +362,106 @@ bool cmp_metal(struct cmp_case *c, float *out) {
                 bytesPerRow:CMP_SIZE * 4 * target_components(c, i)
                  fromRegion:MTLRegionMake2D(0, 0, CMP_SIZE, CMP_SIZE)
                 mipmapLevel:0];
+        return true;
+    }
+}
+
+#pragma mark - kernels
+static id<MTLTexture> written(unsigned slot) {
+    MTLTextureDescriptor *d =
+        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float
+                                                           width:CMP_OUT
+                                                          height:CMP_OUT
+                                                       mipmapped:YES];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> t = [dev newTextureWithDescriptor:d];
+    static float px[CMP_OUT][CMP_OUT][4];
+    for (unsigned l = 0; l < CMP_LEVELS; l++) {
+        const unsigned n = CMP_OUT >> l;
+        for (unsigned y = 0; y < n; y++)
+            for (unsigned x = 0; x < n; x++)
+                for (unsigned k = 0; k < 4; k++)
+                    px[y][x][k] = l ? 0.25f : cmp_texel(slot, x, y, 0, k);
+        [t replaceRegion:MTLRegionMake2D(0, 0, n, n) mipmapLevel:l withBytes:px bytesPerRow:sizeof px[0]];
+    }
+    return t;
+}
+bool cmp_metal_kernel(struct cmp_case *c, float *image, uint8_t (*data)[CMP_BUF]) {
+    @autoreleasepool {
+        NSError *e = nil;
+        MTLFunctionConstantValues *cv = constants(c);
+        id<MTLFunction> f = [lib newFunctionWithName:@(c->name) constantValues:cv error:&e];
+        if (!f) return fail(c, e.localizedDescription);
+        MTLComputePipelineReflection *r = nil;
+        id<MTLComputePipelineState> ps = [dev
+            newComputePipelineStateWithFunction:f
+                                        options:MTLPipelineOptionBindingInfo | MTLPipelineOptionBufferTypeInfo
+                                     reflection:&r
+                                          error:&e];
+        if (!ps) return fail(c, e.localizedDescription);
+        if (ps.maxTotalThreadsPerThreadgroup < c->local[0] * c->local[1])
+            return fail(c, @"threadgroup too large");
+        centred = false;
+        kernel = true;
+        seed = 0;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        id<MTLComputeCommandEncoder> en = [cb computeCommandEncoder];
+        [en setComputePipelineState:ps];
+        id<MTLTexture> out[16] = {nil};
+        id<MTLBuffer> bufs[CMP_SLOTS] = {nil};
+        c->writes = 0;
+        for (id<MTLBinding> b in r.bindings) {
+            if (b.type == MTLBindingTypeBuffer && b.index < CMP_SLOTS) {
+                id<MTLBufferBinding> bb = (id<MTLBufferBinding>)b;
+                for (NSUInteger i = 0; i < 16; i++)
+                    fill(c->buffer[b.index], i * bb.bufferDataSize, bb.bufferDataType, bb.bufferStructType,
+                         nil);
+            } else if (b.type == MTLBindingTypeTexture && b.index < 16) {
+                id<MTLTextureBinding> tb = (id<MTLTextureBinding>)b;
+                if (b.access == MTLBindingAccessReadOnly) {
+                    static const uint8_t dim[] = {[MTLTextureType1D] = 1,
+                                                  [MTLTextureType2D] = 0,
+                                                  [MTLTextureType2DArray] = 4,
+                                                  [MTLTextureTypeCube] = 3,
+                                                  [MTLTextureType3D] = 5};
+                    [en setTexture:texture((unsigned)b.index, dim[tb.textureType]) atIndex:b.index];
+                } else {
+                    if (tb.textureType != MTLTextureType2D)
+                        return [en endEncoding], fail(c, @"writes a texture not 2D");
+                    c->writes |= 1u << b.index;
+                    [en setTexture:out[b.index] = written((unsigned)b.index) atIndex:b.index];
+                }
+            } else if (b.type == MTLBindingTypeThreadgroupMemory && b.index < 31) {
+                const NSUInteger n = MAX(((id<MTLThreadgroupBinding>)b).threadgroupMemoryDataSize * 256, 16);
+                c->threadgroup_length[b.index] = (uint32_t)(n + 15 & ~15ul);
+                [en setThreadgroupMemoryLength:c->threadgroup_length[b.index] atIndex:b.index];
+            }
+        }
+        for (unsigned i = 0; i < CMP_SLOTS; i++)
+            [en setBuffer:bufs[i] = [dev newBufferWithBytes:c->buffer[i] length:CMP_BUF options:0]
+                   offset:0
+                  atIndex:i];
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+        for (unsigned i = 0; i < 16; i++)
+            [en setSamplerState:[dev newSamplerStateWithDescriptor:sd] atIndex:i];
+        const MTLSize local = {c->local[0], c->local[1], 1};
+        if (c->tile[0]) [en setImageblockWidth:c->tile[0] height:c->tile[1]];
+        c->uneven ? [en dispatchThreads:MTLSizeMake(c->local[0] * 2 - 4, c->local[1] + 3, 1)
+                        threadsPerThreadgroup:local]
+                  : [en dispatchThreadgroups:MTLSizeMake(2, 2, 1) threadsPerThreadgroup:local];
+        [en endEncoding];
+        [cb commit];
+        [cb waitUntilCompleted];
+        if (cb.error) return fail(c, cb.error.localizedDescription);
+        for (unsigned i = 0; i < CMP_SLOTS; i++)
+            memcpy(data[i], bufs[i].contents, CMP_BUF);
+        for (unsigned i = 0; i < 16; i++)
+            for (unsigned l = 0, at = 0; out[i] && l < CMP_LEVELS; at += (CMP_OUT >> l) * (CMP_OUT >> l), l++)
+                [out[i] getBytes:image + (i * CMP_PIXELS + at) * 4
+                     bytesPerRow:(CMP_OUT >> l) * 16
+                      fromRegion:MTLRegionMake2D(0, 0, CMP_OUT >> l, CMP_OUT >> l)
+                     mipmapLevel:l];
         return true;
     }
 }

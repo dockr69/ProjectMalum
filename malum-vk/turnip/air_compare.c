@@ -1,25 +1,15 @@
-/* Runs the vertex and fragment functions of a system shader library on the CPU, through the same translation Turnip gets
+/* Runs the vertex, fragment and compute functions of a system shader library on the CPU, through the same translation Turnip gets
  * (air2nir.c, air_vk.c), and compares the pixels with Apple's Metal on the same input. This tests everything above
  * Turnip's compiler; only an A690 can test what is below it.
  *
  * Usage: air_compare [-v] [-s] [-p I/N] LIBRARY.metallib AIRDIR [FUNCTION...]     Exit status 1 if any picture differs.
  * -s: constant buffers as storage buffers. -p: only every Nth function, from the Ith on. */
-#include "air_compare.h"
+#include "air_compare_vk.h"
 #include <dirent.h>
 #include <math.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
-#include <vulkan/vulkan.h>
-#include "vk_internal_exts.h"
-#include "compiler/nir/nir.h"
-#include "compiler/nir/nir_builder.h"
-#include "util/half_float.h"
-#include "air2nir.h"
-#include "air_vk.h"
 
-static bool verbose;
-static uint32_t storage;
+bool verbose;
+uint32_t storage;
 
 static nir_shader *vertex(nir_shader *fs) {
     nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, fs->options, "vertex");
@@ -145,7 +135,7 @@ static bool vulkan(struct cmp_case *c, nir_shader *own, const struct mf_air_info
             for (unsigned x = 0; x < CMP_SIZE; x++)
                 for (unsigned k = 0; k < nc; k++)
                     px[(y * CMP_SIZE + x) * nc + k] = cmp_target(i, x, y, k);
-        rt[i] = image(MF_AIR_TEX_2D, cf[i], CMP_SIZE,
+        rt[i] = image(MF_AIR_TEX_2D, cf[i], CMP_SIZE, 1,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, px);
     }
     VkDescriptorSetLayoutBinding bi[AIR_VK_BINDINGS];
@@ -183,7 +173,7 @@ static bool vulkan(struct cmp_case *c, nir_shader *own, const struct mf_air_info
         VkDescriptorImageInfo ii = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_IMAGE_LAYOUT_GENERAL};
         VkDescriptorBufferInfo bu = {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         if (b < AIR_VK_TEXTURE)
-            bu.buffer = buffer(c->buffer[b & 31]);
+            bu.buffer = buffer(c->buffer[b & 31], NULL);
         else if (b < AIR_VK_SAMPLER)
             ii.imageView = texture(b - AIR_VK_TEXTURE, info->texture_dim[b - AIR_VK_TEXTURE]);
         else if (b < AIR_VK_IMAGE)
@@ -270,7 +260,7 @@ static bool vulkan(struct cmp_case *c, nir_shader *own, const struct mf_air_info
     if (na) {
         static uint8_t data[CMP_BUF];
         memcpy(data, c->vertices, CMP_VERTICES * CMP_ATTRIBUTES * 16);
-        vkCmdBindVertexBuffers(cb, 0, 1, (VkBuffer[]){buffer(data)}, (VkDeviceSize[]){0});
+        vkCmdBindVertexBuffers(cb, 0, 1, (VkBuffer[]){buffer(data, NULL)}, (VkDeviceSize[]){0});
     }
     vkCmdDraw(cb, c->vertex ? CMP_VERTICES : 3, c->vertex ? 2 : 1, 0, 0);
     vkCmdEndRendering(cb);
@@ -295,7 +285,6 @@ static bool vulkan(struct cmp_case *c, nir_shader *own, const struct mf_air_info
     }
     return true;
 }
-enum outcome { SAME, DIFFERENT, SKIPPED, EMPTY, OTHER_STAGE, OUTCOMES };
 static enum outcome one(const char *dir, const char *name, uint32_t value, uint32_t *sets, unsigned *count) {
     static float mtl[CMP_TARGETS * CMP_SIZE * CMP_SIZE * 4], vk[CMP_TARGETS * CMP_SIZE * CMP_SIZE * 4];
     static uint8_t data[CMP_SLOTS][CMP_BUF];
@@ -328,6 +317,19 @@ static enum outcome one(const char *dir, const char *name, uint32_t value, uint3
             if (c.constant_size[i]) mf_air_constant_set(&fc, i, c.constant[i], c.constant_size[i]);
         nir_shader *s = mf_air_to_nir(NULL, bc, size, name, &fc, &vary, &info, c.why, sizeof c.why);
         if (!s) goto out;
+        if (info.stage == MESA_SHADER_COMPUTE) {
+            *sets = 6; /* each set with an even grid and with an uneven one */
+            c.value = value / 2;
+            c.uneven = value & 1;
+            if (!cmp_metal_constants(&c)) goto out;
+            memset(&fc, 0, sizeof fc);
+            for (unsigned i = 0; i < 128; i++)
+                if (c.constant_size[i]) mf_air_constant_set(&fc, i, c.constant[i], c.constant_size[i]);
+            ralloc_free(s);
+            s = mf_air_to_nir(NULL, bc, size, name, &fc, &vary, &info, c.why, sizeof c.why);
+            if (s) r = compare_kernel(&c, s, &info, value);
+            goto out;
+        }
         if (info.stage != MESA_SHADER_FRAGMENT && info.stage != MESA_SHADER_VERTEX) {
             ralloc_free(s);
             free(bc);

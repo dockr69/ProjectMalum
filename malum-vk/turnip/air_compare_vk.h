@@ -28,10 +28,21 @@ PFN_vkVoidFunction vk_icdGetInstanceProcAddr(VkInstance, const char *);
         }                                                                                                    \
     } while (0)
 
-
 struct img {
     VkImage i;
     VkImageView v;
 };
 void vk_open(void);
+/* CMP_BUF bytes, readable through 'map' if that is not NULL */
+VkBuffer buffer(const void *data, void **map);
+struct img image(unsigned dim, VkFormat f, unsigned size, unsigned levels, VkImageUsageFlags usage,
+                 const void *data);
+VkImageView texture(unsigned slot, unsigned dim);
+VkSampler sampler(uint64_t bits);
+
+extern bool verbose;
+extern uint32_t storage;
+enum outcome { SAME, DIFFERENT, SKIPPED, EMPTY, OTHER_STAGE, OUTCOMES };
+/* air_compare_compute.c */
+enum outcome compare_kernel(struct cmp_case *c, nir_shader *s, const struct mf_air_info *info, uint32_t set);
 #endif

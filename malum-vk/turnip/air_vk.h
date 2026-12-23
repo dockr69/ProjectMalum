@@ -40,7 +40,8 @@ struct air_vk_dispatch {
     uint32_t local[3];               /* threads per threadgroup */
     uint32_t imageblock[2];          /* setImageblockWidth:height:, 0: as large as the threadgroup */
     uint32_t threadgroup_length[31]; /* setThreadgroupMemoryLength:atIndex: */
-    bool uneven; /* dispatchThreads: with a grid that is no multiple of 'local'. The caller dispatches the number of
+    bool
+        uneven; /* dispatchThreads: with a grid that is no multiple of 'local'. The caller dispatches the number of
                   * groups rounded up and pushes the grid (3 x uint32_t) as push constant 0. */
 };
 /* For a kernel, before air_vk_lower. */

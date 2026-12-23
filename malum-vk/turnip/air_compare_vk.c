@@ -58,7 +58,7 @@ void vk_open(void) {
                              NULL, &pool));
 }
 /* Buffers, images and the rest live until the process ends; a run makes a few thousand small ones. */
-VkBuffer buffer(const void *data) {
+VkBuffer buffer(const void *data, void **map) {
     D(vkCreateBuffer);
     D(vkGetBufferMemoryRequirements);
     D(vkAllocateMemory);
@@ -80,9 +80,11 @@ VkBuffer buffer(const void *data) {
     MUST(vkBindBufferMemory(dev, b, m, 0));
     MUST(vkMapMemory(dev, m, 0, VK_WHOLE_SIZE, 0, &p));
     memcpy(p, data, CMP_BUF);
+    if (map) *map = p;
     return b;
 }
-struct img image(unsigned dim, VkFormat f, unsigned size, VkImageUsageFlags usage, const void *data) {
+struct img image(unsigned dim, VkFormat f, unsigned size, unsigned levels, VkImageUsageFlags usage,
+                 const void *data) {
     D(vkCreateImage);
     D(vkGetImageMemoryRequirements);
     D(vkAllocateMemory);
@@ -105,8 +107,8 @@ struct img image(unsigned dim, VkFormat f, unsigned size, VkImageUsageFlags usag
                                             .imageType = d3                     ? VK_IMAGE_TYPE_3D
                                                          : dim == MF_AIR_TEX_1D ? VK_IMAGE_TYPE_1D
                                                                                 : VK_IMAGE_TYPE_2D,
-                                            .format = f, .extent = ex, .mipLevels = 1, .arrayLayers = layers,
-                                            .samples = VK_SAMPLE_COUNT_1_BIT,
+                                            .format = f, .extent = ex, .mipLevels = levels,
+                                            .arrayLayers = layers, .samples = VK_SAMPLE_COUNT_1_BIT,
                                             .usage = usage | VK_IMAGE_USAGE_HOST_TRANSFER_BIT_EXT},
                        NULL, &r.i));
     VkMemoryRequirements mr;
@@ -115,7 +117,7 @@ struct img image(unsigned dim, VkFormat f, unsigned size, VkImageUsageFlags usag
     MUST(vkAllocateMemory(
         dev, &(VkMemoryAllocateInfo){VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, mr.size, 0}, NULL, &m));
     MUST(vkBindImageMemory(dev, r.i, m, 0));
-    const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, layers};
+    const VkImageSubresourceRange all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers};
     MUST(
         vkCreateImageView(dev,
                           &(VkImageViewCreateInfo){VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = r.i,
@@ -125,11 +127,16 @@ struct img image(unsigned dim, VkFormat f, unsigned size, VkImageUsageFlags usag
         dev, 1,
         &(VkHostImageLayoutTransitionInfoEXT){VK_STRUCTURE_TYPE_HOST_IMAGE_LAYOUT_TRANSITION_INFO_EXT, NULL,
                                               r.i, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, all}));
-    VkMemoryToImageCopyEXT c = {VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT, NULL, data, 0, 0,
-                                {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, layers},  {0},  ex};
-    MUST(vkCopyMemoryToImageEXT(dev,
-                                &(VkCopyMemoryToImageInfoEXT){VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT,
-                                                              NULL, 0, r.i, VK_IMAGE_LAYOUT_GENERAL, 1, &c}));
+    /* more than one level: 16 bytes per texel, one after the other */
+    for (unsigned l = 0; l < levels; l++) {
+        const VkExtent3D le = {MAX2(ex.width >> l, 1), MAX2(ex.height >> l, 1), MAX2(ex.depth >> l, 1)};
+        VkMemoryToImageCopyEXT c = {VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY_EXT, NULL, data, 0, 0,
+                                    {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, layers},  {0},  le};
+        MUST(vkCopyMemoryToImageEXT(
+            dev, &(VkCopyMemoryToImageInfoEXT){VK_STRUCTURE_TYPE_COPY_MEMORY_TO_IMAGE_INFO_EXT, NULL, 0, r.i,
+                                               VK_IMAGE_LAYOUT_GENERAL, 1, &c}));
+        data = (const uint8_t *)data + 16ul * le.width * le.height;
+    }
     return r;
 }
 VkImageView texture(unsigned slot, unsigned dim) {
@@ -143,7 +150,7 @@ VkImageView texture(unsigned slot, unsigned dim) {
             for (unsigned x = 0; x < CMP_TEX; x++)
                 for (unsigned c = 0; c < 4; c++)
                     px[k][y][x][c] = _mesa_float_to_half(cmp_texel(slot, x, y, k, c));
-    return image(dim, VK_FORMAT_R16G16B16A16_SFLOAT, CMP_TEX, VK_IMAGE_USAGE_SAMPLED_BIT, px).v;
+    return image(dim, VK_FORMAT_R16G16B16A16_SFLOAT, CMP_TEX, 1, VK_IMAGE_USAGE_SAMPLED_BIT, px).v;
 }
 /* bits: AIR's packed constexpr sampler (decoded as mfcs's decode_inline_sampler does), 0: an argument sampler */
 VkSampler sampler(uint64_t bits) {

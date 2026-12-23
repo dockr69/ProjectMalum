@@ -43,8 +43,8 @@ static nir_def *resource(struct ctx *c, nir_builder *b, unsigned binding, const 
     v->data.index = index;
     return &nir_build_deref_var(b, v)->def;
 }
-static bool image(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i, nir_intrinsic_op op,
-                  nir_alu_type t, unsigned level) {
+static bool image(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i, nir_intrinsic_op op, nir_alu_type t,
+                  unsigned level) {
     if (nir_intrinsic_image_dim(i) == GLSL_SAMPLER_DIM_SUBPASS) {
         c->out->unsupported = "imageblock slice: air_vk_lower_compute comes first";
         return false;
@@ -77,8 +77,7 @@ static bool survey(nir_builder *b, nir_intrinsic_instr *i, void *data) {
     if (b->shader->info.stage == MESA_SHADER_COMPUTE) {
         const char *n = nir_intrinsic_infos[i->intrinsic].name;
         if (strstr(n, "subgroup") || strstr(n, "shuffle") || strstr(n, "ballot") || strstr(n, "vote") ||
-            strstr(n, "elect") || strstr(n, "read_invocation") ||
-            strstr(n, "read_first_invocation"))
+            strstr(n, "elect") || strstr(n, "read_invocation") || strstr(n, "read_first_invocation"))
             c->out->simd = 16; /* air2nir.c lowers them to 16 lanes, the V3D's */
     }
     if (i->intrinsic == nir_intrinsic_image_store && nir_src_is_const(i->src[0]) &&

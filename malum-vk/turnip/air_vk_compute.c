@@ -30,8 +30,8 @@ static bool parameter(nir_builder *b, nir_intrinsic_instr *i, void *data) {
         /* Apple's GPUs number the threads of a smaller group by its own size. */
         if (!c->d->uneven || (c->d->local[1] == 1 && c->d->local[2] == 1)) return false;
         nir_def *id = nir_load_local_invocation_id(b), *size = group_size(c, b);
-        nir_def *row = nir_iadd(b, nir_imul(b, nir_channel(b, id, 2), nir_channel(b, size, 1)),
-                                nir_channel(b, id, 1));
+        nir_def *row =
+            nir_iadd(b, nir_imul(b, nir_channel(b, id, 2), nir_channel(b, size, 1)), nir_channel(b, id, 1));
         nir_def_replace(&i->def,
                         nir_iadd(b, nir_imul(b, row, nir_channel(b, size, 0)), nir_channel(b, id, 0)));
         return true;
@@ -58,7 +58,8 @@ static bool parameter(nir_builder *b, nir_intrinsic_instr *i, void *data) {
     return true;
 }
 static bool is_slice(const nir_intrinsic_instr *i) {
-    return i->intrinsic == nir_intrinsic_image_store && nir_intrinsic_image_dim(i) == GLSL_SAMPLER_DIM_SUBPASS;
+    return i->intrinsic == nir_intrinsic_image_store &&
+           nir_intrinsic_image_dim(i) == GLSL_SAMPLER_DIM_SUBPASS;
 }
 /* A write of an imageblock slice to a texture, which air2nir.c leaves as one image_store with these sources:
  * slot; destination and size; the member's offset in a pixel; origin in the imageblock; mip level. One thread
@@ -166,9 +167,10 @@ static bool stay_in_grid(nir_shader *s, struct ctx *c) {
     } else {
         nir_intrinsic_instr **w = ralloc_array(NULL, nir_intrinsic_instr *, n);
         unsigned k = 0;
-        nir_foreach_block(block, impl) nir_foreach_instr(in, block) if (in->type == nir_instr_type_intrinsic &&
-                                                                        effect(nir_instr_as_intrinsic(in)) == WRITES)
-            w[k++] = nir_instr_as_intrinsic(in);
+        nir_foreach_block(block, impl)
+            nir_foreach_instr(in, block) if (in->type == nir_instr_type_intrinsic &&
+                                             effect(nir_instr_as_intrinsic(in)) == WRITES) w[k++] =
+                nir_instr_as_intrinsic(in);
         b = nir_builder_at(nir_before_impl(impl));
         nir_def *inside = nir_ball(&b, nir_ult(&b, nir_load_global_invocation_id(&b, 32), grid(c, &b)));
         for (k = 0; k < n; k++)
@@ -206,6 +208,11 @@ bool air_vk_lower_compute(nir_shader *s, const struct mf_air_info *info, const s
     NIR_PASS(_, s, nir_shader_intrinsics_pass, parameter, nir_metadata_control_flow, &c);
     if (!c.why) NIR_PASS(_, s, copy_slices, &c, info);
     if (!c.why && d->uneven) NIR_PASS(_, s, stay_in_grid, &c);
+    /* The pixels of threads that do not run are 0 in Metal's imageblock, and a slice may contain them. */
+    if (!c.why && d->uneven && info->imageblock_pixel_bytes) {
+        s->info.shared_size = align(s->info.shared_size, 16);
+        NIR_PASS(_, s, nir_zero_initialize_shared_memory, s->info.shared_size, 16);
+    }
     if (!c.why) NIR_PASS(_, s, nir_lower_vars_to_ssa);
     nir_validate_shader(s, "air_vk_lower_compute");
     *why = c.why;

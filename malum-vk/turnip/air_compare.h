@@ -14,10 +14,20 @@ enum {
     CMP_TARGETS = 4,
     CMP_VERTICES = 6,
     CMP_VERTEX_SLOT = 30,
-    CMP_ATTRIBUTES = 16
+    CMP_ATTRIBUTES = 16,
+    CMP_LOCAL = 8,                     /* kernels: threads per threadgroup in x and y */
+    CMP_TILE = 32,                     /* the same with an imageblock */
+    CMP_OUT = 64,                      /* a texture a kernel writes */
+    CMP_LEVELS = 7,                    /* its mip levels */
+    CMP_PIXELS = (4 * 64 * 64 - 1) / 3 /* in all of them */
 };
 struct cmp_case {
     const char *name;
+    bool uneven;
+    uint32_t local[2]; /* a kernel's threads per threadgroup in x and y */
+    uint32_t tile[2];  /* imageblock size, 0: no imageblock */
+    uint32_t writes;   /* textures a kernel writes */
+    uint32_t threadgroup_length[31];
     bool vertex;     /* the function is a vertex function; a fixed fragment stage shows its outputs */
     float *vertices; /* CMP_VERTICES x CMP_ATTRIBUTES x 4 floats */
     /* What the translated function reads */
@@ -72,4 +82,7 @@ bool cmp_metal_open(const char *library);
 /* First: chooses the function constants, which decide what the function reads. */
 bool cmp_metal_constants(struct cmp_case *c);
 bool cmp_metal(struct cmp_case *c, float *out);
+/* A kernel: 2 x 2 threadgroups, with 'uneven' a grid of 2 x - 4 by y + 3 threads (even: an odd width is a data race in variable_blur_downsample). Textures it writes start as cmp_texel in level
+ * 0 and 0.25 below; c->writes gets their slots, 'image' the pixels (16 x CMP_PIXELS x 4), 'data' all buffers. */
+bool cmp_metal_kernel(struct cmp_case *c, float *image, uint8_t (*data)[CMP_BUF]);
 #endif
