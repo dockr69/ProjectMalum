@@ -1285,8 +1285,13 @@ static int malum_present_timing_fd(void) {
             const MalumBitmap target = {
                 scanCpu, gDisplay.mode.pitch, gDisplay.mode.size, gDisplay.mode.width, gDisplay.mode.height,
                 80};
+#if MALUM_CPU_COMPOSITOR
+            present_texture(target, _presentTex, (MalumLayer){fitX, fitY, fitW, fitH},
+                            (MalumClip){0, 0, gDisplay.mode.width, gDisplay.mode.height});
+#else
             composite_texture(target, _presentTex, (MalumLayer){fitX, fitY, fitW, fitH},
                               (MalumClip){0, 0, gDisplay.mode.width, gDisplay.mode.height}, false);
+#endif
         }
         /* Direct RCL / TFU job has completed (mfws_flush / SUBMIT_TFU is synchronous) or CPU stores are issued:
          * show the new frame from the next display frame start on */

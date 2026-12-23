@@ -151,6 +151,50 @@ static void composite_texture(MalumBitmap target, MalumV3DTexture *texture, Malu
     malum_blit(target, texture_bitmap(texture), texture_coverage(texture), layer, bounds, blend);
 }
 
+#if MALUM_CPU_COMPOSITOR
+#include "scale.h"
+/* The finished picture goes to the display without a GPU: shared surfaces are slow to read, so in one piece per row,
+ * and spread over the cores. One present at a time (the WindowServer's main thread). */
+extern void dispatch_apply_f(size_t iterations, void *queue, void *context, void (*work)(void *, size_t));
+
+enum { MALUM_PRESENT_STRIPS = 16 };
+
+typedef struct {
+    MalumBitmap dst, src;
+    MalumCoverage alpha;
+    MalumLayer layer;
+    MalumClip clip;
+    uint8_t *memory;
+    size_t each;
+} MalumPresentJob;
+
+static void malum_present_strip(void *context, size_t i) {
+    const MalumPresentJob *j = context;
+    const size_t rows = j->clip.bottom - j->clip.top;
+    malum_scale_rows(j->dst, j->src, j->alpha, j->layer, j->clip, j->clip.top + rows * i / MALUM_PRESENT_STRIPS,
+                     j->clip.top + rows * (i + 1) / MALUM_PRESENT_STRIPS, j->memory + i * j->each);
+}
+
+static void present_texture(MalumBitmap target, MalumV3DTexture *texture, MalumLayer layer, MalumClip bounds) {
+    static uint8_t *memory;
+    static size_t bytes;
+    MalumPresentJob job = {target, texture_bitmap(texture), texture_coverage(texture), layer, bounds, 0, 0};
+    if (!malum_scale_area(&job.dst, &job.src, layer, &job.clip)) return;
+    job.each = (malum_scaler_bytes(job.src.width, job.dst.width) + 127) & ~(size_t)127;
+    if (bytes < job.each * MALUM_PRESENT_STRIPS) {
+        free(memory);
+        bytes = job.each * MALUM_PRESENT_STRIPS;
+        memory = malloc(bytes);
+    }
+    if (!memory) {
+        bytes = 0;
+        return malum_blit(target, job.src, job.alpha, layer, bounds, false);
+    }
+    job.memory = memory;
+    dispatch_apply_f(MALUM_PRESENT_STRIPS, NULL /* DISPATCH_APPLY_AUTO */, &job, malum_present_strip);
+}
+#endif
+
 static void dump_texture_rgb(const char *path, MalumV3DTexture *texture, uint32_t width, uint32_t height) {
     if (!path || !texture || !width || !height) return;
     MalumBitmap source = texture_bitmap(texture);
