@@ -106,6 +106,9 @@ static id rv_addon_desktop_device(mach_port_t port) {
         /* Apps can opt out with MALUM_NO_METAL_APP.
          * Do NOT call [self release] before [super init], as -[_MTLDevice dealloc] calls dispatch_release() on NULL ivars. */
         if (getenv("MALUM_NO_METAL_APP")) return nil;
+        /* without a device an application draws on the CPU itself; with one that cannot run its kernels,
+         * iconservicesagent aborts and the Dock stays without icons */
+        if (!rv_gpu_for_apps()) return nil;
     }
     gDev.useHwBo = (!gDev.isWindowServer && !getenv("MALUM_CPU_ONLY")) ? 1 : 0;
     self = [super init];

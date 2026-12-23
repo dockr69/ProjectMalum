@@ -389,9 +389,9 @@ static void without(void) {
     [cb commit];
     [cb waitUntilCompleted];
     if (!mac && (cb.status != MTLCommandBufferStatusError || !cb.error)) problem = @"a copy, or no error";
-    NSError *e = nil;
-    id p = [dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"saxpy"] error:&e];
-    if (!mac && (p || !e)) problem = @"a pipeline, or no error";
+    /* WindowServer gets a pipeline that does not run: it does not start without */
+    if (![dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"saxpy"] error:NULL])
+        problem = @"no pipeline";
 }
 
 static const struct {
@@ -433,7 +433,16 @@ int main(int argc, char **argv) {
         if (bundle && ![[NSBundle bundleWithPath:@(bundle)] load])
             return printf("%s does not load\n", bundle), 1;
         const bool compare = !getenv("MALUM_TEST_RUNS_ONLY");
-        id<MTLDevice> plugin = [[NSClassFromString(@"MalumV3DMTLDevice") alloc] initWithAcceleratorPort:PORT];
+        Class device = NSClassFromString(@"MalumV3DMTLDevice");
+        if (argc > 2 && !strcmp(argv[2], "without")) {
+            /* an application draws on the CPU itself when it gets no device; WindowServer needs one */
+            if ([[device alloc] initWithAcceleratorPort:PORT]) {
+                printf("FAIL an application gets a device without a GPU\n");
+                return 1;
+            }
+            setprogname("WindowServer");
+        }
+        id<MTLDevice> plugin = [[device alloc] initWithAcceleratorPort:PORT];
         if (!mac || !plugin) return printf("no device: %d %d\n", !!mac, !!plugin), 1;
         printf("%s and %s\n", mac.name.UTF8String, plugin.name.UTF8String);
         unsigned bad = 0;

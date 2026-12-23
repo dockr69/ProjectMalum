@@ -95,6 +95,10 @@ RV_GPU_CALL kern_return_t rv_gpu_copy(mach_port_t conn, const RvGpuCopy *c, uint
     return IOConnectCallMethod(conn, MALUM_SUBMIT_TFU, NULL, 0, c, sizeof(*c), us, count, NULL, NULL);
 }
 
+/* Whether an application gets a device: on the V3D always. */
+RV_GPU_CALL bool rv_gpu_for_apps(void) {
+    return true;
+}
 #include "gpu_display.h"
 
 /* --- queue --------------------------------------------------------------- */
