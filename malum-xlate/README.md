@@ -333,8 +333,24 @@ sudo reboot '0 tryboot'
 
 Stages 1a and 1b (host side) and the start of Stage 2 (several CPUs) of [the Q8B port](../docs/superpowers/specs/2026-12-16-radxa-dragon-q8b-port-design.md):
 a UEFI loader, a `TARGET_Q8B` build of the EL2 stub, a Q8B DeviceTree and a serial relay for XNU. Tested under
-QEMU `virt` with edk2 at EL2, including the real 26B131 kernelcache up to the root-device wait. Nothing has run
-on a Q8B yet, and the GENI console path is unverified.
+QEMU `virt` with edk2 at EL2, including the real 26B131 kernelcache. On 2026-12-23 stock macOS 27.2.1 first ran on a
+board: from the NVMe SSD, on all 8 CPUs with 10 GB, desktop on HDMI drawn by the CPU, `ssh` over the USB-C gadget.
+Not working or not tried there yet: Ethernet (link up, no frames), sound, the GPU, Wi-Fi.
+
+What the board needed beyond QEMU:
+
+- **EL2.** The BIOS keeps EL2 for itself unless the image has a `.linux` section and `Hypervisor Override` is `Enabled`.
+- **One VMID.** The firmware leaves different `VTTBR_EL2` values per core. Stage 1 TLB entries carry that VMID even with
+  stage 2 off, so broadcast invalidations missed other cores. The stub sets it to 0 on each one.
+- **PAuth.** `HCR_EL2.API/APK` are set, so userland's PAuth instructions run; signing itself stays off.
+- **PCIe.** The loader opens the controller's memory window and hands a BAR on only if it reads like UEFI's own access.
+  SMMU bypass keeps the firmware's coherent attributes (`GBPA`). Reading an unpowered controller freezes the SoC.
+- **Clock.** Without any RTC macOS stood still for 45 s at boot and dated everything 1969/1970. The loader writes UEFI's
+  time into a PL031 stand-in in RAM (`qemu_xnu.py --no-rtc` tests it).
+- **Boot log.** XNU waits for each character of it, so output cost is boot time; see `q8b/q8b_fbcon.h`.
+- **Memory.** `make_bundle.py --mem-size`: the largest free range is 11.2 GB, `0x280000000` (10 GB) fits.
+- **AirPlay.** The receiver needs `rapportd` for its pairing service (`com.apple.PairingManager`), so
+  `build_nvme_image.py` must not disable it on an image that is to receive.
 
 | File | Role |
 |---|---|
@@ -382,7 +398,7 @@ python3 malum-xlate/q8b/make_bundle.py --el2-elf build/q8b/malum_el2_q8b.elf --e
     --trustcache build/macos27-rootfs/141-12233-179.dmg.trustcache -o build/q8b/bundle.bin   # profile q8b
 ```
 
-**When the board arrives.** None of this has run on a Q8B yet. Each step says what to look for, and the
+**On the board.** Each step says what to look for, and the
 first one changes nothing on the board.
 
 1. **Hardware.** Fit the heatsink and fan before the first long run. For the serial console, connect a 3.3 V
@@ -436,12 +452,12 @@ first one changes nothing on the board.
    If the board resets within a minute of `ExitBootServices`, rebuild with `--watchdog disable` (gate G7).
    If XNU stops after the banner with no further timed messages, the timer is not arriving: check G8.
    If the screen goes black at `ExitBootServices`, rely on the UART: the display did not keep scanning out.
-5. **Several CPUs (Stage 2).** Only after step 4 works, rebuild with `make_bundle.py --cpus 8`. The stub then
+5. **Several CPUs (Stage 2).** Rebuild with `make_bundle.py --cpus 8`. The stub then
    relays XNU's PSCI `CPU_ON` to the firmware and prints `[EL2 SMP] Secondary CPU online` once per core.
 6. **Recovery.** Nothing above writes to the board's own storage; only the USB stick is written. If the firmware itself is broken,
    use Radxa's EDL procedure (`edl-ng` with the flat build) to restore it.
 
-Loader and bundle must come from the same build: both check the bundle ABI version, now 5.
+Loader and bundle must come from the same build: both check the bundle ABI version, now 10.
 
 ## Architectural Guarantees
 `insncheck/` runs ARMv8.3+ instructions that Apple's compilers emit and a Cortex-A76 lacks (FJCVTZS, LDAPUR/STLUR, EOR3/BCAX/RAX1/XAR, FRINT32/64, LDRAA/LDRAB and others, plus a few natively supported controls) on random register and memory contents, and records every register, NZCV, FPSR, the touched memory and any signal. The inputs are a fixed pseudo-random sequence, so the same binary run on an Apple Silicon Mac and on the system under test must produce identical files.
