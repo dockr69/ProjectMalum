@@ -29,6 +29,7 @@ struct mfrp_pass {
     struct mfrp_output output;
     bool open;  /* the segment is rendering */
     bool drawn; /* something, since the segment began */
+    bool wrote; /* a draw may have written to buffers */
 };
 
 /* What nobody cares for is cleared to 0: a new image holds what the GPU's memory held before, whoever's it was. */
@@ -43,7 +44,7 @@ static VkClearColorValue clear_value(const struct mvk_format *f, const double c[
         else if (f->type == MVK_SINT)
             v.int32[i] = c[i] <= -2147483648.0 ? INT32_MIN : c[i] >= 2147483647.0 ? INT32_MAX : (int32_t)c[i];
         else
-            v.float32[i] = (float)c[i];
+            v.float32[i] = f->mtl == MVK_XR && i < 3 ? (float)(c[i] * 510 + 384) / 1023 : (float)c[i];
     }
     return v;
 }
@@ -284,14 +285,16 @@ int mfrp_pass_set_zs_store(struct mfrp_pass *p, uint8_t stencil, uint8_t store) 
 }
 
 /* --- draws --------------------------------------------------------------- */
-static struct mvk_variant_key variant_key(const struct mfrp_draw_state *st, uint8_t primitive) {
+static struct mvk_variant_key variant_key(const struct mfrp_draw_state *st, uint8_t primitive, bool pending) {
     struct mvk_variant_key k;
     memset(&k, 0, sizeof k); /* compared with memcmp */
-    k.storage[0] = mvk_storage_mask(&st->pipeline->stage[0].info, st->vs.buffers);
+    k.storage[0] = mvk_storage_mask(&st->pipeline->stage[0], st->vs.buffers, pending);
     if (st->pipeline->stage[1].nir)
-        k.storage[1] = mvk_storage_mask(&st->pipeline->stage[1].info, st->fs.buffers);
+        k.storage[1] = mvk_storage_mask(&st->pipeline->stage[1], st->fs.buffers, pending);
     k.srgb[0] = mvk_srgb_mask(&st->pipeline->stage[0], st->vs.textures);
     k.srgb[1] = mvk_srgb_mask(&st->pipeline->stage[1], st->fs.textures);
+    k.xr[0] = mvk_xr_mask(&st->pipeline->stage[0], st->vs.textures);
+    k.xr[1] = mvk_xr_mask(&st->pipeline->stage[1], st->fs.textures);
     k.topology = primitive == 0 ? 0 : primitive < 3 ? 1 : 2;
     k.lines = st->fill_lines != 0;
     k.depth_clamp = st->depth_clamp != 0;
@@ -386,7 +389,7 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
          fs->indirect_texture_count) &&
         !st->indirect_bound)
         return mvk_fail(err, err_size, "%s: what its argument buffers point to is not bound", pl->name);
-    const struct mvk_variant_key key = variant_key(st, dr->primitive);
+    const struct mvk_variant_key key = variant_key(st, dr->primitive, p->wrote);
     const struct mvk_variant *v = mvk_variant_get(pl, &key, err, err_size);
     if (!v) return 0;
     VkCommandBuffer copy = p->cb[2 * p->segments - 2], cb = p->cb[2 * p->segments - 1];
@@ -394,7 +397,7 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
     for (unsigned i = 0; i < 2; i++) {
         const struct mfrp_stage_bindings *b = i ? &st->fs : &st->vs;
         const struct mvk_bindings r = {b->buffers, b->textures, b->samplers, p->view};
-        if (!mvk_bind(&p->use, &p->textures, copy, &v->set[i], &pl->stage[i].info, &r, &sets[i], err,
+        if (!mvk_bind(&p->use, &p->textures, copy, &v->set[i], &pl->stage[i], &r, &sets[i], err,
                       err_size))
             return 0;
     }
@@ -435,9 +438,10 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
     else
         vk.CmdDraw(cb, dr->vertex_count, dr->instance_count, dr->vertex_start, dr->base_instance);
     p->drawn = true;
+    p->wrote |= mfrp_pipeline_writes_memory(pl);
     return 1;
 }
 int mfrp_draw_ready(const struct mfrp_draw_state *st, char *err, size_t err_size) {
-    const struct mvk_variant_key key = variant_key(st, 3);
+    const struct mvk_variant_key key = variant_key(st, 3, false);
     return mvk_variant_ready(st->pipeline, &key, err, err_size);
 }

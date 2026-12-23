@@ -5,7 +5,7 @@
 
 struct kernel_key {
     struct air_vk_dispatch d;
-    uint32_t storage, srgb;
+    uint32_t storage, srgb, xr;
 };
 struct kernel_variant {
     struct kernel_variant *next;
@@ -96,6 +96,7 @@ static bool build(const struct mfcs_pipeline *p, struct kernel_variant *v, nir_s
         return mvk_fail(err, err_size, "%u bytes of threadgroup memory, the GPU has %u", s->info.shared_size,
                         gpu.shared_size);
     air_vk_encode_srgb(s, v->key.srgb);
+    air_vk_encode_xr(s, &(struct air_vk_xr){v->key.xr, v->key.xr, 0, 0, 0});
     if (!air_vk_lower(s, 0, 1, v->key.storage, &v->set.layout))
         return mvk_fail(err, err_size, "%s", v->set.layout.unsupported);
     if (v->set.layout.simd) return mvk_fail(err, err_size, "SIMD-group functions are not supported yet");
@@ -183,8 +184,9 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
                             b->threadgroup_length[i]);
         key.d.threadgroup_length[i] = b->threadgroup_length[i];
     }
-    key.storage = mvk_storage_mask(&p->stage.info, b->buffers);
+    key.storage = mvk_storage_mask(&p->stage, b->buffers, false);
     key.srgb = mvk_srgb_mask(&p->stage, b->textures);
+    key.xr = mvk_xr_mask(&p->stage, b->textures);
     const struct kernel_variant *v = variant(p, &key, err, err_size);
     if (!v) return 0;
     struct mvk_use u;
@@ -196,7 +198,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
     bool ok = (cb[0] && cb[1]) || mvk_fail(err, err_size, "no memory for commands");
     if (ok) {
         mvk_barrier(cb[0]);
-        ok = mvk_bind(&u, &images, cb[0], &v->set, &p->stage.info, &r, &set, err, err_size);
+        ok = mvk_bind(&u, &images, cb[0], &v->set, &p->stage, &r, &set, err, err_size);
     }
     if (ok) {
         mvk_barrier(cb[0]);

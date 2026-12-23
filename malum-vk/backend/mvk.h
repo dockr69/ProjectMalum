@@ -153,6 +153,8 @@ struct mvk_format {
     VkImageAspectFlags aspect;
 };
 enum { MVK_FLOAT, MVK_UINT, MVK_SINT };
+enum { MVK_COPIED = 4096 }; /* bytes: a constant buffer at an odd offset is copied up to here */
+enum { MVK_XR = 554 }; /* MTLPixelFormatBGR10_XR: air_vk_encode_xr */
 const struct mvk_format *mvk_format(uint32_t mtl); /* NULL: not supported */
 VkFormat mvk_linear(VkFormat f);                   /* the format of the same bits that is not sRGB */
 /* 'wants': the shader input is a float, an unsigned or a signed integer */
@@ -198,9 +200,13 @@ struct mvk_stage {
     struct nir_shader *nir;
     struct mf_air_info info;
     uint32_t written; /* textures */
+    uint32_t indexed; /* constant buffers read at offsets only known at run time: always storage buffers */
+    uint16_t extent[MFCS_MAX_BUFFERS]; /* the others: how far they are read; 0: further than is worth a copy */
 };
-/* The constant buffer slots to read as storage buffers, for air_vk_lower: Vulkan cannot bind these offsets */
-uint32_t mvk_storage_mask(const struct mf_air_info *info, const struct mfcs_buffer *b);
+/* The constant buffer slots to read as storage buffers, for air_vk_lower: Vulkan cannot bind these offsets. Short
+ * ones are copied instead, or CoreAnimation's offsets would make a new variant every few draws; not where the GPU
+ * may still write them ('pending'): what is not in this pass has run. */
+uint32_t mvk_storage_mask(const struct mvk_stage *s, const struct mfcs_buffer *b, bool pending);
 /* Of the textures the stage writes, those whose format is sRGB, for air_vk_encode_srgb */
 uint32_t mvk_srgb_mask(const struct mvk_stage *s, const struct mfcs_texture *t);
 void mvk_stage_scan(struct mvk_stage *s); /* fills in 'written' */
@@ -208,6 +214,8 @@ struct mvk_set {
     struct air_vk_layout layout;
     VkDescriptorSetLayout dsl;
 };
+/* Of the textures the stage uses, those in Metal's XR format */
+uint32_t mvk_xr_mask(const struct mvk_stage *s, const struct mfcs_texture *t);
 struct mvk_bindings {
     const struct mfcs_buffer *buffers;
     const struct mfcs_texture *textures;
@@ -215,12 +223,12 @@ struct mvk_bindings {
     const VkImageView *color; /* attachments, for [[color(n)]] inputs */
 };
 bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy, const struct mvk_set *set,
-              const struct mf_air_info *info, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
+              const struct mvk_stage *stage, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
               size_t err_size);
 
 /* --- mvk_pipeline.c ------------------------------------------------------ */
 struct mvk_variant_key {
-    uint32_t storage[2], srgb[2];
+    uint32_t storage[2], srgb[2], xr[2];
     uint8_t topology; /* 0 points, 1 lines, 2 triangles */
     uint8_t lines, depth_clamp;
 };
@@ -239,8 +247,10 @@ struct mfrp_pipeline {
     struct mvk_stage stage[2];   /* vertex, fragment (nir NULL: none) */
     struct mfrp_pipeline_desc d; /* without the pointers */
     uint32_t vertex_buffers;     /* slots [[stage_in]] reads */
+    struct air_vk_xr xr;         /* the render targets */
     struct mvk_variant *variants;
     unsigned building; /* compiles that still use it */
+    uint64_t functions; /* a hash: the functions and their constants, without the state around them */
     char name[160];
 };
 /* waits for the compiler; NULL: failed */

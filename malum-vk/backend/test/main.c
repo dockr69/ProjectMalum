@@ -135,6 +135,8 @@ static bool pixel_same(float slack, uint32_t format, const uint8_t *a, const uin
     case 90:
     case 94:
         return fields(*(const uint32_t *)a, *(const uint32_t *)b, (const uint8_t[4]){10, 10, 10, 2}, steps);
+    case 554: /* the two unused bits too: they are 0 */
+        return fields(*(const uint32_t *)a, *(const uint32_t *)b, (const uint8_t[4]){10, 10, 10}, steps);
     case 92:
         return fields(*(const uint32_t *)a, *(const uint32_t *)b, (const uint8_t[4]){11, 11, 10}, 1);
     case 93:

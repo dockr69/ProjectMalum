@@ -9,13 +9,14 @@
 
 /* Variants are compiled when their pipeline is made, by the thread that makes it or a worker, as an application
  * expects of Metal; no lock is held meanwhile. The translator, NIR and Turnip's compiler keep their state per call. */
-enum { WORKERS = 3 };
+enum { WORKERS = 3, COMPILES = 32 };
 static struct {
     pthread_mutex_t lock; /* every pipeline's variants and their states */
     pthread_cond_t built;
     pthread_once_t once;
     dispatch_queue_t worker[WORKERS];
     unsigned next;
+    struct mvk_variant *now[COMPILES]; /* being compiled */
     _Atomic(pthread_t) drawing; /* the last thread that drew */
 } compiler = {.lock = PTHREAD_MUTEX_INITIALIZER, .built = PTHREAD_COND_INITIALIZER, .once = PTHREAD_ONCE_INIT};
 
@@ -50,6 +51,19 @@ static bool translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *
     free(vary);
     return p->stage[0].nir && (p->stage[1].nir || !d->fs_bitcode || !d->rasterization_enabled);
 }
+/* Blending in Metal's XR format. It stores s x + z for x, and the GPU blends what is stored; so what the shader puts
+ * out for a source x is s x + z (what the destination's factor leaves of z). */
+static bool blend_xr(struct mfrp_pipeline *p, unsigned target, char *err, size_t err_size) {
+    const struct mfrp_color_desc *c = &p->d.color[target];
+    const uint8_t bit = (uint8_t)(1u << target);
+    p->xr.color |= bit;
+    if (!c->blend || (c->src_rgb == 1 && !c->dst_rgb && !c->op_rgb)) return true;
+    if (!c->op_rgb && c->src_rgb == 4 && c->dst_rgb == 5) return true; /* alpha z + (1 - alpha) z */
+    if (!c->op_rgb && c->src_rgb == 1 && c->dst_rgb == 5) return p->xr.premultiplied |= bit, true;
+    if (!c->op_rgb && c->src_rgb == 1 && c->dst_rgb == 1) return p->xr.added |= bit, true;
+    return mvk_fail(err, err_size, "colour attachment %u: blending %u, %u, %u in format %u is not supported",
+                    target, c->src_rgb, c->dst_rgb, c->op_rgb, c->pixel_format);
+}
 static bool check(struct mfrp_pipeline *p, char *err, size_t err_size) {
     const struct mfrp_pipeline_desc *d = &p->d;
     const struct mf_air_info *vs = &p->stage[0].info, *fs = &p->stage[1].info;
@@ -70,6 +84,7 @@ static bool check(struct mfrp_pipeline *p, char *err, size_t err_size) {
         if (c->src_rgb > 18 || c->dst_rgb > 18 || c->src_a > 18 || c->dst_a > 18 || c->op_rgb > 4 ||
             c->op_a > 4)
             return mvk_fail(err, err_size, "colour attachment %u: unknown blend factor or operation", i);
+        if (c->pixel_format == MVK_XR && !blend_xr(p, i, err, err_size)) return false;
     }
     for (unsigned i = 0; i < 8; i++)
         if (fs->fb_fetch_mask >> i & 1 && (i >= MFRP_MAX_RTS || !d->color[i].pixel_format))
@@ -117,6 +132,20 @@ void mfrp_pipeline_destroy(struct mfrp_pipeline *p) {
     ralloc_free(p->stage[1].nir);
     free(p);
 }
+static uint64_t hash(uint64_t h, const void *data, size_t size) { /* FNV-1a */
+    for (const uint8_t *p = data; size--; p++)
+        h = (h ^ *p) * 0x100000001b3;
+    return h;
+}
+static uint64_t hash_function(uint64_t h, const void *bitcode, size_t size, const char *name,
+                              const struct mfcs_constants *c) {
+    h = hash(h, &bitcode, sizeof bitcode); /* libraries stay where they are; a copy only costs time */
+    h = hash(h, &size, sizeof size);
+    if (name) h = hash(h, name, strlen(name) + 1);
+    for (unsigned i = 0; c && i < MF_AIR_MAX_FUNCTION_CONSTANTS; i++)
+        if (c->set[i / 64] >> i % 64 & 1) h = hash(hash(h, &i, sizeof i), c->bytes[i], sizeof c->bytes[i]);
+    return h;
+}
 static void compile_first(struct mfrp_pipeline *p);
 struct mfrp_pipeline *mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, char *err, size_t err_size) {
     if (!mvk_open(err, err_size)) return NULL;
@@ -124,6 +153,8 @@ struct mfrp_pipeline *mfrp_pipeline_create(const struct mfrp_pipeline_desc *d, c
     if (!p) return mvk_fail(err, err_size, "no memory"), NULL;
     snprintf(p->name, sizeof p->name, "%s / %s", d->vs_name, d->fs_bitcode && d->fs_name ? d->fs_name : "-");
     p->d = *d;
+    p->functions = hash_function(0xcbf29ce484222325, d->vs_bitcode, d->vs_size, d->vs_name, d->vs_constants);
+    p->functions = hash_function(p->functions, d->fs_bitcode, d->fs_size, d->fs_name, d->fs_constants);
     /* the caller's memory */
     p->d.vs_bitcode = p->d.fs_bitcode = p->d.vs_name = p->d.fs_name = NULL;
     p->d.vs_linked = p->d.fs_linked = NULL;
@@ -191,6 +222,9 @@ static bool build(const struct mfrp_pipeline *p, struct mvk_variant *v, nir_shad
         if (p->stage[i].nir) {
             nir[i] = nir_shader_clone(NULL, p->stage[i].nir);
             air_vk_encode_srgb(nir[i], v->key.srgb[i]);
+            struct air_vk_xr xr = p->xr;
+            xr.read = xr.write = v->key.xr[i];
+            air_vk_encode_xr(nir[i], &xr);
             if (!air_vk_lower(nir[i], i, 1, v->key.storage[i], &v->set[i].layout))
                 return mvk_fail(err, err_size, "%s", v->set[i].layout.unsupported);
             n = air_vk_bindings(&v->set[i].layout, stages[i], b);
@@ -334,6 +368,20 @@ static void compile(struct mvk_variant *v) {
     struct mfrp_pipeline *p = v->owner;
     v->state = MVK_BUILDING;
     p->building++;
+    /* The same shaders with another format or blending: Turnip has them in its cache once the first is done. */
+    unsigned slot;
+    for (;;) {
+        bool same = false;
+        slot = COMPILES;
+        for (unsigned i = 0; i < COMPILES; i++) {
+            const struct mvk_variant *o = compiler.now[i];
+            if (!o) slot = i;
+            else same |= o->owner->functions == p->functions && !memcmp(&o->key, &v->key, sizeof v->key);
+        }
+        if (!same && slot < COMPILES) break;
+        pthread_cond_wait(&compiler.built, &compiler.lock);
+    }
+    compiler.now[slot] = v;
     pthread_mutex_unlock(&compiler.lock);
     nir_shader *nir[2] = {NULL, NULL};
     char why[300] = "";
@@ -343,9 +391,12 @@ static void compile(struct mvk_variant *v) {
     ralloc_free(nir[1]);
     const uint64_t ms = (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start) / 1000000;
     if (ms >= 100)
-        os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s compiled in %llu ms%{public}s", p->name, ms,
+        os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s compiled in %llu ms (%x %x, %x %x, %x %x, %u)%{public}s", p->name,
+               ms, v->key.storage[0], v->key.storage[1], v->key.srgb[0], v->key.srgb[1], v->key.xr[0], v->key.xr[1],
+               v->key.topology,
                pthread_equal(pthread_self(), compiler.drawing) ? ", the drawing thread waited" : "");
     pthread_mutex_lock(&compiler.lock);
+    compiler.now[slot] = NULL;
     if (!ok) v->why = strdup(why);
     v->state = ok ? MVK_READY : MVK_FAILED;
     p->building--;

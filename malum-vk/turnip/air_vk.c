@@ -212,6 +212,80 @@ static bool encode_srgb(nir_builder *b, nir_intrinsic_instr *i, void *slots) {
 void air_vk_encode_srgb(nir_shader *s, uint32_t slots) {
     if (slots) NIR_PASS(_, s, nir_shader_intrinsics_pass, encode_srgb, nir_metadata_control_flow, &slots);
 }
+#define XR_SCALE (510.0f / 1023)
+#define XR_ZERO (384.0f / 1023)
+static nir_def *xr_decode(nir_builder *b, nir_def *v) {
+    nir_def *c[4];
+    for (unsigned i = 0; i < v->num_components && i < 4; i++)
+        c[i] = i == 3 ? nir_imm_floatN_t(b, 1, v->bit_size)
+                      : nir_fmul_imm(b, nir_fadd_imm(b, nir_channel(b, v, i), -XR_ZERO), 1 / XR_SCALE);
+    return nir_vec(b, c, v->num_components);
+}
+/* zero: what stands for 0; NULL: XR_ZERO */
+static nir_def *xr_encode(nir_builder *b, nir_def *v, nir_def *zero) {
+    nir_def *c[4];
+    for (unsigned i = 0; i < v->num_components && i < 4; i++) {
+        c[i] = nir_channel(b, v, i);
+        if (i == 3) continue;
+        c[i] = nir_fmul_imm(b, c[i], XR_SCALE);
+        c[i] = zero ? nir_fadd(b, c[i], zero) : nir_fadd_imm(b, c[i], XR_ZERO);
+    }
+    return nir_vec(b, c, v->num_components);
+}
+static bool xr(nir_builder *b, nir_instr *in, void *data) {
+    const struct air_vk_xr *x = data;
+    b->cursor = nir_after_instr(in);
+    if (in->type == nir_instr_type_tex) {
+        nir_tex_instr *t = nir_instr_as_tex(in);
+        if (t->texture_index > 31 || !(x->read >> t->texture_index & 1) || t->is_shadow || t->op == nir_texop_tg4 ||
+            nir_tex_instr_is_query(t))
+            return false;
+        nir_def *v = xr_decode(b, &t->def);
+        nir_def_rewrite_uses_after(&t->def, v);
+        return true;
+    }
+    if (in->type != nir_instr_type_intrinsic) return false;
+    nir_intrinsic_instr *i = nir_instr_as_intrinsic(in);
+    switch (i->intrinsic) {
+    case nir_intrinsic_image_load:
+        if (!nir_src_is_const(i->src[0]) || !((uint64_t)x->read >> (nir_src_as_uint(i->src[0]) & 63) & 1)) return false;
+        nir_def_rewrite_uses_after(&i->def, xr_decode(b, &i->def));
+        return true;
+    case nir_intrinsic_image_store:
+        if (!nir_src_is_const(i->src[0]) || !((uint64_t)x->write >> (nir_src_as_uint(i->src[0]) & 63) & 1)) return false;
+        b->cursor = nir_before_instr(in);
+        nir_src_rewrite(&i->src[3], xr_encode(b, i->src[3].ssa, NULL));
+        return true;
+    case nir_intrinsic_load_tlb_color_brcm: { /* one component */
+        if (!(x->color >> (nir_src_as_uint(i->src[0]) & 7) & 1)) return false;
+        nir_def *v = nir_intrinsic_component(i) == 3 ? nir_imm_floatN_t(b, 1, i->def.bit_size) : xr_decode(b, &i->def);
+        nir_def_rewrite_uses_after(&i->def, v);
+        return true;
+    }
+    case nir_intrinsic_store_deref: {
+        const nir_variable *v = nir_intrinsic_get_var(i, 0);
+        if (!v || v->data.mode != nir_var_shader_out || v->data.location < FRAG_RESULT_DATA0 ||
+            v->data.location >= FRAG_RESULT_DATA0 + 8)
+            return false;
+        const uint8_t bit = (uint8_t)(1u << (v->data.location - FRAG_RESULT_DATA0));
+        if (!(x->color & bit)) return false;
+        b->cursor = nir_before_instr(in);
+        nir_def *value = i->src[1].ssa, *zero = NULL;
+        if (x->added & bit) zero = nir_imm_floatN_t(b, 0, value->bit_size);
+        if (x->premultiplied & bit && value->num_components == 4)
+            zero = nir_fmul_imm(b, nir_channel(b, value, 3), XR_ZERO);
+        nir_src_rewrite(&i->src[1], xr_encode(b, value, zero));
+        return true;
+    }
+    default:
+        return false;
+    }
+}
+void air_vk_encode_xr(nir_shader *s, const struct air_vk_xr *x) {
+    struct air_vk_xr c = *x;
+    if (s->info.stage != MESA_SHADER_FRAGMENT) c.color = 0;
+    if (c.read | c.write | c.color) NIR_PASS(_, s, nir_shader_instructions_pass, xr, nir_metadata_control_flow, &c);
+}
 /* [[color(n), index(1)]]: air2nir.c gives both outputs the location n. The second one is index 1. */
 static void number_outputs(nir_shader *s) {
     uint32_t seen = 0;
