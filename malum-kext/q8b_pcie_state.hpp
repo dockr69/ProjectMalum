@@ -31,6 +31,23 @@ constexpr uint32_t command_with_bus_master(uint32_t command) noexcept {
     return command & kBusMaster ? 0 : (command & 0xffffu) | kBusMaster;
 }
 
+/* What sits between the Ethernet root port and its MACs, in order: the QPS615 switch's upstream and downstream port,
+ * then both functions. Fixed on the board (loader line "G10 path"); other addresses must not be probed, an access
+ * nothing answers can stop the SoC. */
+struct PathFunction {
+    const char *name;
+    uint32_t bus, dev, fn, id;
+};
+inline constexpr PathFunction kEthernetPath[] = {
+    {"01:00.0", 1, 0, 0, 0x06231179},
+    {"02:03.0", 2, 3, 0, 0x06231179},
+    {"03:00.0", 3, 0, 0, 0x02201179},
+    {"03:00.1", 3, 0, 1, 0x02201179},
+};
+constexpr uint64_t config_address(const Controller &c, const PathFunction &f) noexcept {
+    return c.ecam + ((uint64_t(f.bus) << 20) | (f.dev << 15) | (f.fn << 12));
+}
+
 /* nullptr for an address outside both windows. */
 constexpr const Controller *controller_of(uint64_t cpu) noexcept {
     for (const Controller &c : kControllers)

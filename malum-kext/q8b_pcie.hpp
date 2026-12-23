@@ -16,9 +16,33 @@ inline bool on_board() noexcept {
     return true;
 }
 
-/* False (with the reason in the log) if an access to `bar` could stop the SoC. Turns the root port's bus mastering
- * back on: the loader sees it on, but behind the Ethernet it was off once macOS ran (2026-12-23, command 0x0003), and
- * every DMA access of the MAC then ended in a bus error. */
+/* Turns bus mastering back on where it is off. The firmware switches it off in its bridges at ExitBootServices (both root
+ * ports read 0x0003 on 2026-12-23, 0x0007 in the loader). The SSD works regardless; a switch need not pass DMA on. */
+inline void master_bus(const char *tag, const char *name, const MmioRegion &config) noexcept {
+    const uint32_t before = config.rd32(kCommand);
+    if (const uint32_t command = command_with_bus_master(before)) {
+        config.wr32(kCommand, command);
+        klog("%s %s did not master the bus: command 0x%08x -> 0x%08x\n", tag, name, before, config.rd32(kCommand));
+    }
+}
+
+/* The switch and the MACs behind the Ethernet root port, after reachable(). Stops at the first unexpected ID. */
+inline void open_ethernet_path(const char *tag) noexcept {
+    if (!on_board()) return;
+    for (const PathFunction &f : kEthernetPath) {
+        MmioRegion config;
+        if (!config.map(config_address(kControllers[1], f), 0x1000)) return;
+        klog("%s reading PCI %s\n", tag, f.name); /* the last line if the access stops the SoC */
+        const uint32_t id = config.rd32(0);
+        if (id != f.id) {
+            klog("%s PCI %s reads 0x%08x: left alone\n", tag, f.name, id);
+            return;
+        }
+        master_bus(tag, f.name, config);
+    }
+}
+
+/* False (with the reason in the log) if an access to `bar` could stop the SoC. */
 inline bool reachable(const char *tag, uint64_t bar) noexcept {
     if (!on_board()) return true;
     const Controller *c = controller_of(bar);
@@ -46,12 +70,7 @@ inline bool reachable(const char *tag, uint64_t bar) noexcept {
     const uint32_t status = root.rd32(kLinkStatus);
     klog("%s %s link status 0x%08x: %s\n", tag, c->name, status, link_up(status) ? "up" : "down, not touched");
     if (!link_up(status)) return false;
-    const uint32_t before = root.rd32(kCommand);
-    if (const uint32_t command = command_with_bus_master(before)) {
-        root.wr32(kCommand, command);
-        klog("%s %s root port did not master the bus: command 0x%08x -> 0x%08x\n", tag, c->name, before,
-             root.rd32(kCommand));
-    }
+    master_bus(tag, c->name, root);
     return true;
 }
 

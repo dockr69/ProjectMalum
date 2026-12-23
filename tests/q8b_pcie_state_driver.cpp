@@ -16,5 +16,7 @@ static_assert(power_problems(0x80000000, 1, 1, 1, 0x80000000) == 16);
 static_assert(link_up(0x20430000) && !link_up(0x00430000) && !link_up(0xffffffff));
 static_assert(command_with_bus_master(0x00100007) == 0);
 static_assert(command_with_bus_master(0x20100003) == 0x7); /* the board; no status bit is cleared */
+static_assert(config_address(kControllers[1], kEthernetPath[1]) == 0x480218000); /* 02:03.0 */
+static_assert(config_address(kControllers[1], kEthernetPath[3]) == 0x480301000); /* 03:00.1 */
 
 int main() { return 0; }

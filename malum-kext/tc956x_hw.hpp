@@ -25,6 +25,8 @@ struct Env {
     DmaArea dma;
     void (*sync)(void *va, uint32_t len) noexcept; /* clean+invalidate to the point of coherency */
     void (*delay_us)(uint32_t us) noexcept;
+    /* optional: SerDes state after each bring-up step, for the log */
+    void (*trace)(const char *step, uint32_t port, const uint32_t v[8]) noexcept = nullptr;
 };
 
 /* TAMAP slave 0 maps AXI [kAxiPcieOffset, +2^36) to PCIe 0: every DMA address the MAC sees is host PA + this. */
