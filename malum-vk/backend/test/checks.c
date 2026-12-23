@@ -2,6 +2,9 @@
 #include "../mvk.h"
 #include "scene.h"
 #include "mvk_plugin.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 static unsigned failed;
 static void expect(bool ok, const char *what) {
@@ -325,7 +328,50 @@ static void measurements(void) {
     expect(!set, "nothing is measured");
     mfcs_perf_take(NULL);
 }
+/* The file of compiled pipelines: only what was written whole, by this program, and by its user comes back. */
+static void pipeline_file(void) {
+    char dir[] = "/tmp/mvk-cache-XXXXXX", path[64];
+    if (!mkdtemp(dir)) return expect(false, "a directory for the pipeline file");
+    snprintf(path, sizeof path, "%s/p", dir);
+    uint8_t in[5000];
+    for (unsigned i = 0; i < sizeof in; i++)
+        in[i] = (uint8_t)(i * 7);
+    size_t size = 0;
+    expect(!mvk_cache_read(path, &size), "no pipeline file, no pipelines");
+    expect(!mvk_cache_write(path, in, 0), "an empty pipeline file is not written");
+    expect(mvk_cache_write(path, in, 100) && mvk_cache_write(path, in, sizeof in), "pipeline file replaced");
+    uint8_t *out = mvk_cache_read(path, &size);
+    expect(out && size == sizeof in && !memcmp(in, out, size), "pipeline file read back");
+    free(out);
+    struct stat st;
+    expect(!stat(path, &st) && (st.st_mode & 0777) == 0600, "pipeline file is the user's alone");
+    chmod(path, 0622);
+    expect(!mvk_cache_read(path, &size), "pipeline file others can write is refused");
+    chmod(path, 0600);
+    const int fd = open(path, O_RDWR);
+    for (off_t at = 0; at < st.st_size; at += 37) { /* magic, build, digest, size and content */
+        uint8_t b, wrong;
+        pread(fd, &b, 1, at);
+        wrong = b ^ 0x10;
+        pwrite(fd, &wrong, 1, at);
+        void *bad = mvk_cache_read(path, &size);
+        pwrite(fd, &b, 1, at);
+        if (!bad) continue;
+        free(bad);
+        expect(false, "damaged pipeline file is refused");
+        break;
+    }
+    out = mvk_cache_read(path, &size);
+    expect(out != NULL, "repaired pipeline file is read");
+    free(out);
+    ftruncate(fd, st.st_size - 1);
+    expect(!mvk_cache_read(path, &size), "cut off pipeline file is refused");
+    close(fd);
+    unlink(path);
+    rmdir(dir);
+}
 unsigned checks(void) {
+    pipeline_file();
     device_layer();
     measurements();
     argument_buffers();
