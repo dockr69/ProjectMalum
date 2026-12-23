@@ -75,7 +75,7 @@ uint32_t rd_smem(void *, uint32_t off) {
 bool adsp_not_booted() noexcept {
     if (!g_maps.smem.valid()) return false;
     const q8b_smem::Mem m{nullptr, q8b_smem::kSize, rd_smem};
-    return q8b_smem::probe(m, q8b_smem::kAdsp).state == q8b_smem::State::kNoItem;
+    return q8b_smem::not_booted(q8b_smem::probe(m, q8b_smem::kAdsp));
 }
 
 } // namespace

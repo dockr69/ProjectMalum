@@ -171,6 +171,15 @@ void survives_corrupt_tables() {
     canary.put16(q + 32, 0x1234);
     find_partition(mem(canary), 2, part);
     CHECK(!find_item(mem(canary), part, 1, off, len));
+    // Only a sound walk to the end of the DSP's own partition counts as "not booted".
+    CHECK(probe(mem(canary), kAdsp).state == State::kCorrupt && !not_booted(probe(mem(canary), kAdsp)));
+    CHECK(!not_booted(probe(mem(loop), kAdsp)) && !not_booted(probe(mem(tail), kAdsp)));
+    Image sound;
+    sound.uncached(sound.partition(0x10000, 0x8000, 0, 2), 1, 0x10);
+    CHECK(not_booted(probe(mem(sound), kAdsp)));
+    Image shared;
+    shared.uncached(shared.partition(0x10000, 0x8000, 0xfffe, 0xfffe), 1, 0x10);
+    CHECK(probe(mem(shared), kAdsp).state == State::kNoItem && !not_booted(probe(mem(shared), kAdsp)));
     Image hdr;
     const uint32_t h = hdr.partition(0x10000, 0x8000, 0, 2);
     hdr.put16(h + 6, 7);  // partition header disagrees with the table about the hosts

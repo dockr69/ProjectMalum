@@ -34,8 +34,10 @@ struct Part {
 
 /* The partition item lookups for remote_host go to; false if the table or the partition is missing or invalid. */
 bool find_partition(const Mem &m, uint16_t remote_host, Part &out) noexcept;
-/* Offset (in the region) and length of item in the partition; false if absent or a header is invalid. */
-bool find_item(const Mem &m, const Part &p, uint16_t item, uint32_t &off, uint32_t &len) noexcept;
+/* Offset (in the region) and length of item in the partition; false if absent or a header is invalid. `absent` is set
+ * only when the whole partition was walked without finding a fault or the item. */
+bool find_item(const Mem &m, const Part &p, uint16_t item, uint32_t &off, uint32_t &len,
+               bool *absent = nullptr) noexcept;
 
 struct DspSpec {
     const char *name;   // for the log
@@ -46,16 +48,19 @@ struct DspSpec {
 inline constexpr DspSpec kAdsp{"adsp", 2, 443};
 inline constexpr DspSpec kCdsp{"cdsp", 5, 94};
 
-enum class State : uint8_t { kNoTable, kNoPartition, kNoItem, kBadItem, kNoEntry, kNotReady, kReady, kFatal };
+enum class State : uint8_t { kNoTable, kNoPartition, kCorrupt, kNoItem, kBadItem, kNoEntry, kNotReady, kReady, kFatal };
 
 struct Dsp {
     State state;
     uint32_t value;  // the "slave-kernel" bits when found
+    bool own_partition;  // looked up in the DSP's own partition, not in the global one
 };
 
 inline constexpr uint32_t kBitFatal = 1u << 0, kBitReady = 1u << 1, kBitHandover = 1u << 2;
 
 Dsp probe(const Mem &m, const DspSpec &dsp) noexcept;
+/* Proof that the DSP has not booted: its own partition is there, sound to the end, and without its SMP2P item. */
+constexpr bool not_booted(const Dsp &d) noexcept { return d.state == State::kNoItem && d.own_partition; }
 const char *state_name(State s) noexcept;
 
 }  // namespace malum::q8b_smem
