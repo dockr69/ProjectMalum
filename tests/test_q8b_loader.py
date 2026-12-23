@@ -333,6 +333,12 @@ class TestBar0Address(HarnessTestCase):
         big = (1 << 13, 0x80000000, 0, 5, 0xFFFFFFFF, 0x40000000, 0, 0, 6)  # past 4 GiB: UPPER_LIMIT counts
         self.assertEqual(self.atu(0x140000000, 0x1000, big), "0x600000000")
 
+    def test_atu_encode_opens_the_dtb_window(self) -> None:
+        got = self.run_harness("atu_encode", "0x510000000", "0x51fffffff", "0x40000000")
+        words = tuple(int(v, 16) for v in got.split())
+        self.assertEqual(words, (0, 0x80000000, 0x10000000, 5, 0x1FFFFFFF, 0x40000000, 0, 0, 0))
+        self.assertEqual(self.atu(0x40000000, 0x4000, words), "0x510000000")
+
     def test_atu_outside_or_unusable_window(self) -> None:
         self.assertEqual(self.atu(0x3FFFF000, 0x1000, self.ATU), "0x0")
         self.assertEqual(self.atu(0x4FFFF000, 0x2000, self.ATU), "0x0")  # runs past the end

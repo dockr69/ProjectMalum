@@ -158,6 +158,8 @@ struct mq8b_atu {
 /* Decodes CTRL1, CTRL2, LOWER/UPPER_BASE, LOWER_LIMIT, LOWER/UPPER_TARGET, (CTRL3), UPPER_LIMIT; 1 if the region is
  * an enabled memory window. */
 int mq8b_atu_decode(const uint32_t w[MQ8B_ATU_WORDS], struct mq8b_atu *r);
+/* The register words of memory window r (below 4 GiB in size, not crossing a 4 GiB line), enabled. */
+void mq8b_atu_encode(const struct mq8b_atu *r, uint32_t w[MQ8B_ATU_WORDS]);
 /* The CPU address of bus addresses [bus, bus + size) through region r; 0 if it does not cover them. */
 uint64_t mq8b_atu_cpu(const struct mq8b_atu *r, uint64_t bus, uint64_t size);
 

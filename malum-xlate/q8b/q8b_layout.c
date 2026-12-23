@@ -591,6 +591,18 @@ int mq8b_atu_decode(const uint32_t w[MQ8B_ATU_WORDS], struct mq8b_atu *r) {
     return (w[1] >> 31) && (w[0] & 0x1fu) == 0 && r->limit > r->base;
 }
 
+void mq8b_atu_encode(const struct mq8b_atu *r, uint32_t w[MQ8B_ATU_WORDS]) {
+    w[0] = 0; /* memory */
+    w[1] = 1u << 31;
+    w[2] = (uint32_t)r->base;
+    w[3] = (uint32_t)(r->base >> 32);
+    w[4] = (uint32_t)r->limit;
+    w[5] = (uint32_t)r->target;
+    w[6] = (uint32_t)(r->target >> 32);
+    w[7] = 0;
+    w[8] = 0;
+}
+
 uint64_t mq8b_atu_cpu(const struct mq8b_atu *r, uint64_t bus, uint64_t size) {
     const uint64_t length = r->limit - r->base + 1u;
     if (size == 0 || bus < r->target || size > length || bus - r->target > length - size) return 0;

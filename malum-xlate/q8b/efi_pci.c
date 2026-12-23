@@ -66,13 +66,14 @@ static int pci_bar_number(efi_pci_io *io, uint32_t index) {
 }
 
 /* The SC8280XP's PCIe controllers with something behind them on the Q8B, by segment (board DTB: linux,pci-domain,
- * reg "atu") and their register blocks in GCC (gcc-sc8280xp.c). */
+ * reg "atu"; ranges: the CPU address of their 256 MiB memory window at bus 0x40000000) and their register blocks in GCC
+ * (gcc-sc8280xp.c). */
 #define SC8280XP_ROOT_PORT 0x010e17cbU
 static const struct pci_controller {
-    uint64_t seg, atu, gcc;
+    uint64_t seg, atu, gcc, window;
 } kControllers[] = {
-    {2, 0x3c001000, 0x0019d000}, /* pcie@1c20000, 2A: M.2 */
-    {4, 0x34001000, 0x001a0000}, /* pcie@1c10000, 3A: QPS615 Ethernet */
+    {2, 0x3c001000, 0x0019d000, 0x510000000}, /* pcie@1c20000, 2A: M.2 */
+    {4, 0x34001000, 0x001a0000, 0x490000000}, /* pcie@1c10000, 3A: QPS615 Ethernet */
 };
 
 static uint32_t mmio32(uint64_t at) { return *(volatile const uint32_t *)(uintptr_t)at; }
@@ -106,9 +107,45 @@ static int pci_is_sc8280xp(uint64_t want) {
     return known[want] == 2;
 }
 
-/* Radxa's UEFI reports bus addresses with translation 0, but the controllers map them elsewhere for the CPU (the
- * M.2 slot: bus 0x40000000 is CPU 0x510000000), and an access to the bus address itself stops the SoC. Takes the
- * mapping from the controller. 0 if *cpu is right or was corrected, -1 if no window reaches it. */
+static uint64_t atu_at(const struct pci_controller *c, uint32_t region) {
+    return c->atu + (uint64_t)region * MQ8B_ATU_STRIDE;
+}
+
+static void atu_read(const struct pci_controller *c, uint32_t region, uint32_t w[MQ8B_ATU_WORDS]) {
+    for (uint32_t i = 0; i < MQ8B_ATU_WORDS; ++i)
+        w[i] = mmio32(atu_at(c, region) + 4U * i);
+}
+
+/* Opens the DTB's memory window in the last region that is free and exists (its registers keep what is written).
+ * Like Linux: everything first, the enable bit last. */
+static int atu_open(const struct pci_controller *c, struct mq8b_atu *r) {
+    uint32_t want[MQ8B_ATU_WORDS], got[MQ8B_ATU_WORDS];
+    *r = (struct mq8b_atu){.base = c->window, .limit = c->window + 0x0fffffffULL, .target = 0x40000000ULL};
+    mq8b_atu_encode(r, want);
+    for (uint32_t n = MQ8B_ATU_REGIONS; n-- > 0;) {
+        static const uint8_t order[] = {2, 3, 4, 5, 6, 0, 1};
+        atu_read(c, n, got);
+        if (got[1] >> 31) continue; /* in use */
+        for (size_t i = 0; i < sizeof(order); ++i)
+            *(volatile uint32_t *)(uintptr_t)(atu_at(c, n) + 4U * order[i]) = want[order[i]];
+        __asm__ volatile("dsb sy");
+        for (int tries = 0; tries < 10; ++tries) {
+            struct mq8b_atu now;
+            atu_read(c, n, got);
+            if (mq8b_atu_decode(got, &now) && now.base == r->base && now.limit == r->limit && now.target == r->target) {
+                out_kv(" [opened iATU region ", n);
+                out("]");
+                return 0;
+            }
+            g_bs->stall(1000);
+        }
+    }
+    return -1;
+}
+
+/* Radxa's UEFI reports bus addresses with translation 0, but the CPU reaches them elsewhere (the M.2 slot: bus
+ * 0x40000000 is CPU 0x510000000), and an access to the bus address itself stops the SoC. Takes the mapping from the
+ * controller, or opens the one of the DTB: UEFI may leave none. 0 if *cpu is right or was corrected, else -1. */
 static int pci_bus_to_cpu(efi_pci_io *io, uint64_t *cpu, uint64_t size) {
     uint64_t seg, bus, dev, fn;
     if (io->get_location(io, &seg, &bus, &dev, &fn)) return -1;
@@ -120,23 +157,27 @@ static int pci_bus_to_cpu(efi_pci_io *io, uint64_t *cpu, uint64_t size) {
         out(c ? " [controller without power or clocks]" : " [unknown controller]");
         return -1;
     }
-    for (uint32_t n = 0; n < MQ8B_ATU_REGIONS; ++n) {
+    struct mq8b_atu r;
+    uint64_t at = 0;
+    int overlap = 0;
+    for (uint32_t n = 0; n < MQ8B_ATU_REGIONS && !at; ++n) {
         uint32_t w[MQ8B_ATU_WORDS];
-        struct mq8b_atu r;
-        for (uint32_t i = 0; i < MQ8B_ATU_WORDS; ++i)
-            w[i] = mmio32(c->atu + n * MQ8B_ATU_STRIDE + 4U * i);
-        if (!mq8b_atu_decode(w, &r)) continue;
-        out_kv(" [iATU ", r.base);
-        out_kv("..", r.limit);
-        out_kv(" -> bus ", r.target);
-        out("]");
-        const uint64_t at = mq8b_atu_cpu(&r, *cpu, size);
-        if (at) {
-            *cpu = at;
-            return 0;
+        atu_read(c, n, w);
+        const int memory = mq8b_atu_decode(w, &r);
+        if (w[1] >> 31) {
+            out_kv("\n[Q8B] G10  iATU region ", n);
+            out_kv(" ctrl ", w[0]);
+            out_kv(" cpu ", r.base);
+            out_kv("..", r.limit);
+            out_kv(" bus ", r.target);
+            overlap |= r.base <= c->window + 0x0fffffffULL && r.limit >= c->window;
         }
+        if (memory) at = mq8b_atu_cpu(&r, *cpu, size);
     }
-    return -1;
+    if (!at && !overlap && !atu_open(c, &r)) at = mq8b_atu_cpu(&r, *cpu, size);
+    if (!at) return -1;
+    *cpu = at;
+    return 0;
 }
 
 /* Memory BAR `index` as a CPU address, checked against config space; prints " BARn=… size=… xlat=…" or why it
