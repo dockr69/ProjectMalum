@@ -560,10 +560,7 @@ static void el2_gic_relay_cpu(uint64_t cpu_id, uint64_t hcr) {
     uart_puts("\n");
     if (!err) q8b_gic_state_print("G8 found", mq8b_vgic_found((uint32_t)cpu_id));
 #ifdef MQ8B_IDLE_DIAG
-    if (!err) {
-        mq8b_vgic_enable_hyp_timer((uint32_t)cpu_id);
-        sample_arm();
-    }
+    if (!err) diag_start(cpu_id);
 #endif
     con_unlock();
 }
