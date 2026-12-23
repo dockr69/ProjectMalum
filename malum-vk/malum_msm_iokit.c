@@ -54,7 +54,16 @@ struct malum_msm *malum_msm_open_iokit(void) {
         IOObjectRelease(svc);
         return NULL;
     }
-    const kern_return_t kr = IOServiceOpen(svc, mach_task_self(), 0, &c->conn);
+    /* Through the accelerator Metal has found: sandboxes let its clients through (malum-kext/gpu_a690_accel.hpp,
+     * kOpenType). A kernel extension without this answers with an error; then the service itself. */
+    io_service_t accel =
+        IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("MalumV3DAccelerator"));
+    kern_return_t kr = KERN_FAILURE;
+    if (accel) {
+        kr = IOServiceOpen(accel, mach_task_self(), 0x41363930u /* 'A690' */, &c->conn);
+        IOObjectRelease(accel);
+    }
+    if (kr != KERN_SUCCESS) kr = IOServiceOpen(svc, mach_task_self(), 0, &c->conn);
     IOObjectRelease(svc);
     struct malum_msm *d = kr == KERN_SUCCESS ? malum_msm_create(&kIoOps, c) : NULL;
     if (!d) {
