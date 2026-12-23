@@ -234,7 +234,8 @@ A back end implements the functions of three headers. The V3D is the only one so
 - **D3:** the cut is made; the list above is what is left, with the 64-bit addresses first.
 - **D4:** mostly answered. ir3 comes with Turnip, and one Mesa version serves both. What is left is vertex and fragment
   functions.
-- **D6:** the four embedded kernels already compile. The fixed programs of `renderer/` are not needed.
+- **D6:** done, see "The plug-in's own programs". The four embedded kernels run through the new back end; the fixed
+  programs of `renderer/` are not needed.
 - **D7:** Turnip has its own pipeline cache; it is switched off in the probe build.
 
 ## Graphics functions through Turnip (D4)
@@ -340,3 +341,53 @@ Two of QuartzCore's kernels are only defined for some inputs, so the harness kee
 
 Not covered: function variants other than the ones the harness picks, the code Turnip's compiler
 makes, and the A690.
+
+## The back end (`malum-vk/backend/`)
+
+It implements all 69 functions of `mfcs.h` with Vulkan. The Vulkan functions come from the driver it is linked with:
+Lavapipe in the test, Turnip on the Q8B. **It is not in the plug-in yet and has never run on an A690.**
+
+| File | What it does |
+|---|---|
+| `mvk_device.c` | instance, device, buffers by handle, uploads, submission |
+| `mvk_format.c`, `mvk_texture.c` | formats; images that copy a texture's rows; views; samplers |
+| `mvk_bind.c` | a stage's resources as a descriptor set |
+| `mvk_pipeline.c`, `mvk_pass.c` | render pipelines and their variants; passes, draws, barriers, sample counts |
+| `mvk_compute.c` | kernels |
+| `mvk_order.c` | the functions that have nothing to do while every pass runs at once |
+
+How it works, and what follows from it:
+
+- **Everything is synchronous.** A pass or dispatch has run when its function returns, so tickets and waits are empty.
+- **Every texture is copied** into an image before a pass and back after it. That is right on any GPU, but slow:
+  using IOSurface memory directly, and keeping images between passes, is still to do.
+- **A pass holds its buffers** until it has run. An application may release one as soon as it is encoded.
+- **Nothing uninitialised is shown.** New buffers are 0, and an attachment with load action "don't care" is cleared.
+- **sRGB images cannot be written in Vulkan.** The shader encodes, and the image is bound in its linear format.
+
+`malum-vk/backend/build_backend_test.sh` draws 387 scenes with the back end on Lavapipe and with Apple's Metal on the
+Mac's GPU. All are the same: pixels within one step of their format or 0.2 % (1 % and 3 steps of a 10-bit channel where
+filter weights count), everything else in memory to the byte. Some scenes allow a number of differing pixels at edges
+(`edge` in `test/scenes.c`). `test/checks.c` covers what Metal cannot answer: buffers released during a pass, textures
+that reach past their buffer, old memory in attachments. Mistakes put in on purpose are found, among them a wrong row
+length, a missing store at a barrier, stencil references swapped and an ignored buffer offset.
+
+Refused with a message, not drawn wrongly: 4x multisampling, layered rendering, depth and stencil in two textures,
+arrays of combined depth and stencil, tile functions, SIMD-group functions, Y'CbCr formats (240, 241). Not tested,
+because Lavapipe lacks them: 8-bit sRGB with one or two channels, and vertex format RGB9E5.
+
+## The plug-in's own programs (D6)
+
+| Program | What for | On the A690 |
+|---|---|---|
+| `pectin_generate_mip`, `pectin_generate_mip3d` | `generateMipmapsForTexture:` | the same AIR, as a kernel |
+| `pectin_fill_buffer` | `fillBuffer:range:value:` | the same AIR, as a kernel |
+| `pectin_copy_bytes` | unaligned copies | the same AIR, as a kernel |
+| `cs_fill_u32`, `cs_saxpy_f32` | shortcut for three kernel names each | not needed: the application's kernel runs |
+| `p3d_*` (lit, texture, sampler) | `MALUM_METAL_APP` test path | not needed: application passes use `mfrp_*` |
+| `p2d_solid` | rectangles, clears | `mfrp` pass with a clear, or `vkCmdClearAttachments` |
+| `p2d_tex_*`, `p2d_tmu` | WindowServer layers without a pipeline | not needed when QuartzCore's AIR runs through `mfrp_*` |
+
+So no shader has to be written for ir3. The first four are checked with the bytes the plug-in carries, against what
+Apple's Metal makes of their source (28 scenes). The callers of the `p2d` and `p3d` programs test
+`gDev.hwCtx.initialized`; it has to stay false on the A690, and they then take the CPU path. That has not been tried.

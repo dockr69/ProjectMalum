@@ -1,12 +1,32 @@
 /* A stage's resources as a descriptor set. Metal slot n of a kind is binding base + n (air_vk.h). What the
  * application left out reads as 0 (null descriptors), as the V3D back end does it. */
 #include "mvk.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 
 uint32_t mvk_storage_mask(const struct mf_air_info *info, const struct mfcs_buffer *b) {
     uint32_t mask = 0;
     for (unsigned i = 0; i < MFCS_MAX_BUFFERS; i++)
         if (info->buffer_mask >> i & 1 && b[i].handle && !b[i].bytes && b[i].offset % gpu.uniform_align)
             mask |= 1u << i;
+    return mask;
+}
+static bool written(struct nir_builder *b, nir_intrinsic_instr *i, void *mask) {
+    (void)b;
+    if (i->intrinsic == nir_intrinsic_image_store && nir_src_is_const(i->src[0]))
+        *(uint32_t *)mask |= 1u << (nir_src_as_uint(i->src[0]) & 31);
+    return false;
+}
+void mvk_stage_scan(struct mvk_stage *s) {
+    if (s->nir) nir_shader_intrinsics_pass(s->nir, written, nir_metadata_all, &s->written);
+}
+uint32_t mvk_srgb_mask(const struct mvk_stage *s, const struct mfcs_texture *t) {
+    uint32_t mask = 0;
+    for (unsigned i = 0; i < MFCS_MAX_TEXTURES; i++) {
+        if (!(s->written >> i & 1) || !t[i].handle) continue;
+        const struct mvk_format *f = mvk_format(t[i].pixel_format);
+        if (f && mvk_linear(f->vk) != f->vk) mask |= 1u << i;
+    }
     return mask;
 }
 static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform, unsigned slot,

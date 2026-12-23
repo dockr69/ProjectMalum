@@ -783,6 +783,60 @@ static void kernels(void) {
         scene_check();
     }
 }
+/* The plug-in's own kernels, bound as blit_kernels.inc does it */
+static void own_kernels(void) {
+    static const uint32_t formats[] = {RGBA8, 71, BGRA8, 81, 90, RGBA16F, RGBA32F, 10, 30};
+    static const struct mfcs_sampler q = {.valid = 1, .normalized = 1, .min_linear = 1, .mag_linear = 1};
+    char n[64];
+    for (unsigned i = 0; i < 2 * 9; i++) {
+        const uint32_t f = formats[i / 2], w = i & 1 ? 27 : 32, h = i & 1 ? 13 : 16;
+        snprintf(n, sizeof n, "mip level of %u x %u format %u", w, h, f);
+        kernel(n, "pectin_generate_mip", NULL, SIZE(8, 8, 1), SIZE(w / 2, h / 2, 1));
+        s.bind.textures[0] = texture(f, w, h, 0);
+        paint(&s.bind.textures[0]);
+        s.bind.textures[1] = s.written[s.textures++] = texture(f, w / 2, h / 2, 0);
+        s.bind.samplers[0] = q;
+        s.slack = 0.01f;
+        scene_check();
+    }
+    kernel("mip level of a 3D texture", "pectin_generate_mip3d", NULL, SIZE(4, 4, 4), SIZE(8, 8, 4));
+    s.bind.textures[0] = texture(RGBA8, 16, 16, 8);
+    s.bind.textures[0].kind = MFCS_TEX_3D;
+    paint(&s.bind.textures[0]);
+    s.bind.textures[1] = texture(RGBA8, 8, 8, 4);
+    s.bind.textures[1].kind = MFCS_TEX_3D;
+    s.written[s.textures++] = s.bind.textures[1];
+    s.bind.samplers[0] = q;
+    scene_check();
+    static const uint32_t ranges[][2] = {{0, 256}, {1, 6}, {3, 1}, {2, 509}, {0, 3}};
+    for (unsigned i = 0; i < 5; i++) {
+        static uint32_t p[4];
+        memcpy(p, (uint32_t[4]){ranges[i][0], ranges[i][1], 0xa7a7a7a7}, 16);
+        snprintf(n, sizeof n, "fill %u bytes from %u", p[1], p[0]);
+        kernel(n, "pectin_fill_buffer", NULL, SIZE(64, 1, 1), SIZE((p[0] + p[1] + 3) / 4, 1, 1));
+        s.bind.buffers[0].handle = memory(NULL, 1024);
+        s.bind.buffers[0].offset = 16;
+        s.bind.buffers[1] = (struct mfcs_buffer){.bytes = p, .bytes_len = sizeof p};
+        scene_check();
+    }
+    /* destination and source byte, bytes per row, rows, pitches */
+    static const uint32_t copies[][6] = {
+        {0, 0, 64, 8, 64, 64}, {1, 2, 33, 7, 41, 38}, {3, 0, 2, 9, 3, 5}, {2, 3, 1, 1, 0, 0}};
+    for (unsigned i = 0; i < 4; i++) {
+        static uint32_t p[8];
+        const uint32_t *c = copies[i], words = (c[2] + 6) / 4;
+        memcpy(p, (uint32_t[8]){c[0], c[1], c[2], c[3], c[4], c[5], words}, sizeof p);
+        snprintf(n, sizeof n, "copy %u rows of %u bytes, %u to %u", c[3], c[2], c[1], c[0]);
+        kernel(n, "pectin_copy_bytes", NULL, SIZE(8, 8, 1), SIZE(words, c[3], 1));
+        uint32_t in[256];
+        for (unsigned k = 0; k < 256; k++)
+            in[k] = noise(k);
+        s.bind.buffers[0].handle = memory(NULL, 1024);
+        s.bind.buffers[1].handle = memory(in, sizeof in);
+        s.bind.buffers[2] = (struct mfcs_buffer){.bytes = p, .bytes_len = sizeof p};
+        scene_check();
+    }
+}
 void scenes(void) {
     basics();
     blending();
@@ -793,5 +847,6 @@ void scenes(void) {
     inside_a_pass();
     counting();
     kernels();
+    own_kernels();
     clear();
 }

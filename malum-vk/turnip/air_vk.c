@@ -2,6 +2,7 @@
 #include <string.h>
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
+#include "compiler/nir/nir_format_convert.h"
 
 #define UNIFORM_RANGE 65536 /* Turnip's maxUniformBufferRange */
 
@@ -181,6 +182,22 @@ static bool lower(nir_builder *b, nir_instr *in, void *data) {
     }
     t->texture_index = t->sampler_index = 0;
     return true;
+}
+static bool encode_srgb(nir_builder *b, nir_intrinsic_instr *i, void *slots) {
+    if (i->intrinsic != nir_intrinsic_image_store || !nir_src_is_const(i->src[0])) return false;
+    const uint64_t slot = nir_src_as_uint(i->src[0]);
+    if (slot > 31 || !(*(const uint32_t *)slots >> slot & 1)) return false;
+    b->cursor = nir_before_instr(&i->instr);
+    nir_def *v = i->src[3].ssa;
+    nir_def *c = nir_format_linear_to_srgb(b, nir_f2f32(b, nir_trim_vector(b, v, 3)));
+    nir_src_rewrite(&i->src[3],
+                    nir_vec4(b, nir_f2fN(b, nir_channel(b, c, 0), v->bit_size),
+                             nir_f2fN(b, nir_channel(b, c, 1), v->bit_size),
+                             nir_f2fN(b, nir_channel(b, c, 2), v->bit_size), nir_channel(b, v, 3)));
+    return true;
+}
+void air_vk_encode_srgb(nir_shader *s, uint32_t slots) {
+    if (slots) NIR_PASS(_, s, nir_shader_intrinsics_pass, encode_srgb, nir_metadata_control_flow, &slots);
 }
 /* [[color(n), index(1)]]: air2nir.c gives both outputs the location n. The second one is index 1. */
 static void number_outputs(nir_shader *s) {

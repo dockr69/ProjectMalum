@@ -96,6 +96,7 @@ static bool fields(uint32_t a, uint32_t b, const uint8_t bits[4], int slack) {
 /* The GPUs round differently: one step of the format, or 0.2 % for floats. Integers must be equal. */
 static bool pixel_same(float slack, uint32_t format, const uint8_t *a, const uint8_t *b, unsigned bytes) {
     if (!memcmp(a, b, bytes)) return true;
+    const int steps = slack > 0.005f ? 3 : 1; /* filtered: the weights have 8 bits, the format 10 */
     switch (format) {
     case 1:
     case 10:
@@ -133,7 +134,7 @@ static bool pixel_same(float slack, uint32_t format, const uint8_t *a, const uin
         return channels(a, b, 1, 2, 'u', 2);
     case 90:
     case 94:
-        return fields(*(const uint32_t *)a, *(const uint32_t *)b, (const uint8_t[4]){10, 10, 10, 2}, 1);
+        return fields(*(const uint32_t *)a, *(const uint32_t *)b, (const uint8_t[4]){10, 10, 10, 2}, steps);
     case 92:
         return fields(*(const uint32_t *)a, *(const uint32_t *)b, (const uint8_t[4]){11, 11, 10}, 1);
     case 93:

@@ -288,6 +288,8 @@ static struct mvk_variant_key variant_key(const struct mfrp_draw_state *st, uint
     k.storage[0] = mvk_storage_mask(&st->pipeline->stage[0].info, st->vs.buffers);
     if (st->pipeline->stage[1].nir)
         k.storage[1] = mvk_storage_mask(&st->pipeline->stage[1].info, st->fs.buffers);
+    k.srgb[0] = mvk_srgb_mask(&st->pipeline->stage[0], st->vs.textures);
+    k.srgb[1] = mvk_srgb_mask(&st->pipeline->stage[1], st->fs.textures);
     k.topology = primitive == 0 ? 0 : primitive < 3 ? 1 : 2;
     k.lines = st->fill_lines != 0;
     k.depth_clamp = st->depth_clamp != 0;

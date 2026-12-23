@@ -179,6 +179,8 @@ static bool stay_in_grid(nir_shader *s, struct ctx *c) {
     }
     return nir_progress(true, impl, nir_metadata_none);
 }
+/* More than any GPU has: keeps the sums below in 32 bits. The caller compares with what its GPU has. */
+enum { SHARED_MAX = 1 << 20 };
 bool air_vk_lower_compute(nir_shader *s, const struct mf_air_info *info, const struct air_vk_dispatch *d,
                           const char **why) {
     struct ctx c = {.d = d};
@@ -186,9 +188,15 @@ bool air_vk_lower_compute(nir_shader *s, const struct mf_air_info *info, const s
     /* An imageblock is as large as asked for, but holds every slice of constant size. */
     c.imageblock[0] = MAX2(d->imageblock[0] ? d->imageblock[0] : d->local[0], info->imageblock_min_w);
     c.imageblock[1] = MAX2(d->imageblock[1] ? d->imageblock[1] : d->local[1], info->imageblock_min_h);
-    if (info->imageblock_pixel_bytes)
-        s->info.shared_size =
-            info->imageblock_shared_base + c.imageblock[0] * c.imageblock[1] * info->imageblock_pixel_bytes;
+    uint64_t shared = s->info.shared_size;
+    if (info->imageblock_pixel_bytes) {
+        if (c.imageblock[0] > 1024 || c.imageblock[1] > 1024) {
+            *why = "an imageblock wider or higher than 1024 pixels";
+            return false;
+        }
+        shared = info->imageblock_shared_base +
+                 (uint64_t)c.imageblock[0] * c.imageblock[1] * info->imageblock_pixel_bytes;
+    }
     /* Threadgroup buffers follow the kernel's own threadgroup memory. */
     for (unsigned n = 0; n < MF_AIR_MAX_TG_BUFFERS; n++) {
         if (!(info->tg_buffer_mask >> n & 1)) continue;
@@ -197,10 +205,16 @@ bool air_vk_lower_compute(nir_shader *s, const struct mf_air_info *info, const s
             *why = "threadgroup buffer without a length";
             return false;
         }
-        c.threadgroup_offset[n] = align(s->info.shared_size, 16);
-        s->info.shared_size = c.threadgroup_offset[n] + size;
+        shared = align64(shared, 16);
+        c.threadgroup_offset[n] = (uint32_t)shared; /* not used if it does not fit */
+        shared += size;
         s->info.shared_memory_explicit_layout = true;
     }
+    if (shared > SHARED_MAX) {
+        *why = "too much threadgroup memory";
+        return false;
+    }
+    s->info.shared_size = (uint32_t)shared;
     for (int k = 0; k < 3; k++)
         s->info.workgroup_size[k] = d->local[k];
     s->info.workgroup_size_variable = false;

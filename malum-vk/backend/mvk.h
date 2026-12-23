@@ -59,6 +59,7 @@ struct mvk_gpu {
     VkQueue queue;
     uint32_t uniform_align, uniform_range, storage_align;
     uint32_t threads, shared_size; /* of a threadgroup */
+    uint32_t group[3], groups[3];  /* the largest threadgroup and dispatch, per dimension */
     uint32_t memory_type;          /* seen by the CPU, coherent */
     pthread_mutex_t lock;          /* the queue, the buffer table, the samplers, pipelines' variants */
 };
@@ -127,6 +128,7 @@ struct mvk_format {
 };
 enum { MVK_FLOAT, MVK_UINT, MVK_SINT };
 const struct mvk_format *mvk_format(uint32_t mtl); /* NULL: not supported */
+VkFormat mvk_linear(VkFormat f);                   /* the format of the same bits that is not sRGB */
 /* 'wants': the shader input is a float, an unsigned or a signed integer */
 VkFormat mvk_vertex_format(uint32_t mtl, unsigned wants);
 
@@ -161,9 +163,13 @@ extern pthread_mutex_t mvk_translator;
 struct mvk_stage {
     struct nir_shader *nir;
     struct mf_air_info info;
+    uint32_t written; /* textures */
 };
 /* The constant buffer slots to read as storage buffers, for air_vk_lower: Vulkan cannot bind these offsets */
 uint32_t mvk_storage_mask(const struct mf_air_info *info, const struct mfcs_buffer *b);
+/* Of the textures the stage writes, those whose format is sRGB, for air_vk_encode_srgb */
+uint32_t mvk_srgb_mask(const struct mvk_stage *s, const struct mfcs_texture *t);
+void mvk_stage_scan(struct mvk_stage *s); /* fills in 'written'; holds mvk_translator */
 struct mvk_set {
     struct air_vk_layout layout;
     VkDescriptorSetLayout dsl;
@@ -180,7 +186,7 @@ bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy
 
 /* --- mvk_pipeline.c ------------------------------------------------------ */
 struct mvk_variant_key {
-    uint32_t storage[2];
+    uint32_t storage[2], srgb[2];
     uint8_t topology; /* 0 points, 1 lines, 2 triangles */
     uint8_t lines, depth_clamp;
 };

@@ -45,6 +45,9 @@ struct air_vk_dispatch {
         uneven; /* dispatchThreads: with a grid that is no multiple of 'local'. The caller dispatches the number of
                   * groups rounded up and pushes the grid (3 x uint32_t) as push constant 0. */
 };
+/* Before air_vk_lower: writes to the textures in 'slots' (a mask) are encoded as sRGB. Vulkan has no storage images
+ * of sRGB formats, so the caller binds these as the linear format of the same bits. */
+void air_vk_encode_srgb(struct nir_shader *s, uint32_t slots);
 /* For a kernel, before air_vk_lower. */
 bool air_vk_lower_compute(struct nir_shader *s, const struct mf_air_info *info,
                           const struct air_vk_dispatch *d, const char **why);

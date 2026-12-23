@@ -51,6 +51,8 @@ static bool open_locked(char *err, size_t err_size) {
     gpu.threads =
         p.limits.maxComputeWorkGroupInvocations < 1024 ? p.limits.maxComputeWorkGroupInvocations : 1024;
     gpu.shared_size = p.limits.maxComputeSharedMemorySize;
+    memcpy(gpu.group, p.limits.maxComputeWorkGroupSize, sizeof gpu.group);
+    memcpy(gpu.groups, p.limits.maxComputeWorkGroupCount, sizeof gpu.groups);
     VkPhysicalDeviceMemoryProperties m;
     GetPhysicalDeviceMemoryProperties(pd, &m);
     /* The plug-in writes and reads buffers directly; memory the CPU caches is the better choice for that. */

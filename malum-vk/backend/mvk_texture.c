@@ -115,11 +115,14 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     if (t->kind == MFCS_TEX_2D_MS) FAIL("multisample textures are not supported yet");
     VkFormatFeatureFlags2 needs = 0;
     if (usage & VK_IMAGE_USAGE_SAMPLED_BIT) needs |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT;
-    if (usage & VK_IMAGE_USAGE_STORAGE_BIT) needs |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
+
     if (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) needs |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
     if (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
         needs |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
-    if (!mvk_format_supported(f->vk, needs))
+    /* written through a view of the linear format */
+    const bool storage = usage & VK_IMAGE_USAGE_STORAGE_BIT, linear = storage && mvk_linear(f->vk) != f->vk;
+    if (!mvk_format_supported(f->vk, needs) ||
+        (storage && !mvk_format_supported(mvk_linear(f->vk), VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)))
         FAIL("the GPU driver cannot use pixel format %u as asked (features 0x%llx)", t->pixel_format,
              (unsigned long long)needs);
     if (!fits(t, f, bo.size, err, err_size)) return NULL;
@@ -130,18 +133,19 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     struct mvk_object *o = mvk_use_object(u);
     struct mvk_image *i = calloc(1, sizeof *i);
     if (!o || !i) goto memory;
-    const VkImageCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
-                                  .flags = cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0,
-                                  .imageType = is_3d(t) ? VK_IMAGE_TYPE_3D
-                                               : one    ? VK_IMAGE_TYPE_1D
-                                                        : VK_IMAGE_TYPE_2D,
-                                  .format = f->vk,
-                                  .extent = {t->width, t->height, is_3d(t) ? at_least_one(t->layers) : 1},
-                                  .mipLevels = at_least_one(t->levels),
-                                  .arrayLayers = layers,
-                                  .samples = VK_SAMPLE_COUNT_1_BIT,
-                                  .usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                           VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    const VkImageCreateInfo ci = {
+        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .flags = (cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) |
+                 (linear ? VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT : 0u),
+        .imageType = is_3d(t) ? VK_IMAGE_TYPE_3D
+                     : one    ? VK_IMAGE_TYPE_1D
+                              : VK_IMAGE_TYPE_2D,
+        .format = f->vk,
+        .extent = {t->width, t->height, is_3d(t) ? at_least_one(t->layers) : 1},
+        .mipLevels = at_least_one(t->levels),
+        .arrayLayers = layers,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
     if (vk.CreateImage(gpu.dev, &ci, NULL, &o->image) != VK_SUCCESS) goto memory;
     VkMemoryRequirements r;
     vk.GetImageMemoryRequirements(gpu.dev, o->image, &r);
@@ -207,8 +211,15 @@ VkImageView mvk_image_view(struct mvk_use *u, const struct mvk_image *i, unsigne
     const bool array = type >= VK_IMAGE_VIEW_TYPE_1D_ARRAY, cube = type == VK_IMAGE_VIEW_TYPE_CUBE;
     if (is_3d(&i->t) != (type == VK_IMAGE_VIEW_TYPE_3D)) return VK_NULL_HANDLE;
     if (cube && at_least_one(i->t.layers) < 6) return VK_NULL_HANDLE;
-    VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = i->image, .viewType = type,
-                                .format = i->f->vk,
+    const bool storage = level >= 0 && i->usage & VK_IMAGE_USAGE_STORAGE_BIT;
+    const VkImageViewUsageCreateInfo use = {
+        VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, NULL,
+        storage ? VK_IMAGE_USAGE_STORAGE_BIT : i->usage & ~(VkImageUsageFlags)VK_IMAGE_USAGE_STORAGE_BIT};
+    VkImageViewCreateInfo ci = {VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+                                .pNext = &use,
+                                .image = i->image,
+                                .viewType = type,
+                                .format = storage ? mvk_linear(i->f->vk) : i->f->vk,
                                 .subresourceRange = {i->f->aspect, level < 0 ? 0 : (uint32_t)level,
                                                      level < 0 ? VK_REMAINING_MIP_LEVELS : 1, 0,
                                                      array  ? VK_REMAINING_ARRAY_LAYERS

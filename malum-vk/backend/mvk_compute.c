@@ -2,11 +2,10 @@
 #include "mvk.h"
 #include "vk_internal_exts.h"
 #include "compiler/nir/nir.h"
-#include "compiler/nir/nir_builder.h"
 
 struct kernel_key {
     struct air_vk_dispatch d;
-    uint32_t storage;
+    uint32_t storage, srgb;
 };
 struct kernel_variant {
     struct kernel_variant *next;
@@ -17,7 +16,6 @@ struct kernel_variant {
 };
 struct mfcs_pipeline {
     struct mvk_stage stage;
-    uint32_t written; /* textures */
     struct kernel_variant *variants;
     char name[128];
 };
@@ -25,12 +23,7 @@ int mfcs_init(uint32_t conn) {
     (void)conn; /* the driver opens the GPU itself */
     return mvk_open(NULL, 0);
 }
-static bool written(struct nir_builder *b, nir_intrinsic_instr *i, void *mask) {
-    (void)b;
-    if (i->intrinsic == nir_intrinsic_image_store && nir_src_is_const(i->src[0]))
-        *(uint32_t *)mask |= 1u << (nir_src_as_uint(i->src[0]) & 31);
-    return false;
-}
+
 struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t size, const char *name,
                                                   const struct mf_air_constants *constants,
                                                   const struct mfrp_linked_function *linked,
@@ -49,7 +42,7 @@ struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t si
     p->stage.nir = mf_air_to_nir_linked(NULL, bitcode, size, name, constants,
                                         (const struct mf_air_linked_function *)linked, linked_count, none,
                                         &p->stage.info, why, sizeof why);
-    if (p->stage.nir) nir_shader_intrinsics_pass(p->stage.nir, written, nir_metadata_all, &p->written);
+    mvk_stage_scan(&p->stage);
     pthread_mutex_unlock(&mvk_translator);
     free(none);
     if (p->stage.nir && p->stage.info.stage != MESA_SHADER_COMPUTE) mvk_fail(why, sizeof why, "not a kernel");
@@ -101,6 +94,7 @@ static bool build(const struct mfcs_pipeline *p, struct kernel_variant *v, nir_s
     if (s->info.shared_size > gpu.shared_size)
         return mvk_fail(err, err_size, "%u bytes of threadgroup memory, the GPU has %u", s->info.shared_size,
                         gpu.shared_size);
+    air_vk_encode_srgb(s, v->key.srgb);
     if (!air_vk_lower(s, 0, 1, v->key.storage, &v->set.layout))
         return mvk_fail(err, err_size, "%s", v->set.layout.unsupported);
     if (v->set.layout.simd) return mvk_fail(err, err_size, "SIMD-group functions are not supported yet");
@@ -154,7 +148,11 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
     if (!p) return mvk_fail(err, err_size, "no pipeline");
     if (p->stage.info.tile_rt_mask)
         return mvk_fail(err, err_size, "%s: tile functions are not supported yet", p->name);
-    if (!local[0] || !local[1] || !local[2] || (uint64_t)local[0] * local[1] * local[2] > gpu.threads)
+    bool fits = true;
+    for (unsigned i = 0; i < 3; i++)
+        fits &=
+            local[i] && local[i] <= gpu.threads && local[i] <= gpu.group[i]; /* so the product fits, too */
+    if (!fits || (uint64_t)local[0] * local[1] * local[2] > gpu.threads)
         return mvk_fail(err, err_size, "%s: a threadgroup of %u x %u x %u", p->name, local[0], local[1],
                         local[2]);
     if (p->stage.info.imageblock_pixel_bytes && (b->imageblock_width > 1024 || b->imageblock_height > 1024))
@@ -169,6 +167,9 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
         if (grid && grid[i] % local[i]) key.d.uneven = true;
     }
     if (!count[0] || !count[1] || !count[2]) return 1;
+    if (count[0] > gpu.groups[0] || count[1] > gpu.groups[1] || count[2] > gpu.groups[2])
+        return mvk_fail(err, err_size, "%s: %u x %u x %u threadgroups", p->name, count[0], count[1],
+                        count[2]);
     if (p->stage.info.imageblock_pixel_bytes) {
         key.d.imageblock[0] = b->imageblock_width;
         key.d.imageblock[1] = b->imageblock_height;
@@ -181,6 +182,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
         key.d.threadgroup_length[i] = b->threadgroup_length[i];
     }
     key.storage = mvk_storage_mask(&p->stage.info, b->buffers);
+    key.srgb = mvk_srgb_mask(&p->stage, b->textures);
     const struct kernel_variant *v = variant(p, &key, err, err_size);
     if (!v) return 0;
     struct mvk_use u;
@@ -236,7 +238,7 @@ uint32_t mfcs_pipeline_tile_rt_mask(const struct mfcs_pipeline *p) {
     return p ? p->stage.info.tile_rt_mask : 0;
 }
 uint32_t mfcs_pipeline_tex_write_mask(const struct mfcs_pipeline *p) {
-    return p ? p->written : 0;
+    return p ? p->stage.written : 0;
 }
 void mfcs_pipeline_set_exact_sampling(struct mfcs_pipeline *p, uint32_t mask) {
     (void)p, (void)mask; /* the A690 filters these formats in more than 16 bits */

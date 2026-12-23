@@ -130,7 +130,33 @@ static void released(void) {
     mfrp_pipeline_destroy(pl);
     if (why[0]) printf("  %s\n", why);
 }
+/* Sizes whose products do not fit in 32 or 64 bits */
+static void huge_kernels(void) {
+    static const struct {
+        const char *what, *function;
+        uint32_t local[3], groups[3], block[2], length;
+    } k[] = {
+        {"a threadgroup of 2^66 threads", "k_atomic", {1u << 22, 1u << 22, 1u << 22}, {1, 1, 1}, {0}, 128},
+        {"a threadgroup of 2^64 threads", "k_atomic", {1u << 31, 1u << 31, 4}, {1, 1, 1}, {0}, 128},
+        {"4 GiB of threadgroup buffer", "k_atomic", {8, 1, 1}, {1, 1, 1}, {0}, UINT32_MAX - 7},
+        {"an imageblock of 2^32 pixels", "k_imageblock", {16, 16, 1}, {1, 1, 1}, {65536, 65536}, 0},
+        {"an imageblock of 16 MiB", "k_imageblock", {16, 16, 1}, {1, 1, 1}, {1024, 1024}, 0},
+        {"more threadgroups than the GPU counts", "k_atomic", {8, 1, 1}, {UINT32_MAX, 1, 1}, {0}, 128}};
+    for (unsigned i = 0; i < sizeof k / sizeof *k; i++) {
+        char why[300] = "";
+        size_t size;
+        const void *air = metal_bitcode(k[i].function, &size);
+        struct mfcs_pipeline *p = mfcs_pipeline_create(air, size, k[i].function, NULL, why, sizeof why);
+        struct mfcs_bindings b = {.imageblock_width = k[i].block[0], .imageblock_height = k[i].block[1]};
+        b.threadgroup_length[0] = k[i].length;
+        expect(p != NULL, k[i].function);
+        expect(p && !mfcs_dispatch(p, &b, k[i].groups, k[i].local, NULL, why, sizeof why) && why[0],
+               k[i].what);
+        mfcs_pipeline_destroy(p);
+    }
+}
 unsigned checks(void) {
+    huge_kernels();
     padded_stencil();
     levels();
     dont_care();

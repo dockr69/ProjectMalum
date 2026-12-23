@@ -30,6 +30,8 @@ static bool translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *
             mf_air_to_nir_linked(NULL, d->fs_bitcode, d->fs_size, d->fs_name, constants(d->fs_constants, &c),
                                  (const struct mf_air_linked_function *)d->fs_linked, d->fs_linked_count,
                                  vary, &p->stage[1].info, err, err_size);
+    mvk_stage_scan(&p->stage[0]);
+    mvk_stage_scan(&p->stage[1]);
     pthread_mutex_unlock(&mvk_translator);
     free(vary);
     return p->stage[0].nir && (p->stage[1].nir || !d->fs_bitcode || !d->rasterization_enabled);
@@ -165,6 +167,7 @@ static bool build(const struct mfrp_pipeline *p, struct mvk_variant *v, nir_shad
         uint32_t n = 0;
         if (p->stage[i].nir) {
             nir[i] = nir_shader_clone(NULL, p->stage[i].nir);
+            air_vk_encode_srgb(nir[i], v->key.srgb[i]);
             if (!air_vk_lower(nir[i], i, 1, v->key.storage[i], &v->set[i].layout))
                 return mvk_fail(err, err_size, "%s", v->set[i].layout.unsupported);
             n = air_vk_bindings(&v->set[i].layout, stages[i], b);

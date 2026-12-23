@@ -130,3 +130,17 @@ VkFormat mvk_vertex_format(uint32_t mtl, unsigned wants) {
     return mtl < 56 ? k[mtl][wants] : VK_FORMAT_UNDEFINED;
 #undef F
 }
+VkFormat mvk_linear(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_SRGB:
+        return VK_FORMAT_R8_UNORM;
+    case VK_FORMAT_R8G8_SRGB:
+        return VK_FORMAT_R8G8_UNORM;
+    case VK_FORMAT_R8G8B8A8_SRGB:
+        return VK_FORMAT_R8G8B8A8_UNORM;
+    case VK_FORMAT_B8G8R8A8_SRGB:
+        return VK_FORMAT_B8G8R8A8_UNORM;
+    default:
+        return f;
+    }
+}

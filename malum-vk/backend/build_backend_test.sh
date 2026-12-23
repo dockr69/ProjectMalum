@@ -15,9 +15,11 @@ python3 -I "$T/link_lavapipe.py" "$WORK/build-lvp" "$O/backend_test" "$("$LLVM_C
     -I "$HERE" -I "$T" -I "$REPO/malum-air2v3d/runtime" -I "$REPO/malum-metal/v3d" \
     "$HERE"/mvk_*.c "$HERE/test/main.c" "$HERE/test/checks.c" "$HERE/test/scenes.c" "$HERE/test/metal.m" \
     "$T/air_vk.c" "$T/air_vk_compute.c" "$T/air_vk_options_lvp.c" "$REPO/malum-air2v3d/runtime/air2nir.c" "$PASSES"
+R="$REPO/malum-air2v3d/runtime"
+SHADERS="$HERE/test/shaders.metal:$R/mfcs_copy_bytes.metal:$R/mfcs_fill_buffer.metal:$R/mfcs_mip.metal"
 pids=() rc=0
 for i in 0 1 2 3 4 5 6 7; do
-    "$O/backend_test" "$HERE/test/shaders.metal" ${VERBOSE:+-v} -p $i/8 "$@" > "$O/$i.log" 2>&1 &
+    "$O/backend_test" "$SHADERS" ${VERBOSE:+-v} -p $i/8 "$@" > "$O/$i.log" 2>&1 &
     pids+=($!)
 done
 for p in "${pids[@]}"; do wait "$p" || rc=1; done

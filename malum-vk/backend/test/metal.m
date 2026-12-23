@@ -2,6 +2,10 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #include "scene.h"
+#include "mfcs_copy_bytes_air.h"
+#include "mfcs_fill_buffer_air.h"
+#include "mfcs_mip3d_air.h"
+#include "mfcs_mip_air.h"
 
 static id<MTLDevice> dev;
 static id<MTLCommandQueue> queue;
@@ -14,13 +18,29 @@ bool metal_open(const char *shaders) {
     dev = MTLCreateSystemDefaultDevice();
     queue = [dev newCommandQueue];
     NSError *e = nil;
-    NSString *src = [NSString stringWithContentsOfFile:@(shaders) encoding:NSUTF8StringEncoding error:&e];
+    NSMutableString *src = [NSMutableString new];
+    for (NSString *path in [@(shaders) componentsSeparatedByString:@":"]) {
+        NSString *t = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:&e];
+        if (!t) return fprintf(stderr, "%s: %s\n", path.UTF8String, e.localizedDescription.UTF8String), false;
+        [src appendString:t];
+    }
     MTLCompileOptions *o = [MTLCompileOptions new];
     if (src) library = [dev newLibraryWithSource:src options:o error:&e];
     if (!library) fprintf(stderr, "%s: %s\n", shaders, e.localizedDescription.UTF8String);
     return library != nil;
 }
 const void *metal_bitcode(const char *function, size_t *size) {
+    /* the plug-in's own kernels: the bytes it carries, against what Apple's compiler makes of their source */
+    static const struct {
+        const char *name;
+        const unsigned char *air;
+        size_t size;
+    } own[] = {{MFCS_COPY_KERNEL, kMfcsCopyAir, sizeof kMfcsCopyAir},
+               {MFCS_FILL_KERNEL, kMfcsFillAir, sizeof kMfcsFillAir},
+               {MFCS_MIP_KERNEL, kMfcsMipAir, sizeof kMfcsMipAir},
+               {MFCS_MIP3D_KERNEL, kMfcsMip3DAir, sizeof kMfcsMip3DAir}};
+    for (unsigned i = 0; i < 4; i++)
+        if (!strcmp(function, own[i].name)) return *size = own[i].size, own[i].air;
     static NSMutableDictionary<NSString *, NSData *> *all;
     if (!all) all = [NSMutableDictionary new];
     NSData *d = all[@(function)];
