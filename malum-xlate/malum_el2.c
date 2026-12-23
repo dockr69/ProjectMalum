@@ -86,6 +86,10 @@ uint8_t el2_stacks[MAX_CPUS][EL2_STACK_SIZE] __attribute__((aligned(16)));
 #define HCR_TID1 (1ULL << 16)
 #define HCR_TIDCP (1ULL << 20)
 #define HCR_RW    (1ULL << 31)
+#ifdef TARGET_Q8B
+#define HCR_APK   (1ULL << 40)
+#define HCR_API   (1ULL << 41)
+#endif
 
 #define MALUM_HVC_EL0_UNHANDLED 0x77770001ULL
 #define MALUM_HVC_EL0_TIER1 0x77770002ULL
@@ -604,6 +608,12 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     /* Trap AIDR_EL1/REVIDR_EL1 reads (TID1) so EL1 sees the AIDR bits the vma2 kernel's
      * static_if init checks before it lets exec accept x86_64 (Rosetta 2). */
     hcr |= HCR_TID1;
+#endif
+#ifdef TARGET_Q8B
+    /* macOS's arm64e userland uses PAuth instructions outside the HINT space. A core without FEAT_PAuth raises UNDEF
+     * and the EL1 shim emulates them; the A78C/X1C have it, so with API = 0 they would trap here instead. Let them
+     * run: with SCTLR_EL1.EnIA/EnIB/EnDA/EnDB clear (q8b_kernel.patch_pauth_off) they neither sign nor check. */
+    hcr |= HCR_APK | HCR_API;
 #endif
 #ifdef TARGET_PI5
     /* Each PSCI CPU_ON must inherit the same counter rate as the packed Apple DeviceTree. */
