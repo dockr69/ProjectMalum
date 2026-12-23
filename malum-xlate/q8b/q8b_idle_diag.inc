@@ -1,12 +1,13 @@
 /* Q8B EL2 stub, diagnostic builds only (build_q8b.py --idle-diag): says where XNU hangs.
- * 1. EL2's own timer interrupts XNU every few seconds, whatever XNU masks, and prints where it is.
+ * 1. EL2's own timer stops XNU every millisecond from four seconds on, whatever XNU masks, and prints where it is.
  * 2. XNU's idle WFI traps here (HCR_EL2.TWI) and is waited out by polling. If its virtual timer expired a second
  * ago, or nothing at all happened for ten, the state of the timer and the interrupt controller is printed.
  * Included by malum_el2.c after the console; needs the GIC relay. */
 #define IDLE_DIAG_REPORTS 4U
-#define SAMPLE_REPORTS 30U
-#define SAMPLE_SECONDS 2ULL
-#define SAMPLE_FRAMES 14U
+#define STEP_START_MS 4000ULL
+#define STEP_US 1000ULL
+#define STEP_REPORTS 20000U
+#define STEP_FRAMES 5U
 
 static uint32_t g_idle_reports;
 
@@ -60,10 +61,20 @@ static void idle_diag_wfi(TrapFrame *tf) {
     tf->elr += 4;
 }
 
-static void sample_arm(void) {
+/* Milliseconds in ticks of the system counter. */
+static uint64_t hz_of(uint64_t ms) {
     uint64_t hz;
     __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-    __asm__ volatile("msr cnthp_tval_el2, %0\n msr cnthp_ctl_el2, %1\n isb" ::"r"(hz * SAMPLE_SECONDS), "r"(1ULL));
+    return hz * ms / 1000ULL;
+}
+
+static void step_hex(uint64_t v) {
+    uart_putc(' ');
+    for (int s = 28; s >= 0; s -= 4) uart_putc("0123456789abcdef"[(v >> s) & 15ULL]);
+}
+
+static void sample_arm(uint64_t ticks) {
+    __asm__ volatile("msr cnthp_tval_el2, %0\n msr cnthp_ctl_el2, %1\n isb" ::"r"(ticks), "r"(1ULL));
 }
 
 /* Physical address of an EL1 kernel address, 0 if it is not mapped. */
@@ -81,47 +92,30 @@ static int sample_read64(uint64_t va, uint64_t *v) {
     return 1;
 }
 
-/* INTID 26, EL2's timer: where XNU is, its last EL1 exception and its call chain. */
+/* INTID 26, EL2's timer: from STEP_START_MS on XNU runs STEP_US at a time, and each stop prints the low halves of
+ * its PC and return addresses. If the CPU hangs, the last line is at most STEP_US of XNU's time before it. */
 static void sample_print(const TrapFrame *tf) {
-    static uint32_t reports;
-    if (reports++ >= SAMPLE_REPORTS) {
-        __asm__ volatile("msr cnthp_ctl_el2, xzr\n isb");
-        return;
+    static uint32_t steps;
+    static uint64_t last_pc;
+    uint64_t par, next, lr, fp = tf->x[29];
+    if (++steps > STEP_REPORTS) return;
+    if (tf->elr != last_pc) {
+        __asm__ volatile("mrs %0, par_el1" : "=r"(par));
+        con_lock();
+        uart_puts("\n~");
+        step_hex(tf->elr);
+        step_hex(tf->x[30]);
+        for (uint32_t i = 0; i < STEP_FRAMES && sample_read64(fp, &next) && sample_read64(fp + 8ULL, &lr); ++i) {
+            step_hex(lr);
+            if (next <= fp) break;
+            fp = next;
+        }
+        uart_puts("\n");
+        con_unlock();
+        __asm__ volatile("msr par_el1, %0" ::"r"(par));
+        last_pc = tf->elr;
     }
-    uint64_t esr, elr, far, par;
-    __asm__ volatile("mrs %0, esr_el1" : "=r"(esr));
-    __asm__ volatile("mrs %0, elr_el1" : "=r"(elr));
-    __asm__ volatile("mrs %0, far_el1" : "=r"(far));
-    __asm__ volatile("mrs %0, par_el1" : "=r"(par));
-    con_lock();
-    uart_puts("\n" EL2_TAG "SAMPLE PC=");
-    uart_hex(tf->elr);
-    uart_puts(" SPSR=");
-    uart_hex(tf->spsr);
-    uart_puts(" EL1: ESR=");
-    uart_hex(esr);
-    uart_puts(" ELR=");
-    uart_hex(elr);
-    uart_puts(" FAR=");
-    uart_hex(far);
-    uart_puts("\n" EL2_TAG "SAMPLE x0-x3, x8=");
-    for (uint32_t i = 0; i < 5u; ++i) {
-        uart_hex(tf->x[i < 4u ? i : 8u]);
-        uart_puts(" ");
-    }
-    uart_puts("\n" EL2_TAG "SAMPLE LR=");
-    uart_hex(tf->x[30]);
-    uint64_t fp = tf->x[29], next, lr;
-    for (uint32_t i = 0; i < SAMPLE_FRAMES && sample_read64(fp, &next) && sample_read64(fp + 8ULL, &lr); ++i) {
-        uart_puts(" ");
-        uart_hex(lr);
-        if (next <= fp) break;
-        fp = next;
-    }
-    uart_puts("\n");
-    con_unlock();
-    __asm__ volatile("msr par_el1, %0" ::"r"(par));
-    sample_arm();
+    sample_arm(hz_of(1ULL) * STEP_US / 1000ULL);
 }
 
 /* Fires EL2's timer after 10 ms with interrupts masked and reports whether the CPU sees it (ISR_EL1.I). */
@@ -146,54 +140,11 @@ static int irq_self_test(const char *what, uint64_t cpu) {
     return (isr & 0xc0ULL) != 0;
 }
 
-#define DIAG_WAIT_SECONDS 14ULL
-
-/* Reads one word of every 16 KiB page XNU gets and writes it back: a page the firmware protects stops the board
- * here, with the last printed GiB and one dot per 128 MiB, and not somewhere inside XNU. */
-static void diag_touch_memory(void) {
-    const uint64_t end = g_handoff.phys_base + g_handoff.mem_size;
-    uart_puts(EL2_TAG "MEMTEST from ");
-    uart_hex(g_handoff.phys_base);
-    uart_puts(" to ");
-    uart_hex(end);
-    for (uint64_t pa = g_handoff.phys_base; pa < end; pa += 0x4000ULL) {
-        if (pa == g_handoff.phys_base || !(pa & 0x3fffffffULL)) {
-            uart_puts("\n" EL2_TAG "MEMTEST ");
-            uart_hex(pa);
-            uart_puts(" ");
-        }
-        if (!(pa & 0x7ffffffULL)) uart_putc('.');
-        volatile uint64_t *p = (volatile uint64_t *)pa;
-        *p = *p;
-        __asm__ volatile("dsb sy");
-    }
-    uart_puts("\n" EL2_TAG "MEMTEST done\n");
-}
-
-/* Waits past the 10 s after ExitBootServices at which the board stopped, to tell a time limit from XNU's doing. */
-static void diag_wait(void) {
-    uint64_t hz, start, now;
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
-    __asm__ volatile("isb\n mrs %0, cntpct_el0" : "=r"(start));
-    for (uint64_t s = 1; s <= DIAG_WAIT_SECONDS; ++s) {
-        do {
-            __asm__ volatile("isb\n mrs %0, cntpct_el0" : "=r"(now));
-        } while (now - start < s * hz);
-        uart_puts(EL2_TAG "WAIT s=");
-        uart_hex(s);
-        uart_puts("\n");
-    }
-}
-
 /* Before XNU: does the GIC deliver at all? */
 static void diag_start(uint64_t cpu) {
     mq8b_vgic_enable_hyp_timer((uint32_t)cpu);
     con_lock();
     irq_self_test("before XNU", cpu);
-    if (cpu == 0) {
-        diag_touch_memory();
-        diag_wait();
-    }
     con_unlock();
-    sample_arm();
+    sample_arm(hz_of(STEP_START_MS));
 }
