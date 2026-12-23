@@ -187,8 +187,11 @@ static int malum_surface_kind(MalumV3DTexture *t) {
             const char *suffix = n + 3;
             while (*suffix >= '0' && *suffix <= '9')
                 ++suffix;
-            if (suffix != n + 3 && (strcmp(suffix, ":CaptureSurface") == 0 || strstr(suffix, ":DisplayStream") == suffix))
-                kind = 2;
+            static const char kStream[] = ":DisplayStream";
+            size_t same = 0;
+            while (kStream[same] && suffix[same] == kStream[same])
+                ++same;
+            if (suffix != n + 3 && (strcmp(suffix, ":CaptureSurface") == 0 || !kStream[same])) kind = 2;
         }
         t->_rvSurfKind = kind;
         if (t->_rvSurfKind == 1) gRvSeenCaFramebuffer = 1;
