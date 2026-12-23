@@ -88,7 +88,8 @@ your own machines.
 - gives the disk and all three partitions new GUIDs, so two drives from one base don't share a
   `root=PARTUUID=`. `--keep-guids` keeps the base's;
 - writes BOOT as FAT32 in Python (`fat32.py`, no mounting, no root) with the kernel, armstub,
-  `config.txt`, device trees, a `cmdline.txt` naming the new APFS partition and the receipt.
+  `config.txt`, device trees, a `cmdline.txt` naming the new APFS partition, the receipt and
+  `.metadata_never_index`, which keeps Spotlight from indexing BOOT when it is mounted.
   `--boot-from-base` reuses the base image's boot files instead of `--kernel`/`--armstub`/`--config`;
 - reads it all back: GPT, BOOT contents, both containers and the xART role.
 
@@ -240,10 +241,18 @@ checks that the disk is still the same one (size and a fingerprint of model, ser
 before and after unmounting and again after opening it. On Linux it also opens the disk with
 `O_EXCL`, which fails if anything has it mounted, and checks that `/dev/<disk>` is the device
 `lsblk` described. It writes only the parts of the image that hold data, plus both partition tables,
-the whole BOOT partition and the APFS checkpoint areas. It writes the primary partition table last,
+the whole BOOT partition and the APFS checkpoint areas. A block that APFS uses may be all zeros and
+so a hole in the image; the installer reads APFS's free-space bitmaps and writes those blocks too, so
+that old data doesn't show up inside a file. If it can't read a container's bitmaps, it says so and
+writes that whole partition. It writes the primary partition table last,
 so a drive whose write was interrupted has no valid primary table and won't boot. On Linux it
-drops the page cache before reading back, so the check reads the drive. `--skip-verify` skips the
+drops the page cache before reading back, so the check reads the drive. If the read-back fails, both
+partition tables are cleared again. `--skip-verify` skips the
 read-back. `--keep-image` keeps the work image in the cache after writing.
+
+A local packed base goes straight into the `--out` image, and its SHA-256 is known only at the end; if
+it's wrong the image is deleted. With `--disk` or `--boot-from-base` the base is unpacked into the cache
+and checked first, and stays there for the next run.
 
 ## Resuming and cleaning up
 

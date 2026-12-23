@@ -45,13 +45,26 @@ struct mf_bo {
     bool shared_read;   /* render wrapper only, all bindings proven read-only on an owned BO */
     bool binning;    /* render wrapper only: a vertex stage reads it, while the job before may still render */
     bool gpu_writes; /* wrapper of a queued compute job only: the job stores to it */
+    /* compute binding only: the job uses no other bytes of the BO through it (GPU address; 0 bytes: unknown) */
+    uint32_t touch_va, touch_bytes;
     char name[32];
     uint32_t surface_id; /* IOSurface aliases can have distinct GPU handles. */
+    uint32_t alias;      /* the IOSurface behind it, in any process; 0: none */
+    /* Render wrappers only, for passes that are kept back (mfrp_pass_resume). */
+    bool copied;               /* only a texture copy reads it, never a draw */
+    bool noted, read_whole;    /* read_lo..read_hi is known for this part / not for an earlier one */
+    uint16_t part;             /* the part of the pass that used it last */
+    uint64_t read_lo, read_hi; /* the bytes the draws read (mfrp_pass_note_range) */
 };
 
 /* Mirrors struct drm_v3d_submit_cl (Linux include/uapi/drm/v3d_drm.h) so the
  * kernel interface can follow the Linux uAPI one-to-one. */
 #define MF_MAX_JOB_BOS 64
+/* a range of GPU addresses */
+struct mf_touch {
+    uint32_t va, bytes;
+};
+
 struct mf_submit_cl {
     uint32_t bcl_start, bcl_end; /* bcl_start == bcl_end: no binning job */
     uint32_t rcl_start, rcl_end;
@@ -60,6 +73,7 @@ struct mf_submit_cl {
     uint32_t bo_handles[MF_MAX_JOB_BOS];
     uint32_t bo_handle_count;
     uint64_t bo_nosync_mask;
+    uint64_t bo_reads_mask;     /* the job cannot write these: no cache maintenance after it. 0: not known */
     bool prefer_userspace_sync; /* v2: bypass K_V2_FLAG_CACHE_SYNC for large mapped no_sync BOs */
 };
 
@@ -81,6 +95,24 @@ static inline bool mf_render_needs_wait(const struct mf_submit_cl *next, const s
     return false;
 }
 
+/* struct mf_gpu_submit and mf_gpu_pass in mfcs.h and mfws.h: on this back end a job for the queue and
+ * a pass's job before mf_job_end. Only these four change the type. */
+struct mf_job;
+struct mf_gpu_pass;
+struct mf_gpu_submit;
+static inline const struct mf_gpu_submit *mf_submit_to_gpu(const struct mf_submit_cl *s) {
+    return (const struct mf_gpu_submit *)s;
+}
+static inline const struct mf_submit_cl *mf_submit_from_gpu(const struct mf_gpu_submit *s) {
+    return (const struct mf_submit_cl *)s;
+}
+static inline const struct mf_gpu_pass *mf_job_to_gpu(const struct mf_job *job) {
+    return (const struct mf_gpu_pass *)job;
+}
+static inline const struct mf_job *mf_job_from_gpu(const struct mf_gpu_pass *pass) {
+    return (const struct mf_job *)pass;
+}
+
 /* Mirrors struct drm_v3d_submit_tfu (v71 layout). */
 struct mf_submit_tfu {
     uint32_t icfg, iia, iis, ica, iua, ioa, ios, coef[4];
@@ -98,6 +130,7 @@ struct mf_submit_csd {
     uint32_t bo_handle_count;
     uint64_t bo_pre_nosync_mask;
     uint64_t bo_post_nosync_mask;
+    struct mf_touch bo_touch[MF_MAX_JOB_BOS]; /* cache maintenance of these bytes only (0 bytes: all) */
 };
 
 struct mf_backend_ops {
@@ -112,6 +145,8 @@ struct mf_backend_ops {
     /* GET_PARAM; returns false if unsupported. 'param' is DRM_V3D_PARAM_*. */
     bool (*get_param)(void *ctx, uint32_t param, uint64_t *value);
 };
+/* Tests: run mfcs.h on any of these instead of a connection (mfcs_init). */
+int mfcs_init_backend(const struct mf_backend_ops *ops, void *backend);
 
 /* ------------------------------------------------------------------------ */
 /* Device                                                                   */
@@ -535,6 +570,7 @@ struct mf_job {
     /* SUPERTILE_COORDINATES packets emitted vs the complete grid, all layers. */
     uint32_t perf_st_emit, perf_st_grid;
     uint32_t bb_x0, bb_y0, bb_x1, bb_y1;
+    struct mf_rect last_clip; /* clip window of the last draw */
     /* tilecover: with 'tile_cover', mf_job_cover reports each draw's rectangles, and mf_job_end
     * leaves out the supertiles no draw touches and does not load the ones a draw overwrites entirely.
     * One bit per supertile, row by row. Used only when every draw was reported. */
@@ -553,6 +589,9 @@ struct mf_job {
     bool general;
     uint32_t nrt; /* slots 0..nrt-1 (some may be empty) */
     struct mf_rt_target rt[MF_MAX_RTS];
+    /* a general single-sample job that stores all of target 0 stores it here too, in the layout the
+     * TMU samples (bo NULL: no). Same size and format. */
+    struct mf_surface rt0_copy;
     /* 4x multisampled tile buffer (general passes): rasterises the four standard sample
     * positions (Metal's: (0.375, 0.125), (0.875, 0.375), (0.125, 0.625), (0.625, 0.875)), keeps
     * every sample of every target and of depth/stencil; loads and stores move all samples
@@ -595,6 +634,12 @@ bool mf_job_begin_targets_layers(struct mf_device *dev, struct mf_job *job, stru
 
 bool mf_job_begin(struct mf_device *dev, struct mf_job *job, const struct mf_surface *color,
                   enum mf_load_action load, const float clear_color[4]);
+/* The next draws come from another render pass that goes on in this job: what the draws so far left in
+ * the binner's state, and later ones only set when they use it, is as at the start of a job. */
+void mf_job_new_part(struct mf_job *job);
+/* Before mf_job_end: target 0 goes to 'dst' (UIF) as well. False: this job does not write every pixel of
+ * it, or dst does not fit; nothing changed. */
+bool mf_job_copy_rt0(struct mf_job *job, const struct mf_surface *dst);
 /* pixel rectangles (x1, y1 exclusive) of the draw just encoded. 'touch' holds every pixel the draw can
  * write; each 'full' rectangle is written completely, with every channel, whatever was there before. */
 void mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,

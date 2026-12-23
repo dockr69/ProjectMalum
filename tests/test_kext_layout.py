@@ -366,6 +366,16 @@ class TestKextLayout(unittest.TestCase):
             self.assertNotIn("malum_trap_census_abi", text, src)
         self.assertNotIn("malum_pi5_entry.cpp", m.FAR_TEXT_SOURCES)
 
+    def test_q8b_far_bss_goes_to_rw2(self):
+        m = self.mod
+        self.assertLessEqual(set(m.FAR_BSS_SOURCES_Q8B), set(m.SOURCES_Q8B))
+        ld = m.generate_linker_script(Path("/tmp/kpi.ld"), entry="malum_q8b_before_find_bsd_root",
+                                      far_bss_sources=m.FAR_BSS_SOURCES_Q8B)
+        self.assertEqual(ld.count("*/q8b_adsp_probe.o(.bss*)"), 1)
+        self.assertNotIn("display_bcm2712.o", ld)
+        self.assertEqual(m.generate_linker_script(Path("/tmp/kpi.ld")),
+                         m.generate_linker_script(Path("/tmp/kpi.ld"), far_bss_sources=m.FAR_BSS_SOURCES))
+
     def test_linker_script_places_far_sections_once(self):
         m = self.mod
         for brk in (False, True):

@@ -306,6 +306,18 @@ class TestGicFromFdt(HarnessTestCase):
             with self.subTest(reason.strip()):
                 self.assertEqual(self.gic(root, blob), f"ERR {reason.strip()}")
 
+    def test_redistributor_is_the_second_reg_entry(self) -> None:
+        props = [("compatible", b"qcom,gic\0arm,gic-v3\0"),
+                 ("reg", cells(0, 0x17A00000, 0, 0x10000, 0, 0x17A60000, 0, 0x100000))]
+        intc = ("interrupt-controller@17a00000", props, [])
+        soc = ("soc@0", [("ranges", b""), ("#address-cells", cells(2)), ("#size-cells", cells(2))], [intc])
+        root = ("", [("#address-cells", cells(2)), ("#size-cells", cells(2))], [soc])
+        path = self.tmp / "gicr.dtb"
+        path.write_bytes(fdt_blob(root))
+        self.assertEqual(self.run_harness("gicr", str(path)), "0x17a60000+0x100000")
+        path.write_bytes(fdt_blob(self.board()))  # GICD only
+        self.assertEqual(self.run_harness("gicr", str(path)), "ERR GICv3 node has no redistributor reg")
+
     def test_truncated_structures_are_rejected(self) -> None:
         good = bytearray(fdt_blob(self.board()))
         size_struct = struct.unpack_from(">I", good, 36)[0]
@@ -864,3 +876,23 @@ class TestQemuSmoke(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+
+class TestGicrCovers(HarnessTestCase):
+    """mq8b_gicr_covers: the bundle's redistributor range (the stub's GIC relay writes there) must lie inside the one
+    the firmware describes, or the relay pokes memory that is not the GIC."""
+
+    def covers(self, fw: tuple[int, int], bundle: tuple[int, int]) -> str:
+        return self.run_harness("gicrcover", *(hex(v) for v in (*fw, *bundle)))
+
+    def test_q8b_values_match(self) -> None:
+        self.assertEqual(self.covers((0x17A60000, 0x100000), (0x17A60000, 0x100000)), "OK")
+        self.assertEqual(self.covers((0x17A60000, 0x100000), (0x17A60000, 0x20000)), "OK")
+
+    def test_mismatches(self) -> None:
+        msg = "ERR the bundle's GICR range is not inside the firmware's"
+        self.assertEqual(self.covers((0x17A60000, 0x100000), (0x17A80000, 0x100000)), msg)
+        self.assertEqual(self.covers((0x17A60000, 0x100000), (0x17A40000, 0x20000)), msg)
+        self.assertEqual(self.covers((0xFFFFFFFFFFFF0000, 0x10000), (0xFFFFFFFFFFFF0000, 0x20000)), msg)
+        self.assertEqual(self.covers((0x17A60000, 0), (0x17A60000, 0)), "ERR empty GICR range")

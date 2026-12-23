@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Build a signed universal Metal plug-in."""
+import argparse
 import os
 import platform
 import sys
@@ -195,20 +196,15 @@ def build_slices(arm64: Path, binary: Path) -> None:
         raise ValueError(f"Unexpected Metal architectures: {arches.strip()}")
 
 
-def main() -> None:
-    if (sys.platform, platform.machine()) != ("darwin", "arm64"):
-        raise SystemExit("MalumV3DMetal requires an Apple silicon Mac with Xcode. See malum-metal/README.md.")
-    if any(c.isspace() for c in str(PROJECT)):
-        raise SystemExit("Mesa compiler flags require a repository path without whitespace.")
-    inputs = Path(os.environ.get("MALUM_GRAPHICS_INPUTS", PROJECT / "build/downloads")).resolve()
-    if not (inputs / "mesa-26.3.2.tar.xz").is_file():
-        raise SystemExit(f"Missing {inputs}/mesa-26.3.2.tar.xz. See malum-metal/README.md.")
-    if os.environ.get("MALUM_GRAPHICS_DIAGNOSTICS", "0") not in {"0", "1"}:
-        raise SystemExit("MALUM_GRAPHICS_DIAGNOSTICS must be 0 or 1")
-    env = dict(os.environ, MALUM_GRAPHICS_INPUTS=str(inputs))
-    for script in ("mesa/build.sh", "build_graphics.sh"):
-        subprocess.run(["bash", GRAPHICS / script], cwd=PROJECT, env=env, check=True)
-    SCRATCH.mkdir(parents=True, exist_ok=True)
+def missing_symbols(binary: Path) -> list[str]:
+    """What nothing defines. Mesa's tables name every Vulkan function weakly, also those a driver does not have."""
+    listing = subprocess.check_output(["xcrun", "nm", "-m", "-u", binary], text=True)
+    return [line.split()[-3] for line in listing.splitlines()
+            if line.endswith("(dynamically looked up)") and " weak " not in f" {line} "]
+
+
+def compile_plugin(obj: Path, gpu: str = "v3d") -> None:
+    """The plug-in's own code. gpu: whose device layer it gets, the V3D's or the Vulkan back end's (malum-vk)."""
     INC.mkdir(parents=True, exist_ok=True)
     TBD.mkdir(parents=True, exist_ok=True)
     (INC / "math.h").write_text(MATH_H)
@@ -226,9 +222,6 @@ size_t strlen(const char *s);
     res_dir = subprocess.check_output([CLANG, "-print-resource-dir"], text=True).strip()
     res_inc = f"{res_dir}/include"
 
-    obj = WORK / "device.arm64.o"
-    arm64_bin = WORK / "device.arm64"
-
     subprocess.run([
         CLANG, "-target", "arm64-apple-macos15.0", "-mcpu=cortex-a76", "-x", "objective-c",
         "-nostdinc", "-I", str(INC), "-I", str(SRC_M.parent), "-isystem", res_inc,
@@ -238,7 +231,8 @@ size_t strlen(const char *s);
         "-I", str(OUT.parent / "mesa/src"),
         "-O2", "-fno-stack-protector", "-fno-builtin",
         "-DMALUM_GRAPHICS_DIAGNOSTICS=" + os.environ.get("MALUM_GRAPHICS_DIAGNOSTICS", "0"),
-        "-DMALUM_CPU_COMPOSITOR=" + os.environ.get("MALUM_CPU_COMPOSITOR", "0"),
+        "-DMALUM_CPU_COMPOSITOR=" + os.environ.get("MALUM_CPU_COMPOSITOR", "1" if gpu == "vulkan" else "0"),
+        *(["-DMALUM_GPU_VULKAN", "-DMF_GPU_VA64"] if gpu == "vulkan" else []),
         "-fobjc-runtime=macosx-15.0", "-fno-objc-arc", "-fobjc-weak",
         # LLVM 22+ emits objc_msgSend$sel / objc_msgSendClass$sel$cls stubs; lld can't
         # synthesize the class variant. Disable both to get plain objc_msgSend calls.
@@ -246,17 +240,56 @@ size_t strlen(const char *s);
         "-I", str(GRAPHICS / "compositor"), "-I", str(PROJECT / "malum-air2v3d/runtime"),
         "-c", str(SRC_M), "-o", str(obj),
     ], check=True)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--gpu", choices=("v3d", "vulkan"), default="v3d")
+    parser.add_argument("--object", type=Path, help="only compile the plug-in's own code to this file")
+    args = parser.parse_args()
+    global SCRATCH, BUNDLE
+    if args.gpu == "vulkan" and "MALUM_OUT_DIR" not in os.environ:  # the V3D's bundle has the same name
+        SCRATCH = PROJECT / "build/malum-metal-vulkan"
+        BUNDLE = SCRATCH / (NAME + ".bundle")
+    if (sys.platform, platform.machine()) != ("darwin", "arm64"):
+        raise SystemExit("MalumV3DMetal requires an Apple silicon Mac with Xcode. See malum-metal/README.md.")
+    if any(c.isspace() for c in str(PROJECT)):
+        raise SystemExit("Mesa compiler flags require a repository path without whitespace.")
+    if args.object:
+        return compile_plugin(args.object, args.gpu)
+    inputs = Path(os.environ.get("MALUM_GRAPHICS_INPUTS", PROJECT / "build/downloads")).resolve()
+    if not (inputs / "mesa-26.3.2.tar.xz").is_file():
+        raise SystemExit(f"Missing {inputs}/mesa-26.3.2.tar.xz. See malum-metal/README.md.")
+    if os.environ.get("MALUM_GRAPHICS_DIAGNOSTICS", "0") not in {"0", "1"}:
+        raise SystemExit("MALUM_GRAPHICS_DIAGNOSTICS must be 0 or 1")
+    env = dict(os.environ, MALUM_GRAPHICS_INPUTS=str(inputs))
+    for script in ("mesa/build.sh", "build_graphics.sh"):
+        subprocess.run(["bash", GRAPHICS / script], cwd=PROJECT, env=env, check=True)
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    obj = WORK / "device.arm64.o"
+    arm64_bin = WORK / "device.arm64"
+    compile_plugin(obj, args.gpu)
     # Mesa uses the SDK's libSystem and IOKit. Only emit stubs for the other dependencies.
     link_libs = [str(TBD / name) for name in TBDS]
     sdk = subprocess.check_output(["xcrun", "--sdk", "macosx", "--show-sdk-path"], text=True).strip()
     rt = Path(subprocess.check_output(["xcrun", "clang", "-print-resource-dir"], text=True).strip())
     llvm_libdir = subprocess.check_output([LLVM_CONFIG, "--libdir"], text=True).strip()
-    mfcs_libs = [str(MFCS_LIB), str(MFCS_ZSTD), "-L" + llvm_libdir] + MFCS_LLVM_LIST.read_text().split()
-    print(f"[METAL] linking the AIR compute back end (mfcs, static LLVM from {llvm_libdir})")
-    link_libs = mfcs_libs + [str(p) for p in MFWS_LIBS] + link_libs + [
-        "-syslibroot", sdk, "-framework", "IOKit", "-lexpat", "-lz", "-lc++", "-lSystem",
+    llvm = ["-L" + llvm_libdir] + MFCS_LLVM_LIST.read_text().split()
+    if args.gpu == "vulkan":
+        backend = WORK / "vulkan"
+        print("[METAL] building the Vulkan back end with Turnip")
+        subprocess.run(["bash", PROJECT / "malum-vk/plugin/build_backend.sh", backend], check=True)
+        gpu_libs = (backend / "link.args").read_text().splitlines() + llvm
+        system = ["-framework", "IOKit", "-framework", "IOSurface", "-dead_strip",
+                  "-undefined", "dynamic_lookup"]
+    else:
+        print(f"[METAL] linking the AIR compute back end (mfcs, static LLVM from {llvm_libdir})")
+        print(f"[METAL] linking the V3D back end from {GRAPHICS}")
+        gpu_libs = [str(MFCS_LIB), str(MFCS_ZSTD)] + llvm + [str(p) for p in MFWS_LIBS]
+        system = ["-framework", "IOKit"]
+    link_libs = gpu_libs + link_libs + [
+        "-syslibroot", sdk, *system, "-lexpat", "-lz", "-lc++", "-lSystem",
         str(rt / "lib" / "darwin" / "libclang_rt.osx.a")]
-    print(f"[METAL] linking the V3D back end from {GRAPHICS}")
     subprocess.run([
         LD64_LLD, "-arch", "arm64", "-platform_version", "macos", "15.0", "15.0",
         "-fixup_chains", "-bundle", "-adhoc_codesign",
@@ -264,6 +297,11 @@ size_t strlen(const char *s);
         *link_libs, "-framework", "CoreFoundation",
         "-o", str(arm64_bin),
     ], check=True)
+
+    if args.gpu == "vulkan":
+        missing = missing_symbols(arm64_bin)
+        if missing:
+            raise SystemExit("[METAL] undefined: " + " ".join(missing))
 
     # Seal the final universal bundle, including Info.plist. A thin linker
     # signature does not cover bundle metadata. Export only the signed bytes.

@@ -12,6 +12,7 @@
 #endif
 #include "nvme_q8b.hpp"
 #include "q8b_adsp_probe.hpp"
+#include "q8b_audio_kext.hpp"
 #include "q8b_cpu_accel.hpp"
 #include "shutdown_q8b.hpp"
 #include "q8b_disp_probe.hpp"
@@ -63,6 +64,7 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
 #endif
             /* USB host on the multiport DWC3 (USB-A ports): board only with malum_usb_host=1 for now */
             const bool usb_host = malum::usb_host_q8b::start();
+            (void)malum::q8b_audio::start_if_requested(display); /* silent without malum_q8b_audio=1 */
             /* NVMe write cache and xHCI DMA stopped before PSCI off/reset (halt/restart action) */
             (void)malum::shutdown_q8b::register_quiesce();
             /* Board-only GPU spike after display, NVMe, Ethernet and USB; silent without malum_gpu_spike=N */

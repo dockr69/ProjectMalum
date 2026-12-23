@@ -33,6 +33,12 @@ part, so the DP audio registers and the graph for `DISPLAY_PORT_RX_2` come from 
 Plan: ADSP start + SMEM/SMP2P/GLINK + GPR/APM from sheng, the macOS side from upstream's `hdmi_audio_engine.cpp`
 (IOAudioFamily, hardware-independent), the DP-RX graph and DP audio registers from the Radxa Linux capture.
 
+Taken so far (`malum-kext/qcom_unixnu/`, host-tested in `tests/test_qcom_unixnu.py`): `QcomSmem`, `QcomSmp2p`,
+`QcomGlink`, `ShengGpr`, with hardening changes against an ADSP that rewrites shared memory (see `PROVENANCE.md`), and
+`ShengAudioReach` unchanged. Our glue on top is `q8b_adsp_link` (up to "APM ready") and `q8b_dp_play` (the HDMI graph,
+from the board's topology file instead of the golden capture); state and open points in
+`2026-12-22-q8b-hdmi-audio-stack.md`.
+
 ## Other pieces
 
 - `breezeczz/NativeIOA2Audio`: pure-kernel `IOAudio2Device` for iOS/iPadOS 27 (`audiomxd`). Not for macOS.
@@ -49,3 +55,8 @@ All 42 forks of Cam396/ProjectMalum were fetched and compared against every upst
 not taken: `geerlingguy/pr/iomfb-skip-unchanged` (Pi 5 IOMFB compositor, not our CPU path) and
 `geerlingguy/altra-target` (an Ampere Altra UEFI target, 484 lines, earlier than our Q8B loader). The rest
 (daemon diet, NVMe queue, add-on slot, kext flags) is already upstream.
+
+Decisions: the IOMFB skip is not taken (it changes `iomfb_pi5.cpp`, which the Pi 5 build shares, needs the
+texture write generation from `fb67fd4` and a lock-seed KPI, and our CPU compositor does not bump the seed; wait
+for upstream). From the Altra loader the idea of checking the payload against the firmware was taken: our loader
+now logs whether the bundle's GICR range lies inside the firmware DT's (`G8 GICR ... MISMATCH`).

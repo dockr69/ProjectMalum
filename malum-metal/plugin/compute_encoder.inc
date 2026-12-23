@@ -38,17 +38,14 @@ static BOOL rv_cs_tex_mirror(struct mfcs_texture *mt, MalumV3DTexture *t) {
         if (!rv_create_bo(gDev.conn, len, out3)) return NO;
         mach_vm_address_t addr = 0;
         mach_vm_size_t sz = 0;
-        if (IOConnectMapMemory64(gDev.conn, (uint32_t)out3[0], mach_task_self(), &addr, &sz,
-                                 kIOMapAnywhere | 0x300u) != KERN_SUCCESS ||
-            !addr || sz < len) {
-            if (addr) IOConnectUnmapMemory64(gDev.conn, (uint32_t)out3[0], mach_task_self(), addr);
+        if (rv_gpu_bo_map(gDev.conn, (uint32_t)out3[0], &addr, &sz) != KERN_SUCCESS || !addr || sz < len) {
+            if (addr) rv_gpu_bo_unmap(gDev.conn, (uint32_t)out3[0], addr);
             uint64_t fh = out3[0];
-            IOConnectCallScalarMethod(gDev.conn, malum_request(gDev.conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL,
-                                      NULL);
+            rv_gpu_bo_release(gDev.conn, &fh);
             return NO;
         }
         t->_csMirH = (uint32_t)out3[0];
-        t->_csMirVa = (uint32_t)out3[1];
+        t->_csMirVa = (mf_gpu_va)out3[1];
         t->_csMirMap = (void *)(uintptr_t)addr;
         t->_csMirLen = len;
         if (t->_iosurface) {
@@ -67,7 +64,7 @@ static BOOL rv_cs_tex_mirror(struct mfcs_texture *mt, MalumV3DTexture *t) {
     mfrp_wait_resource(t->_csMirH);
     memcpy(t->_csMirMap, t->_contents, len);
     uint64_t sh = t->_csMirH;
-    IOConnectCallScalarMethod(gDev.conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+    rv_gpu_bo_sync(gDev.conn, &sh);
     mt->handle = t->_csMirH;
     mt->va = t->_csMirVa;
     mt->offset = 0;
@@ -353,6 +350,7 @@ MALUM_COMMAND_ERRORS("compute command encoder")
     uint32_t texMir = 0; /* bit i: texture i runs from its host-memory mirror */
     char emsg[320];
     emsg[0] = 0;
+    rv_set_cleaning();
     if (!b) {
         snprintf(emsg, sizeof(emsg), "out of memory");
         goto fail;
@@ -378,7 +376,8 @@ MALUM_COMMAND_ERRORS("compute command encoder")
             b->buffers[i].bytes_len = (uint32_t)_csBytesLen[i];
         } else if (_boundBufs[i]) {
             MalumV3DBuffer *bb = _boundBufs[i];
-            uint32_t bh = 0, bva = 0;
+            uint32_t bh = 0;
+            mf_gpu_va bva = 0;
             if (!rv_buf_gpu(bb, &bh, &bva)) {
                 snprintf(emsg, sizeof(emsg), "buffer %d (%lu bytes) has no GPU memory", i,
                          (unsigned long)bb->_length);
@@ -389,6 +388,7 @@ MALUM_COMMAND_ERRORS("compute command encoder")
             b->buffers[i].owned_bo = rv_owned_buffer(bb);
             b->buffers[i].va = bva;
             b->buffers[i].offset = (uint32_t)_boundOffs[i];
+            if (i < 2) b->buffers[i].touch_bytes = _rvTouch[i];
             b->buffers[i].size = _boundOffs[i] < bb->_length ? (uint32_t)(bb->_length - _boundOffs[i]) : 0;
         }
     }
@@ -397,7 +397,8 @@ MALUM_COMMAND_ERRORS("compute command encoder")
         if (!t) continue;
         struct mfcs_texture *mt = &b->textures[i];
         if (t->_parentBuf) {
-            uint32_t bh = 0, bva = 0;
+            uint32_t bh = 0;
+            mf_gpu_va bva = 0;
             if (rv_buf_gpu(t->_parentBuf, &bh, &bva)) rv_mirror_note(&mir, t->_parentBuf);
             mt->handle = bh;
             mt->va = bva;
@@ -429,6 +430,7 @@ MALUM_COMMAND_ERRORS("compute command encoder")
         mt->pitch = (uint32_t)t->_pitch;
         mt->pixel_format = (uint32_t)t->_pixelFormat;
         mt->surface_id = rv_ws_surface_id(t); /* compute and render share the tiled texture cache */
+        mt->alias = rv_surface_alias(t);
         mt->swizzle = t->_rvSwizzle;          /* what the kernel's reads and samples return */
         mt->kind = t->_rvKind;                /* RV_TEX_* = MFCS_TEX_* */
         mt->layers = (uint32_t)rv_tex_imgs(t, 0);
@@ -637,7 +639,7 @@ fail:
                 uint64_t dtUs = 0;
                 const MalumBindings bindings = {
                     ubo,
-                    {b0->_gpuVa, isSaxpy ? b1->_gpuVa : 0u, isSaxpy ? b2->_gpuVa : 0u},
+                    {V3D_VA(b0->_gpuVa), isSaxpy ? V3D_VA(b1->_gpuVa) : 0u, isSaxpy ? V3D_VA(b2->_gpuVa) : 0u},
                 };
                 if (malum_compute(&gDev.hwCtx, isSaxpy, bindings, numWgs, pre, &dtUs)) {
                     _cb->_gpuDurationSec += (double)dtUs / 1e6;

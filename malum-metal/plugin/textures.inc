@@ -26,11 +26,10 @@
         /* a view owns only its registration, label and kernel mirror; the storage is the root's */
         retire_texture(self);
         if (_csMirH && _conn) {
-            if (_csMirMap)
-                IOConnectUnmapMemory64(_conn, _csMirH, mach_task_self(),
-                                       (mach_vm_address_t)(uintptr_t)_csMirMap);
+            if (_csMirMap) rv_gpu_bo_unmap(_conn, _csMirH, (mach_vm_address_t)(uintptr_t)_csMirMap);
+            mfcs_invalidate_bo(_csMirH); /* its jobs, and the tiled copies kept under its handle */
             uint64_t fh = _csMirH;
-            IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+            rv_gpu_bo_release(_conn, &fh);
         }
         [_viewOf release];
         if (_label) [_label release];
@@ -49,16 +48,16 @@
     int hadBo = (_boHandle != 0);
     if (_uifBoHandle && _conn) {
         uint64_t fh = _uifBoHandle;
-        IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+        rv_gpu_bo_release(_conn, &fh);
         _uifBoHandle = 0;
         _uifGpuVa = 0;
     }
     if (_csMirH && _conn) {
         mfrp_wait_resource(_csMirH);
-        if (_csMirMap)
-            IOConnectUnmapMemory64(_conn, _csMirH, mach_task_self(), (mach_vm_address_t)(uintptr_t)_csMirMap);
+        mfcs_invalidate_bo(_csMirH);
+        if (_csMirMap) rv_gpu_bo_unmap(_conn, _csMirH, (mach_vm_address_t)(uintptr_t)_csMirMap);
         uint64_t fh = _csMirH;
-        IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+        rv_gpu_bo_release(_conn, &fh);
         _csMirH = 0;
         _csMirVa = 0;
         _csMirMap = NULL;
@@ -68,7 +67,7 @@
         /* mfws_flush above has retired draws using this texture. */
         if (_ownedBoMap) rv_unmap_owned_bo(_conn, _boHandle, _ownedBoMap);
         uint64_t fh = _boHandle;
-        IOConnectCallScalarMethod(_conn, malum_request(_conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL, NULL);
+        rv_gpu_bo_release(_conn, &fh);
         _boHandle = 0;
         _gpuVa = 0;
     }
@@ -122,7 +121,9 @@
 - (NSUInteger)bufferBytesPerRow {
     return _rvTexels ? _rvTexels * malum_bpp(_pixelFormat) : _pitch;
 }
-- (id)rootResource { return self; }
+- (id)rootResource {
+    return _viewOf ? (id)_viewOf : _parentBuf;
+} /* nil for a texture with memory of its own, as Apple */
 - (id)heap { return nil; }
 - (NSUInteger)heapOffset { return 0; }
 - (NSUInteger)allocatedSize { return _bytesLen; }
@@ -317,7 +318,7 @@
     return rv_kind_mtl(_rvKind);
 }
 - (void *)contents { return _contents; }
-- (uint32_t)gpuVa { return _gpuVa; }
+- (mf_gpu_va)gpuVa { return _gpuVa; }
 - (uint32_t)boHandle { return _boHandle; }
 - (id)device { return _device; }
 - (BOOL)conformsToProtocol:(Protocol *)aProtocol {
@@ -327,6 +328,13 @@
 }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { if (_label) [_label release]; _label = label ? [label retain] : nil; }
+/* the images of 'box' in one plane of a depth and stencil texture, one 'host' plane each */
+static void rv_tex_plane_transfer(MalumV3DTexture *t, int plane, NSUInteger level, MalumBox box,
+                                  MalumStrides host, void *rows, BOOL load) {
+    for (NSUInteger z = 0; z < box.depth; ++z)
+        rv_tex_plane_move(t, plane, level, box.x, (box.z + z) * rv_lvl_h(t, level) + box.y, box.width,
+                          box.height, (uint8_t *)rows + z * host.plane, host.row, load);
+}
 static void transfer_texture(MalumV3DTexture *t, MTLRegion region, NSUInteger level, NSUInteger slice,
                              MalumStrides stride, const void *input, void *output) {
     const char *operation = input ? "replaceRegion" : "getBytes";
@@ -337,6 +345,7 @@ static void transfer_texture(MalumV3DTexture *t, MTLRegion region, NSUInteger le
     MalumV3DTexture *root = rv_tex_root(t);
     if (!root->_contents || (!input && !output)) return;
     const BOOL volume = t->_rvKind == RV_TEX_3D;
+    const int plane = rv_tex_plane(t, 0);
     if (level >= RV_MAX_LEVELS || (level && level >= t->_rvLevels) ||
         (volume ? slice != 0 : (region.origin.z || region.size.depth > 1))) {
         rv_tex_io_refused(t, operation, region, level, slice);
@@ -346,7 +355,7 @@ static void transfer_texture(MalumV3DTexture *t, MTLRegion region, NSUInteger le
     MalumLevel layout = {
         .capacity = root->_allocationBytes ? root->_allocationBytes : root->_bytesLen,
         .pitch = level ? t->_rvLvlPitch[level] : t->_pitch,
-        .pixelBytes = malum_bpp(t->_pixelFormat),
+        .pixelBytes = rv_plane_bpp(t, plane),
         .width = (t->_width >> level) ?: 1,
         .height = (t->_height >> level) ?: 1,
         .planes = rv_tex_imgs(t, level),
@@ -368,22 +377,28 @@ static void transfer_texture(MalumV3DTexture *t, MTLRegion region, NSUInteger le
     if (output) {
         /* the reader takes what a queued pass draws (asyncpass also queues IOSurface targets) */
         if (root->_iosurface && rv_async_passes()) mfrp_desktop_barrier();
-        mfrp_wait_resource(root->_boHandle);
+        mfrp_wait_cpu(rv_tex_memory(root), 1);
     }
     if (input) {
         rv_tex_sync_for_cpu(t);
-        malum_copy_rows(plan, pixels, plan.texture, input, plan.host);
+        if (plane)
+            rv_tex_plane_transfer(t, plane, level, box, plan.host, (void *)(uintptr_t)input, NO);
+        else
+            malum_copy_rows(plan, pixels, plan.texture, input, plan.host);
         if (!level && !box.z && box.depth == 1) t->_srcKind |= 1;
         rv_tex_mark_cpu_wrote(t);
     }
     // A CPU read consumes GPU writes. A CPU upload publishes its own writes.
     if (root->_boHandle && root->_conn) {
         const uint64_t start = rv_uptime_ns(), handle = root->_boHandle;
-        IOConnectCallScalarMethod(root->_conn, MALUM_SYNC_BUFFER, &handle, 1, NULL, NULL);
+        rv_gpu_bo_sync(root->_conn, &handle);
         mfcs_perf_add_sync(rv_uptime_ns() - start, layout.capacity, 0, 1, 0);
         root->_gpuNeedsCpuSync = 0;
     }
-    if (output) malum_copy_rows(plan, output, plan.host, pixels, plan.texture);
+    if (output && plane)
+        rv_tex_plane_transfer(t, plane, level, box, plan.host, output, YES);
+    else if (output)
+        malum_copy_rows(plan, output, plan.host, pixels, plan.texture);
 }
 
 - (void)replaceRegion:(MTLRegion)region

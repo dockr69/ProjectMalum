@@ -106,6 +106,9 @@ static id rv_addon_desktop_device(mach_port_t port) {
         /* Apps can opt out with MALUM_NO_METAL_APP.
          * Do NOT call [self release] before [super init], as -[_MTLDevice dealloc] calls dispatch_release() on NULL ivars. */
         if (getenv("MALUM_NO_METAL_APP")) return nil;
+        /* without a device an application draws on the CPU itself; with one that cannot run its kernels,
+         * iconservicesagent aborts and the Dock stays without icons */
+        if (!rv_gpu_for_apps()) return nil;
     }
     gDev.useHwBo = (!gDev.isWindowServer && !getenv("MALUM_CPU_ONLY")) ? 1 : 0;
     self = [super init];
@@ -131,7 +134,7 @@ static id rv_addon_desktop_device(mach_port_t port) {
     /* The 3D/2D engine context (about 10 MB of GPU buffers) serves WindowServer's compositor and
      * the experimental application render passes (MALUM_METAL_APP); application compute
      * pipelines use mfcs, which allocates on first use. */
-    if (!gDev.hwCtx.initialized && !getenv("MALUM_CPU_ONLY") &&
+    if (RV_GPU_DIRECT_RENDERER && !gDev.hwCtx.initialized && !getenv("MALUM_CPU_ONLY") &&
         (gDev.isWindowServer || getenv("MALUM_METAL_APP"))) {
         if (gDev.iprev && malum_initialize(&gDev.hwCtx, gDev.conn, &info)) {
             char msg[96];
@@ -143,16 +146,15 @@ static id rv_addon_desktop_device(mach_port_t port) {
     if (gDev.isWindowServer && !gDev.displayDirectedSwaps && gDev.conn && !getenv("MALUM_CPU_ONLY")) {
         uint64_t version = 2u, outputs = 0u;
         uint32_t count = 1u;
-        if (IOConnectCallScalarMethod(gDev.conn, MALUM_ENABLE_DISPLAY_SWAPS, &version, 1u, &outputs,
-                                      &count) == KERN_SUCCESS &&
-            count == 1u && outputs == 2u) {
+        if (rv_gpu_display_swaps(gDev.conn, &version, &outputs, &count) == KERN_SUCCESS && count == 1u &&
+            outputs == 2u) {
             gDev.displayDirectedSwaps = 1;
             MALUM_TRACE("IOMFB display-directed hardware swaps enabled");
         }
     }
     if (gDev.isWindowServer && gDev.conn && !gDisplay.cpu[0] &&
         malum_refresh_display(&gDisplay, gDev.conn) == MalumDisplayReplaced) {
-        MALUM_TRACE("Mapped display %ux%u pitch=%u size=%u gpuVa=0x%x", gDisplay.mode.width,
+        MALUM_TRACE("Mapped display %ux%u pitch=%u size=%u gpuVa=0x%" MF_VA_X, gDisplay.mode.width,
                     gDisplay.mode.height, gDisplay.mode.pitch, gDisplay.mode.size, gDisplay.gpuVa);
     }
     return self;
@@ -191,13 +193,12 @@ static id rv_addon_desktop_device(mach_port_t port) {
     if (!sArch) sArch = [[MalumV3DArchitecture alloc] init];
     return sArch;
 }
-- (NSString *)vendorName { return [NSString stringWithUTF8String:"Broadcom"]; }
-- (NSString *)familyName { return [NSString stringWithUTF8String:"VideoCore VII"]; }
+- (NSString *)vendorName { return [NSString stringWithUTF8String:RV_GPU_VENDOR]; }
+- (NSString *)familyName { return [NSString stringWithUTF8String:RV_GPU_FAMILY]; }
 - (NSString *)productName {
-    if (!gDev.ver) return [NSString stringWithUTF8String:"Broadcom VideoCore VII"];
+    if (!gDev.ver) return [NSString stringWithUTF8String:RV_GPU_PRODUCT];
     char name[80];
-    snprintf(name, sizeof(name), "Broadcom VideoCore VII (V3D %u.%u.%u)", gDev.ver / 10, gDev.ver % 10,
-             gDev.iprev);
+    rv_gpu_product(name, sizeof(name), gDev);
     return [NSString stringWithUTF8String:name];
 }
 /* Such an attachment can be cleared and tested but not loaded or stored here (rp_zs_attachment), and an
@@ -714,20 +715,17 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
         uint64_t out3[3] = {0, 0, 0};
         if (rv_create_bo(gDev.conn, bytes, out3)) {
             tex->_boHandle = (uint32_t)out3[0];
-            tex->_gpuVa = (uint32_t)out3[1];
+            tex->_gpuVa = (mf_gpu_va)out3[1];
             mach_vm_address_t addr = 0;
             mach_vm_size_t sz = 0;
-            if (IOConnectMapMemory64(gDev.conn, tex->_boHandle, mach_task_self(), &addr, &sz,
-                                     kIOMapAnywhere | 0x300u) == KERN_SUCCESS &&
-                addr) {
+            if (rv_gpu_bo_map(gDev.conn, tex->_boHandle, &addr, &sz) == KERN_SUCCESS && addr) {
                 tex->_ownedBoMap = addr;
                 tex->_contents = (void *)(uintptr_t)addr;
                 texture_resource_id(tex);
                 return rv_tex_swizzled(tex, desc);
             }
             uint64_t fh = tex->_boHandle;
-            IOConnectCallScalarMethod(gDev.conn, malum_request(gDev.conn, MALUM_RELEASE_BUFFER), &fh, 1, NULL,
-                                      NULL);
+            rv_gpu_bo_release(gDev.conn, &fh);
             tex->_boHandle = 0;
             tex->_gpuVa = 0;
         }
@@ -1689,7 +1687,6 @@ static void malum_warn_stub_library(void) {
     return YES; /* descriptor and view swizzles (C5: mfcs_texture.swizzle) */
 }
 - (id)deviceWrapper { return self; }
-- (id)originalObject { return self; }
 - (id)newCommandQueueWithDescriptor:(id)desc {
     return
         [self newCommandQueueWithMaxCommandBufferCount:rv_msg_u(desc, @selector(maxCommandBufferCount), 64)];
@@ -1824,19 +1821,21 @@ static void malum_warn_stub_library(void) {
     return [self newDefaultLibrary];
 }
 - (id)newRenderPipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
-    (void)opts; if (refl) *refl = nil;
-    return [self newRenderPipelineStateWithDescriptor:desc error:err];
+    id pso = [self newRenderPipelineStateWithDescriptor:desc error:err];
+    if (refl) *refl = pso ? reflect_render_pipeline(desc, opts) : nil;
+    return pso;
 }
 - (void)newRenderPipelineStateWithDescriptor:(id)desc completionHandler:(void (^)(id, NSError *))handler {
-    if (handler && malum_rv_async_pso(self, desc, (id)handler, 2)) return;
+    if (handler && malum_rv_async_pso(self, desc, (id)handler, 2, 0)) return;
     NSError *err = nil;
     id pso = [self newRenderPipelineStateWithDescriptor:desc error:&err];
     if (handler) malum_invoke_block2((id)handler, pso, err);
     if (pso) [pso release];
 }
 - (id)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
-    (void)opts; if (refl) *refl = nil;
-    return [self newComputePipelineStateWithFunction:fn error:err];
+    id pso = [self newComputePipelineStateWithFunction:fn error:err];
+    if (refl) *refl = pso ? reflect_compute_pipeline(fn, opts) : nil;
+    return pso;
 }
 /* A buffer over an IOSurface's memory (shared with every process that has the surface): the
  * CPU address is the surface's, locked for the buffer's lifetime like an IOSurface texture's, and
@@ -1870,8 +1869,9 @@ static void malum_warn_stub_library(void) {
     buf->_ioLockOpts = lockOpts;
     buf->_contents = base;
     buf->_length = sz;
-    uint32_t h = 0, va = 0;
-    if (gDev.conn && malum_import(gDev.conn, IOSurfaceGetID(surf), &h, &va) && h && va) {
+    uint32_t h = 0;
+    mf_gpu_va va = 0;
+    if (gDev.conn && rv_gpu_import_surface(gDev.conn, IOSurfaceGetID(surf), &h, &va) && h && va) {
         buf->_boHandle = h;
         buf->_gpuVa = va;
     } /* else rv_buf_gpu gives GPU jobs a mirror of the surface's memory */
@@ -2034,14 +2034,13 @@ static void malum_warn_stub_library(void) {
     return nil;
 }
 - (void)newRenderPipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts completionHandler:(void (^)(id, id, NSError *))handler {
-    if (handler && malum_rv_async_pso(self, desc, (id)handler, 3)) return;
-    (void)opts; NSError *err = nil;
-    id pso = [self newRenderPipelineStateWithDescriptor:desc error:&err];
-    if (handler) {
-        struct malum_block_literal *b = (struct malum_block_literal *)handler;
-        uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fn) ((void (*)(void *, id, id, id))fn)(b, pso, nil, err);
-    }
+    if (handler && malum_rv_async_pso(self, desc, (id)handler, 3, opts)) return;
+    NSError *err = nil;
+    id refl = nil, pso = [self newRenderPipelineStateWithDescriptor:desc
+                                                            options:opts
+                                                         reflection:&refl
+                                                              error:&err];
+    if (handler) malum_invoke_block3((id)handler, pso, refl, err);
     if (pso) [pso release];
 }
 /* a tile render pipeline (MTLTileRenderPipelineDescriptor). Its tile function is a kernel on
@@ -2151,11 +2150,7 @@ static id rv_new_tile_pipeline(MalumV3DMTLDevice *dev, id desc, NSError **err) {
 - (void)newRenderPipelineStateWithTileDescriptor:(id)desc options:(NSUInteger)opts completionHandler:(void (^)(id, id, NSError *))handler {
     NSError *err = nil;
     id pso = [self newRenderPipelineStateWithTileDescriptor:desc options:opts reflection:NULL error:&err];
-    if (handler) {
-        struct malum_block_literal *b = (struct malum_block_literal *)handler;
-        uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fn) ((void (*)(void *, id, id, id))fn)(b, pso, nil, err);
-    }
+    if (handler) malum_invoke_block3((id)handler, pso, nil, err);
     if (pso) [pso release];
 }
 /* Mesh render pipelines (object and mesh functions): V3D has no mesh shading - applications get nil
@@ -2254,9 +2249,9 @@ static const char *rv_cs_desc_refusal(id desc) {
     return [self rvNewCSWithDescriptor:desc error:err];
 }
 - (id)newComputePipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts reflection:(id *)refl error:(NSError **)err {
-    (void)opts;
-    if (refl) *refl = nil;
-    return [self rvNewCSWithDescriptor:desc error:err];
+    id pso = [self rvNewCSWithDescriptor:desc error:err];
+    if (refl) *refl = pso ? reflect_compute_pipeline(malum_cs_desc_fn(desc), opts) : nil;
+    return pso;
 }
 - (void)newComputePipelineStateWithDescriptor:(id)desc completionHandler:(void (^)(id, NSError *))handler {
     NSError *err = nil;
@@ -2265,14 +2260,12 @@ static const char *rv_cs_desc_refusal(id desc) {
     if (pso) [pso release];
 }
 - (void)newComputePipelineStateWithDescriptor:(id)desc options:(NSUInteger)opts completionHandler:(void (^)(id, id, NSError *))handler {
-    (void)opts;
     NSError *err = nil;
-    id pso = [self rvNewCSWithDescriptor:desc error:&err];
-    if (handler) {
-        struct malum_block_literal *b = (struct malum_block_literal *)handler;
-        uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fn) ((void (*)(void *, id, id, id))fn)(b, pso, nil, err);
-    }
+    id refl = nil, pso = [self newComputePipelineStateWithDescriptor:desc
+                                                             options:opts
+                                                          reflection:&refl
+                                                               error:&err];
+    if (handler) malum_invoke_block3((id)handler, pso, refl, err);
     if (pso) [pso release];
 }
 - (void)newComputePipelineStateWithFunction:(id)fn completionHandler:(void (^)(id, NSError *))handler {
@@ -2282,13 +2275,12 @@ static const char *rv_cs_desc_refusal(id desc) {
     if (pso) [pso release];
 }
 - (void)newComputePipelineStateWithFunction:(id)fn options:(NSUInteger)opts completionHandler:(void (^)(id, id, NSError *))handler {
-    (void)opts; NSError *err = nil;
-    id pso = [self newComputePipelineStateWithFunction:fn error:&err];
-    if (handler) {
-        struct malum_block_literal *b = (struct malum_block_literal *)handler;
-        uintptr_t fnPtr = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
-        if (fnPtr) ((void (*)(void *, id, id, id))fnPtr)(b, pso, nil, err);
-    }
+    NSError *err = nil;
+    id refl = nil, pso = [self newComputePipelineStateWithFunction:fn
+                                                           options:opts
+                                                        reflection:&refl
+                                                             error:&err];
+    if (handler) malum_invoke_block3((id)handler, pso, refl, err);
     if (pso) [pso release];
 }
 - (id)newComputePipelineWithDescriptor:(id)desc variant:(void *)v errorMessage:(id *)em {

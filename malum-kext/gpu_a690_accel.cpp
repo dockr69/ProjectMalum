@@ -7,6 +7,7 @@
 #include "gpu_a690_uc.hpp"
 #include "malum_platform.hpp"
 #include "q8b_thermal_kext.hpp"
+#include "request_memory.hpp"
 #include "vma2_kpi.hpp"
 
 namespace malum::gpu_a690_accel {
@@ -21,7 +22,11 @@ inline constexpr IOOptionBits kIOMapWriteCombineCache = 0x400u;
 struct UcState {
     uint32_t client;
     uint32_t open;
+    /* Whose surfaces it may import. Referenced while open: the connection's port can be sent to another process,
+     * and the client then outlives the process that opened it. */
+    task_t task;
 };
+static_assert(kUcStateOffset + sizeof(UcState) <= kUcInstanceSize);
 UcState &uc_state(void *self) noexcept {
     return *reinterpret_cast<UcState *>(static_cast<uint8_t *>(self) + kUcStateOffset);
 }
@@ -145,6 +150,48 @@ uint64_t mem_phys(void *, uint64_t cookie, uint64_t off) noexcept {
     return kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md_of(cookie), off, &len, 0u);
 }
 
+/* The task of the call being served (set and used under the lock); none if another process than the client's opener
+ * calls, which imports no surfaces in the opener's name. */
+task_t g_call_task;
+
+IOSurfaceRoot *surface_root() noexcept {
+    static IOSurfaceRoot *root = nullptr;
+    if (root) return root;
+    OSDictionary *match = kpi_IOService_serviceMatching("IOSurfaceRoot", nullptr);
+    if (!match) return nullptr;
+    root = reinterpret_cast<IOSurfaceRoot *>(kpi_IOService_copyMatchingService(match));
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(match));
+    return root;
+}
+
+/* The surface's memory descriptor, wired and retained, so mem_free gives it back like one of ours. The lookup checks
+ * that the task may use the surface. Dirty lines go out once; from then on the client orders the caches. */
+uint64_t open_surface(void *, uint32_t, uint32_t surface, uint64_t *size) noexcept {
+    IOSurfaceRoot *root = g_call_task ? surface_root() : nullptr;
+    IOSurface *s = root ? kpi_IOSurfaceRoot_lookupSurface(root, surface, g_call_task) : nullptr;
+    if (!s) return 0;
+    IOMemoryDescriptor *md = kpi_IOSurface_getMemoryDescriptor(s);
+    /* wiring it and looking up its pages is only valid for this type: for any other the kernel panics */
+    if (md && !request_memory::is_general(md)) md = nullptr;
+    const uint64_t bytes = md ? kpi_IOMemoryDescriptor_getLength(md) : 0;
+    uint64_t cookie = 0;
+    if (bytes != 0 && bytes <= a690vm::kMaxBoBytes &&
+        kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) == kIOReturnSuccess) {
+        if (IOMemoryMap *map = kpi_IOMemoryDescriptor_map(md, 0u)) {
+            if (void *va = reinterpret_cast<void *>(kpi_IOMemoryMap_getVirtualAddress(map))) {
+                cpu_cache_clean_inv(va, size_t(bytes));
+                kpi_OSObject_retain(reinterpret_cast<const OSObject *>(md));
+                cookie = reinterpret_cast<uint64_t>(md);
+                *size = bytes;
+            }
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+        }
+        if (cookie == 0) kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
+    }
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(s));
+    return cookie;
+}
+
 void *obj_alloc(void *, size_t n) noexcept {
     void *p = kpi_IOMallocData(n);
     if (p) mem_zero(p, n);
@@ -235,12 +282,16 @@ OSObject *no_alloc(const OSMetaClass *) noexcept { return nullptr; }
 void uc_close_client(void *self) noexcept {
     kpi_IOLockLock(g_lock);
     UcState &st = uc_state(self);
+    task_t task = nullptr;
     if (st.open) {
         const int rc = g_svc->close(st.client); /* the client is gone either way (a zombie until idle) */
         if (rc != a690svc::kOk) klog("[Q8B-GPU] client %u closed with %d (retired later)\n", st.client, rc);
         st.open = 0;
+        task = st.task;
+        st.task = nullptr;
     }
     kpi_IOLockUnlock(g_lock);
+    if (task) kpi_task_deallocate(task); /* may be the last one, which tears the task down: not under the lock */
 }
 
 void uc_dtor_d1(void *self) noexcept {
@@ -289,7 +340,12 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
     kpi_IOLockLock(g_lock);
     tick();
     const UcState &st = uc_state(self);
+    /* an import does not sleep, so no other call replaces it before its use */
+    const uint64_t proc = selector == a690uc::kGemImport && st.open ? caller_proc() : 0;
+    const SlotOwner &owner = owner_of(st.client);
+    g_call_task = proc && owner.client == st.client && owner.proc == proc ? st.task : nullptr;
     const int rc = st.open ? a690uc::dispatch(*g_svc, st.client, c) : a690svc::kNoEnt;
+    g_call_task = nullptr;
     kpi_IOLockUnlock(g_lock);
     args->scalarOutputCount = c.nout;
     return IOReturn(a690uc::to_ioreturn(rc));
@@ -319,7 +375,8 @@ IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t ty
         /* no new client on a GPU whose reset failed (it stays stopped until a reboot) */
         const int orc = proc_banned(proc) || g_reset_failed ? a690svc::kIo : g_svc->open(client);
         if (orc == a690svc::kOk) {
-            uc_state(mem) = UcState{client, 1u};
+            kpi_task_reference(task);
+            uc_state(mem) = UcState{client, 1u, task};
             owner_of(client) = SlotOwner{client, proc};
         }
         kpi_IOLockUnlock(g_lock);
@@ -385,7 +442,7 @@ bool build_service(bool cp_switch) noexcept {
                                                          cp_switch ? nullptr : q_set_ttbr0});
     g_svc = new (smem) a690svc::Service(*g_queue,
                                         gpu_smmu::Env{nullptr, table_alloc, table_free, table_va, smmu_flush, barrier},
-                                        a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys},
+                                        a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys, open_surface},
                                         a690svc::ObjEnv{nullptr, obj_alloc, obj_free});
     return true;
 }

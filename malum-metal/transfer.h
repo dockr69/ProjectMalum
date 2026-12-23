@@ -1,5 +1,6 @@
 #pragma once
 #include "pixels.h"
+#include "../malum-air2v3d/runtime/mf_gpu_va.h"
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
@@ -87,21 +88,24 @@ static inline int malum_transfer_plan(MalumLevel l, MalumBox b, MalumStrides hos
 // the image starts in the BO at GPU address va. A texture view, or a plane of
 // an IOSurface, starts partway into the root's BO.
 typedef struct {
-    uint32_t va;
+    mf_gpu_va va;
     size_t offset, pitch;
 } MalumTfuImage;
 
 // The TFU's input/output addresses and strides in pixels. Returns 0 when the
 // TFU cannot do the copy: the caller copies another way.
 typedef struct {
-    uint32_t iia, iis, ioa, ios, ioc;
+    mf_gpu_va iia;
+    uint32_t iis;
+    mf_gpu_va ioa;
+    uint32_t ios, ioc;
 } MalumTfuCopy;
 
-static inline int malum_tfu_side(MalumTfuImage s, size_t width, size_t height, uint32_t *address) {
+static inline int malum_tfu_side(MalumTfuImage s, size_t width, size_t height, mf_gpu_va *address) {
     size_t end = s.offset;
     if (!s.va || s.pitch % 4 || s.pitch / 4 > 0xffff || s.pitch < width * 4 ||
         !malum_advance(&end, height - 1, s.pitch) || !malum_advance(&end, width, 4) ||
-        end > (size_t)UINT32_MAX + 1 - s.va)
+        MF_VA_PAST_END(s.va, end))
         return 0;
     // Keep the alignment of the whole-BO copies this path always made.
     *address = s.va + (uint32_t)s.offset;
@@ -110,7 +114,7 @@ static inline int malum_tfu_side(MalumTfuImage s, size_t width, size_t height, u
 
 static inline int malum_tfu_copy_plan(MalumTfuImage src, MalumTfuImage dst, size_t width, size_t height,
                                       MalumTfuCopy *out) {
-    uint32_t in, to;
+    mf_gpu_va in, to;
     if (!width || !height || width > 0xffff || height > 0xffff || !malum_tfu_side(src, width, height, &in) ||
         !malum_tfu_side(dst, width, height, &to))
         return 0;

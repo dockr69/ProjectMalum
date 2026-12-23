@@ -34,6 +34,23 @@ class TestRequestMemory(unittest.TestCase):
             )
             subprocess.run([exe], check=True)
 
+    def test_sd(self):
+        source = (KEXT / "sdhci_bcm2712.cpp").read_text()
+        self.run_driver("sd_request_memory_driver", "sd_request.inc",
+                        cut(source, "inline constexpr uint32_t kMaxDirectSegs", "\n};\n")
+                        + cut(source, "void log_first_direct(")
+                        + cut(source, "IOReturn blk_doAsyncReadWrite("))
+
+    def test_nvme(self):
+        source = (KEXT / "nvme_bcm2712.cpp").read_text()
+        first = "IOReturn direct_rw(" if "IOReturn direct_rw(" in source else "IOReturn blk_doAsyncReadWrite("
+        at = source.index(first)
+        self.run_driver("nvme_request_memory_driver", "nvme_request.inc",
+                        cut(source, "struct BufferMapping {", "\n};\n")
+                        + cut(source, "bool start_rw(")
+                        + source[at:source.index("IOReturn blk_doAsyncReadWrite(")]
+                        + cut(source, "IOReturn blk_doAsyncReadWrite("))
+
     def test_nvme_core(self):
         source = (KEXT / "nvme_core.cpp").read_text()
         at = source.index("IOReturn direct_rw(") if "IOReturn direct_rw(" in source else source.index(

@@ -13,6 +13,8 @@ Memory layout on physical Raspberry Pi 5 (8 GB, clean upper RAM 0x40000000..0x1f
   - 0x48400000 : Optional APFS Restore RAMDisk (if --ramdisk passed via initramfs @ 0x10000000)
   - top - 5 MiB: 1 MiB /pram panic log (in dram-size, not VM-managed), then the 4 MiB fallback framebuffer
 """
+from __future__ import annotations
+
 import argparse, hashlib, os, re, shutil, struct, subprocess, sys, tempfile, zlib
 from pathlib import Path
 
@@ -85,6 +87,23 @@ def add_bt_uart_node(dt: DeviceTree) -> None:
         "reg": Property("reg", struct.pack("<QQ", 0x7d50c000, 0x20)),
         "interrupt-parent": Property("interrupt-parent", gic_phandle),
         "interrupts": Property("interrupts", struct.pack("<II", 276 + 32, 1)),
+    }
+    dt.children.setdefault("/device-tree/arm-io", []).append(path)
+    dt.children[path] = []
+
+
+def add_sd_card_node(dt: DeviceTree) -> None:
+    """The microSD controller, for its interrupt: sdio1, mmc@fff000 in bcm2712-rpi-5-b.dtb, GIC SPI 273, level-high."""
+    path = "/device-tree/arm-io/sd-card"
+    gic_phandle = dt.get("/device-tree/arm-io/gic", "AAPL,phandle")
+    if path in dt.nodes or len(gic_phandle) != 4 or not any(gic_phandle):
+        raise ValueError("unexpected SD controller node or invalid GIC phandle")
+    dt.nodes[path] = {
+        "name": Property("name", b"sd-card\x00"),
+        "compatible": Property("compatible", b"malum,pi5-sd-card\x00"),
+        "reg": Property("reg", struct.pack("<QQ", 0xfff000, 0x600)),
+        "interrupt-parent": Property("interrupt-parent", gic_phandle),
+        "interrupts": Property("interrupts", struct.pack("<II", 273 + 32, 1)),
     }
     dt.children.setdefault("/device-tree/arm-io", []).append(path)
     dt.children[path] = []
@@ -231,6 +250,7 @@ def digit_patch_asm(bit: int, offset: int | None, name: str) -> str:
 
 
 STAGE1_CONSOLE_C = SRC / "stage1_console.c"
+STAGE1_RANDOM_C = SRC / "stage1_random.c"
 STAGE1_CFLAGS = [
     "-Os", "-mstrict-align", "-mgeneral-regs-only", "-fno-pie", "-fno-stack-protector",
     "-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-fno-builtin", "-Wall", "-Wextra", "-Werror",
@@ -239,21 +259,24 @@ STAGE1_STACK = 0x400  # Stage-1 keeps at least this much of its 0x2000 slot free
 
 
 def build_stage1(asm: str, limit: int) -> bytes:
-    """Assemble Stage-1 and link the firmware-bootargs reader (stage1_console.c) behind it."""
+    """Assemble Stage-1 and link the firmware-bootargs reader (stage1_console.c) and the
+    RNG200 seed mixer (stage1_random.c) behind it."""
     with tempfile.TemporaryDirectory() as td:
         s_file = Path(td) / "stage1.S"
         c_obj = Path(td) / "stage1_console.o"
+        r_obj = Path(td) / "stage1_random.o"
         elf_file = Path(td) / "stage1.elf"
         bin_file = Path(td) / "stage1.bin"
         s_file.write_text(asm)
-        subprocess.run(["aarch64-linux-gnu-gcc", "-ffreestanding", "-nostdlib", *STAGE1_CFLAGS, "-c",
-                        str(STAGE1_CONSOLE_C), "-o", str(c_obj)], check=True)
+        for src, obj in ((STAGE1_CONSOLE_C, c_obj), (STAGE1_RANDOM_C, r_obj)):
+            subprocess.run(["aarch64-linux-gnu-gcc", "-ffreestanding", "-nostdlib", *STAGE1_CFLAGS, "-c",
+                            str(src), "-o", str(obj)], check=True)
         ld_s1 = Path(td) / "s1.ld"
         ld_s1.write_text("ENTRY(_start) SECTIONS { . = 0x80000; .text : { *(.text.boot) *(.text*) *(.rodata*) } "
                          "/DISCARD/ : { *(.comment) *(.eh_frame*) } }")
         subprocess.run([
             "aarch64-linux-gnu-gcc", "-ffreestanding", "-nostdlib",
-            "-Wl,-T," + str(ld_s1), str(s_file), str(c_obj), "-o", str(elf_file)
+            "-Wl,-T," + str(ld_s1), str(s_file), str(c_obj), str(r_obj), "-o", str(elf_file)
         ], check=True)
         subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", "-j", ".text", str(elf_file), str(bin_file)],
                        check=True)
@@ -571,6 +594,7 @@ def main():
     dt.children.setdefault("/device-tree/arm-io", []).append(disp_path)
     dt.children[disp_path] = []
     add_v3d_node(dt)
+    add_sd_card_node(dt)
 
     # BCM2712 MIP0 (RP1 MSI-X) interrupt controller node: 7 edge-triggered GIC-400 SPIs
     # starting at INTID 160 (SPI 128). 0 to 5 are the 40-pin header's, 6 is Ethernet's. Ported from Pectin (github.com/Cosmo/pectin, 60541f9).
@@ -595,6 +619,9 @@ def main():
     off_fdt, fdt_len = dt_offs["/device-tree/chosen/firmware-fdt"]
     if off_fdt % 4 or fdt_len != 16 or dt_blob[off_fdt : off_fdt + fdt_len] != bytes(16):
         raise ValueError("Invalid /chosen/firmware-fdt reservation in DeviceTree")
+    off_seed, seed_len = dt_offs["/device-tree/chosen/random-seed"]
+    if off_seed % 4 or not seed_len:
+        raise ValueError("Invalid /chosen/random-seed in DeviceTree")
     radio_descs = [dt_offs["/device-tree/chosen/" + n] for n in ("pi5-wifi-firmware", "pi5-bluetooth-hcd")]
     if [size for _, size in radio_descs] != [radio_firmware.WIFI_DESC_BYTES, radio_firmware.HCD_DESC_BYTES]:
         raise ValueError("Invalid radio firmware descriptors in DeviceTree")
@@ -754,6 +781,30 @@ fdt_none:
     adr     x0, msg_fdt_none
     bl      puts
 fdt_done:
+
+    /* Mix the RNG200's numbers into /chosen/random-seed, which the copy above placed at
+     * DT_PA. Both paths (firmware FDT or none) meet here, so the stack is set the way the
+     * reader's call sets it, and x15, x17 and x20 are saved across the call. The packed
+     * seed stays the floor: the mixer only XORs into it. */
+    adr     x0, _start
+    add     x0, x0, #{hex(stage1_sz)}
+    mov     sp, x0
+    sub     sp, sp, #32
+    stp     x15, x17, [sp]
+    str     x20, [sp, #16]
+    ldr     x0, ={hex(DT_PA + off_seed)}
+    ldr     x1, ={hex(seed_len)}
+    bl      malum_stage1_random
+    ldp     x15, x17, [sp]
+    ldr     x20, [sp, #16]
+    add     sp, sp, #32
+    cbz     w0, seed_packed
+    adr     x0, msg_seed_hw
+    b       seed_said
+seed_packed:
+    adr     x0, msg_seed_packed
+seed_said:
+    bl      puts
 
     /* Copy boot_args -> {hex(BA_PA)} */
     adr     x10, _start
@@ -936,6 +987,8 @@ msg_copy_kc: .asciz "[PI5-SILICON-M27] Relocating Apple macOS 27.2.1 (26B131) vm
 msg_copy_rd: .asciz "[PI5-SILICON-M27] Relocating APFS Restore RAMDisk (358 MiB) -> 0x48400000...\\r\\n"
 msg_fdt_ok:  .asciz "[PI5-SILICON-M27] Firmware FDT recorded in /chosen/firmware-fdt\\r\\n"
 msg_fdt_none: .asciz "[PI5-SILICON-M27] No firmware FDT in x0 (leaving /chosen/firmware-fdt empty)\\r\\n"
+msg_seed_hw:     .asciz "[PI5-SILICON-M27] RNG200 numbers mixed into /chosen/random-seed\\r\\n"
+msg_seed_packed: .asciz "[PI5-SILICON-M27] RNG200 gave no good block: /chosen/random-seed keeps the packed seed\\r\\n"
 msg_fb_ok:   .asciz "[PI5-SILICON-M27] VideoCore HDMI 1024x768x32 Framebuffer Active!\\r\\n"
 msg_jump:    .asciz "[PI5-SILICON-M27] Flushing caches & jumping to Pure-EL1 EL2 Stub @ 0x40080000...\\r\\n"
 msg_relay:   .asciz "[PI5-SILICON-M27] cmdline.txt says malum_native_irq=0: EL2 relays interrupts\\r\\n"

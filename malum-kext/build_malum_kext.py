@@ -31,6 +31,8 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 VIRT_BASE = 0xfffffe0007004000
@@ -138,7 +140,9 @@ SOURCES_Q8B = ["kext_runtime.cpp", "osmetaclass_lock.cpp", "nvme_core.cpp", "nvm
                "gpu_a690_vm.cpp", "gpu_a690_queue.cpp", "gpu_a690_service.cpp", "gpu_a690_uc.cpp",
                "gpu_a690_accel.cpp", "gpu_a690_spike.cpp", "q8b_thermal.cpp", "q8b_thermal_kext.cpp",
                "q8b_fan.cpp", "q8b_fan_kext.cpp",
-               "q8b_regdump.cpp", "q8b_disp_probe.cpp", "q8b_smem.cpp", "q8b_adsp_probe.cpp",
+               "q8b_regdump.cpp", "q8b_disp_probe.cpp", "q8b_smem.cpp", "q8b_adsp_probe.cpp", "q8b_adsp_link.cpp", "q8b_dp_play.cpp", "q8b_dp_audio.cpp",
+               "q8b_audio_out.cpp", "q8b_audio_kext.cpp", "hdmi_audio_engine.cpp",
+               "qcom_unixnu/QcomGlink.c", "qcom_unixnu/QcomSmem.c", "qcom_unixnu/ShengAudioReach.c", "qcom_unixnu/ShengGpr.c",
                "cpu_accel_proto.cpp", "q8b_cpu_accel.cpp",
                "q8b_usb_host.cpp", "usb_host_q8b.cpp", "xhci_rp1.cpp", "usb_storage_rp1.cpp", "boot_device_q8b.cpp", "shutdown_q8b.cpp",
                "malum_q8b_entry.cpp"]
@@ -245,6 +249,8 @@ FAR_BSS_SOURCES: tuple[str, ...] = (
     "sdhci_bcm2712.cpp",
     "v3d71_hw.cpp",
 )
+# The same for the Q8B suite: the audio DSP link state (q8b_adsp_link, ~5.5 KiB) and the audio output's.
+FAR_BSS_SOURCES_Q8B: tuple[str, ...] = ("q8b_adsp_probe.cpp", "q8b_audio_kext.cpp")
 
 # name, address, size, kernelcache segment it must lie in, kext whose dead body it may cover (None: unowned)
 REGIONS: tuple[tuple[str, int, int, str, str | None], ...] = (
@@ -334,6 +340,19 @@ def opt_flag_for_source(src_name: str) -> str:
     return "-Os"
 
 
+def compile_all(commands: list[list[str]], jobs: int) -> None:
+    """Run the compilers side by side. Each one's messages stay together, and the first error stops the build."""
+    with ThreadPoolExecutor(max(jobs, 1)) as pool:
+        running = [pool.submit(subprocess.run, c, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                   for c in commands]
+        for done in as_completed(running):
+            result = done.result()
+            sys.stderr.write(result.stdout)
+            if result.returncode:
+                pool.shutdown(cancel_futures=True)
+                raise SystemExit(f"[PI5-KEXT] {result.args[-3]} did not compile (exit {result.returncode})")
+
+
 def enc_bl(pc: int, target: int) -> int:
     delta = (target - pc) >> 2
     if not (-(1 << 25) <= delta < (1 << 25)):
@@ -406,10 +425,11 @@ def generate_linker_script(
     rx_va: int = KEXT_RX_VA,
     rw_va: int = KEXT_RW_VA,
     entry: str = "malum_pi5_before_find_bsd_root",
+    far_bss_sources: tuple[str, ...] = FAR_BSS_SOURCES,
 ) -> str:
     """Generate the ld.lld linker script placing .rodata in RO (or in RX for --brk-test-ro)."""
     far_text = " ".join(f"*/{Path(s).stem}.o" for s in FAR_TEXT_SOURCES)
-    far_bss = " ".join(f"*/{Path(s).stem}.o" for s in FAR_BSS_SOURCES)
+    far_bss = " ".join(f"*/{Path(s).stem}.o" for s in far_bss_sources)
     rx2 = f"""
   . = {KEXT_RX2_VA:#x};
   .text_far : ALIGN(16) {{
@@ -421,7 +441,7 @@ def generate_linker_script(
     rw2 = f"""
   . = {KEXT_RW2_VA:#x};
   .bss_far (NOLOAD) : ALIGN(64) {{
-{chr(10).join(f"    */{Path(s).stem}.o(.bss*)" for s in FAR_BSS_SOURCES)}
+{chr(10).join(f"    */{Path(s).stem}.o(.bss*)" for s in far_bss_sources)}
   }}
   _rw2_end = .;
 """
@@ -582,6 +602,7 @@ def main() -> None:
                     help="q8b test build: the USB host runs on QEMU's qemu-xhci (high ECAM) instead of the board's DWC3")
     ap.add_argument("--eth-crossover", action="store_true",
                     help="q8b test build: MalumQ8BEthernet runs on two crossed test ports (eth_crossover.cpp) under QEMU")
+    ap.add_argument("--jobs", type=int, default=os.cpu_count() or 1, help="compilers to run at once")
     args = ap.parse_args()
 
     if args.usb_loopback and args.target != "q8b":
@@ -606,7 +627,7 @@ def main() -> None:
     if overlap_opt:
         raise SystemExit(f"ERROR: sources listed in both -O2 and -Oz sets: {overlap_opt}")
 
-    missing_tools = [t for t in ("clang++", "ld.lld", "llvm-objcopy", "llvm-nm") if shutil.which(t) is None]
+    missing_tools = [t for t in ("clang++", "clang", "ld.lld", "llvm-objcopy", "llvm-nm") if shutil.which(t) is None]
     if missing_tools:
         raise SystemExit(
             f"ERROR: missing required toolchain binaries in PATH: {', '.join(missing_tools)}"
@@ -669,16 +690,22 @@ def main() -> None:
         cflags.append("-DMALUM_ETH_CROSSOVER=1")
         sources.insert(-1, "dhcp_responder.cpp")
         sources.insert(-1, "eth_crossover.cpp")
+    cxx_only = {"-std=c++20", "-nostdinc++", "-fno-rtti", "-fno-threadsafe-statics", "-fno-use-cxa-atexit"}
+    # C sources (malum-kext/qcom_unixnu): the same freestanding flags through clang, KERNEL for their barriers
+    c_flags = ["clang", *(f for f in cflags[1:] if f not in cxx_only), "-std=c11", "-DKERNEL"]
+    commands = []
     for src_name in sources:
         obj = build / (Path(src_name).stem + ".o")
-        opt = opt_flag_for_source(src_name)
-        subprocess.run([*cflags, opt, "-c", str(here / src_name), "-o", str(obj)], check=True)
+        flags = c_flags if src_name.endswith(".c") else cflags
+        commands.append([*flags, opt_flag_for_source(src_name), "-c", str(here / src_name), "-o", str(obj)])
         objs.append(obj)
+    compile_all(commands, args.jobs)
 
     # 3. Link into exact FairPlayIOKit RO (.rodata), RX (.text), and RW (.data + .bss) addresses
     ld_path = build / f"{args.target}_kext.ld"
     ld_path.write_text(generate_linker_script(build / "vma2_kpi_addrs.ld", brk_test_ro=args.brk_test_ro,
-                                              entry=entry_symbol))
+                                              entry=entry_symbol,
+                                              far_bss_sources=FAR_BSS_SOURCES_Q8B if args.target == "q8b" else FAR_BSS_SOURCES))
 
     stem = f"{args.target}_kext"
     elf_name = f"{stem}_SYNTHETIC_DO_NOT_DEPLOY.elf" if args.synthetic_kpi else f"{stem}.elf"

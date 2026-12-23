@@ -97,11 +97,17 @@ extern void *IOSurfaceCreate(void *properties);
 extern uint32_t IOSurfaceGetPixelFormat(void *buffer);
 
 #include "rv_handlers.h"
+#include "rv_overlap.h"
 #include "v3d/iokit_probe.h"
 #include "desktop_gpu.h"
 #include "renderer/compute.h"
 #include "renderer/texture.h"
 #include "renderer/display.h"
+#ifdef MALUM_GPU_VULKAN
+#include "../malum-vk/plugin/gpu_device.h"
+#else
+#include "plugin/gpu_device.h"
+#endif
 #include "texture_choice.h"
 #include "desktop.h"
 #include "../malum-kext/addon_slot.h"
@@ -258,6 +264,12 @@ static inline void malum_invoke_block2(id blk, id a1, id a2) {
     struct malum_block_literal *b = (struct malum_block_literal *)blk;
     uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
     if (fn) ((void (*)(void *, id, id))fn)(b, a1, a2);
+}
+static inline void malum_invoke_block3(id blk, id a1, id a2, id a3) {
+    if (!blk) return;
+    struct malum_block_literal *b = (struct malum_block_literal *)blk;
+    uintptr_t fn = (uintptr_t)b->invoke & 0x00007FFFFFFFFFFFULL;
+    if (fn) ((void (*)(void *, id, id, id))fn)(b, a1, a2, a3);
 }
 
 /* Y'CbCr description of a 4:2:2 texture (see the MalumV3DTexture ivars).

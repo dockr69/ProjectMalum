@@ -1241,6 +1241,14 @@ static nir_def *stage_input(nir_builder *b, uint64_t key, unsigned s, nir_def *u
             return nir_vec4(b, nir_channel(b, t, 0), nir_channel(b, t, 1), nir_channel(b, t, 2), one);
         case MFWS_IN_SXR:
             return nir_vec4(b, nir_channel(b, t, second), nir_channel(b, t, 0), nir_channel(b, t, 3), one);
+        case MFWS_IN_SAR:
+            return nir_vec4(b, nir_channel(b, t, second), nir_channel(b, t, 0), nir_channel(b, t, 3),
+                            nir_channel(b, t, 2));
+        case MFWS_IN_ARA:
+            return nir_vec4(b, nir_channel(b, t, 3), nir_channel(b, t, 2), nir_channel(b, t, second),
+                            nir_channel(b, t, 0));
+        case MFWS_IN_ARX:
+            return nir_vec4(b, nir_channel(b, t, 3), nir_channel(b, t, 2), nir_channel(b, t, second), one);
         case MFWS_IN_AAAA:
             return splat(b, nir_channel(b, t, 3));
         case MFWS_IN_RRRR:
@@ -4494,7 +4502,8 @@ void mfws_submit_for(const struct mfws_use *uses, unsigned n) {
     pthread_mutex_unlock(&g_lock);
 }
 
-void mfws_wait_queued(const struct mf_submit_cl *next) {
+void mfws_wait_queued(const struct mf_gpu_submit *submit) {
+    const struct mf_submit_cl *next = mf_submit_from_gpu(submit);
     if (!g_inited || !has_async_v2()) return;
     uint64_t need = 0;
     for (int k = 0; k < NSUB; k++) {
@@ -4688,10 +4697,10 @@ static uint64_t fold_locked(const struct mf_job *src, const struct mfws_use *rea
     return 0;
 }
 
-uint64_t mfws_fold(const struct mf_job *src, const struct mfws_use *reads, unsigned n) {
+uint64_t mfws_fold(const struct mf_gpu_pass *src, const struct mfws_use *reads, unsigned n) {
     if (!g_inited) return 0;
     pthread_mutex_lock(&g_lock);
-    const uint64_t id = fold_locked(src, reads, n);
+    const uint64_t id = fold_locked(mf_job_from_gpu(src), reads, n);
     if (!id) submit_all_locked('F'); /* the pass runs on its own, after everything drawn before it */
     pthread_mutex_unlock(&g_lock);
     return id;

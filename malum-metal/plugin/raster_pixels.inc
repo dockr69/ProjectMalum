@@ -56,37 +56,6 @@ enum {
     RV_OP_LRP = 8,
     RV_OP_ADD = 9
 };
-enum {
-    RV_IN_NONE = 0,
-    RV_IN_SRC = 1,
-    RV_IN_XRG = 2,
-    RV_IN_ALP = 3,
-    RV_IN_RED = 4,
-    RV_IN_CIR = 5,
-    RV_IN_SQR = 6,
-    RV_IN_BLK = 7,
-    RV_IN_WHT = 8,
-    RV_IN_SXR = 9 /* (.gra, 1) (image function 3) */,
-    RV_IN_DST = 10 /* current destination pixel ("_Idst", image function 42) */,
-    RV_IN_AAAA = 11 /* texture .aaaa (image function 25) */,
-    RV_IN_RRRG = 12 /* .rrrg (35) */,
-    RV_IN_ZERO = 13 /* transparent (23, "_Iclr") */,
-    RV_IN_RRG = 14 /* rr_gaussian_image: analytic rounded-rect shadow coverage (image function 14) */,
-    RV_IN_RSD = 15 /* rect_sdf_image (image function 20): float (distance, normal.xy, 1) */,
-    RV_IN_REF = 18 /* rect_field_image (19): max(|x|,|y|) - 1, broadcast */,
-    RV_IN_DFR =
-        19 /* sdf_rgba_image (46): texture-encoded SDF -> (A.x r + A.y, A.z g + A.w, A.z b + A.w, 1) */,
-    RV_IN_DFA = 20 /* (47): (A.x a + A.y, g, b, 1) */,
-    RV_IN_GRN = 21 /* texture .gggg (image function 38, "_Igrn") */,
-    RV_IN_BLU = 22 /* texture .bbbb (image function 39, "_Iblu") */,
-    RV_IN_INV = 23 /* 1 - texture (image function 32) */,
-    RV_IN_AAA1 = 24 /* (.aaa, 1) (image function 33) */,
-    RV_IN_RRR1 = 25 /* (.rrr, 1) (image function 34) */
-};
-#define RV_IN_TEXTURED(x)                                                                                    \
-    ((x) == RV_IN_SRC || (x) == RV_IN_XRG || (x) == RV_IN_SXR || (x) == RV_IN_ALP || (x) == RV_IN_RED ||     \
-     (x) == RV_IN_AAAA || (x) == RV_IN_RRRG || (x) == RV_IN_DFR || (x) == RV_IN_DFA || (x) == RV_IN_GRN ||   \
-     (x) == RV_IN_BLU || (x) == RV_IN_INV || (x) == RV_IN_AAA1 || (x) == RV_IN_RRR1)
 /* UberShader texture functions beyond img/cim/mua/m1a (generic codes: 57, 20, 104) */
 enum {
     RV_TF_NONE = 0,
@@ -107,6 +76,7 @@ enum {
 };
 #include "fragment_blend.h"
 #include "fragment_inputs.h"
+#include "image_inputs.h"
 /* QuartzCore blur/downsample fragment shaders (DownsampleBlurUniforms {float2 off[8]; half4 w[2]} /
  * NarrowBlurUniforms {float2 off[8]; half4 w[2]; half divide_alpha}), tap layouts read from their AIR:
  *   DS4    sum_k w[k] S(uv + off[k]), k < 4
@@ -134,7 +104,20 @@ typedef struct {
     int linear;     /* bilinear filtering */
     int alphaOnly;  /* use only .a, broadcast */
     int mip;        /* MFWS_MIP_*: how smaller levels are used (GPU path only) */
+#if MALUM_CPU_COMPOSITOR
+    int heldX0, heldY0, heldX1, heldY1; /* base is a copy of these texels only (raster_bands.inc); 0: of all */
+#endif
 } RvTex;
+
+/* Whether the texels [x0, x1) x [y0, y1) are there to be read, as far as a partial copy is concerned. */
+static inline int rv_holds(const RvTex *t, int x0, int y0, int x1, int y1) {
+#if MALUM_CPU_COMPOSITOR
+    return !t->heldX1 || (x0 >= t->heldX0 && y0 >= t->heldY0 && x1 <= t->heldX1 && y1 <= t->heldY1);
+#else
+    (void)t, (void)x0, (void)y0, (void)x1, (void)y1;
+    return 1;
+#endif
+}
 
 typedef struct {
     uint8_t *dst;
@@ -192,6 +175,9 @@ typedef struct {
         glassMlc;  /* RV_FS_GLASS_TEX: GlassBackgroundUniformsExt face_color_matrix_max_luma_complement @16 */
     int glassCmOk; /* RV_FS_GLASS_TEX: 1 if glassCm/glassOp decoded validly */
     uint64_t pixels;
+#if MALUM_CPU_COMPOSITOR
+    struct RvLines *lines; /* scratch for whole rows (raster_rows.inc), or NULL */
+#endif
 } RvRaster;
 
 static inline int rv_source_over(const RvRaster *r) {
@@ -315,7 +301,7 @@ static inline uint32_t rv_texel(const RvTex *t, int x, int y) {
         y = t->h - 1;
     size_t off = (size_t)y * t->pitch;
     NSUInteger bpp = malum_bpp(t->pf);
-    if (off + (size_t)(x + 1) * bpp > t->len) return 0u;
+    if (off + (size_t)(x + 1) * bpp > t->len || !rv_holds(t, x, y, x + 1, y + 1)) return 0u;
     const uint8_t *row = t->base + off;
     if (t->pf == 80u || t->pf == 81u) return ((const uint32_t *)row)[x];
     const uint8_t *aRow = NULL;
@@ -357,7 +343,8 @@ static inline uint32_t rv_sample(const RvTex *t, float s, float tt) {
         if (fx == 0u && fy == 0u) {
             c = rv_texel(t, x0, y0);
         } else if ((t->pf == 80u || t->pf == 81u) && x0 >= 0 && y0 >= 0 && x0 + 1 < t->w && y0 + 1 < t->h &&
-                   (size_t)(y0 + 1) * t->pitch + (size_t)(x0 + 2) * 4u <= t->len) {
+                   (size_t)(y0 + 1) * t->pitch + (size_t)(x0 + 2) * 4u <= t->len &&
+                   rv_holds(t, x0, y0, x0 + 2, y0 + 2)) {
             const uint32_t *r0 = (const uint32_t *)(t->base + (size_t)y0 * t->pitch) + x0;
             const uint32_t *r1 = (const uint32_t *)((const uint8_t *)r0 + t->pitch);
             c = rv_bilerp_swar(r0[0], r0[1], r1[0], r1[1], fx, fy);

@@ -69,18 +69,43 @@ static inline uint32_t malum_plain_method(uint32_t method) {
 
 // Memory types of the scanout buffers: MALUM_FB_PRIMARY + index. Buffer 0 is the framebuffer,
 // buffer 1 the first driver buffer; 2 and 3 exist with malum_scanout_buffers=3 or 4.
+// The second display has the same buffers from MALUM_FB_SECOND on.
 enum MalumDisplayMemory {
     MALUM_FB_PRIMARY = 0xFB00,
     MALUM_FB_BACK = 0xFB01,
-    MALUM_FB_LAST = 0xFB03,
-    MALUM_DISPLAY_BUFFERS = MALUM_FB_LAST - MALUM_FB_PRIMARY + 1,
+    MALUM_FB_SECOND = 0xFB04,
+    MALUM_FB_LAST = 0xFB07,
+    MALUM_DISPLAY_BUFFERS = MALUM_FB_SECOND - MALUM_FB_PRIMARY,
 };
 
 // Optional third WAIT_SEQNO input. Only the submitting client can cancel
 // its own pending job. Active jobs must finish before scratch is reusable.
 enum { MALUM_WAIT_RELEASE = 1 };
 
-enum { MALUM_JOB_BUFFERS = 64, MALUM_JOB_CACHE_SYNC = 1 };
+// MALUM_JOB_CACHE_SYNC: the kernel cleans and invalidates the listed buffers before the job and after it.
+// MALUM_JOB_MARKS_READS (render jobs): MALUM_JOB_READS is set in the handles of buffers the job cannot write. The CPU's
+// lines of those are still right after the job, so only the maintenance before it runs. Kernels that take a range in
+// MALUM_SYNC_BUFFER know the flag.
+enum { MALUM_JOB_BUFFERS = 64, MALUM_JOB_CACHE_SYNC = 1, MALUM_JOB_MARKS_READS = 2 };
+#define MALUM_JOB_READS 0x80000000u
+
+// MALUM_SYNC_BUFFER takes a handle, or a handle, a GPU address and a length: only the cache lines with those bytes.
+// A line at either end is cleaned as well as invalidated, so what else the CPU wrote in it is kept. Buffers of a heap
+// share a handle, which is why the place is an address. Older kernels answer kIOReturnBadArgument to three inputs.
+enum { MALUM_CACHE_LINE = 64 };
+// The bytes [*first, *first + *count) of a buffer at 'va' to maintain; 0 when the range is empty or leaves the buffer.
+static inline int malum_sync_range(uint64_t va, uint64_t size, uint64_t address, uint64_t bytes,
+                                   uint64_t *first, uint64_t *count) {
+    if (!bytes || address < va) return 0;
+    const uint64_t offset = address - va;
+    if (offset > size || bytes > size - offset) return 0;
+    const uint64_t line = MALUM_CACHE_LINE, start = offset & ~(line - 1);
+    uint64_t end = offset + bytes;
+    if (end & (line - 1)) end = (end | (line - 1)) + 1;
+    *first = start;
+    *count = (end < size ? end : size) - start;
+    return 1;
+}
 
 // Handles uniquely identify driver allocations. Imported surfaces must first
 // be excluded by the kernel, since two handles can refer to the same storage.

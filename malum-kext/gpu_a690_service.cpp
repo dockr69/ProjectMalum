@@ -125,6 +125,21 @@ int Service::gem_new(uint32_t client, uint64_t size, uint32_t flags, uint32_t &h
     return vm_err(c->vm->bo_new(size, vflags, handle, iova));
 }
 
+int Service::gem_import(uint32_t client, uint32_t surface, uint32_t &handle, uint64_t &iova,
+                        uint64_t &size) noexcept {
+    Client *c = find(client);
+    if (!c) return kNoEnt;
+    if (surface == 0 || !mem_.open_surface) return kInval;
+    c->vm->reap(q_.completed());
+    uint64_t bytes = 0;
+    const uint64_t cookie = mem_.open_surface(mem_.ctx, client, surface, &bytes);
+    if (cookie == 0) return kNoEnt;
+    if (const int rc = c->vm->bo_adopt(cookie, bytes, a690vm::kBoCpuCached, handle, iova); rc != a690vm::kOk)
+        return vm_err(rc);
+    size = bytes;
+    return kOk;
+}
+
 int Service::gem_info(uint32_t client, uint32_t handle, a690vm::BoInfo &out) noexcept {
     Client *c = find(client);
     if (!c) return kNoEnt;

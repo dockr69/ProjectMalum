@@ -353,6 +353,33 @@ static int report_gic_security(const struct cpu_ids *ids, uint64_t *late_gicd) {
     return 0;
 }
 
+/* The stub's GIC relay writes the bundle's redistributor range (from Linux's sc8280xp.dtsi): say whether the
+ * firmware's DT puts the GICR there. Only logs; a parser surprise must not stop a boot that may work. */
+static void report_gicr(const struct cpu_ids *ids, uint64_t base, uint64_t len) {
+    uint32_t size;
+    const char *why = "not at EL2 (gate G1)";
+    uint64_t fw_base = 0, fw_len = 0;
+    const uint8_t *fdt = NULL;
+    if (ids->current_el == 2) fdt = firmware_dtb(&size, &why);
+    if (fdt) why = mq8b_fdt_gicv3_redist(fdt, size, &fw_base, &fw_len);
+    out("[Q8B] G8 GICR ");
+    out_hex(base);
+    out("+");
+    out_hex(len);
+    if (why) {
+        out(" not checked: ");
+        out(why);
+        out("\n");
+        return;
+    }
+    why = mq8b_gicr_covers(fw_base, fw_len, base, len);
+    out(why ? " MISMATCH, firmware has " : " inside the firmware's ");
+    out_hex(fw_base);
+    out("+");
+    out_hex(fw_len);
+    out(why ? ": the relay may write memory that is not the GIC\n" : "\n");
+}
+
 /* Resolves the bundle's relay mode against G8; returns 1 if the stub relays interrupts. */
 static uint32_t gic_relay_on(uint32_t mode, int ds) {
     uint32_t on = mode == MQ8B_RELAY_FORCE || (mode == MQ8B_RELAY_AUTO && ds == 0);
@@ -400,16 +427,17 @@ static uint32_t read_apps_smmu(uint64_t base, uint32_t *scr0, uint32_t smr[128],
 }
 
 static void report_apps_smmu(uint64_t base) {
-    static const uint16_t usb_sids[] = {0x800, 0x820, 0x860}; /* usb@a400000, a600000, a800000 (fw DTB) */
+    /* usb@a400000, a600000, a800000 (fw DTB); 0xc01: the audio DSP's sample buffers (Linux sc8280xp.dtsi) */
+    static const uint16_t sids[] = {0x800, 0x820, 0x860, 0xc01};
     uint32_t smr[128], s2cr[128], scr0;
     uint32_t count = read_apps_smmu(base, &scr0, smr, s2cr);
-    for (uint32_t k = 0; k < sizeof(usb_sids) / sizeof(usb_sids[0]); ++k) {
+    for (uint32_t k = 0; k < sizeof(sids) / sizeof(sids[0]); ++k) {
         uint32_t kind;
         int32_t index;
-        const char *err = mq8b_smmu500_route(scr0, smr, s2cr, count, usb_sids[k], &kind, &index);
+        const char *err = mq8b_smmu500_route(scr0, smr, s2cr, count, sids[k], &kind, &index);
         out_kv("[Q8B] G9 apps_smmu sCR0=", scr0);
         out(" SID ");
-        out_hex(usb_sids[k]);
+        out_hex(sids[k]);
         if (err) {
             out(" ");
             out(err);
@@ -718,6 +746,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     int gic_ds = report_gic_security(ids, &late_gicd);
     struct mq8b_bundle_header h = mq8b_header(bundle);
     uint32_t relay = gic_relay_on(h.gic_relay, gic_ds);
+    if (relay) report_gicr(ids, h.gicr_base, h.gicr_size);
     g10_pci_census();
     struct mq8b_nvme nvme[MAX_NVME];
     size_t nvme_count = g10_nvme_inventory(nvme, MAX_NVME, 1);

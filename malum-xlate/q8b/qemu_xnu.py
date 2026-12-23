@@ -404,7 +404,7 @@ def main() -> int:
         (work / "xnu-serial.log").write_text(log)
         if args.keep:
             shutil.copytree(work, args.keep, dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns("bundle.bin", "*.fd"))
+                            ignore=shutil.ignore_patterns("bundle.bin", "*.fd", "*.sock"))
     print(log)
     ok = "Darwin Kernel Version" in log
     print(f"[xnu] {'PASS' if ok else 'FAIL'}: XNU version banner {'seen' if ok else 'not seen'} "

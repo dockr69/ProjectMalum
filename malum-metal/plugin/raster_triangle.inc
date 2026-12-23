@@ -276,7 +276,8 @@ static void rv_raster_tri(RvRaster *R, const RvVert *a, const RvVert *b, const R
             int aligned = !R->t0.linear || (fs > 0.49f && fs < 0.51f && ft > 0.49f && ft < 0.51f);
             int tsx = (int)rv_floorf(s), tsy = (int)rv_floorf(t);
             if (aligned && tsy >= 0 && tsy < R->t0.h && tsx >= 0 && tsx + n <= R->t0.w &&
-                (size_t)tsy * R->t0.pitch + (size_t)(tsx + n) * 4u <= R->t0.len) {
+                (size_t)tsy * R->t0.pitch + (size_t)(tsx + n) * 4u <= R->t0.len &&
+                rv_holds(&R->t0, tsx, tsy, tsx + n, tsy + 1)) {
                 const uint32_t *srow = (const uint32_t *)(R->t0.base + (size_t)tsy * R->t0.pitch) + tsx;
                 uint32_t *d = (uint32_t *)row + px0;
                 if (!R->blendOn) {
@@ -296,6 +297,11 @@ static void rv_raster_tri(RvRaster *R, const RvVert *a, const RvVert *b, const R
                 continue;
             }
         }
+#if MALUM_CPU_COMPOSITOR
+        if (constColor &&
+            rv_raster_row(R, row, px0, n, u0, v0, du0x, dv0x, solid, (uint32_t[]){cmr, cmg, cmb, cma}))
+            continue;
+#endif
         for (int i = 0; i < n; ++i) {
             int px = px0 + i;
             uint32_t mr, mg, mb, ma;

@@ -389,8 +389,9 @@ struct fdt_errors {
     const char *none, *behind_ranges, *no_reg;
 };
 
-static const char *fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *compatible, const char *exclude,
-                                const struct fdt_errors *e, uint64_t *base) {
+/* reg entry `index` (address, and its size when len is not NULL) of the first node matching compatible. */
+static const char *fdt_find_reg_at(const uint8_t *fdt, uint64_t size, const char *compatible, const char *exclude,
+                                   const struct fdt_errors *e, uint32_t index, uint64_t *base, uint64_t *len) {
     if (!fdt || size < 40 || be32(fdt) != FDT_MAGIC) return "not an FDT";
     uint64_t total = be32(fdt + 4), so = be32(fdt + 8), str = be32(fdt + 12);
     uint64_t str_size = be32(fdt + 32), so_size = be32(fdt + 36);
@@ -441,8 +442,10 @@ static const char *fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *c
             int parent_identity = depth == 1 || parent->identity;
             if (n->match) {
                 if (!parent_identity) return e->behind_ranges;
-                if (!n->reg || n->reg_len < parent->addr_cells * 4U ||
-                    fdt_cells(n->reg, parent->addr_cells, base))
+                const uint32_t ac = parent->addr_cells, sc = parent->size_cells;
+                const uint64_t entry = (uint64_t)(ac + sc) * 4U, at = entry * index;
+                if (!n->reg || n->reg_len < at + (len ? entry : ac * 4U) || fdt_cells(n->reg + at, ac, base) ||
+                    (len && fdt_cells(n->reg + at + ac * 4U, sc, len)))
                     return e->no_reg;
                 return NULL;
             }
@@ -454,6 +457,11 @@ static const char *fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *c
         }
     }
     return e->none;
+}
+
+static const char *fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *compatible, const char *exclude,
+                                const struct fdt_errors *e, uint64_t *base) {
+    return fdt_find_reg_at(fdt, size, compatible, exclude, e, 0, base, NULL);
 }
 
 const char *mq8b_fdt_find_reg(const uint8_t *fdt, uint64_t size, const char *compatible, const char *exclude,
@@ -545,6 +553,19 @@ const char *mq8b_fdt_gicv3_dist(const uint8_t *fdt, uint64_t size, uint64_t *gic
     static const struct fdt_errors e = {"no arm,gic-v3 node", "GICv3 node sits behind a non-identity ranges",
                                         "GICv3 node has no usable reg"};
     return fdt_find_reg(fdt, size, "arm,gic-v3", NULL, &e, gicd);
+}
+
+const char *mq8b_fdt_gicv3_redist(const uint8_t *fdt, uint64_t size, uint64_t *base, uint64_t *len) {
+    static const struct fdt_errors e = {"no arm,gic-v3 node", "GICv3 node sits behind a non-identity ranges",
+                                        "GICv3 node has no redistributor reg"};
+    return fdt_find_reg_at(fdt, size, "arm,gic-v3", NULL, &e, 1, base, len);
+}
+
+const char *mq8b_gicr_covers(uint64_t fw_base, uint64_t fw_len, uint64_t base, uint64_t len) {
+    if (!fw_len || !len) return "empty GICR range";
+    if (fw_base + fw_len < fw_base || base + len < base || base < fw_base || base + len > fw_base + fw_len)
+        return "the bundle's GICR range is not inside the firmware's";
+    return NULL;
 }
 
 /* --- SMMU state (gate G9) --- */

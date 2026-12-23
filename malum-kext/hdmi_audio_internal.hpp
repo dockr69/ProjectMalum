@@ -232,7 +232,14 @@ inline constexpr int32_t kNoResourcesReturn = static_cast<int32_t>(0xe00002beU);
 /* IOAudioEngine sample offset at up to 48 kHz (spec 13.1, implementer's choice): 512 frames cover the MAI FIFO
  * depth (<= 32 frames), the DMA40 burst prefetch (2 frames) and 10 ms of scheduling delay. Higher rates get
  * the same time (calc::offset_for_rate). */
+#if MALUM_Q8B
+/* There the audio DSP owns the next periods already: q8b_audio_out.hpp, kOffsetFrames. */
+inline constexpr uint32_t kSampleOffsetFrames = 2400u;
+inline constexpr const char *kManufacturerName = "Qualcomm";
+#else
 inline constexpr uint32_t kSampleOffsetFrames = 512u;
+inline constexpr const char *kManufacturerName = "Broadcom";
+#endif
 
 /* Per-stream individual log caps (spec 14 item 13, implementer's choices):
  * - the first kBackwardStepLogCap rejected backward steps are logged individually with

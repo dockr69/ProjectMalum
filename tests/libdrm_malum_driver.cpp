@@ -8,6 +8,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <fcntl.h>
+#include <initializer_list>
 #include <unistd.h>
 
 extern "C" {
@@ -27,6 +28,8 @@ void drmFreeDevices(void *devices[], int count);
 int drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size);
 int drmSyncobjCreate(int fd, uint32_t flags, uint32_t *handle);
 int drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout, unsigned flags, uint32_t *first);
+int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle);
+int drmGetCap(int fd, uint64_t capability, uint64_t *value);
 int drmSyncobjTimelineSignal(int fd, const uint32_t *h, uint64_t *p, uint32_t n);
 }
 
@@ -37,6 +40,10 @@ int drmSyncobjTimelineSignal(int fd, const uint32_t *h, uint64_t *p, uint32_t n)
             return false;                                                                                    \
         }                                                                                                    \
     } while (0)
+
+/* tests/turnip_fake_backend.cpp */
+extern "C" void malum_fake_surface(uint64_t bytes);
+extern "C" int malum_fake_surface_refs(void);
 
 namespace {
 
@@ -97,10 +104,59 @@ bool conventions() {
     return true;
 }
 
+/* a surface travels as a descriptor that carries its id */
+bool surfaces() {
+    const int a = open("/dev/null", O_RDWR), b = open("/dev/null", O_RDWR);
+    uint32_t ha = 0, h = 0, hb = 0;
+    CHECK(new_bo(b) != 0); /* so that the two connections number differently */
+    malum_fake_surface(5 * 4096);
+    errno = 0;
+    CHECK(drmMalumSurfaceFD(0) == -1 && errno == EINVAL);
+    int s = drmMalumSurfaceFD(7);
+    CHECK(s >= 0 && (fcntl(s, F_GETFD) & FD_CLOEXEC) && malum_fake_surface_refs() == 0);
+    CHECK(drmPrimeFDToHandle(a, s, &ha) == 0 && ha != 0 && drmMalumBoSize(a, ha) == 5 * 4096);
+    /* again, through a duplicate and through a second descriptor: the same buffer */
+    const int d = dup(s), s2 = drmMalumSurfaceFD(7);
+    CHECK(drmPrimeFDToHandle(a, d, &h) == 0 && h == ha && drmPrimeFDToHandle(a, s2, &h) == 0 && h == ha);
+    CHECK(malum_fake_surface_refs() == 1);
+    /* another connection has its own */
+    CHECK(drmPrimeFDToHandle(b, s, &hb) == 0 && hb != ha && malum_fake_surface_refs() == 2);
+    CHECK(drmMalumBoSize(a, hb) == 0);
+    /* the import does not need the descriptor any more */
+    close(s);
+    close(d);
+    close(s2);
+    CHECK(drmMalumBoSize(a, ha) == 5 * 4096);
+    /* an unknown surface; descriptors that name none; no device */
+    s = drmMalumSurfaceFD(8);
+    errno = 0;
+    CHECK(drmPrimeFDToHandle(a, s, &h) == -1 && errno == ENOENT);
+    errno = 0;
+    CHECK(drmPrimeFDToHandle(s, s, &h) == -1 && errno == EBADF); /* a surface's descriptor is not a device */
+    close(s);
+    int p[2];
+    CHECK(pipe(p) == 0);
+    for (const int bad : {b, p[0], -1}) {
+        errno = 0;
+        CHECK(drmPrimeFDToHandle(a, bad, &h) == -1 && errno == EINVAL);
+    }
+    s = drmMalumSurfaceFD(7);
+    errno = 0;
+    CHECK(drmPrimeFDToHandle(p[0], s, &h) == -1 && errno == EBADF);
+    CHECK(drmPrimeFDToHandle(a, s, nullptr) == -1);
+    close(s);
+    close(p[0]);
+    close(p[1]);
+    close(a);
+    close(b);
+    std::printf("PASS surfaces\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
-    if (!(descriptors() && conventions())) return 1;
+    if (!(descriptors() && conventions() && surfaces())) return 1;
     std::printf("PASS libdrm_malum\n");
     return 0;
 }

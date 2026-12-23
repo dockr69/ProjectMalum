@@ -300,6 +300,9 @@ ref_input(int in, const struct rtex *t, float u, float v, float pu, float pv, fl
    switch (in) {
    case MFWS_IN_TEX: memcpy(c, s, 16); return;
    case MFWS_IN_SXR: c[0] = s[1]; c[1] = s[0]; c[2] = s[3]; c[3] = 1; return;
+   case MFWS_IN_SAR: c[0] = s[1]; c[1] = s[0]; c[2] = s[3]; c[3] = s[2]; return;
+   case MFWS_IN_ARA: c[0] = s[3]; c[1] = s[2]; c[2] = s[1]; c[3] = s[0]; return;
+   case MFWS_IN_ARX: c[0] = s[3]; c[1] = s[2]; c[2] = s[1]; c[3] = 1; return;
    case MFWS_IN_XRG: c[0] = s[0]; c[1] = s[1]; c[2] = s[2]; c[3] = 1; return;
    case MFWS_IN_AAAA: c[0] = c[1] = c[2] = c[3] = s[3]; return;
    case MFWS_IN_RRRR: c[0] = c[1] = c[2] = c[3] = s[0]; return;
@@ -705,8 +708,10 @@ ref_draw(uint32_t *img, int pitch_px, int fmt, const struct rdraw *r)
             float dd, fw;
             if (r->in[0] == MFWS_IN_REF) {
                dd = fmaxf(fabsf(uv0[0]), fabsf(uv0[1])) - 1.0f;
-               float dx = fmaxf(fabsf(uv0[0] + pu0), fabsf(uv0[1])) - 1.0f - dd;
-               float dy = fmaxf(fabsf(uv0[0]), fabsf(uv0[1] + pv0)) - 1.0f - dd;
+               /* A GPU takes differences within 2x2 pixels: odd pixels look back, even ones ahead. */
+               float du = x & 1 ? -pu0 : pu0, dv = y & 1 ? -pv0 : pv0;
+               float dx = fmaxf(fabsf(uv0[0] + du), fabsf(uv0[1])) - 1.0f - dd;
+               float dy = fmaxf(fabsf(uv0[0]), fabsf(uv0[1] + dv)) - 1.0f - dd;
                fw = fabsf(dx) + fabsf(dy);
             } else {
                float sd[4];
@@ -1585,6 +1590,12 @@ main(int argc, char **argv)
                        { MFWS_IN_XRG, 0 }, { &rt_rgba, NULL }, 1 }, { s_rgba } },
       { "SXR rgba8", { 340, 390, 404, 454, { { 0, 0, TW, TH }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,
                        { MFWS_IN_SXR, 0 }, { &rt_rgba, NULL }, 0 }, { s_rgba } },
+      { "SAR bgra8", { 420, 390, 484, 454, { { 0, 0, TW, TH }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,
+                       { MFWS_IN_SAR, 0 }, { &rt_bgra, NULL }, 0 }, { s_bgra } },
+      { "ARA rgba8", { 420, 200, 484, 264, { { 0, 0, TW, TH }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,
+                       { MFWS_IN_ARA, 0 }, { &rt_rgba, NULL }, 0 }, { s_rgba } },
+      { "ARX rgba8", { 340, 200, 404, 264, { { 0, 0, TW, TH }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,
+                       { MFWS_IN_ARX, 0 }, { &rt_rgba, NULL }, 0 }, { s_rgba } },
       { "RRRG rg8 linear", { 100, 300, 164, 364, { { 0, 0, 1, 1 }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,
                              { MFWS_IN_RRRG, 0 }, { &rt_rg, NULL }, 1 }, { s_rg } },
       { "GGGG rg8", { 420, 300, 484, 364, { { 0, 0, 1, 1 }, { 0 } }, { 1, 1, 1, 1 }, MFWS_OP_IMG,

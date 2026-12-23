@@ -15,6 +15,7 @@ static struct {
     MalumRenderer hwCtx;
 } gDev;
 static MalumDisplay gDisplay;
+static MalumDisplay gSecondDisplay = {.index = 1}; /* only drawn to directly, see rv_direct_target */
 
 /* Present diagnostics -> /private/tmp/malum_present.log (WindowServer only, capped). */
 static int gPresentLogFd = -1;
@@ -301,8 +302,8 @@ static void malum_note_present_reject(MalumV3DTexture *t, const char *where) {
                       (unsigned)IOSurfaceGetID(t->_iosurface), gDisplay.mode.width, gDisplay.mode.height);
 }
 
-static uint32_t rv_tex_reback(MalumV3DTexture *tex);
-static inline uint32_t malum_tex_ensure_gpu_va(MalumV3DTexture *tex) {
+static mf_gpu_va rv_tex_reback(MalumV3DTexture *tex);
+static inline mf_gpu_va malum_tex_ensure_gpu_va(MalumV3DTexture *tex) {
     if (!tex) return 0u;
     if (tex->_gpuVa) return tex->_gpuVa;
     if (tex->_viewOf) {
@@ -312,8 +313,9 @@ static inline uint32_t malum_tex_ensure_gpu_va(MalumV3DTexture *tex) {
     }
     if (tex->_iosurface && gDev.conn) {
         uint32_t sid = IOSurfaceGetID(tex->_iosurface);
-        uint32_t h = 0, va = 0;
-        if (sid && malum_import(gDev.conn, sid, &h, &va)) {
+        uint32_t h = 0;
+        mf_gpu_va va = 0;
+        if (sid && rv_gpu_import_surface(gDev.conn, sid, &h, &va)) {
             tex->_boHandle = h;
             tex->_gpuVa = va;
             return va;
@@ -342,6 +344,49 @@ static BOOL malum_tex_level(MalumV3DTexture *t, NSUInteger level, uint8_t **p, N
     *w = t->_width >> level ? t->_width >> level : 1;
     *h = t->_height >> level ? t->_height >> level : 1;
     return YES;
+}
+/* What a copy moves of a texture: its pixels, or one plane of a depth and stencil texture the driver
+ * allocated. There a level's images are not rows of pixels: a stencil image is UIF S8, one of
+ * Depth32Float_Stencil8 holds rows of depth (half the pitch) and then such a stencil image
+ * (mfrp_s8_pitch, mfrp_zs_pitch). The values are those of MTLBlitOption. */
+enum { RV_PLANE_PIXELS = 0, RV_PLANE_DEPTH = 1, RV_PLANE_STENCIL = 2 };
+/* 'options' choose the plane of a combined texture: without any it is depth, as on Apple's GPU. */
+static int rv_tex_plane(MalumV3DTexture *t, NSUInteger options) {
+    MalumV3DTexture *root = rv_tex_root(t);
+    if (root->_parentBuf || root->_iosurface) return RV_PLANE_PIXELS;
+    if (root->_pixelFormat == 253) return RV_PLANE_STENCIL;
+    if (root->_pixelFormat != 260) return RV_PLANE_PIXELS;
+    return t->_pixelFormat == 261 || (options & RV_PLANE_STENCIL) ? RV_PLANE_STENCIL : RV_PLANE_DEPTH;
+}
+static NSUInteger rv_plane_bpp(MalumV3DTexture *t, int plane) {
+    return plane == RV_PLANE_STENCIL ? 1 : plane == RV_PLANE_DEPTH ? 4 : malum_bpp(t->_pixelFormat);
+}
+/* one of the two is depth and stencil, and the other has no such plane to copy to or from */
+static BOOL rv_planes_differ(MalumV3DTexture *a, MalumV3DTexture *b) {
+    const int pa = rv_tex_plane(a, 0), pb = rv_tex_plane(b, 0);
+    return (pa || pb) && rv_plane_bpp(a, pa) != rv_plane_bpp(b, pb);
+}
+/* Copy samples of such a plane to (load) or from linear rows. 'y' counts through the level's images,
+ * as in rv_tex_mem. */
+static void rv_tex_plane_move(MalumV3DTexture *t, int plane, NSUInteger level, NSUInteger x, NSUInteger y,
+                              NSUInteger w, NSUInteger h, void *rows, NSUInteger pitch, BOOL load) {
+    uint8_t *p = NULL;
+    NSUInteger lp = 0, lw = 0, lh = 0;
+    if (!malum_tex_level(t, level, &p, &lp, &lw, &lh)) return;
+    if (t->_rvKind == 6 /* RV_TEX_2D_MS: the samples are stored as pixels */) lw *= 2, lh *= 2;
+    p += y / lh * lh * lp;
+    y %= lh;
+    if (plane == RV_PLANE_STENCIL) {
+        if (rv_tex_root(t)->_pixelFormat == 260) p += RV_GPU_DEPTH_BYTES(lh, lp);
+        mfrp_s8_move(p, (uint32_t)lw, (uint32_t)lh, (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h, rows,
+                     (uint32_t)pitch, load);
+        return;
+    }
+    p += RV_GPU_DEPTH_BYTES(y, lp) + x * 4;
+    for (NSUInteger r = 0; r < h; ++r) {
+        uint8_t *image = p + RV_GPU_DEPTH_BYTES(r, lp), *row = (uint8_t *)rows + r * pitch;
+        memcpy(load ? row : image, load ? image : row, w * 4);
+    }
 }
 /* texture types, the values of mfcs.h MFCS_TEX_* */
 enum {
@@ -446,11 +491,11 @@ static void rv_tex_ms_cpu_refused(MalumV3DTexture *t, const char *what) {
              what, (unsigned long)t->_width, (unsigned long)t->_height);
     malum_public_log(b);
 }
-static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
+static inline mf_gpu_va malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
     if (!tex || !gDev.conn || (tex->_pixelFormat != 80u && tex->_pixelFormat != 81u)) return 0u;
     if (tex->_viewOf) return 0u; /* a view's own sampling copy would miss writes through the root */
     if (tex->_width < 64 || tex->_height < 64 || (tex->_width & 15u) != 0 || (tex->_height & 7u) != 0) return 0u;
-    uint32_t linVa = malum_tex_ensure_gpu_va(tex);
+    mf_gpu_va linVa = malum_tex_ensure_gpu_va(tex);
     if (!linVa) return 0u;
     if (!tex->_uifGpuVa) {
         uint32_t w = (uint32_t)tex->_width, h = (uint32_t)tex->_height;
@@ -458,10 +503,9 @@ static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
         const MalumSurface surface = malum_surface(malum_texture(w, h, maxLevel));
         uint64_t ubytes = surface.bytes;
         uint64_t out3[3] = {0, 0, 0}; uint32_t oc = 3;
-        if (IOConnectCallScalarMethod(gDev.conn, MALUM_CREATE_BUFFER, &ubytes, 1, out3, &oc) != KERN_SUCCESS)
-            return 0u;
+        if (rv_gpu_bo_create(gDev.conn, &ubytes, out3, &oc) != KERN_SUCCESS) return 0u;
         tex->_uifBoHandle = (uint32_t)out3[0];
-        tex->_uifGpuVa = (uint32_t)out3[1];
+        tex->_uifGpuVa = (mf_gpu_va)out3[1];
         tex->_uifLevel0Off = surface.base;
         tex->_uifMaxLevel = maxLevel;
         tex->_uifDirty = 1;
@@ -469,11 +513,12 @@ static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
     if (tex->_uifDirty) {
         if (tex->_boHandle) {
             uint64_t sh = tex->_boHandle;
-            IOConnectCallScalarMethod(gDev.conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+            rv_gpu_bo_sync(gDev.conn, &sh);
         }
         const MalumTexture image =
             malum_texture((uint32_t)tex->_width, (uint32_t)tex->_height, tex->_uifMaxLevel);
-        if (malum_upload_texture(gDev.conn, image, linVa, tex->_uifGpuVa + tex->_uifLevel0Off,
+        if (malum_upload_texture(gDev.conn, image, V3D_VA(linVa),
+                                 V3D_VA(tex->_uifGpuVa) + tex->_uifLevel0Off,
                                  (uint32_t)(tex->_pitch >> 2))) {
             tex->_uifDirty = 0;
         } else {
@@ -492,7 +537,7 @@ static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
     return (uint64_t)(uintptr_t)self;
 }
 - (NSString *)name {
-    return [NSString stringWithUTF8String:"broadcom_v3d71"];
+    return [NSString stringWithUTF8String:RV_GPU_ARCHITECTURE];
 }
 @end
 
@@ -541,7 +586,7 @@ static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
 static BOOL v3d_hw_rcl_clear_bgra(mach_port_t conn, MalumV3DTexture *tex, uint32_t bgra, double *outSec) {
     return tex && malum_clear(&gDev.clear, conn,
                               (MalumRenderTarget){
-                                  .address = tex->_gpuVa,
+                                  .address = V3D_VA(tex->_gpuVa),
                                   .handle = tex->_boHandle,
                                   .width = tex->_width,
                                   .height = tex->_height,

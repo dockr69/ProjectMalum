@@ -370,7 +370,7 @@ static void ms_air(struct ms_scene *sc) {
             sc->failed++;
     }
     sc->before = MS_MAX_OPS;
-    if (!alone) ps->fold = mfws_fold(&ps->job, &use, tex >= 0);
+    if (!alone) ps->fold = mfws_fold(mf_job_to_gpu(&ps->job), &use, tex >= 0);
     if (ps->fold) {
         sc->folded++;
         return;

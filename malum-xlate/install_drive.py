@@ -16,6 +16,8 @@ reading any input.
 from __future__ import annotations
 
 import argparse
+import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -27,6 +29,7 @@ import sys
 from dataclasses import dataclass
 from pathlib import Path
 
+import apfs_space
 import apfs_xart
 import gpt
 import install_events as events
@@ -383,8 +386,10 @@ def data_extents(image: Path) -> list:
         while pos < size:
             try:
                 start = os.lseek(fd, pos, os.SEEK_DATA)
-            except OSError:
-                break  # ENXIO: no data after pos
+            except OSError as error:
+                if error.errno != errno.ENXIO:  # ENXIO: no data after pos
+                    raise
+                break
             end = os.lseek(fd, start, os.SEEK_HOLE)
             found.append((start, end))
             pos = end
@@ -406,13 +411,14 @@ def merge(ranges: list, size: int, gap: int = GAP) -> list:
 
 
 def plan(image: Path) -> list:
-    """Byte ranges to copy: allocated data plus regions that must not keep old drive contents."""
+    """Byte ranges to copy: the image's data, the blocks APFS uses (some are holes: they are all zeros) and other
+    regions that must not keep old drive contents."""
     size = image.stat().st_size
     if size % SECTOR:
         raise DriveError(f"{image} is not a whole number of sectors")
     with image.open("rb") as f:
         parts = gpt.partitions(f)
-        forced = [(0, HEAD), (size - TAIL, size)]
+        forced, used = [(0, HEAD), (size - TAIL, size)], []
         for p in parts:
             start, end = p["first_lba"] * SECTOR, (p["last_lba"] + 1) * SECTOR
             if p["type"] == EFI_TYPE:
@@ -425,7 +431,29 @@ def plan(image: Path) -> list:
                     areas = [(0, min(64 * MIB, end - start))]  # unknown layout: cover the usual area
                 forced.append((start, start + MIB))
                 forced += [(start + off, start + off + length) for off, length in areas]
-    return merge(data_extents(image) + forced, size)
+                used += _apfs_used(f, start, end)
+    data = data_extents(image) + forced
+    extra = _total(merge(data + used, size, 0)) - _total(merge(data, size, 0))
+    events.CURRENT.info("write", f"{extra / 1e6:.1f} MB that APFS uses are holes in the image; writing them too")
+    return merge(data + used, size)
+
+
+def _total(ranges: list) -> int:
+    return sum(end - start for start, end in ranges)
+
+
+def _apfs_used(f, start: int, end: int) -> list:
+    """The ranges of the partition [start, end) that its APFS container uses; all of it if that can't be told."""
+    def read(offset: int, length: int) -> bytes:
+        f.seek(start + offset)
+        return f.read(length)
+
+    try:
+        return [(start + a, start + b) for a, b in apfs_space.allocated(read, end - start)]
+    except ValueError as error:
+        events.CURRENT.warning("write", f"Can't read which blocks the APFS container at byte {start} uses ({error}). "
+                                        "Writing the whole partition, holes as zeros")
+        return [(start, end)]
 
 
 # ---- transfer --------------------------------------------------------------------------------
@@ -464,6 +492,11 @@ def _flush(fd: int) -> None:
             pass
 
 
+def _clear_tables(dst_fd: int, size: int) -> None:
+    os.pwrite(dst_fd, bytes(HEAD), 0)
+    os.pwrite(dst_fd, bytes(TAIL), size - TAIL)
+
+
 def transfer(image: Path, dst_fd: int, ranges: list, verify: bool = True) -> int:
     """Write ranges of image to dst_fd, primary GPT last, then read them back; returns bytes written."""
     size = image.stat().st_size
@@ -471,15 +504,20 @@ def transfer(image: Path, dst_fd: int, ranges: list, verify: bool = True) -> int
         raise DriveError("the plan must cover both partition tables")
     with image.open("rb") as src:
         # Clear both partition tables first so an interrupted write leaves no valid-looking disk.
-        os.pwrite(dst_fd, bytes(HEAD), 0)
-        os.pwrite(dst_fd, bytes(TAIL), size - TAIL)
+        _clear_tables(dst_fd, size)
         first = ranges[0]
         body = [(HEAD, first[1])] if first[1] > HEAD else []
         _copy(src.fileno(), dst_fd, body + ranges[1:], "Writing", False, "write")
-        _copy(src.fileno(), dst_fd, [(0, HEAD)], "Writing the partition table", False, "write.table")
-        _flush(dst_fd)
-        if verify:
-            _copy(src.fileno(), dst_fd, ranges, "Verifying", True, "verify")
+        try:
+            _copy(src.fileno(), dst_fd, [(0, HEAD)], "Writing the partition table", False, "write.table")
+            _flush(dst_fd)
+            if verify:
+                _copy(src.fileno(), dst_fd, ranges, "Verifying", True, "verify")
+        except (DriveError, OSError):
+            with contextlib.suppress(OSError):  # a drive that failed the check must not look usable
+                _clear_tables(dst_fd, size)
+                _flush(dst_fd)
+            raise
     return sum(end - start for start, end in ranges)
 
 
