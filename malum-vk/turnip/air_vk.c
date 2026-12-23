@@ -142,6 +142,14 @@ static bool intrinsic(struct ctx *c, nir_builder *b, nir_intrinsic_instr *i) {
         return image(c, b, i, nir_intrinsic_image_deref_store, nir_intrinsic_src_type(i), 4);
     case nir_intrinsic_image_load:
         return image(c, b, i, nir_intrinsic_image_deref_load, nir_intrinsic_dest_type(i), 3);
+    case nir_intrinsic_load_instance_id: {
+        /* NIR's counts from 0, and air2nir.c adds the base; the Adreno's register has it already */
+        if (!b->shader->options->instance_id_includes_base_index) return false;
+        b->cursor = nir_after_instr(&i->instr);
+        nir_def *v = nir_isub(b, &i->def, nir_load_base_instance(b));
+        nir_def_rewrite_uses_after(&i->def, v);
+        return true;
+    }
     case nir_intrinsic_load_rasterization_samples_amd:
         nir_def_replace(&i->def, nir_imm_intN_t(b, c->samples, i->def.bit_size));
         return true;
