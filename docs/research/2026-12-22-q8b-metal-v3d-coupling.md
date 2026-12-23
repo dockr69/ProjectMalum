@@ -227,8 +227,15 @@ Checked with `malum-vk/plugin/build_plugin_test.sh`, which drives the whole plug
 | on Lavapipe, compared with this Mac's GPU: compute, heap, blits, mipmaps, depth/stencil copies, a texture kernel, blended textured draws, an IOSurface target | 9 of 9 the same (colours within 1 of 255) |
 | `--fake`: real Turnip on the fake A690 | 9 of 9 accepted and ended; nothing is executed there |
 | `--bundle`: the finished bundle, no A690 | loads; memory works, a copy and a pipeline are refused with a reason |
+| in WindowServer: macOS in QEMU, boot-args for both services, no GPU firmware in the bundle | the GPU service declines, the display service starts; the desktop (menu bar, Finder, Dock) is drawn by the CPU, one WindowServer process for the whole run |
 
-**Not run:** the bundle in WindowServer, and anything on an A690.
+The first WindowServer run crashed at every first commit: WindowServer drops the measurements of a frame
+(`mfcs_perf_take(NULL)`), which no application does, so the test above had not shown it. `test/checks.c` has it now.
+
+QEMU's screen is 800x600, and the 1920x1080 desktop is fitted into it: the menu bar 75 pixels down is the black border
+of that, not a fault. The black wallpaper and the empty Dock icons are open.
+
+**Not run:** anything on an A690.
 
 Left:
 
