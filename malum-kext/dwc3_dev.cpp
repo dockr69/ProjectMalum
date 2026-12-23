@@ -321,8 +321,11 @@ void device_event(const Event &e, Action *out, uint32_t &n) noexcept {
 
 /* From soft reset to an armed endpoint 0, off the bus. The caller holds the lock. */
 bool core_start() noexcept {
-    for (EpState &e : g_ep)
+    for (EpState &e : g_ep) {
+        const uint32_t starts = e.starts; /* the completion ticket goes on: the family's queues count along */
         e = EpState{};
+        e.starts = starts;
+    }
     wr(DCTL, (rd(DCTL) & ~kDctlRunStop) | kDctlCsftrst);
     if (!poll(DCTL, kDctlCsftrst, 0u)) return false;
     wr(GCTL, (rd(GCTL) & ~kGctlPrtcapMask) | kGctlPrtcapDevice);
@@ -470,6 +473,8 @@ bool dev_init(const Env &env) noexcept {
     g_ready = false;
     g_stopped = false;
     g_ticks = g_frame = g_quiet = g_replugs = g_off_bus = 0u;
+    for (EpState &e : g_ep)
+        e.starts = 0u;
     return core_start();
 }
 

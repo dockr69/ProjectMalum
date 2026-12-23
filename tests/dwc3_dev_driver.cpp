@@ -76,6 +76,7 @@ void core_wr(uint32_t off, uint32_t v) noexcept {
         g_end_pending_phys = static_cast<int>((off - 0xc80cu) / 0x10u),
         g_last_end_wait[g_end_pending_phys] = 0;
     if (off == DCTL && (v & kCsftrst) && !g_csftrst_sticks) v &= ~kCsftrst;
+    if (off == GEVNTADRLO) g_evt_pos = 0; /* a new event buffer is written from its start */
     if (off >= 0xc800u && off < 0xca00u && (off & 0xfu) == 0xcu) {
         const uint32_t phys = (off - 0xc80cu) / 0x10u;
         /* DEPCMD reads back the parameter bits as written; StartTransfer returns its resource index. */
@@ -292,6 +293,13 @@ bool live_host_is_left_alone() {
     const auto hw = dwc3::dev_backend();
     hw.connect(true);
     hw.set_address(5);
+    CHECK(hw.activate(0x81, 2, 512));
+    for (uint32_t t = 1; t <= 2; ++t) {
+        CHECK(hw.queue(0x81, 0x90000000ull, 100, false));
+        inject(ep_event(3, 1));
+        (void)dwc3::dev_poll();
+        CHECK(g_last_ticket == t);
+    }
     for (uint32_t i = 0; i < 3 * dwc3::kQuietMs; ++i) {
         g_core[DSTS] = (g_core[DSTS] & ~(0x3fffu << 3)) | ((i * 8u) & 0x3fffu) << 3;
         CHECK(!dwc3::dev_poll());
@@ -300,6 +308,13 @@ bool live_host_is_left_alone() {
     for (uint32_t i = 0; i < dwc3::kQuietMs + 100u; ++i)
         replugs += dwc3::dev_poll();
     CHECK(replugs == 1u && !(g_core[DCTL] & kRunStop) && !(g_core[DCFG] & (0x7fu << 3)));
+    for (uint32_t i = 0; i < dwc3::kOffBusMs; ++i)
+        (void)dwc3::dev_poll();
+    CHECK(g_core[DCTL] & kRunStop);
+    CHECK(hw.activate(0x81, 2, 512) && hw.queue(0x81, 0x90000000ull, 100, false));
+    inject(ep_event(3, 1));
+    (void)dwc3::dev_poll();
+    CHECK(g_last_ticket == 3u); /* two starts before the restart: the count goes on */
     (void)hw.halt();
     for (uint32_t i = 0; i < 2 * dwc3::kQuietMs; ++i)
         CHECK(!dwc3::dev_poll());
