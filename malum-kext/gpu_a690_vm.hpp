@@ -41,8 +41,9 @@ enum : uint32_t {
 
 struct MemEnv {
     void *ctx;
-    /* Zeroed backing of `bytes` (a page multiple); a nonzero cookie, or 0 when out of memory. */
-    uint64_t (*alloc)(void *ctx, uint64_t bytes);
+    /* Zeroed backing of `bytes` (a page multiple); a nonzero cookie, or 0 when out of memory. `cached`: every CPU
+     * mapping of it is write-back, and the client cleans what the GPU reads; otherwise write-combined. */
+    uint64_t (*alloc)(void *ctx, uint64_t bytes, bool cached);
     void (*free)(void *ctx, uint64_t cookie);
     /* Physical address of the page at `offset` (page-aligned, inside the backing). */
     uint64_t (*phys)(void *ctx, uint64_t cookie, uint64_t offset);

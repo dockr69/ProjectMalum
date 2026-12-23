@@ -113,9 +113,13 @@ void barrier(void *) noexcept { platform::dsb_sy(); }
 /* ---- buffer backings: wired IOBufferMemoryDescriptors; the cookie is the descriptor ---- */
 IOMemoryDescriptor *md_of(uint64_t cookie) noexcept { return reinterpret_cast<IOMemoryDescriptor *>(cookie); }
 
-uint64_t mem_alloc(void *, uint64_t bytes) noexcept {
+uint64_t mem_alloc(void *, uint64_t bytes, bool cached) noexcept {
     if (bytes == 0 || bytes > a690vm::kMaxBoBytes) return 0;
-    auto *buf = kpi_IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut,
+    /* The cache mode belongs to the memory itself: IOKit takes a user mapping's mode from the caller's flags, not
+     * from clientMemoryForType's options, and the GPU does not see the CPU's caches (board, 2026-12-23: the CP
+     * found no valid command in a client's IB). */
+    auto *buf = kpi_IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut |
+                                                             (cached ? 0u : kIOMapWriteCombineCache),
                                                          size_t(bytes), 4096u);
     if (!buf) return 0;
     auto *md = reinterpret_cast<IOMemoryDescriptor *>(buf);

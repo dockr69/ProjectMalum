@@ -84,7 +84,7 @@ int Vm::bo_new(uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) 
     if (idx == kMaxBos) return kNoSpc;
     const uint64_t at = place(size + kPage);
     if (at == 0) return kNoSpc;
-    const uint64_t cookie = mem_.alloc(mem_.ctx, size);
+    const uint64_t cookie = mem_.alloc(mem_.ctx, size, (flags & kBoCpuCached) != 0);
     if (cookie == 0) return kNoMem;
 
     const uint32_t perm = (flags & kBoGpuReadOnly) ? gpu_smmu::kPermReadOnly : gpu_smmu::kPermRw;

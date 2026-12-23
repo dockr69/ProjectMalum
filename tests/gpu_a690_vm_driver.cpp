@@ -53,7 +53,9 @@ uint64_t g_next_phys;
 int g_mem_left;   /* < 0: unlimited */
 bool g_scatter;   /* every page its own physical run */
 
-uint64_t mem_alloc(void *, uint64_t bytes) {
+bool g_cached; /* the last backing's cache mode */
+uint64_t mem_alloc(void *, uint64_t bytes, bool cached) {
+    g_cached = cached;
     if (g_mem_left == 0 || bytes == 0 || bytes % kPage) return 0;
     if (g_mem_left > 0) --g_mem_left;
     g_mem.push_back({g_next_phys, bytes, true});
@@ -279,6 +281,9 @@ bool deferred_close() {
     BoInfo bi{};
     CHECK(f.vm->bo_info(h, bi) == kOk && bi.flags == kBoCpuWc);
     CHECK(f.vm->bo_new(kPage, kBoCpuWc | kBoCpuCached, idle, iova2) == kInval); /* one cache mode */
+    CHECK(!g_cached); /* write-combined unless the client asked for cached memory */
+    uint32_t hc = 0;
+    CHECK(f.vm->bo_new(kPage, kBoCpuCached, hc, iova2) == kOk && g_cached && f.vm->bo_free(hc, 0) == kOk);
     CHECK(f.vm->bo_new(kPage, 0, idle, iova2) == kOk);
     CHECK(f.vm->bo_close(idle, 0) == kOk && f.vm->live() == 1 && mem_live() == 1); /* idle: at once */
     f.vm->submitted(4);

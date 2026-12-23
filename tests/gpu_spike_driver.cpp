@@ -707,7 +707,7 @@ uint64_t *svc_alloc_table(void *, uint64_t *phys) {
     return dma_alloc(nullptr, 4096, phys, &cpu) ? reinterpret_cast<uint64_t *>(cpu) : nullptr;
 }
 void svc_free_table(void *, uint64_t) {}
-uint64_t svc_mem_alloc(void *, uint64_t bytes) {
+uint64_t svc_mem_alloc(void *, uint64_t bytes, bool) {
     uint64_t phys = 0;
     uint8_t *cpu = nullptr;
     return bytes <= 0xffffffffu && dma_alloc(nullptr, uint32_t(bytes), &phys, &cpu) ? phys : 0;

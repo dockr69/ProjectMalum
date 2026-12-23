@@ -38,7 +38,7 @@ int flush(void *, int) { return sm::kOk; }
 void barrier(void *) {}
 uint64_t g_next_phys;
 int g_mem_live;
-uint64_t mem_alloc(void *, uint64_t bytes) {
+uint64_t mem_alloc(void *, uint64_t bytes, bool) {
     const uint64_t base = g_next_phys;
     g_next_phys += bytes + kPage;
     ++g_mem_live;
