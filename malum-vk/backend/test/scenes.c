@@ -477,7 +477,7 @@ static void vertex_fetch(void) {
         st = quad(0);
         st->vs.buffers[5].handle = st->fs.buffers[0].handle = memory(data, sizeof data);
         st->vs.buffers[5].offset = 16u << i * 2;
-        st->fs.buffers[0].offset = 32;
+        st->fs.buffers[0].offset = i == 2 ? 20 : 32; /* 20: no step of any driver */
         scene_check();
     }
     for (unsigned f = 1; f < 56; f++) {

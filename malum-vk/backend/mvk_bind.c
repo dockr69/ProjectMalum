@@ -32,7 +32,10 @@ static bool scan(struct nir_builder *b, nir_intrinsic_instr *i, void *stage) {
     return false;
 }
 void mvk_stage_scan(struct mvk_stage *s) {
-    if (s->nir) nir_shader_intrinsics_pass(s->nir, scan, nir_metadata_all, s);
+    if (s->nir) {
+        NIR_PASS(_, s->nir, nir_opt_constant_folding); /* as air_vk_lower does it */
+        nir_shader_intrinsics_pass(s->nir, scan, nir_metadata_all, s);
+    }
     for (unsigned i = 0; i < MFCS_MAX_BUFFERS; i++)
         if (s->extent[i] > MVK_COPIED) s->extent[i] = 0;
 }
