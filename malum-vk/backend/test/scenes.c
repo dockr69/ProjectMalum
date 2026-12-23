@@ -276,6 +276,31 @@ static void halves(void) {
         scene_check();
     }
 }
+/* Values that are the same at every vertex arrive exactly: one byte off, and a letter is scrambled */
+static void letters(void) {
+    static struct { float x, y, w, h, first, row; } l[64];
+    static uint8_t bytes[200000];
+    static const float target[2] = {W, H};
+    for (unsigned i = 0; i < sizeof bytes; i++) bytes[i] = (uint8_t)(i * 167 + i / 256 * 31);
+    for (unsigned k = 0; k < 4; k++) {
+        char n[64];
+        snprintf(n, sizeof n, "letters from byte %u", k * 60000);
+        simple(n, "v_letter", "f_letter", RGBA16F, 2);
+        unsigned c = 0;
+        float at = k * 60000 + k;
+        for (unsigned y = 0; y + 9 <= H; y += 9)
+            for (unsigned x = 0; x + 9 <= W && c < 64; x += 9, c++) {
+                l[c].x = x, l[c].y = y, l[c].w = 2 + (c + k) % 8, l[c].h = 5 + c % 5, l[c].first = at, l[c].row = l[c].w;
+                at += l[c].w * l[c].h;
+            }
+        struct mfrp_draw_state *st = draw(4, 0, 4);
+        s.draw[0].d.instance_count = c;
+        st->vs.buffers[1].handle = memory(l, sizeof l);
+        st->vs.buffers[2] = (struct mfcs_buffer){.bytes = target, .bytes_len = sizeof target};
+        st->fs.buffers[9].handle = memory(bytes, sizeof bytes);
+        scene_check();
+    }
+}
 /* Metal's wide 10-bit format: written with every blending that is supported, cleared, read and filtered */
 static void wide(void) {
     static const uint8_t blend[][2] = {{1, 0}, {1, 5}, {4, 5}, {1, 1}, {1, 0}, {0, 4}, {0, 1},
@@ -831,6 +856,15 @@ static void kernels(void) {
         s.slack = 0.01f;
         scene_check();
     }
+    kernel("kernel reads and writes bytes", "k_bytes", SIZE(8, 1, 1), SIZE(32, 1, 1), NULL);
+    static uint8_t bytes[1024];
+    for (unsigned k = 0; k < sizeof bytes; k++) bytes[k] = (uint8_t)noise(k);
+    s.bind.buffers[0].handle = memory(bytes, sizeof bytes);
+    s.bind.buffers[1].handle = memory(bytes, sizeof bytes);
+    s.bind.buffers[2].handle = memory(bytes, sizeof bytes);
+    s.bind.buffers[3].handle = memory(bytes, 260);
+    s.bind.threadgroup_length[0] = 32;
+    scene_check();
     kernel("kernel reads and writes one texture", "k_both", SIZE(4, 4, 1), SIZE(8, 8, 1), NULL);
     s.bind.textures[2] = s.written[s.textures++] = texture(RGBA32F, W, H, 0);
     paint(&s.bind.textures[2]);
@@ -917,6 +951,7 @@ void scenes(void) {
     blending();
     wide();
     halves();
+    letters();
     depth_and_stencil();
     vertex_fetch();
     sampling();

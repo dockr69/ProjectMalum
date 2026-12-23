@@ -72,6 +72,37 @@ fragment half4 f_noise(Varying in [[stage_in]], constant half &scale [[buffer(5)
     constexpr sampler s(address::repeat, filter::nearest);
     return half4(0.5h) + (noise.sample(s, in.position.xy / 32) - half4(0.5h)) * scale;
 }
+/* As CoreAnimation draws letters: bytes of a buffer, at a place computed from values that are the same at every vertex */
+struct Letter {
+    float2 at, size;
+    float first, row;
+};
+struct LetterOut {
+    float4 position [[position]];
+    float2 in;
+    float first, row, right, bottom;
+};
+vertex LetterOut v_letter(ushort v [[vertex_id]], ushort i [[instance_id]], constant float2 &target [[buffer(2)]],
+                          const device Letter *letters [[buffer(1)]]) {
+    const float2 in = select(float2(0), letters[i].size, bool2(!(v & 1), !(v & 2)));
+    const float2 p = (letters[i].at + in) / target * 2 - 1;
+    return {float4(p.x, -p.y, 0, 1), in, letters[i].first, letters[i].row, letters[i].size.x - 1, letters[i].size.y - 1};
+}
+fragment half4 f_letter(LetterOut l [[stage_in]], const device uchar *bytes [[buffer(9)]]) {
+    const float2 p = min(floor(l.in), float2(l.right, l.bottom));
+    return half4(bytes[int(p.y * l.row + p.x + l.first)] / 255.0h);
+}
+/* Single bytes, read and written by neighbours at the same time */
+kernel void k_bytes(uint i [[thread_position_in_grid]], uint l [[thread_index_in_threadgroup]],
+                    const device uchar *in [[buffer(0)]], device uchar *out [[buffer(1)]],
+                    const device packed_uchar3 *three [[buffer(2)]], device char *sign [[buffer(3)]],
+                    threadgroup uchar *shared [[threadgroup(0)]]) {
+    shared[l] = in[i * 3 + 1];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    out[i + 1] = shared[l ^ 1] + 1;
+    const uchar3 t = three[i];
+    sign[i] = char(t.x) - char(t.y ^ t.z);
+}
 fragment float4 f_uniform(Varying in [[stage_in]], constant Uniform &u [[buffer(0)]]) {
     return in.color * u.tint + u.offset;
 }

@@ -312,6 +312,18 @@ static void number_outputs(nir_shader *s) {
         seen |= bit;
     }
 }
+/* The A690 has no access to single bytes of a buffer (VK_KHR_8bit_storage begins with the A7xx), and Turnip does not
+ * say so: it would read at twice the offset. Bytes are taken out of whole words, and put into them with atomics. */
+static nir_mem_access_size_align access_size(nir_intrinsic_op op, uint8_t bytes, uint8_t bits, uint32_t align_mul,
+                                             uint32_t align_offset, bool offset_is_const,
+                                             enum gl_access_qualifier access, const void *data) {
+    const uint32_t align = nir_combined_align(align_mul, align_offset);
+    if (bytes & 1 || align == 1)
+        return (nir_mem_access_size_align){1, 32, 4, nir_mem_access_shift_method_scalar};
+    bits = bytes & 2 || align == 2 ? 16 : bits < 32 ? bits == 8 ? 16 : bits : 32;
+    return (nir_mem_access_size_align){MIN2(bytes / (bits / 8), 4), bits, bits / 8,
+                                       nir_mem_access_shift_method_scalar};
+}
 bool air_vk_lower(nir_shader *s, uint32_t set, uint32_t samples, uint32_t storage,
                   struct air_vk_layout *out) {
     struct ctx c = {set, samples ? samples : 1, storage, 0, out};
@@ -324,6 +336,10 @@ bool air_vk_lower(nir_shader *s, uint32_t set, uint32_t samples, uint32_t storag
     nir_shader_intrinsics_pass(s, survey, nir_metadata_all, &c);
     nir_shader_instructions_pass(s, lower, nir_metadata_control_flow, &c);
     if (s->info.stage == MESA_SHADER_FRAGMENT) number_outputs(s);
+    NIR_PASS(_, s, nir_lower_mem_access_bit_sizes,
+             &(nir_lower_mem_access_bit_sizes_options){.callback = access_size,
+                                                       .modes = nir_var_mem_ssbo,
+                                                       .may_lower_unaligned_stores_to_atomics = true});
     NIR_PASS(_, s, nir_opt_dce); /* the derefs of a replaced position input */
     NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_in, NULL);
     nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
