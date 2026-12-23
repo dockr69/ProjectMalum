@@ -209,6 +209,20 @@ ETH_STANDIN64_ID = 0x00101B36
 ETH_STANDIN64 = ("-device", "nvme,serial=bars,msix-exclusive-bar=on,addr=0x5.0x0")
 
 
+def trial_run(esp: Path, work: Path, c: Checks) -> None:
+    """\\malum\\trial.bin (here the only good bundle) is started and is gone from the volume before it runs."""
+    good, trial = esp / "malum" / "bundle.bin", esp / "malum" / "trial.bin"
+    trial.write_bytes(good.read_bytes())
+    good.write_bytes(b"not a bundle")
+    out, _ = run_qemu(esp, work, expect_exit=True, writable_esp=True)
+    c.check("trial bundle: started this once" in out, "trial: the trial bundle is taken first")
+    c.check("ExitBootServices" in out or "payload" in out.lower(), "trial: it boots")
+    left = subprocess.run(["mdir", "-b", "-i", str(work / "esp.img"), "::/malum"], capture_output=True, text=True).stdout
+    c.check("bundle.bin" in left and "trial.bin" not in left, "trial: deleted, the next start takes bundle.bin")
+    good.write_bytes(trial.read_bytes())
+    trial.unlink()
+
+
 def eth64_run(esp: Path, work: Path, c: Checks) -> None:
     """Gate G10 Ethernet finds BAR4 behind a 64-bit BAR0."""
     out, _ = run_qemu(esp, work, expect_exit=True, writable_esp=True, extra=ETH_STANDIN64)
@@ -293,6 +307,7 @@ def main() -> int:
         (esp / "firmware" / "standin.txt").write_bytes("fw-ok".encode("utf-16-le"))
         boot_run(esp, work, (out / "qemu_payload.bin").read_bytes(), el2, c)
         (esp / "malum" / "qebspilaa64.efi").unlink()
+        trial_run(esp, work, c)
         el1_run(esp, work, c)
         (out / "eth").mkdir()
         eth_efi = build_q8b.build_loader(out / "eth", clang, build_q8b.find_tool("lld-link", args.llvm_bin),
