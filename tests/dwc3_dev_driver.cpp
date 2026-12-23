@@ -276,6 +276,10 @@ bool silent_host_replugs() {
     CHECK(replugs == dwc3::kQuickReplugs);
     CHECK(off == replugs * dwc3::kOffBusMs);
     CHECK(g_core[DCTL] & kRunStop);
+    int resets = 0;
+    for (const auto &w : g_writes)
+        resets += w.core && w.off == DCTL && (w.val & kCsftrst);
+    CHECK(resets == 1 + int(replugs)); /* the controller is started anew each time */
     int on = 0, gone = 0;
     for (const auto &c : g_calls)
         on += c == "cable 1", gone += c == "cable 0";

@@ -14,7 +14,7 @@ namespace {
 
 using usbdev_q8b::UsbHw;
 
-constexpr uint32_t GCTL = 0xc110u, GEVNTADRLO = 0xc400u, GEVNTADRHI = 0xc404u, GEVNTSIZ = 0xc408u,
+constexpr uint32_t GCTL = 0xc110u, GUSB2PHYCFG = 0xc200u, GEVNTADRLO = 0xc400u, GEVNTADRHI = 0xc404u, GEVNTSIZ = 0xc408u,
                    GEVNTCOUNT = 0xc40cu, DCFG = 0xc700u, DCTL = 0xc704u, DEVTEN = 0xc708u, DSTS = 0xc70cu,
                    DALEPENA = 0xc720u;
 constexpr uint32_t kGctlPrtcapMask = 3u << 12, kGctlPrtcapDevice = 2u << 12;
@@ -319,11 +319,48 @@ void device_event(const Event &e, Action *out, uint32_t &n) noexcept {
     }
 }
 
+/* From soft reset to an armed endpoint 0, off the bus. The caller holds the lock. */
+bool core_start() noexcept {
+    for (EpState &e : g_ep)
+        e = EpState{};
+    wr(DCTL, (rd(DCTL) & ~kDctlRunStop) | kDctlCsftrst);
+    if (!poll(DCTL, kDctlCsftrst, 0u)) return false;
+    wr(GCTL, (rd(GCTL) & ~kGctlPrtcapMask) | kGctlPrtcapDevice);
+    g_env.qscratch.wr(QS_HS_PHY_CTRL, g_env.qscratch.rd(QS_HS_PHY_CTRL) | kQsUtmiVbusValid | kQsSwSessvldSel);
+    g_env.qscratch.wr(QS_SS_PHY_CTRL, g_env.qscratch.rd(QS_SS_PHY_CTRL) | kQsLane0PwrPresent);
+    /* The PHY's clock stays on (SUSPHY, ENBLSLPM clear): the firmware leaves these differently from start to start. */
+    wr(GUSB2PHYCFG, rd(GUSB2PHYCFG) & ~(1u << 6 | 1u << 8));
+    wr(DCFG, rd(DCFG) & ~(kDcfgSpeedMask | kDcfgDevaddrMask)); /* high speed (0), address 0 */
+    for (uint32_t i = 0; i < kEventBytes; ++i)
+        g_env.dma.va[i] = 0u;
+    g_env.sync(g_env.dma.va, kEventBytes);
+    wr(GEVNTADRLO, static_cast<uint32_t>(g_env.dma.pa));
+    wr(GEVNTADRHI, static_cast<uint32_t>(g_env.dma.pa >> 32));
+    wr(GEVNTSIZ, kEventBytes); /* interrupt mask clear; the events are polled */
+    wr(GEVNTCOUNT, rd(GEVNTCOUNT) & 0xfffcu);
+    g_evt_pos = 0u;
+    wr(DEVTEN, kDevtenDisconnect | kDevtenReset | kDevtenConnectDone | kDevtenLinkState);
+    g_dsts_speed = 0u;
+    if (!dep_cmd(0, depstartcfg()) || !dep_cmd(0, depcfg(0, 0, 64, 0, 0, false)) ||
+        !dep_cmd(1, depcfg(1, 0, 64, 0, 0, false)) || !dep_cmd(0, depxfercfg()) || !dep_cmd(1, depxfercfg()))
+        return false;
+    wr(DALEPENA, rd(DALEPENA) | 3u);
+    g_ep[0].active = g_ep[1].active = true;
+    arm_setup();
+    g_ready = g_ep0 == Ep0::Setup;
+    return g_ready;
+}
+
 /* The host watch (dwc3_dev.hpp dev_poll). True: went off the bus. `back`: time to return. */
 bool host_watch(Action *out, uint32_t &n, bool &back) noexcept {
     constexpr uint32_t kEvery = 64u;
     if (g_off_bus) {
-        back = --g_off_bus == 0u;
+        if (--g_off_bus) return false;
+        back = core_start(); /* a new start of the controller: replugging the cable alone did not bring it back */
+        if (!back) { /* tried again at the next interval */
+            g_ready = true;
+            g_off_bus = kQuietMs;
+        }
         if (back) push(out, n, Action{Action::Cable, 0, true, 1, 0, {}});
         return false;
     }
@@ -345,7 +382,6 @@ bool host_watch(Action *out, uint32_t &n, bool &back) noexcept {
     ++g_replugs;
     end_all(false);
     wr(DCFG, rd(DCFG) & ~kDcfgDevaddrMask);
-    arm_setup();
     wr(DCTL, rd(DCTL) & ~(kDctlRunStop | kDctlCsftrst));
     push(out, n, Action{Action::Cable, 0, false, 0, 0, {}});
     g_off_bus = kOffBusMs;
@@ -434,32 +470,7 @@ bool dev_init(const Env &env) noexcept {
     g_ready = false;
     g_stopped = false;
     g_ticks = g_frame = g_quiet = g_replugs = g_off_bus = 0u;
-    for (EpState &e : g_ep)
-        e = EpState{};
-    wr(DCTL, (rd(DCTL) & ~kDctlRunStop) | kDctlCsftrst);
-    if (!poll(DCTL, kDctlCsftrst, 0u)) return false;
-    wr(GCTL, (rd(GCTL) & ~kGctlPrtcapMask) | kGctlPrtcapDevice);
-    g_env.qscratch.wr(QS_HS_PHY_CTRL, g_env.qscratch.rd(QS_HS_PHY_CTRL) | kQsUtmiVbusValid | kQsSwSessvldSel);
-    g_env.qscratch.wr(QS_SS_PHY_CTRL, g_env.qscratch.rd(QS_SS_PHY_CTRL) | kQsLane0PwrPresent);
-    wr(DCFG, rd(DCFG) & ~(kDcfgSpeedMask | kDcfgDevaddrMask)); /* high speed (0), address 0 */
-    for (uint32_t i = 0; i < kEventBytes; ++i)
-        g_env.dma.va[i] = 0u;
-    g_env.sync(g_env.dma.va, kEventBytes);
-    wr(GEVNTADRLO, static_cast<uint32_t>(g_env.dma.pa));
-    wr(GEVNTADRHI, static_cast<uint32_t>(g_env.dma.pa >> 32));
-    wr(GEVNTSIZ, kEventBytes); /* interrupt mask clear; the events are polled */
-    wr(GEVNTCOUNT, rd(GEVNTCOUNT) & 0xfffcu);
-    g_evt_pos = 0u;
-    wr(DEVTEN, kDevtenDisconnect | kDevtenReset | kDevtenConnectDone | kDevtenLinkState);
-    g_dsts_speed = 0u;
-    if (!dep_cmd(0, depstartcfg()) || !dep_cmd(0, depcfg(0, 0, 64, 0, 0, false)) ||
-        !dep_cmd(1, depcfg(1, 0, 64, 0, 0, false)) || !dep_cmd(0, depxfercfg()) || !dep_cmd(1, depxfercfg()))
-        return false;
-    wr(DALEPENA, rd(DALEPENA) | 3u);
-    g_ep[0].active = g_ep[1].active = true;
-    arm_setup();
-    g_ready = g_ep0 == Ep0::Setup;
-    return g_ready;
+    return core_start();
 }
 
 /* The core holds DEVCTRLHLT off while events are unacknowledged, so they are dropped while it halts (nothing is

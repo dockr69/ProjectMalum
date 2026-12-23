@@ -41,8 +41,8 @@ usbdev_q8b::UsbHw dev_backend() noexcept;
 
 /* One pass over the pending events; reports them through usbdev_q8b::on_* with the lock released. Call it about
  * once a millisecond: it also counts the time a host has been silent. A gadget on the bus that no host has
- * addressed, or whose start-of-frame count stands still, goes off the bus for half a second and back on, as if the
- * cable were plugged in again (the Mac missed the board after some restarts). First after kQuietMs, after
+ * addressed, or whose start-of-frame count stands still, goes off the bus for half a second, is started anew and
+ * goes back on (the Mac missed the board after some restarts, and replugging the cable did not help). First after kQuietMs, after
  * kQuickReplugs attempts only every kSlowQuietMs, so a sleeping or absent host is left alone. True on each such
  * attempt. */
 inline constexpr uint32_t kQuietMs = 10000u, kSlowQuietMs = 300000u, kQuickReplugs = 5u, kOffBusMs = 500u;
