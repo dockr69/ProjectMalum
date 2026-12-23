@@ -146,11 +146,54 @@ static int irq_self_test(const char *what, uint64_t cpu) {
     return (isr & 0xc0ULL) != 0;
 }
 
+#define DIAG_WAIT_SECONDS 14ULL
+
+/* Reads one word of every 16 KiB page XNU gets and writes it back: a page the firmware protects stops the board
+ * here, with the last printed GiB and one dot per 128 MiB, and not somewhere inside XNU. */
+static void diag_touch_memory(void) {
+    const uint64_t end = g_handoff.phys_base + g_handoff.mem_size;
+    uart_puts(EL2_TAG "MEMTEST from ");
+    uart_hex(g_handoff.phys_base);
+    uart_puts(" to ");
+    uart_hex(end);
+    for (uint64_t pa = g_handoff.phys_base; pa < end; pa += 0x4000ULL) {
+        if (pa == g_handoff.phys_base || !(pa & 0x3fffffffULL)) {
+            uart_puts("\n" EL2_TAG "MEMTEST ");
+            uart_hex(pa);
+            uart_puts(" ");
+        }
+        if (!(pa & 0x7ffffffULL)) uart_putc('.');
+        volatile uint64_t *p = (volatile uint64_t *)pa;
+        *p = *p;
+        __asm__ volatile("dsb sy");
+    }
+    uart_puts("\n" EL2_TAG "MEMTEST done\n");
+}
+
+/* Waits past the 10 s after ExitBootServices at which the board stopped, to tell a time limit from XNU's doing. */
+static void diag_wait(void) {
+    uint64_t hz, start, now;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    __asm__ volatile("isb\n mrs %0, cntpct_el0" : "=r"(start));
+    for (uint64_t s = 1; s <= DIAG_WAIT_SECONDS; ++s) {
+        do {
+            __asm__ volatile("isb\n mrs %0, cntpct_el0" : "=r"(now));
+        } while (now - start < s * hz);
+        uart_puts(EL2_TAG "WAIT s=");
+        uart_hex(s);
+        uart_puts("\n");
+    }
+}
+
 /* Before XNU: does the GIC deliver at all? */
 static void diag_start(uint64_t cpu) {
     mq8b_vgic_enable_hyp_timer((uint32_t)cpu);
     con_lock();
     irq_self_test("before XNU", cpu);
+    if (cpu == 0) {
+        diag_touch_memory();
+        diag_wait();
+    }
     con_unlock();
     sample_arm();
 }
