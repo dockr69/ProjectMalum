@@ -6,7 +6,13 @@
 #include "mvk.h"
 #include <time.h>
 
-enum { MAX_SEGMENTS = 32 };
+enum { MAX_SEGMENTS = 32, QUERIES = 64 };
+/* Stretches of draws whose samples are counted, and what for */
+struct counting {
+    struct counting *next;
+    VkQueryPool pool;
+    uint32_t used, entry[QUERIES];
+};
 struct mfrp_pass {
     struct mvk_use use;
     struct mfrp_pass_desc d;
@@ -16,12 +22,18 @@ struct mfrp_pass {
     VkImageView view[MFRP_MAX_RTS], zs_view;
     VkCommandBuffer cb[2 * MAX_SEGMENTS];
     uint32_t segments, barriers;
+    struct counting *counting;
+    uint32_t entry; /* of the next draws; MFRP_NOT_COUNTED: none */
+    uint64_t *counts;
+    uint32_t ncounts;
+    struct mfrp_output output;
     bool open;  /* the segment is rendering */
     bool drawn; /* something, since the segment began */
 };
 
-static VkAttachmentLoadOp load_op(uint8_t load) {
-    return load == 2 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
+/* What nobody cares for is cleared to 0: a new image holds what the GPU's memory held before, whoever's it was. */
+static VkAttachmentLoadOp load_op(const struct mfrp_attachment *a, bool first) {
+    return first && a->load != 1 ? VK_ATTACHMENT_LOAD_OP_CLEAR : VK_ATTACHMENT_LOAD_OP_LOAD;
 }
 static VkClearColorValue clear_value(const struct mvk_format *f, const double c[4]) {
     VkClearColorValue v;
@@ -34,6 +46,56 @@ static VkClearColorValue clear_value(const struct mvk_format *f, const double c[
             v.float32[i] = (float)c[i];
     }
     return v;
+}
+static void stop_counting(struct mfrp_pass *p) {
+    if (p->entry == MFRP_NOT_COUNTED) return;
+    vk.CmdEndQuery(p->cb[2 * p->segments - 1], p->counting->pool, p->counting->used - 1);
+}
+static bool start_counting(struct mfrp_pass *p) {
+    if (p->entry == MFRP_NOT_COUNTED) return true;
+    struct counting *c = p->counting;
+    if (!c || c->used == QUERIES) {
+        struct mvk_object *o = mvk_use_object(&p->use);
+        const VkQueryPoolCreateInfo ci = {VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                                          .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = QUERIES};
+        c = calloc(1, sizeof *c);
+        if (!o || !c || vk.CreateQueryPool(gpu.dev, &ci, NULL, &o->queries) != VK_SUCCESS) {
+            free(c);
+            p->entry = MFRP_NOT_COUNTED;
+            return false;
+        }
+        c->pool = o->queries;
+        c->next = p->counting;
+        p->counting = c;
+        /* this command buffer runs before the draws */
+        vk.CmdResetQueryPool(p->cb[2 * p->segments - 2], c->pool, 0, QUERIES);
+    }
+    c->entry[c->used] = p->entry;
+    vk.CmdBeginQuery(p->cb[2 * p->segments - 1], c->pool, c->used++, VK_QUERY_CONTROL_PRECISE_BIT);
+    return true;
+}
+int mfrp_pass_count(struct mfrp_pass *p, uint32_t entry) {
+    if (!p->open || entry == p->entry) return p->open;
+    stop_counting(p);
+    p->entry = entry;
+    return start_counting(p);
+}
+void mfrp_pass_counts(struct mfrp_pass *p, uint64_t *counts, uint32_t n) {
+    p->counts = counts;
+    p->ncounts = n;
+}
+static bool read_counts(const struct mfrp_pass *p, char *err, size_t err_size) {
+    if (!p->counts) return true;
+    memset(p->counts, 0, p->ncounts * sizeof *p->counts);
+    for (const struct counting *c = p->counting; c; c = c->next) {
+        uint64_t n[QUERIES];
+        MVK_TRY(vk.GetQueryPoolResults(gpu.dev, c->pool, 0, c->used, sizeof n, n, sizeof *n,
+                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT),
+                err, err_size);
+        for (uint32_t i = 0; i < c->used; i++)
+            if (c->entry[i] < p->ncounts) p->counts[c->entry[i]] += n[i];
+    }
+    return true;
 }
 static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
     if (p->segments == MAX_SEGMENTS) return mvk_fail(err, err_size, "too many barriers in one pass");
@@ -69,9 +131,9 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
             if (!p->view[i]) return mvk_fail(err, err_size, "no memory for colour attachment %u", i);
         }
         ca[i].imageView = p->view[i];
-        ca[i].loadOp = first ? load_op(a->load) : VK_ATTACHMENT_LOAD_OP_LOAD;
+        ca[i].loadOp = load_op(a, first);
         ca[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-        ca[i].clearValue.color = clear_value(p->color[i]->f, a->clear);
+        if (a->load == 2) ca[i].clearValue.color = clear_value(p->color[i]->f, a->clear);
     }
     const bool z = d->depth.pixel_format && d->depth.handle, s = d->stencil.pixel_format && d->stencil.handle;
     if (z || s) {
@@ -98,14 +160,14 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
             if (!p->zs_view) return mvk_fail(err, err_size, "no memory for the depth attachment");
         }
         za = (VkRenderingAttachmentInfo){VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = p->zs_view,
-                                         .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-                                         .loadOp = first ? load_op(a->load) : VK_ATTACHMENT_LOAD_OP_LOAD,
+                                         .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = load_op(a, first),
                                          .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
         sa = za;
-        za.clearValue.depthStencil.depth = (float)d->depth.clear[0];
+        if (d->depth.load == 2) za.clearValue.depthStencil.depth = (float)d->depth.clear[0];
         if (s) {
-            sa.loadOp = first ? load_op(d->stencil.load) : VK_ATTACHMENT_LOAD_OP_LOAD;
-            sa.clearValue.depthStencil.stencil = (uint32_t)d->stencil.clear[1] & 0xff;
+            sa.loadOp = load_op(&d->stencil, first);
+            if (d->stencil.load == 2)
+                sa.clearValue.depthStencil.stencil = (uint32_t)d->stencil.clear[1] & 0xff;
         }
     }
     vk.CmdBeginRendering(draw, &(VkRenderingInfo){VK_STRUCTURE_TYPE_RENDERING_INFO,
@@ -114,31 +176,34 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
                                                   .pColorAttachments = ca, .pDepthAttachment = z ? &za : NULL,
                                                   .pStencilAttachment = s ? &sa : NULL});
     p->open = true;
-    return true;
+    return start_counting(p) || mvk_fail(err, err_size, "no memory for counting");
 }
 /* last: only what the pass's store actions ask for; else everything, for the draws after it */
-static bool end_segment(struct mfrp_pass *p, bool last, char *err, size_t err_size) {
+static void end_segment(struct mfrp_pass *p, bool last) {
     VkCommandBuffer copy = p->cb[2 * p->segments - 2], draw = p->cb[2 * p->segments - 1];
     const struct mfrp_pass_desc *d = &p->d;
+    stop_counting(p);
     vk.CmdEndRendering(draw);
     p->open = false;
     mvk_barrier(copy);
     mvk_barrier(draw);
-    bool ok = true;
     for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
-        if (p->color[i] && (!last || d->color[i].store)) ok &= mvk_image_store(draw, p->color[i]);
+        if (p->color[i] && (!last || d->color[i].store)) mvk_image_store(draw, p->color[i]);
     const bool z = d->depth.handle && d->depth.store, s = d->stencil.handle && d->stencil.store;
-    if (p->zs && (!last || z || s)) ok &= mvk_image_store(draw, p->zs);
+    if (p->zs && (!last || z || s)) mvk_image_store(draw, p->zs);
     for (const struct mvk_image *i = p->textures.first; i; i = i->next)
-        if (i->written) ok &= mvk_image_store(draw, i);
+        if (i->written) mvk_image_store(draw, i);
     mvk_images_drop(&p->textures);
     mvk_barrier(draw);
-    return ok || mvk_fail(err, err_size, "a buffer of the pass was released before it ended");
 }
 void mfrp_pass_abort(struct mfrp_pass *p) {
     if (!p) return;
     mvk_images_drop(&p->textures);
     mvk_images_drop(&p->targets);
+    for (struct counting *c = p->counting, *n; c; c = n) {
+        n = c->next;
+        free(c);
+    }
     mvk_use_end(&p->use);
     free(p);
 }
@@ -148,6 +213,7 @@ struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, siz
     struct mfrp_pass *p = calloc(1, sizeof *p);
     if (!p) return mvk_fail(err, err_size, "no memory"), NULL;
     p->d = *d;
+    p->entry = MFRP_NOT_COUNTED;
     p->width = d->width;
     p->height = d->height;
     /* never beyond a target */
@@ -169,7 +235,9 @@ struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, siz
 int mfrp_pass_barrier(struct mfrp_pass *p, char *err, size_t err_size) {
     if (!p->drawn) return 1;
     p->barriers++;
-    return end_segment(p, false, err, err_size) && begin_segment(p, err, err_size);
+    if (!p->open) return mvk_fail(err, err_size, "the pass has failed before");
+    end_segment(p, false);
+    return begin_segment(p, err, err_size);
 }
 uint32_t mfrp_debug_pass_barriers(const struct mfrp_pass *p) {
     return p->barriers;
@@ -177,12 +245,26 @@ uint32_t mfrp_debug_pass_barriers(const struct mfrp_pass *p) {
 int mfrp_pass_end(struct mfrp_pass *p, uint64_t *gpu_us, char *err, size_t err_size) {
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
-    const bool ok =
-        p->open && end_segment(p, true, err, err_size) && mvk_run(p->cb, 2 * p->segments, err, err_size);
+    bool ok = p->open || mvk_fail(err, err_size, "the pass has failed before");
+    if (ok) end_segment(p, true);
+    ok = ok && mvk_run(p->cb, 2 * p->segments, err, err_size) && read_counts(p, err, err_size);
     clock_gettime(CLOCK_MONOTONIC, &b);
     if (gpu_us) *gpu_us = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000);
+    if (p->output.mark) {
+        /* where it drew is not known: everywhere; after a failure nothing is known */
+        const struct mfrp_output *o = &p->output;
+        o->mark(o->sid, o->width, o->height, 0, 0, ok ? o->width : 0, ok ? o->height : 0);
+    }
     mfrp_pass_abort(p);
     return ok;
+}
+int mfrp_pass_end_mip(struct mfrp_pass *p, const struct mfcs_texture *root, uint64_t next_gen,
+                      uint64_t *gpu_us, char *err, size_t err_size) {
+    (void)root, (void)next_gen; /* for a cache of copies, which this back end does not have */
+    return mfrp_pass_end(p, gpu_us, err, err_size);
+}
+void mfrp_track_output(struct mfrp_pass *p, struct mfrp_output output) {
+    p->output = output;
 }
 int mfrp_pass_set_color_store(struct mfrp_pass *p, unsigned index, uint8_t store, uint8_t resolve, char *err,
                               size_t err_size) {
@@ -275,7 +357,7 @@ static bool memory_of(struct mfrp_pass *p, const struct mfcs_buffer *b, VkBuffer
         *size = b->bytes_len;
         return d != NULL;
     }
-    if (!mvk_bo_get(b->handle, &bo) || b->offset >= bo.size) return false;
+    if (!mvk_use_bo(&p->use, b->handle, &bo) || b->offset >= bo.size) return false;
     *buffer = bo.buffer;
     *offset = b->offset;
     *size = bo.size - b->offset;

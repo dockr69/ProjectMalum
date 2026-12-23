@@ -73,6 +73,10 @@ static bool fits(const struct mfcs_texture *t, const struct mvk_format *f, uint6
                         t->levels, t->layers);
     if (t->pixel_format == 260 && at_least_one(t->layers) > 1)
         return mvk_fail(err, err_size, "arrays of depth and stencil are not supported");
+    uint32_t largest = t->width > t->height ? t->width : t->height;
+    if (is_3d(t) && t->layers > largest) largest = t->layers;
+    if (at_least_one(t->levels) > 32u - (unsigned)__builtin_clz(largest))
+        return mvk_fail(err, err_size, "%u levels of %u x %u pixels", t->levels, t->width, t->height);
     for (unsigned l = 0; l < at_least_one(t->levels); l++) {
         const uint64_t offset = l ? t->level_offset[l] : t->offset, pitch = l ? t->level_pitch[l] : t->pitch;
         const uint64_t row = (uint64_t)(level_size(t->width, l) + f->block - 1) / f->block * bytes;
@@ -81,7 +85,10 @@ static bool fits(const struct mfcs_texture *t, const struct mvk_format *f, uint6
         if (pitch < row || pitch % bytes)
             return mvk_fail(err, err_size, "rows of %llu bytes for %u pixels of format %u",
                             (unsigned long long)pitch, level_size(t->width, l), t->pixel_format);
-        if (offset + (rows * layers - 1) * pitch + row > size)
+        uint64_t end = offset + (rows * layers - 1) * pitch + row;
+        /* the last thing is a row of stencil, after all rows of depth with their padding */
+        if (t->pixel_format == 260) end = offset + pitch * rows - pitch / 5 + row / 5;
+        if (end > size)
             return mvk_fail(err, err_size, "a texture of %u x %u, format %u, reaches past its buffer",
                             t->width, t->height, t->pixel_format);
     }
@@ -98,9 +105,11 @@ static bool same_memory(const struct mfcs_texture *a, const struct mfcs_texture 
 struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCommandBuffer copy,
                                 const struct mfcs_texture *t, VkImageUsageFlags usage, bool fill, char *err,
                                 size_t err_size) {
-    for (struct mvk_image *i = list->first; i; i = i->next)
-        if (same_memory(&i->t, t) && (i->usage & usage) == usage) return i;
 #define FAIL(...) return mvk_fail(err, err_size, __VA_ARGS__), NULL
+    struct mvk_bo bo;
+    if (!mvk_use_bo(u, t->handle, &bo)) FAIL("texture without a buffer (%u)", t->handle);
+    for (struct mvk_image *i = list->first; i; i = i->next)
+        if (i->buffer == bo.buffer && same_memory(&i->t, t) && (i->usage & usage) == usage) return i;
     const struct mvk_format *f = mvk_format(t->pixel_format);
     if (!f) FAIL("pixel format %u is not supported", t->pixel_format);
     if (t->kind == MFCS_TEX_2D_MS) FAIL("multisample textures are not supported yet");
@@ -113,8 +122,6 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     if (!mvk_format_supported(f->vk, needs))
         FAIL("the GPU driver cannot use pixel format %u as asked (features 0x%llx)", t->pixel_format,
              (unsigned long long)needs);
-    struct mvk_bo bo;
-    if (!mvk_bo_get(t->handle, &bo)) FAIL("texture without a buffer (%u)", t->handle);
     if (!fits(t, f, bo.size, err, err_size)) return NULL;
     const uint32_t layers = is_3d(t) ? 1 : at_least_one(t->layers);
     const bool cube = t->kind == MFCS_TEX_CUBE || t->kind == MFCS_TEX_CUBE_ARRAY;
@@ -145,7 +152,7 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
                           NULL, &o->memory) != VK_SUCCESS ||
         vk.BindImageMemory(gpu.dev, o->image, o->memory, 0) != VK_SUCCESS)
         goto memory;
-    *i = (struct mvk_image){list->first, *t, f, usage, o->image, false};
+    *i = (struct mvk_image){list->first, *t, f, usage, o->image, bo.buffer, false};
     list->first = i;
     const VkImageMemoryBarrier2 b = {
         VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
@@ -169,12 +176,9 @@ memory:
     FAIL("no memory for a texture of %u x %u", t->width, t->height);
 #undef FAIL
 }
-bool mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i) {
-    struct mvk_bo bo;
-    if (!mvk_bo_get(i->t.handle, &bo)) return false;
+void mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i) {
     VkBufferImageCopy c[2 * MFCS_MAX_LEVELS];
-    vk.CmdCopyImageToBuffer(cb, i->image, VK_IMAGE_LAYOUT_GENERAL, bo.buffer, regions(i, c), c);
-    return true;
+    vk.CmdCopyImageToBuffer(cb, i->image, VK_IMAGE_LAYOUT_GENERAL, i->buffer, regions(i, c), c);
 }
 void mvk_images_drop(struct mvk_images *l) {
     for (struct mvk_image *i = l->first, *n; i; i = n) {

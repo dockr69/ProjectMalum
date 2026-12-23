@@ -208,8 +208,9 @@ bool air_vk_lower_compute(nir_shader *s, const struct mf_air_info *info, const s
     NIR_PASS(_, s, nir_shader_intrinsics_pass, parameter, nir_metadata_control_flow, &c);
     if (!c.why) NIR_PASS(_, s, copy_slices, &c, info);
     if (!c.why && d->uneven) NIR_PASS(_, s, stay_in_grid, &c);
-    /* The pixels of threads that do not run are 0 in Metal's imageblock, and a slice may contain them. */
-    if (!c.why && d->uneven && info->imageblock_pixel_bytes) {
+    /* Pixels without a thread are 0 in Metal's imageblock, and a slice may contain them. */
+    const bool more = c.imageblock[0] > d->local[0] || c.imageblock[1] > d->local[1];
+    if (!c.why && (d->uneven || more) && info->imageblock_pixel_bytes) {
         s->info.shared_size = align(s->info.shared_size, 16);
         NIR_PASS(_, s, nir_zero_initialize_shared_memory, s->info.shared_size, 16);
     }

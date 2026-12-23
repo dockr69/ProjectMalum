@@ -22,7 +22,7 @@ static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform,
         out->range = size;
     } else if (b->handle) {
         struct mvk_bo bo;
-        if (!mvk_bo_get(b->handle, &bo)) return mvk_fail(err, err_size, "buffer %u: unknown memory", slot);
+        if (!mvk_use_bo(u, b->handle, &bo)) return mvk_fail(err, err_size, "buffer %u: unknown memory", slot);
         if (b->offset >= bo.size)
             return mvk_fail(err, err_size, "buffer %u: offset %u in %llu bytes", slot, b->offset,
                             (unsigned long long)bo.size);

@@ -7,6 +7,8 @@
  *   mvk_pipeline.c  render pipelines and their variants
  *   mvk_bind.c      a stage's resources as a descriptor set
  *   mvk_pass.c      render passes and draws
+ *   mvk_compute.c   kernels
+ *   mvk_order.c     the functions of mfcs.h that have nothing to do while passes are not queued
  *
  * Buffers are the memory everything lives in, as on the V3D: a texture is rows of pixels in a buffer (or in an
  * IOSurface). The GPU's own images are copies of it, made for one pass: filled before the pass and, if the pass
@@ -25,30 +27,27 @@
 #include "air_vk.h"
 
 /* --- mvk_device.c -------------------------------------------------------- */
-#define MVK_FUNCTIONS(F)                                                                                     \
-    F(AllocateCommandBuffers)                                                                                \
-    F(AllocateDescriptorSets)                                                                                \
-    F(AllocateMemory) F(BeginCommandBuffer) F(BindBufferMemory) F(BindImageMemory) F(CmdBeginRendering) F(   \
-        CmdBindDescriptorSets) F(CmdBindIndexBuffer) F(CmdBindPipeline) F(CmdBindVertexBuffers2)             \
-        F(CmdCopyBufferToImage) F(CmdCopyImageToBuffer) F(CmdDispatch) F(CmdDraw) F(CmdDrawIndexed) F(       \
-            CmdEndRendering) F(CmdPipelineBarrier2) F(CmdPushConstants) F(CmdSetBlendConstants)              \
-            F(CmdSetCullMode) F(CmdSetDepthBias) F(CmdSetDepthBiasEnable) F(CmdSetDepthBounds) F(            \
-                CmdSetDepthBoundsTestEnable) F(CmdSetDepthCompareOp) F(CmdSetDepthTestEnable)                \
-                F(CmdSetDepthWriteEnable) F(CmdSetFrontFace) F(CmdSetPrimitiveRestartEnable) F(              \
-                    CmdSetPrimitiveTopology) F(CmdSetScissor) F(CmdSetStencilCompareMask) F(CmdSetStencilOp) \
-                    F(CmdSetStencilReference) F(CmdSetStencilTestEnable) F(CmdSetStencilWriteMask)           \
-                        F(CmdSetViewport) F(CreateBuffer) F(CreateCommandPool) F(CreateComputePipelines)     \
-                            F(CreateDescriptorPool) F(CreateDescriptorSetLayout) F(CreateFence)              \
-                                F(CreateGraphicsPipelines) F(CreateImage) F(CreateImageView)                 \
-                                    F(CreatePipelineLayout) F(CreateSampler) F(DestroyBuffer)                \
-                                        F(DestroyCommandPool) F(DestroyDescriptorPool)                       \
-                                            F(DestroyDescriptorSetLayout) F(DestroyFence) F(DestroyImage)    \
-                                                F(DestroyImageView) F(DestroyPipeline)                       \
-                                                    F(DestroyPipelineLayout) F(EndCommandBuffer)             \
-                                                        F(FreeMemory) F(GetBufferMemoryRequirements)         \
-                                                            F(GetDeviceQueue) F(GetImageMemoryRequirements)  \
-                                                                F(MapMemory) F(QueueSubmit)                  \
-                                                                    F(UpdateDescriptorSets) F(WaitForFences)
+/* clang-format off */
+#define MVK_FUNCTIONS(F)                                                                                    \
+    F(AllocateCommandBuffers) F(AllocateDescriptorSets) F(AllocateMemory) F(BeginCommandBuffer)             \
+    F(BindBufferMemory) F(BindImageMemory) F(CmdBeginQuery) F(CmdBeginRendering) F(CmdBindDescriptorSets)   \
+    F(CmdBindIndexBuffer) F(CmdBindPipeline) F(CmdBindVertexBuffers2) F(CmdCopyBufferToImage)               \
+    F(CmdCopyImageToBuffer) F(CmdDispatch) F(CmdDraw) F(CmdDrawIndexed) F(CmdEndQuery) F(CmdEndRendering)   \
+    F(CmdPipelineBarrier2) F(CmdPushConstants) F(CmdResetQueryPool) F(CmdSetBlendConstants)                 \
+    F(CmdSetCullMode) F(CmdSetDepthBias) F(CmdSetDepthBiasEnable) F(CmdSetDepthBounds)                      \
+    F(CmdSetDepthBoundsTestEnable) F(CmdSetDepthCompareOp) F(CmdSetDepthTestEnable)                         \
+    F(CmdSetDepthWriteEnable) F(CmdSetFrontFace) F(CmdSetPrimitiveRestartEnable)                            \
+    F(CmdSetPrimitiveTopology) F(CmdSetScissor) F(CmdSetStencilCompareMask) F(CmdSetStencilOp)              \
+    F(CmdSetStencilReference) F(CmdSetStencilTestEnable) F(CmdSetStencilWriteMask) F(CmdSetViewport)        \
+    F(CreateBuffer) F(CreateCommandPool) F(CreateComputePipelines) F(CreateDescriptorPool)                  \
+    F(CreateDescriptorSetLayout) F(CreateFence) F(CreateGraphicsPipelines) F(CreateImage)                   \
+    F(CreateImageView) F(CreatePipelineLayout) F(CreateQueryPool) F(CreateSampler) F(DestroyBuffer)         \
+    F(DestroyCommandPool) F(DestroyDescriptorPool) F(DestroyDescriptorSetLayout) F(DestroyFence)            \
+    F(DestroyImage) F(DestroyImageView) F(DestroyPipeline) F(DestroyPipelineLayout) F(DestroyQueryPool)     \
+    F(EndCommandBuffer) F(FreeMemory) F(GetBufferMemoryRequirements) F(GetDeviceQueue)                      \
+    F(GetImageMemoryRequirements) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit)                        \
+    F(UpdateDescriptorSets) F(WaitForFences)
+/* clang-format on */
 struct mvk_functions {
 #define F(n) PFN_vk##n n;
     MVK_FUNCTIONS(F)
@@ -59,8 +58,9 @@ struct mvk_gpu {
     VkDevice dev;
     VkQueue queue;
     uint32_t uniform_align, uniform_range, storage_align;
-    uint32_t memory_type; /* seen by the CPU, coherent */
-    pthread_mutex_t lock; /* the queue, the buffer table, the samplers, pipelines' variants */
+    uint32_t threads, shared_size; /* of a threadgroup */
+    uint32_t memory_type;          /* seen by the CPU, coherent */
+    pthread_mutex_t lock;          /* the queue, the buffer table, the samplers, pipelines' variants */
 };
 extern struct mvk_gpu gpu;
 bool mvk_open(char *err, size_t err_size);
@@ -82,7 +82,7 @@ struct mvk_bo {
     void *map;
 };
 uint32_t mvk_bo_create(uint64_t size);
-void mvk_bo_release(uint32_t handle);
+void mvk_bo_release(uint32_t handle); /* the memory stays until the passes that use it have run */
 bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo); /* false: no such buffer */
 
 /* What a pass or a dispatch uses until it has run: command buffers, images, views, descriptor pools, uploads. */
@@ -99,12 +99,16 @@ struct mvk_use {
         VkImageView view;
         VkDeviceMemory memory;
         VkDescriptorPool pool;
+        VkQueryPool queries;
     } *objects;
-    VkDescriptorPool sets; /* the newest pool */
+    VkDescriptorPool sets;  /* the newest pool */
+    struct mvk_hold *holds; /* the buffers, whatever their handles name by now */
 };
 bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size);
 void mvk_use_end(struct mvk_use *u);
 struct mvk_object *mvk_use_object(struct mvk_use *u);
+/* A buffer for commands: every one they name must come from here. false: no such buffer, or no memory */
+bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
 VkCommandBuffer mvk_use_commands(struct mvk_use *u); /* begun; VK_NULL_HANDLE on failure */
 /* 'size' bytes for the GPU to read, NULL: none left */
 void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_t *offset);
@@ -134,7 +138,8 @@ struct mvk_image {
     const struct mvk_format *f;
     VkImageUsageFlags usage;
     VkImage image;
-    bool written; /* copied back at the end */
+    VkBuffer buffer; /* its memory, which the mvk_use holds */
+    bool written;    /* copied back at the end */
 };
 struct mvk_images {
     struct mvk_image *first;
@@ -145,12 +150,14 @@ struct mvk_image *mvk_image_get(struct mvk_images *l, struct mvk_use *u, VkComma
                                 size_t err_size);
 /* dim: MF_AIR_TEX_*, the type the function declares. level: one level (to write), or -1 for all. */
 VkImageView mvk_image_view(struct mvk_use *u, const struct mvk_image *i, unsigned dim, int level);
-bool mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i);
+void mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i);
 void mvk_images_drop(struct mvk_images *l); /* forgets them; the objects are the mvk_use's */
 VkSampler mvk_sampler(const struct mfcs_sampler *s, bool compare); /* compare: for sample_compare */
 struct mfcs_sampler mvk_inline_sampler(uint64_t bits);             /* AIR's packed constexpr sampler */
 
 /* --- mvk_bind.c ---------------------------------------------------------- */
+/* The translator and Mesa's NIR passes are used by one thread at a time (mvk_pipeline.c). */
+extern pthread_mutex_t mvk_translator;
 struct mvk_stage {
     struct nir_shader *nir;
     struct mf_air_info info;

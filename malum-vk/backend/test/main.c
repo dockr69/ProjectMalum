@@ -32,14 +32,25 @@ bool backend_run(struct memory *out, char *why, size_t why_size) {
         if (d.fs_name) d.fs_bitcode = metal_bitcode(d.fs_name, &d.fs_size);
         if (!(p[i] = mfrp_pipeline_create(&d, why, why_size))) goto out;
     }
+    if (s.kernel) {
+        size_t size;
+        const void *air = metal_bitcode(s.kernel, &size);
+        struct mfcs_pipeline *k = mfcs_pipeline_create(air, size, s.kernel, NULL, why, why_size);
+        ok = k && mfcs_dispatch(k, &s.bind, s.groups, s.local, s.grid[0] ? s.grid : NULL, why, why_size);
+        mfcs_pipeline_destroy(k);
+        goto read;
+    }
     if (!(pass = mfrp_pass_begin(&s.pass, why, why_size))) goto out;
     for (unsigned i = 0; i < s.draws; i++) {
         s.draw[i].st.pipeline = p[s.draw[i].pipeline];
         if (s.draw[i].barrier && !mfrp_pass_barrier(pass, why, why_size)) goto out;
+        if (s.counts && !mfrp_pass_count(pass, s.count[i] - 1)) goto out; /* 0: MFRP_NOT_COUNTED */
         if (!mfrp_draw(pass, &s.draw[i].st, &s.draw[i].d, why, why_size)) goto out;
     }
+    if (s.counts && mvk_bo_get(s.counts, &bo)) mfrp_pass_counts(pass, bo.map, 8);
     ok = mfrp_pass_end(pass, NULL, why, why_size);
     pass = NULL;
+read:
     for (unsigned i = 1; ok && i <= s.memories; i++)
         if (mvk_bo_get(i, &bo)) memcpy(out[i].data, bo.map, s.memory[i].size);
 out:
@@ -193,7 +204,7 @@ void scene_check(void) {
     /* everything else, to the byte: nothing is written past a texture or into its padding */
     for (unsigned i = 1; i <= s.memories; i++)
         for (unsigned k = 0; k + 4 <= s.memory[i].size; k += 4)
-            if (!channels(out[0][i].data + k, out[1][i].data + k, 1, 4, 'f', 0.002f) && !bytes++ && !first[0])
+            if (memcmp(out[0][i].data + k, out[1][i].data + k, 4) && !bytes++ && !first[0])
                 snprintf(first, sizeof first, "memory %u + %u is %08x, Metal has %08x", i, k,
                          *(uint32_t *)(out[1][i].data + k), *(uint32_t *)(out[0][i].data + k));
     if (bad > s.edge || bytes) {
@@ -218,8 +229,9 @@ int main(int argc, char **argv) {
     char why[300] = "";
     if (argc < 2 || !metal_open(argv[1])) return 2;
     if (!mvk_open(why, sizeof why)) return fprintf(stderr, "%s\n", why), 2;
+    const unsigned broken = run.part || *run.only ? 0 : checks();
     scenes();
     printf("%u same, %u different, %u failed, %u without effect\n", run.same, run.different, run.failed,
            run.still);
-    return run.different || run.failed || run.still || !run.same;
+    return broken || run.different || run.failed || run.still || !run.same;
 }

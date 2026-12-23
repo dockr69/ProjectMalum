@@ -167,3 +167,41 @@ fragment float4 f_value(Value in [[stage_in]]) {
 vertex void v_store(uint i [[vertex_id]], device float4 *out [[buffer(1)]], constant float4 *in [[buffer(0)]]) {
     out[i] = in[i].wzyx * 2;
 }
+
+struct Total {
+    uint3 grid, group, threads;
+};
+kernel void k_ids(device uint4 *out [[buffer(0)]], constant uint &width [[buffer(1)]], uint3 g [[thread_position_in_grid]],
+                  uint3 l [[thread_position_in_threadgroup]], uint3 t [[threadgroup_position_in_grid]],
+                  uint i [[thread_index_in_threadgroup]], uint3 n [[threads_per_threadgroup]],
+                  uint3 all [[threads_per_grid]], uint3 groups [[threadgroups_per_grid]]) {
+    const uint at = (g.z * all.y + g.y) * width + g.x;
+    out[at] = uint4(g.x | g.y << 8 | g.z << 16, l.x | l.y << 8 | t.x << 16 | t.y << 24, i | n.x << 8 | n.y << 16,
+                    all.x | all.y << 8 | groups.x << 16 | groups.y << 24);
+}
+kernel void k_image(texture2d<float> in [[texture(0)]], texture2d<float, access::write> out [[texture(1)]],
+                    sampler q [[sampler(0)]], uint2 g [[thread_position_in_grid]]) {
+    out.write(in.sample(q, (float2(g) + 0.25) / 32, level(0)).bgra, g);
+}
+kernel void k_both(texture2d<float, access::read_write> t [[texture(2)]], uint2 g [[thread_position_in_grid]]) {
+    t.write(t.read(g) * 0.5, g);
+}
+kernel void k_atomic(device atomic_uint *count [[buffer(0)]], constant uint *in [[buffer(1)]],
+                     threadgroup uint *mine [[threadgroup(0)]], uint g [[thread_position_in_grid]],
+                     uint l [[thread_index_in_threadgroup]]) {
+    mine[l] = in[g];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    atomic_fetch_add_explicit(&count[mine[l ^ 1] & 7], 1, memory_order_relaxed);
+    atomic_fetch_max_explicit(&count[8], mine[l], memory_order_relaxed);
+}
+struct Pixel {
+    half4 color;
+    float2 more;
+};
+kernel void k_imageblock(imageblock<Pixel> b, texture2d<half, access::write> out [[texture(1)]],
+                         ushort2 l [[thread_position_in_threadgroup]], uint2 g [[thread_position_in_grid]],
+                         uint2 t [[threadgroup_position_in_grid]]) {
+    b.data(l)->color = half4(half2(g) / 32, half2(l) / 16);
+    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);
+    if (all(l == 0)) out.write(b.slice(b.data(l)->color), t * 16);
+}

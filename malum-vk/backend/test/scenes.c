@@ -696,6 +696,93 @@ static void inside_a_pass(void) {
     st->fs.textures[0] = t;
     scene_check();
 }
+static void counting(void) {
+    /* Metal's side of a barrier is a new pass, which starts its counts again: entries are not shared across it */
+    static const uint8_t entry[3][6] = {{1, 1, 0, 3, 2, 4}, {1, 1, 0, 1, 3, 1}, {2, 0, 2, 2, 8, 2}};
+    for (unsigned i = 0; i < 3; i++) {
+        simple(i == 0   ? "samples counted, barrier"
+               : i == 1 ? "samples counted"
+                        : "samples counted, last entry",
+               "v_plain", "f_color", BGRA8, 2);
+        depth(D32F, 1);
+        for (unsigned k = 0; k < 6; k++) {
+            quad(k & 1)->depth_compare = k < 3 ? 7 : 1;
+            s.count[k] = entry[i][k];
+        }
+        s.draw[4].barrier = i == 0;
+        const uint64_t zero[8] = {0};
+        s.counts = memory(zero, sizeof zero);
+        scene_check();
+    }
+}
+static void kernel(const char *name, const char *function, const uint32_t groups[3], const uint32_t local[3],
+                   const uint32_t grid[3]) {
+    clear();
+    snprintf(s.name, sizeof s.name, "%s", name);
+    s.kernel = function;
+    if (groups) memcpy(s.groups, groups, 12);
+    if (grid) memcpy(s.grid, grid, 12);
+    memcpy(s.local, local, 12);
+}
+#define SIZE(...) ((const uint32_t[3]){__VA_ARGS__})
+static void kernels(void) {
+    static const struct {
+        uint32_t local[3], grid[3];
+    } shapes[] = {{{8, 8, 1}, {32, 16, 1}},
+                  {{8, 8, 1}, {29, 13, 1}},
+                  {{5, 3, 2}, {17, 9, 3}},
+                  {{64, 1, 1}, {100, 1, 1}},
+                  {{32, 32, 1}, {33, 31, 1}}};
+    char n[64];
+    for (unsigned i = 0; i < 2 * 5; i++) {
+        const uint32_t *l = shapes[i / 2].local, *g = shapes[i / 2].grid;
+        const uint32_t groups[3] = {(g[0] + l[0] - 1) / l[0], (g[1] + l[1] - 1) / l[1],
+                                    (g[2] + l[2] - 1) / l[2]};
+        snprintf(n, sizeof n, "positions %u %s", i / 2, i & 1 ? "threads" : "groups");
+        kernel(n, "k_ids", i & 1 ? NULL : groups, l, i & 1 ? g : NULL);
+        static const uint32_t width = 128;
+        s.bind.buffers[0].handle = memory(NULL, 128 * 64 * 4 * 16);
+        s.bind.buffers[1] = (struct mfcs_buffer){.bytes = &width, .bytes_len = 4};
+        scene_check();
+    }
+    for (unsigned i = 0; i < 2; i++) {
+        kernel(i ? "kernel samples and writes, uneven" : "kernel samples and writes", "k_image",
+               SIZE(4, 4, 1), SIZE(8, 8, 1), i ? SIZE(27, 30, 1) : NULL);
+        s.bind.textures[0] = texture(BGRA8, 16, 8, 0);
+        paint(&s.bind.textures[0]);
+        s.bind.textures[1] = s.written[s.textures++] = texture(i ? RGBA8 : RGBA16F, W, H, 0);
+        s.bind.samplers[0] =
+            (struct mfcs_sampler){.valid = 1, .normalized = 1, .min_linear = 1, .mag_linear = 1};
+        s.slack = 0.01f;
+        scene_check();
+    }
+    kernel("kernel reads and writes one texture", "k_both", SIZE(4, 4, 1), SIZE(8, 8, 1), NULL);
+    s.bind.textures[2] = s.written[s.textures++] = texture(RGBA32F, W, H, 0);
+    paint(&s.bind.textures[2]);
+    scene_check();
+    for (unsigned i = 0; i < 2; i++) {
+        kernel(i ? "atomics, constants at an offset" : "atomics", "k_atomic", SIZE(8, 1, 1), SIZE(32, 1, 1),
+               NULL);
+        uint32_t in[512], zero[16] = {0};
+        for (unsigned k = 0; k < 512; k++)
+            in[k] = noise(k) >> 4;
+        s.bind.buffers[0].handle = memory(zero, sizeof zero);
+        s.bind.buffers[1].handle = memory(in, sizeof in);
+        s.bind.buffers[1].offset = i ? 16 : 0; /* Lavapipe's smallest step; Turnip's is 4 */
+        s.bind.threadgroup_length[0] = 128;
+        scene_check();
+    }
+    for (unsigned i = 0; i < 3; i++) {
+        kernel(i == 0   ? "imageblock"
+               : i == 1 ? "imageblock, uneven"
+                        : "imageblock larger than the group",
+               "k_imageblock", SIZE(2, 2, 1), i == 2 ? SIZE(12, 8, 1) : SIZE(16, 16, 1),
+               i == 1 ? SIZE(28, 30, 1) : NULL);
+        s.bind.imageblock_width = s.bind.imageblock_height = 16;
+        s.bind.textures[1] = s.written[s.textures++] = texture(RGBA16F, W, H, 0);
+        scene_check();
+    }
+}
 void scenes(void) {
     basics();
     blending();
@@ -704,5 +791,7 @@ void scenes(void) {
     sampling();
     formats();
     inside_a_pass();
+    counting();
+    kernels();
     clear();
 }

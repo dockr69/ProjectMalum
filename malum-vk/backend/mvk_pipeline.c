@@ -4,7 +4,7 @@
 #include "compiler/nir/nir.h"
 
 /* The translator and Mesa's NIR passes for it are used by one thread at a time, as in the V3D back end. */
-static pthread_mutex_t translator = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t mvk_translator = PTHREAD_MUTEX_INITIALIZER;
 
 static const struct mf_air_constants *constants(const struct mfcs_constants *in,
                                                 struct mf_air_constants *out) {
@@ -19,7 +19,7 @@ static bool translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *
     struct mf_air_varyings *vary = calloc(1, sizeof *vary);
     struct mf_air_constants c;
     if (!vary) return mvk_fail(err, err_size, "no memory");
-    pthread_mutex_lock(&translator);
+    pthread_mutex_lock(&mvk_translator);
     /* one table for both: it says which varying of the vertex function is which of the fragment function */
     p->stage[0].nir =
         mf_air_to_nir_linked(NULL, d->vs_bitcode, d->vs_size, d->vs_name, constants(d->vs_constants, &c),
@@ -30,7 +30,7 @@ static bool translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *
             mf_air_to_nir_linked(NULL, d->fs_bitcode, d->fs_size, d->fs_name, constants(d->fs_constants, &c),
                                  (const struct mf_air_linked_function *)d->fs_linked, d->fs_linked_count,
                                  vary, &p->stage[1].info, err, err_size);
-    pthread_mutex_unlock(&translator);
+    pthread_mutex_unlock(&mvk_translator);
     free(vary);
     return p->stage[0].nir && (p->stage[1].nir || !d->fs_bitcode || !d->rasterization_enabled);
 }
@@ -291,7 +291,7 @@ static bool build(const struct mfrp_pipeline *p, struct mvk_variant *v, nir_shad
 }
 const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct mvk_variant_key *key,
                                           char *err, size_t err_size) {
-    pthread_mutex_lock(&translator);
+    pthread_mutex_lock(&mvk_translator);
     struct mvk_variant *v = p->variants;
     while (v && memcmp(&v->key, key, sizeof *key))
         v = v->next;
@@ -316,7 +316,7 @@ const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct 
             v = NULL;
         }
     }
-    pthread_mutex_unlock(&translator);
+    pthread_mutex_unlock(&mvk_translator);
     return v;
 }
 

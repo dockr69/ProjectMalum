@@ -24,6 +24,11 @@ struct scene {
         bool barrier; /* before the draw */
     } draw[DRAWS];
     unsigned draws;
+    unsigned count[DRAWS]; /* 1 + the entry the draw's samples are counted for, 0: none */
+    uint32_t counts;       /* a memory of 8 uint64_t for the counts */
+    const char *kernel;    /* instead of passes */
+    struct mfcs_bindings bind;
+    uint32_t groups[3], local[3], grid[3];         /* grid: dispatchThreads */
     struct mfcs_texture written[MFRP_MAX_RTS + 4]; /* compared as pixels, not as bytes */
     unsigned textures;
     float slack;   /* how far floats may be apart, 0: 0.002 */
@@ -36,5 +41,6 @@ bool metal_run(struct memory *out, char *why, size_t why_size);
 bool backend_run(struct memory *out, char *why, size_t why_size);
 /* scenes.c calls it for each scene it has filled in */
 void scene_check(void);
+unsigned checks(void); /* what has no counterpart in Metal; the number that failed */
 void scenes(void);
 #endif

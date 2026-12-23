@@ -190,6 +190,38 @@ static struct mfcs_texture attached(const struct mfrp_attachment *a) {
                                  .pitch = a->pitch,
                                  .pixel_format = a->pixel_format};
 }
+static bool kernel(id<MTLCommandBuffer> cb, char *why, size_t why_size) {
+    NSError *e = nil;
+    id<MTLComputePipelineState> p =
+        [dev newComputePipelineStateWithFunction:[library newFunctionWithName:@(s.kernel)] error:&e];
+    if (!p) return snprintf(why, why_size, "%s", e.localizedDescription.UTF8String), false;
+    for (unsigned k = 0; k < MFCS_MAX_TEXTURES; k++)
+        if (s.bind.textures[k].handle) texture(cb, &s.bind.textures[k]);
+    id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+    [c setComputePipelineState:p];
+    for (unsigned k = 0; k < MFCS_MAX_BUFFERS; k++) {
+        const struct mfcs_buffer *b = &s.bind.buffers[k];
+        if (b->bytes)
+            [c setBytes:b->bytes length:b->bytes_len atIndex:k];
+        else if (b->handle)
+            [c setBuffer:buffers[b->handle] offset:b->offset atIndex:k];
+        if (s.bind.threadgroup_length[k])
+            [c setThreadgroupMemoryLength:s.bind.threadgroup_length[k] atIndex:k];
+    }
+    for (unsigned k = 0; k < MFCS_MAX_TEXTURES; k++) {
+        if (s.bind.textures[k].handle) [c setTexture:texture(cb, &s.bind.textures[k]) atIndex:k];
+        if (s.bind.samplers[k].valid) [c setSamplerState:sampler(&s.bind.samplers[k]) atIndex:k];
+    }
+    if (s.bind.imageblock_width)
+        [c setImageblockWidth:s.bind.imageblock_width height:s.bind.imageblock_height];
+    const MTLSize l = {s.local[0], s.local[1], s.local[2]};
+    if (s.grid[0])
+        [c dispatchThreads:MTLSizeMake(s.grid[0], s.grid[1], s.grid[2]) threadsPerThreadgroup:l];
+    else
+        [c dispatchThreadgroups:MTLSizeMake(s.groups[0], s.groups[1], s.groups[2]) threadsPerThreadgroup:l];
+    [c endEncoding];
+    return true;
+}
 static id<MTLRenderCommandEncoder> begin(id<MTLCommandBuffer> cb, bool first, bool last) {
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
     for (unsigned i = 0; i < MFRP_MAX_RTS; i++) {
@@ -216,6 +248,7 @@ static id<MTLRenderCommandEncoder> begin(id<MTLCommandBuffer> cb, bool first, bo
         d.stencilAttachment.storeAction = MTLStoreActionStore;
         d.stencilAttachment.clearStencil = s.pass.stencil.clear[1];
     }
+    if (s.counts) d.visibilityResultBuffer = buffers[s.counts];
     d.renderTargetWidth = s.pass.width;
     d.renderTargetHeight = s.pass.height;
     return [cb renderCommandEncoderWithDescriptor:d];
@@ -235,6 +268,7 @@ bool metal_run(struct memory *out, char *why, size_t why_size) {
                 return false;
             }
         id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (s.kernel && !kernel(cb, why, why_size)) return false;
         /* a blit cannot be encoded inside a pass */
         for (unsigned i = 0; i < s.draws; i++)
             for (unsigned k = 0; k < MFCS_MAX_TEXTURES; k++) {
@@ -244,7 +278,7 @@ bool metal_run(struct memory *out, char *why, size_t why_size) {
         unsigned last = 0;
         for (unsigned i = 0; i < s.draws; i++)
             if (s.draw[i].barrier) last = i;
-        id<MTLRenderCommandEncoder> r = begin(cb, true, last == 0);
+        id<MTLRenderCommandEncoder> r = s.kernel ? nil : begin(cb, true, last == 0);
         for (unsigned i = 0; i < s.draws; i++) {
             if (s.draw[i].barrier) {
                 [r endEncoding];
@@ -253,6 +287,10 @@ bool metal_run(struct memory *out, char *why, size_t why_size) {
             const struct mfrp_draw_state *st = &s.draw[i].st;
             const struct mfrp_draw *d = &s.draw[i].d;
             [r setRenderPipelineState:ps[s.draw[i].pipeline]];
+            if (s.counts)
+                [r setVisibilityResultMode:s.count[i] ? MTLVisibilityResultModeCounting
+                                                      : MTLVisibilityResultModeDisabled
+                                    offset:s.count[i] ? (s.count[i] - 1) * 8 : 0];
             for (unsigned k = 0; k < MFCS_MAX_BUFFERS; k++) {
                 const struct mfcs_buffer *v = &st->vs.buffers[k], *f = &st->fs.buffers[k];
                 if (v->bytes && v->attr_stride)

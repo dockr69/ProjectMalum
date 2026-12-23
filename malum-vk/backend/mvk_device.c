@@ -48,6 +48,9 @@ static bool open_locked(char *err, size_t err_size) {
     gpu.uniform_align = p.limits.minUniformBufferOffsetAlignment;
     gpu.uniform_range = p.limits.maxUniformBufferRange;
     gpu.storage_align = p.limits.minStorageBufferOffsetAlignment;
+    gpu.threads =
+        p.limits.maxComputeWorkGroupInvocations < 1024 ? p.limits.maxComputeWorkGroupInvocations : 1024;
+    gpu.shared_size = p.limits.maxComputeSharedMemorySize;
     VkPhysicalDeviceMemoryProperties m;
     GetPhysicalDeviceMemoryProperties(pd, &m);
     /* The plug-in writes and reads buffers directly; memory the CPU caches is the better choice for that. */
@@ -134,7 +137,15 @@ bool mvk_format_fetched(VkFormat f) {
 }
 
 /* --- buffers ------------------------------------------------------------- */
-static struct mvk_bo *table; /* handle - 1 */
+struct mvk_shared {
+    struct mvk_bo bo;
+    uint32_t refs; /* the table's and one per mvk_use */
+};
+struct mvk_hold {
+    struct mvk_hold *next;
+    struct mvk_shared *s;
+};
+static struct mvk_shared **table; /* handle - 1 */
 static uint32_t table_size;
 
 static bool allocate(uint64_t size, struct mvk_bo *bo) {
@@ -157,46 +168,60 @@ static bool allocate(uint64_t size, struct mvk_bo *bo) {
     vk.FreeMemory(gpu.dev, bo->memory, NULL);
     return false;
 }
+static void unref(struct mvk_shared *s) {
+    pthread_mutex_lock(&gpu.lock);
+    const bool last = !--s->refs;
+    pthread_mutex_unlock(&gpu.lock);
+    if (!last) return;
+    vk.DestroyBuffer(gpu.dev, s->bo.buffer, NULL);
+    vk.FreeMemory(gpu.dev, s->bo.memory, NULL);
+    free(s);
+}
 uint32_t mvk_bo_create(uint64_t size) {
-    struct mvk_bo bo;
-    if (!size || !mvk_open(NULL, 0) || !allocate(size, &bo)) return 0;
-    memset(bo.map, 0, size); /* another process's data must not be seen, as from the V3D's kernel driver */
+    if (!size || !mvk_open(NULL, 0)) return 0;
+    struct mvk_shared *s = calloc(1, sizeof *s);
+    if (!s || !allocate(size, &s->bo)) {
+        free(s);
+        return 0;
+    }
+    s->refs = 1;
+    memset(s->bo.map, 0, size); /* another process's data must not be seen, as from the V3D's kernel driver */
     pthread_mutex_lock(&gpu.lock);
     uint32_t i = 0;
-    while (i < table_size && table[i].buffer)
+    while (i < table_size && table[i])
         i++;
     if (i == table_size) {
         const uint32_t more = table_size ? table_size * 2 : 256;
-        struct mvk_bo *t = realloc(table, more * sizeof *t);
+        struct mvk_shared **t = realloc(table, more * sizeof *t);
         if (!t) {
             pthread_mutex_unlock(&gpu.lock);
-            vk.DestroyBuffer(gpu.dev, bo.buffer, NULL);
-            vk.FreeMemory(gpu.dev, bo.memory, NULL);
+            unref(s);
             return 0;
         }
         memset(t + table_size, 0, (more - table_size) * sizeof *t);
         table = t;
         table_size = more;
     }
-    table[i] = bo;
+    table[i] = s;
     pthread_mutex_unlock(&gpu.lock);
     return i + 1;
 }
 bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo) {
     pthread_mutex_lock(&gpu.lock);
-    const bool ok = handle && handle <= table_size && table[handle - 1].buffer;
-    if (ok) *bo = table[handle - 1];
+    const bool ok = handle && handle <= table_size && table[handle - 1];
+    if (ok) *bo = table[handle - 1]->bo;
     pthread_mutex_unlock(&gpu.lock);
     return ok;
 }
 void mvk_bo_release(uint32_t handle) {
-    struct mvk_bo bo;
-    if (!mvk_bo_get(handle, &bo)) return;
+    struct mvk_shared *s = NULL;
     pthread_mutex_lock(&gpu.lock);
-    memset(&table[handle - 1], 0, sizeof *table);
+    if (handle && handle <= table_size) {
+        s = table[handle - 1];
+        table[handle - 1] = NULL;
+    }
     pthread_mutex_unlock(&gpu.lock);
-    vk.DestroyBuffer(gpu.dev, bo.buffer, NULL);
-    vk.FreeMemory(gpu.dev, bo.memory, NULL);
+    if (s) unref(s);
 }
 
 /* --- what a pass uses ---------------------------------------------------- */
@@ -217,6 +242,7 @@ void mvk_use_end(struct mvk_use *u) {
         vk.DestroyImage(gpu.dev, o->image, NULL);
         vk.FreeMemory(gpu.dev, o->memory, NULL);
         vk.DestroyDescriptorPool(gpu.dev, o->pool, NULL);
+        vk.DestroyQueryPool(gpu.dev, o->queries, NULL);
         free(o);
     }
     for (struct mvk_block *b = u->upload, *n; b; b = n) {
@@ -226,6 +252,11 @@ void mvk_use_end(struct mvk_use *u) {
         free(b);
     }
     if (u->pool) vk.DestroyCommandPool(gpu.dev, u->pool, NULL);
+    for (struct mvk_hold *h = u->holds, *n; h; h = n) {
+        n = h->next;
+        unref(h->s);
+        free(h);
+    }
     memset(u, 0, sizeof *u);
 }
 struct mvk_object *mvk_use_object(struct mvk_use *u) {
@@ -233,6 +264,25 @@ struct mvk_object *mvk_use_object(struct mvk_use *u) {
     if (!o) return NULL;
     o->next = u->objects;
     return u->objects = o;
+}
+bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
+    struct mvk_hold *h = calloc(1, sizeof *h);
+    if (!h) return false;
+    pthread_mutex_lock(&gpu.lock);
+    struct mvk_shared *s = handle && handle <= table_size ? table[handle - 1] : NULL;
+    const struct mvk_hold *held = u->holds;
+    while (held && held->s != s)
+        held = held->next;
+    if (s) *bo = s->bo;
+    if (s && !held) {
+        s->refs++;
+        *h = (struct mvk_hold){u->holds, s};
+        u->holds = h;
+        h = NULL;
+    }
+    pthread_mutex_unlock(&gpu.lock);
+    free(h);
+    return s != NULL;
 }
 VkCommandBuffer mvk_use_commands(struct mvk_use *u) {
     VkCommandBuffer cb;
