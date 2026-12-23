@@ -132,3 +132,10 @@ path = "malum-vk/turnip/0001-turnip-on-malum-macos.patch"
 precedence = "override"
 SPDX-FileCopyrightText = ["Mesa contributors", "2026 dockr69"]
 SPDX-License-Identifier = "MIT"
+
+# GLINK, SMP2P and GPR from UniXNU-sheng (malum-kext/qcom_unixnu/PROVENANCE.md).
+[[annotations]]
+path = "malum-kext/qcom_unixnu/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 UniXNU contributors"]
+SPDX-License-Identifier = "BSD-2-Clause-Patent"
