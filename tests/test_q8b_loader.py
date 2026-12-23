@@ -656,7 +656,7 @@ class TestValidate(HarnessTestCase):
         off = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT)
         orig = struct.unpack_from(qb.FIXUP_FMT, good, off)
         cases = [
-            ((0, qb.FIX_UNIX_TIME + 1), "ERR unknown fixup kind"),
+            ((0, qb.FIX_AUDIO_BUF + 1), "ERR unknown fixup kind"),
             ((1, 3), "ERR fixup names a missing segment"),
             ((2, 3), "ERR fixup width is not 4 or 8"),
             ((3, 1), "ERR fixup reserved field is not zero"),
@@ -748,6 +748,18 @@ class TestFixups(HarnessTestCase):
     def test_without_gop_display_is_off(self) -> None:
         ba = self.apply(sample_bundle(), 0x90000000, fb_base=0)[2]
         self.assertEqual(struct.unpack_from("<2Q", ba, 40), (0, 0))
+
+    def test_audio_buffer_is_below_4_gib(self) -> None:
+        """The highest free page of XNU's size under the limit; XNU's own memory starts above it on the board."""
+        def below(regions: str, size: str = "0x4000", limit: str = "0x100000000") -> str:
+            return self.run_harness("below", regions, size, "0x4000", limit)
+        self.assertEqual(below("0x140f04000+0x280000000"), "0")
+        self.assertEqual(below("0x90000000+0x1000000 0xf0000000+0x43a000 0x140f04000+0x280000000"), "0xf0434000")
+        self.assertEqual(below("0xf0000000+0x43a000 0x90000000+0x1000000"), "0xf0434000")
+        self.assertEqual(below("0xc0000000+0x100000000"), "0xffffc000")  # reaches past the limit
+        self.assertEqual(below("0x90001000+0x5000"), "0")  # no aligned page fits
+        self.assertEqual(below("0x90001000+0x7000"), "0x90004000")
+        self.assertEqual(below("0x90000000+0x4000", "0x8000"), "0")
 
     def test_four_byte_overflow_is_reported(self) -> None:
         b = bytearray(sample_bundle())

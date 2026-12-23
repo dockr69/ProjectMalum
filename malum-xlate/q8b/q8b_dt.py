@@ -136,7 +136,8 @@ ROOT_MATCH_SYSTEM = (b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</
 def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offset: int, tc_size: int,
              cpus: int = 1, rd_offset: int = 0, rd_size: int = 0, random_seed: bytes | None = None,
              usb_gadget: qb.UsbGadget | None = None, root_matching: bool = False,
-             gpu_fw: qb.GpuFwPlace | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
+             gpu_fw: qb.GpuFwPlace | None = None,
+             audio_buffer: bool = False) -> tuple[bytes, list[tuple[int, int, int, int]]]:
     """Returns the serialized DT and its fixups as (kind, width, offset_in_blob, addend). root_matching: boot
     from the APFS System-role volume (ROOT_MATCH_SYSTEM)."""
     p = PROFILES[profile]
@@ -212,6 +213,11 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
                                        qb.USB_QSCRATCH_SIZE))
         dt.set(usb, "sid", struct.pack("<I", usb_gadget.sid))
         dt.set(usb, "dma", struct.pack("<I", fx.u32(qb.FIX_USB_DMA)))
+
+    # Sample buffer of the HDMI audio (malum-kext/q8b_audio_kext.cpp): base 0 if the loader found none
+    if audio_buffer:
+        audio = _add_node(dt, "/device-tree/chosen", "malum-audio")
+        dt.set(audio, "reg", struct.pack("<2Q", fx.u64(qb.FIX_AUDIO_BUF), qb.AUDIO_BUF_BYTES))
 
     dt.set("/device-tree/product", "product-name", p.product.encode() + b"\0")
     dt.put("/device-tree/product", "product-soc-name", p.soc.encode() + b"\0")

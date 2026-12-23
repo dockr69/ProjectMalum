@@ -183,6 +183,12 @@ int main(int argc, char **argv) {
         else print_regions(r, got);
         return 0;
     }
+    if (argc == 6 && !strcmp(argv[1], "below")) { /* regions size align limit */
+        struct mq8b_region r[16];
+        size_t n = parse_regions(argv[2], r, 16);
+        printf("%#llx\n", (unsigned long long)mq8b_place_below(r, n, num(argv[3]), num(argv[4]), num(argv[5])));
+        return 0;
+    }
     if (argc == 4 && !strcmp(argv[1], "rootcompat")) {
         uint64_t size;
         uint8_t *b = slurp(argv[2], &size);
@@ -342,7 +348,7 @@ int main(int argc, char **argv) {
             memcpy(dest[i], b + s.file_offset, s.file_size);
         }
         struct mq8b_runtime rt = {num(argv[3]), num(argv[4]), num(argv[5]), num(argv[6]),
-                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10]), 0, 0, 0, 0, {{0}}};
+                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10]), 0, 0, 0, 0, 0, {{0}}};
         if (argc == 13) {
             struct mq8b_nvme n = {.bar0 = num(argv[11]), .bar0_size = num(argv[12])};
             rt.nvme_bar0 = rt.nvme_bar0_size = 0x5a5a5a5a5a5a5a5aULL; /* must be overwritten either way */

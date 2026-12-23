@@ -14,6 +14,9 @@
 #define MQ8B_MAX_FIXUPS 4096U
 #define MQ8B_MAX_EL2_BYTES (16ULL << 20)
 #define MQ8B_XNU_PAGE 0x4000ULL
+/* The audio DSP's sample buffer: one page of XNU's, so that nothing else is mapped with it. The DSP's addresses have
+ * 32 bits of memory and the stream index above them (Linux q6apm-dai.c), and XNU's memory starts at 5 GiB. */
+#define MQ8B_AUDIO_BUF_BYTES MQ8B_XNU_PAGE
 
 struct mq8b_region {
     uint64_t start;
@@ -32,6 +35,7 @@ struct mq8b_runtime {
     uint64_t fb_depth;
     uint64_t nvme_bar0, nvme_bar0_size; /* set through mq8b_rt_set_nvme */
     uint64_t usb_dma; /* MQ8B_FIX_USB_DMA: 1 when the gadget's stream will bypass apps_smmu */
+    uint64_t audio_buf; /* MQ8B_FIX_AUDIO_BUF */
     uint64_t unix_time; /* UEFI GetTime in UTC seconds, 0 if it has none */
     uint64_t eth[2][4]; /* per TC956x function: BAR0, BAR0 size, BAR4, BAR4 size (mq8b_rt_set_eth) */
 };
@@ -58,6 +62,10 @@ struct mq8b_eth {
 
 /* Records functions 0 and 1 for fixups 13..20; a NULL function gives zeros. */
 void mq8b_rt_set_eth(struct mq8b_runtime *rt, const struct mq8b_eth *fn0, const struct mq8b_eth *fn1);
+
+/* The highest `align`-aligned address of `size` free bytes that end at or below `limit`, or 0. */
+uint64_t mq8b_place_below(const struct mq8b_region *regions, size_t count, uint64_t size, uint64_t align,
+                          uint64_t limit);
 
 /* The value a fixup of `kind` (before its addend) gets from rt. */
 uint64_t mq8b_fixup_value(uint32_t kind, const struct mq8b_runtime *rt);

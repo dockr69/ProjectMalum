@@ -45,6 +45,7 @@ enum {
     MQ8B_FIX_ETH1_BAR0_SIZE = 18,
     MQ8B_FIX_ETH1_BAR4 = 19,
     MQ8B_FIX_ETH1_BAR4_SIZE = 20,
+    MQ8B_FIX_AUDIO_BUF = 22, /* physical base of MQ8B_AUDIO_BUF_BYTES the audio DSP can address, 0 if none */
     MQ8B_FIX_UNIX_TIME = 21, /* the firmware's clock in UTC seconds, or the addend if that is later */
 };
 

@@ -711,6 +711,25 @@ static void install_dsp_dtb(efi_file *root) {
     out(")\n");
 }
 
+/* Memory for the audio DSP's samples, below 4 GiB and outside XNU's range. Before the stub takes any page it likes.
+ * Not written here: the kernel cleans the caches over it before the DSP hears of it. 0: no sound, the boot goes on. */
+static uint64_t reserve_audio_buffer(size_t n, uint64_t managed, uint64_t managed_size) {
+    const struct mq8b_region taken = {.start = managed, .size = managed_size};
+    n = mq8b_subtract_regions(g_regions, n, MAX_REGIONS, &taken, 1);
+    const uint64_t want = n == (size_t)-1 ? 0 : mq8b_place_below(g_regions, n, MQ8B_AUDIO_BUF_BYTES, MQ8B_XNU_PAGE,
+                                                                 1ULL << 32);
+    uint64_t got = want;
+    if (!want || g_bs->allocate_pages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, MQ8B_AUDIO_BUF_BYTES >> 12, &got) ||
+        got != want) {
+        out("[Q8B] HDMI audio: no buffer below 4 GiB, there will be no sound\n");
+        return 0;
+    }
+    out("[Q8B] HDMI audio buffer ");
+    out_hex(got);
+    out("\n");
+    return got;
+}
+
 static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, uint64_t bundle_size,
                        const struct cpu_ids *ids) {
     const char *err = mq8b_validate(bundle, bundle_size);
@@ -771,6 +790,11 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     out(" + ");
     out_hex(h.mem_size);
     out("\n");
+
+    uint32_t audio_seg;
+    uint64_t audio_off;
+    if (mq8b_fixup_find(bundle, MQ8B_FIX_AUDIO_BUF, &audio_seg, &audio_off))
+        rt.audio_buf = reserve_audio_buffer(n, rt.phys_base, h.mem_size);
 
     uint8_t *seg_dest[MQ8B_MAX_SEGMENTS];
     uint64_t stub_pa = 0, stub_bytes = 0, handoff_pa = 0;

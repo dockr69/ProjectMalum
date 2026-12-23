@@ -73,7 +73,7 @@ def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.Devic
     out = bytearray(blob)
     for kind, width, off, addend in fixups:
         value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE, qb.FIX_NVME_BAR0: NVME_BAR0,
-                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, **FB,
+                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, qb.FIX_AUDIO_BUF: 0xF0000000, **FB,
                  **{13 + i: v for i, v in enumerate(ETH)}}[kind]
         out[off:off + width] = value.to_bytes(width, "little")
     return appledt.DeviceTree(bytes(out))
@@ -146,6 +146,15 @@ class TestDeviceTree(unittest.TestCase):
                          (PHYS + 0x5100000, 0x1234, PHYS + 0x5104000, 0x5678))
         blob, fixups = build()
         self.assertIsNone(apply(blob, fixups).nodes.get(node))
+
+    def test_dt_has_malum_audio_node(self) -> None:
+        """The audio DSP's sample buffer, only on request: a loader that does not know the fixup refuses the bundle."""
+        blob, fixups = build(audio_buffer=True)
+        node = "/device-tree/chosen/malum-audio"
+        self.assertEqual(struct.unpack("<2Q", apply(blob, fixups).get(node, "reg")), (0xF0000000, 0x4000))
+        blob, fixups = build()
+        self.assertNotIn(node, apply(blob, fixups).nodes)
+        self.assertNotIn(qb.FIX_AUDIO_BUF, {k for k, *_ in fixups})
 
     def test_dt_has_malum_usb_node(self) -> None:
         blob, fixups = build(usb_gadget=qb.parse_usb_gadget("usb0"))
