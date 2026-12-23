@@ -439,5 +439,5 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
 }
 int mfrp_draw_ready(const struct mfrp_draw_state *st, char *err, size_t err_size) {
     const struct mvk_variant_key key = variant_key(st, 3);
-    return mvk_variant_get(st->pipeline, &key, err, err_size) ? 1 : -1;
+    return mvk_variant_ready(st->pipeline, &key, err, err_size);
 }

@@ -370,7 +370,50 @@ static void pipeline_file(void) {
     unlink(path);
     rmdir(dir);
 }
+/* Pipelines made in several threads at once: nobody waits in mfrp_draw_ready, each becomes ready, and one may be
+ * destroyed while it is still being compiled. */
+static struct mfrp_pipeline_desc thread_desc[4];
+static void *make_pipelines(void *number) {
+    const unsigned n = (unsigned)(uintptr_t)number;
+    char why[300] = "";
+    uintptr_t bad = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        struct mfrp_pipeline_desc d = thread_desc[(n + i) % 4];
+        d.color[0].blend = 1; /* a pipeline of its own for each */
+        d.color[0].dst_rgb = (uint8_t)(1 + n);
+        d.color[0].dst_a = (uint8_t)(1 + i);
+        struct mfrp_pipeline *p = mfrp_pipeline_create(&d, why, sizeof why);
+        struct mfrp_draw_state st = {.pipeline = p};
+        int r = p ? 0 : -1;
+        for (unsigned k = 0; k < 20000 && !r && i % 3; k++, usleep(1000))
+            r = mfrp_draw_ready(&st, why, sizeof why);
+        bad += r != (i % 3 != 0);
+        mfrp_pipeline_destroy(p);
+    }
+    return (void *)bad;
+}
+static void pipelines_in_threads(void) {
+    static const char *const fs[4] = {"f_color", "f_uniform", "f_sample", "f_read"};
+    for (unsigned i = 0; i < 4; i++) {
+        struct mfrp_pipeline_desc *d = &thread_desc[i];
+        *d = (struct mfrp_pipeline_desc){.vs_name = "v_full", .fs_name = fs[i], .rasterization_enabled = 1};
+        d->vs_bitcode = metal_bitcode(d->vs_name, &d->vs_size);
+        d->fs_bitcode = metal_bitcode(d->fs_name, &d->fs_size);
+        d->color[0] = (struct mfrp_color_desc){.pixel_format = 80, .write_mask = 15, .src_rgb = 1, .src_a = 1};
+    }
+    pthread_t t[6];
+    uintptr_t bad = 0;
+    for (uintptr_t i = 0; i < 6; i++)
+        pthread_create(&t[i], NULL, make_pipelines, (void *)i);
+    for (unsigned i = 0; i < 6; i++) {
+        void *r;
+        pthread_join(t[i], &r);
+        bad += (uintptr_t)r;
+    }
+    expect(!bad, "pipelines made in several threads");
+}
 unsigned checks(void) {
+    pipelines_in_threads();
     pipeline_file();
     device_layer();
     measurements();

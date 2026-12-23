@@ -194,7 +194,6 @@ bool mvk_cache_write(const char *path, void *data, size_t size);
 
 /* --- mvk_bind.c ---------------------------------------------------------- */
 /* The translator and Mesa's NIR passes are used by one thread at a time (mvk_pipeline.c). */
-extern pthread_mutex_t mvk_translator;
 struct mvk_stage {
     struct nir_shader *nir;
     struct mf_air_info info;
@@ -204,7 +203,7 @@ struct mvk_stage {
 uint32_t mvk_storage_mask(const struct mf_air_info *info, const struct mfcs_buffer *b);
 /* Of the textures the stage writes, those whose format is sRGB, for air_vk_encode_srgb */
 uint32_t mvk_srgb_mask(const struct mvk_stage *s, const struct mfcs_texture *t);
-void mvk_stage_scan(struct mvk_stage *s); /* fills in 'written'; holds mvk_translator */
+void mvk_stage_scan(struct mvk_stage *s); /* fills in 'written' */
 struct mvk_set {
     struct air_vk_layout layout;
     VkDescriptorSetLayout dsl;
@@ -227,6 +226,10 @@ struct mvk_variant_key {
 };
 struct mvk_variant {
     struct mvk_variant *next;
+    struct mfrp_pipeline *owner;
+    enum { MVK_QUEUED, MVK_BUILDING, MVK_READY, MVK_FAILED } state;
+    bool sent; /* to a worker */
+    char *why; /* it failed */
     struct mvk_variant_key key;
     struct mvk_set set[2];
     VkPipelineLayout layout;
@@ -237,8 +240,12 @@ struct mfrp_pipeline {
     struct mfrp_pipeline_desc d; /* without the pointers */
     uint32_t vertex_buffers;     /* slots [[stage_in]] reads */
     struct mvk_variant *variants;
+    unsigned building; /* compiles that still use it */
     char name[160];
 };
+/* waits for the compiler; NULL: failed */
 const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct mvk_variant_key *key,
                                           char *err, size_t err_size);
+/* does not: 1 ready, 0 being compiled, -1 failed */
+int mvk_variant_ready(struct mfrp_pipeline *p, const struct mvk_variant_key *key, char *err, size_t err_size);
 #endif

@@ -16,6 +16,7 @@ struct kernel_variant {
 };
 struct mfcs_pipeline {
     struct mvk_stage stage;
+    pthread_mutex_t lock; /* the variants; held while one is compiled */
     struct kernel_variant *variants;
     char name[128];
 };
@@ -36,14 +37,13 @@ struct mfcs_pipeline *mfcs_pipeline_create_linked(const void *bitcode, size_t si
         free(none);
         return mvk_fail(err, err_size, "no memory"), NULL;
     }
+    pthread_mutex_init(&p->lock, NULL);
     snprintf(p->name, sizeof p->name, "%s", name);
     char why[400] = "";
-    pthread_mutex_lock(&mvk_translator);
     p->stage.nir = mf_air_to_nir_linked(NULL, bitcode, size, name, constants,
                                         (const struct mf_air_linked_function *)linked, linked_count, none,
                                         &p->stage.info, why, sizeof why);
     mvk_stage_scan(&p->stage);
-    pthread_mutex_unlock(&mvk_translator);
     free(none);
     if (p->stage.nir && p->stage.info.stage != MESA_SHADER_COMPUTE) mvk_fail(why, sizeof why, "not a kernel");
     if (p->stage.nir && !why[0]) return p;
@@ -85,6 +85,7 @@ void mfcs_pipeline_destroy(struct mfcs_pipeline *p) {
         drop(v);
     }
     ralloc_free(p->stage.nir);
+    pthread_mutex_destroy(&p->lock);
     free(p);
 }
 static bool build(const struct mfcs_pipeline *p, struct kernel_variant *v, nir_shader *s, char *err,
@@ -121,7 +122,7 @@ static bool build(const struct mfcs_pipeline *p, struct kernel_variant *v, nir_s
 }
 static const struct kernel_variant *variant(struct mfcs_pipeline *p, const struct kernel_key *key, char *err,
                                             size_t err_size) {
-    pthread_mutex_lock(&mvk_translator);
+    pthread_mutex_lock(&p->lock);
     struct kernel_variant *v = p->variants;
     while (v && memcmp(&v->key, key, sizeof *key))
         v = v->next;
@@ -139,7 +140,7 @@ static const struct kernel_variant *variant(struct mfcs_pipeline *p, const struc
         }
         ralloc_free(s);
     }
-    pthread_mutex_unlock(&mvk_translator);
+    pthread_mutex_unlock(&p->lock);
     return v;
 }
 int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32_t groups[3],
