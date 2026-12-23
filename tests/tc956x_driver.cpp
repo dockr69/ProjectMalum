@@ -2,6 +2,7 @@
 // (tests/test_q8b_eth.py). BAR0 and BAR4 are sparse maps; every write and every delay goes into one ordered
 // log, so scenarios can check the order Linux uses and the delay totals between two writes.
 #include "qep8121_phy.hpp"
+#include "tc956x_diag.hpp"
 
 #include <cstdio>
 #include <cstring>
@@ -641,6 +642,114 @@ bool serdes_fifo_follows_link() {
     return true;
 }
 
+/* The AXI master as Linux sets it up for this chip: every burst length (bits 7:1), undefined-length bursts, low
+ * power requests accepted (15), 31 outstanding requests each way, addresses above 4 GiB (11). */
+bool axi_master_as_linux() {
+    Mac m;
+    CHECK(up(m, 1));
+    const uint32_t v = mreg(1, 0x3004);
+    CHECK((v & 0xffu) == 0xffu && (v & (1u << 11)) && (v & (1u << 15)));
+    CHECK((v >> 16 & 0x3fu) == 31 && (v >> 24 & 0x3fu) == 31);
+    return true;
+}
+
+// ---- the diagnostic snapshot (tc956x_diag) ----
+constexpr uint32_t DMA_STATUS = 0x3160, CUR_TX_DESC = 0x3144, MTL_TXQ0_DEBUG = 0x1108, MMC_TX_GB = 0x81c,
+                   MMC_RX_GB = 0x900, MMC_RX_CRC = 0x928;
+void set_mreg(uint32_t port, uint32_t r, uint32_t v) {
+    g_bar4[kMacBase[port] + r] = v;
+}
+Verdict verdict_of(Mac &m) {
+    Diag d{};
+    m.snapshot(kPhyAddr, d);
+    return diag_verdict(d);
+}
+
+/* Nothing the snapshot writes may change the port: only MDIO commands (reads) and the XPCS viewport. */
+bool diag_has_no_side_effects() {
+    Mac m;
+    CHECK(up(m, 1));
+    uint8_t f[64] = {1};
+    CHECK(m.tx(f, sizeof f) == 0);
+    const std::vector<uint8_t> dma(g_dma, g_dma + sizeof g_dma);
+    const size_t from = g_log.size(), ops = g_mdio_ops.size();
+    Diag d{};
+    m.snapshot(kPhyAddr, d);
+    for (size_t i = from; i < g_log.size(); ++i) {
+        if (g_log[i].bar < 0) continue;
+        const uint32_t r = g_log[i].off - kMacBase[1];
+        CHECK(g_log[i].bar == 4 && (r == MDIO_ADDR || r == MDIO_DATA || r == MDIO_C22P || r == XPCS + XPCS_VIEWPORT));
+    }
+    CHECK(g_mdio_ops.size() > ops);
+    for (size_t i = ops; i < g_mdio_ops.size(); ++i) CHECK(g_mdio_ops[i].find(" r ") != std::string::npos);
+    CHECK(std::memcmp(dma.data(), g_dma, sizeof g_dma) == 0);
+    CHECK(d.tx_head == 1 && d.tx_tail == 0 && (d.tx_desc[3] & kOwn) && (d.rx_desc[3] & kOwn));
+    return true;
+}
+
+/* A port that never came up may have no clock: not one access. */
+bool diag_leaves_a_dead_port_alone() {
+    reset_model();
+    Mac never;
+    Diag d{};
+    never.snapshot(kPhyAddr, d);
+    CHECK(g_log.empty() && diag_verdict(d) == Verdict::kPortDown);
+    return true;
+}
+
+bool diag_tells_causes_apart() {
+    Mac m;
+    CHECK(up(m, 1));
+    const uint32_t ring = static_cast<uint32_t>(ring_bus(1, false));
+    uint8_t f[64] = {};
+    set_mreg(1, CUR_TX_DESC, ring);
+    for (uint32_t i = 0; i < kRingDescs - 1; ++i) CHECK(m.tx(f, sizeof f) == 0);
+    // the board's picture: a full ring, nothing completed, nothing sent
+    CHECK(verdict_of(m) == Verdict::kTxNotFetched);
+    set_mreg(1, DMA_STATUS, 1u << 14 | 1u << 12);
+    CHECK(verdict_of(m) == Verdict::kBusError);
+    set_mreg(1, DMA_STATUS, 0);
+    set_mreg(1, MTL_TXQ0_DEBUG, 1u << 4); // frames wait in the FIFO: fetched, but the MAC does not send
+    CHECK(verdict_of(m) == Verdict::kTxStuckInMac);
+    set_mreg(1, MTL_TXQ0_DEBUG, 0);
+    set_mreg(1, CUR_TX_DESC, ring + 16 * (kRingDescs - 1)); // the engine is done, memory does not show it
+    CHECK(verdict_of(m) == Verdict::kWriteBackUnseen);
+    CHECK(dma_complete_tx(1) == kRingDescs - 1 && m.reclaim_tx() == kRingDescs - 1);
+    set_mreg(1, MMC_TX_GB, 63);
+    CHECK(verdict_of(m) == Verdict::kSerdesDown); // XPCS without receive link
+    g_xpcs[0x1f0001] = 0x0004;
+    CHECK(verdict_of(m) == Verdict::kNothingReceived);
+    set_mreg(1, MMC_RX_GB, 40);
+    set_mreg(1, MMC_RX_CRC, 40);
+    CHECK(verdict_of(m) == Verdict::kOnlyBadFrames);
+    set_mreg(1, MMC_RX_CRC, 0);
+    CHECK(verdict_of(m) == Verdict::kRxNotDelivered);
+    CHECK(dma_receive(1, f, 64));
+    Got g{};
+    CHECK(m.rx_poll(deliver, &g, 10) == 1);
+    CHECK(verdict_of(m) == Verdict::kWorking);
+    set_mreg(1, DMA_STATUS, 0xffffffffu);
+    CHECK(verdict_of(m) == Verdict::kGone);
+    return true;
+}
+
+/* About 5 s and 35 s after link up (the link is polled every 500 ms), again after a new link, four at most. */
+bool diag_schedule() {
+    DiagSchedule s;
+    std::vector<uint32_t> due;
+    for (uint32_t i = 1; i <= 200; ++i)
+        if (s.due(true)) due.push_back(i);
+    CHECK((due == std::vector<uint32_t>{10, 70}));
+    CHECK(!s.due(false));
+    uint32_t n = 0;
+    for (int flap = 0; flap < 5; ++flap) {
+        for (uint32_t i = 0; i < 20; ++i) n += s.due(true);
+        CHECK(!s.due(false));
+    }
+    CHECK(n == 2);
+    return true;
+}
+
 struct Scenario {
     const char *name;
     bool (*fn)();
@@ -684,6 +793,11 @@ const Scenario kScenarios[] = {
     {"phy_id_accepted", phy_id_accepted}, {"phy_id_other_refused", phy_id_other_refused},
     {"aneg_2500_advertised", aneg_2500_advertised}, {"link_sequence", link_sequence},
     {"serdes_fifo_follows_link", serdes_fifo_follows_link},
+    {"axi_master_as_linux", axi_master_as_linux},
+    {"diag_has_no_side_effects", diag_has_no_side_effects},
+    {"diag_leaves_a_dead_port_alone", diag_leaves_a_dead_port_alone},
+    {"diag_tells_causes_apart", diag_tells_causes_apart},
+    {"diag_schedule", diag_schedule},
 };
 
 } // namespace

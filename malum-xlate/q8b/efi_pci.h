@@ -13,7 +13,7 @@ void g10_pci_census(void);
 size_t g10_nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_first);
 
 /* TC956x Ethernet functions 0 and 1 (1179:0220): fills eth[fn] and returns a bit per usable function
- * (bit 0 = eMAC0). With enable, each gets memory decode and bus mastering. */
+ * (bit 0 = eMAC0). With enable, each gets memory decode and bus mastering, and so does every bridge above them. */
 unsigned g10_eth_inventory(struct mq8b_eth eth[2], int enable);
 
 #endif

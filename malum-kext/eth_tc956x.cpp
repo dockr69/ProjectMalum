@@ -29,6 +29,8 @@ Fn g_fn[2]{};
 MmioRegion g_bar0, g_bar4[2];
 Mac g_mac[2];
 eth::Link g_link[2]{};
+DiagSchedule g_diag[2];
+MmioRegion g_root; /* the root port's config space, for the diagnostic */
 
 template <int F> uint32_t bar4_rd(uint32_t off) noexcept {
     return g_bar4[F].rd32(off);
@@ -122,6 +124,36 @@ bool init(void *, uint32_t port, const uint8_t mac[6]) noexcept {
     return true;
 }
 
+/* One snapshot, eight lines; the first says what the numbers add up to (tc956x_diag.hpp). */
+void log_diag(uint32_t port) noexcept {
+    Diag d{};
+    g_mac[port].snapshot(kPhyAddr, d);
+    klog("[Q8B-ETH] eMAC%u diag: %s\n", port, diag_text(diag_verdict(d)));
+    klog("[Q8B-ETH] eMAC%u diag ring: tx head %u tail %u desc %08x %08x %08x %08x, rx next %u taken %u desc %08x %08x "
+         "%08x %08x\n", port, d.tx_head, d.tx_tail, d.tx_desc[0], d.tx_desc[1], d.tx_desc[2], d.tx_desc[3], d.rx_head,
+         d.rx_taken, d.rx_desc[0], d.rx_desc[1], d.rx_desc[2], d.rx_desc[3]);
+    klog("[Q8B-ETH] eMAC%u diag dma: status %08x debug %08x mode %08x sysbus %08x txctl %08x rxctl %08x\n", port,
+         d.ch_status, d.dma_debug, d.dma_mode, d.sysbus, d.tx_control, d.rx_control);
+    klog("[Q8B-ETH] eMAC%u diag dma tx: base %x:%08x tail %08x cur %08x buf %x:%08x; rx: base %x:%08x tail %08x cur "
+         "%08x buf %x:%08x\n", port, d.tx_base_hi, d.tx_base, d.tx_tail_ptr, d.tx_cur, d.tx_buf_hi, d.tx_buf,
+         d.rx_base_hi, d.rx_base, d.rx_tail_ptr, d.rx_cur, d.rx_buf_hi, d.rx_buf);
+    klog("[Q8B-ETH] eMAC%u diag mtl: mode %08x txq %08x/%08x rxq %08x/%08x map %08x int %08x; mac tx %08x rx %08x "
+         "filter %08x rxq %08x %08x feat %08x %08x\n", port, d.mtl_mode, d.txq_mode, d.txq_debug, d.rxq_mode,
+         d.rxq_debug, d.rxq_map, d.q_int, d.tx_config, d.rx_config, d.filter, d.rxq_ctrl0, d.rxq_ctrl1, d.feature0,
+         d.feature1);
+    klog("[Q8B-ETH] eMAC%u diag mmc: tx all %u good %u underflow %u, rx all %u broadcast %u crc %u fifo-overflow %u\n",
+         port, d.mmc_tx_gb, d.mmc_tx_g, d.mmc_tx_under, d.mmc_rx_gb, d.mmc_rx_bcast, d.mmc_rx_crc, d.mmc_rx_fifo_over);
+    klog("[Q8B-ETH] eMAC%u diag serdes: xpcs ctrl %04x status %04x dig %04x an %04x, phy status %04x specific %04x "
+         "partner %04x fifo %04x, emac_ctl %08x clk %08x rst %08x\n", port, d.xpcs_ctrl, d.xpcs_status, d.xpcs_dig,
+         d.xpcs_an, d.phy_status, d.phy_specific, d.phy_partner, d.serdes_fifo, d.emac_ctl, d.clk, d.rst);
+    if (!g_root.valid()) return;
+    /* the root port: command, secondary status (aborts), device control/status (errors it has seen) */
+    klog("[Q8B-ETH] eMAC%u diag pcie: root command %08x secondary %08x devctl %08x link %08x, tamap %x:%08x -> "
+         "%x:%08x param %08x\n", port, g_root.rd32(0x04), g_root.rd32(0x1c), g_root.rd32(0x78), g_root.rd32(0x80),
+         bar0_rd(kTamap + kTamapSrcHi), bar0_rd(kTamap + kTamapSrcLo), bar0_rd(kTamap + kTamapTrslHi),
+         bar0_rd(kTamap + kTamapTrslLo), bar0_rd(kTamap + kTamapTrslParam));
+}
+
 eth::Link link(void *, uint32_t port) noexcept {
     const Link l = phy_link(g_mac[port], kPhyAddr);
     eth::Link &last = g_link[port];
@@ -133,6 +165,7 @@ eth::Link link(void *, uint32_t port) noexcept {
         (void)phy_link_changed(g_mac[port], kPhyAddr, l.up);
         last = eth::Link{l.up, l.mbps, l.full_duplex};
     }
+    if (g_diag[port].due(l.up)) log_diag(port);
     return last;
 }
 
@@ -170,6 +203,9 @@ bool backend(eth::EthHw &out) noexcept {
     }
     /* both functions sit behind the same controller */
     if (!q8b_pcie::reachable("[Q8B-ETH]", g_fn[0].bar4 ? g_fn[0].bar4 : g_fn[1].bar4)) return false;
+    if (q8b_pcie::on_board())
+        if (const q8b_pcie::Controller *c = q8b_pcie::controller_of(g_fn[0].bar4 ? g_fn[0].bar4 : g_fn[1].bar4))
+            (void)g_root.map(c->ecam, 0x100);
     out = eth::EthHw{nullptr, 2, present, read_mac, init, link, tx_room, tx, reclaim, rx, filter, stop};
     return true;
 }

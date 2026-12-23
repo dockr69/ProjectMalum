@@ -3,6 +3,7 @@
  * its PHY. Polled, one TX and one RX ring. Register facts: docs/research/2026-12-18-q8b-tc956x-ethernet.md
  * (Linux dwxgmac2, stmmac_mdio, pcs-xpcs, dwmac-tc956x; facts only). Not board-verified. */
 
+#include "tc956x_diag.hpp"
 #include "tc956x_hw.hpp"
 
 namespace malum::tc956x {
@@ -37,6 +38,8 @@ public:
     /* dev < 0: clause 22; else clause 45 MMD dev. -1 on a timeout. */
     int mdio_read(uint32_t phy, int dev, uint32_t reg) noexcept;
     bool mdio_write(uint32_t phy, int dev, uint32_t reg, uint16_t v) noexcept;
+    /* The port's state for the log (tc956x_diag.hpp); nothing is read on a port that is not running. */
+    void snapshot(uint32_t phy, Diag &d) noexcept;
     /* TX descriptors free for tx(); one stays empty so a full ring differs from an empty one */
     uint32_t tx_room() const noexcept { return (tx_tail_ + kRingDescs - tx_head_ - 1) % kRingDescs; }
     uint32_t speed() const noexcept { return speed_; }
@@ -58,7 +61,7 @@ private:
 
     Env e_{};
     uint32_t port_ = 0, base_ = 0, speed_ = 0;
-    uint32_t tx_head_ = 0, tx_tail_ = 0, rx_head_ = 0, rx_dropped_ = 0;
+    uint32_t tx_head_ = 0, tx_tail_ = 0, rx_head_ = 0, rx_dropped_ = 0, rx_taken_ = 0;
     bool xpcs_2500_ = false, rx_skip_ = false, running_ = false;
 };
 

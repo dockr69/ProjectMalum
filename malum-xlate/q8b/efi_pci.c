@@ -219,27 +219,85 @@ static efi_handle *pci_handles(uint64_t *count) {
     return st ? 0 : handles;
 }
 
+/* Offset of the PCI Express capability, 0 without one or if config space cannot be read. */
+static uint32_t pci_express_cap(efi_pci_io *io) {
+    uint32_t v = 0;
+    if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &v) || !(v & (1U << 20)))
+        return 0; /* no capability list */
+    if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x34, 1, &v)) return 0;
+    uint32_t ptr = v & 0xfcU;
+    for (int guard = 0; ptr >= 0x40U && guard < 48; ++guard) {
+        if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, ptr, 1, &v)) return 0;
+        if ((v & 0xffU) == 0x10U) return ptr;
+        ptr = (v >> 8) & 0xfcU;
+    }
+    return 0;
+}
+
 /* " link GenN xW" from the PCI Express capability's Link Status, nothing for a function without one. Config reads
  * only, through EFI_PCI_IO, so only functions UEFI enumerated are touched. */
 static void out_pcie_link(efi_pci_io *io) {
-    uint32_t v = 0;
-    if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &v) || !(v & (1U << 20)))
-        return; /* no capability list */
-    if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x34, 1, &v)) return;
-    uint32_t ptr = v & 0xfcU;
-    for (int guard = 0; ptr >= 0x40U && guard < 48; ++guard) {
-        if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, ptr, 1, &v)) return;
-        if ((v & 0xffU) == 0x10U) {
-            uint32_t ctl_sts = 0;
-            if (io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, ptr + 0x10U, 1, &ctl_sts)) return;
-            out(" link Gen");
-            out_dec((ctl_sts >> 16) & 0xfU);
-            out(" x");
-            out_dec((ctl_sts >> 20) & 0x3fU);
-            return;
+    const uint32_t cap = pci_express_cap(io);
+    uint32_t ctl_sts = 0;
+    if (!cap || io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, cap + 0x10U, 1, &ctl_sts)) return;
+    out(" link Gen");
+    out_dec((ctl_sts >> 16) & 0xfU);
+    out(" x");
+    out_dec((ctl_sts >> 20) & 0x3fU);
+}
+
+#define PCI_COMMAND_MEMORY_MASTER 0x6U
+
+/* A device's DMA passes a bridge only if that bridge masters the bus too. Linux turns it on for every bridge above
+ * a device it enables; UEFI need not have done so above a network function it has no driver for. Does it for the
+ * bridges above `bus` and prints the command register before and after and Device Control (payload sizes), the
+ * functions on `bus` themselves included: "[Q8B] G10 path SSSS:BB:DD.F command 0x0002 -> 0x0006 devctl 0x2810". */
+static void pci_open_path(uint64_t want_seg, uint64_t want_bus) {
+    uint64_t count = 0;
+    efi_handle *handles = pci_handles(&count);
+    for (uint64_t i = 0; i < count; ++i) {
+        efi_pci_io *io;
+        uint32_t class_rev, buses, before, after = 0, devctl = 0;
+        uint64_t seg, bus, dev, fn;
+        if (g_bs->handle_protocol(handles[i], &kPciIoGuid, (void **)&io) ||
+            io->get_location(io, &seg, &bus, &dev, &fn) || seg != want_seg || io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x08, 1, &class_rev) ||
+            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x18, 1, &buses) ||
+            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &before))
+            continue;
+        const int above = (class_rev >> 16) == 0x0604U && ((buses >> 8) & 0xffU) <= want_bus &&
+                          want_bus <= ((buses >> 16) & 0xffU);
+        if (!above && bus != want_bus) continue;
+        if (above) /* the functions themselves: pci_enable did it */
+            io->attributes(io, EFI_PCI_IO_ATTRIBUTE_OPERATION_ENABLE,
+                           EFI_PCI_IO_ATTRIBUTE_MEMORY | EFI_PCI_IO_ATTRIBUTE_BUS_MASTER, 0);
+        io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &after);
+        if (above && (after & PCI_COMMAND_MEMORY_MASTER) != PCI_COMMAND_MEMORY_MASTER) {
+            /* the firmware did not: the register itself (its upper half is status, cleared by writing ones) */
+            uint32_t command = (after & 0xffffU) | PCI_COMMAND_MEMORY_MASTER;
+            io->pci_write(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &command);
+            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &after);
         }
-        ptr = (v >> 8) & 0xfcU;
+        const uint32_t cap = pci_express_cap(io);
+        if (cap) io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, cap + 0x08U, 1, &devctl);
+        out("[Q8B] G10 path ");
+        out_hexw(seg, 4);
+        out(":");
+        out_hexw(bus, 2);
+        out(":");
+        out_hexw(dev, 2);
+        out(".");
+        out_hexw(fn, 1);
+        out(" command 0x");
+        out_hexw(before & 0xffffU, 4);
+        out(" -> 0x");
+        out_hexw(after & 0xffffU, 4);
+        out(" devctl 0x");
+        out_hexw(devctl & 0xffffU, 4);
+        out(" status 0x");
+        out_hexw(devctl >> 16, 4);
+        out("\n");
     }
+    if (handles) g_bs->free_pool(handles);
 }
 
 void g10_pci_census(void) {
@@ -339,6 +397,7 @@ unsigned g10_eth_inventory(struct mq8b_eth eth[2], int enable) {
         present |= 1U << fn;
     }
     if (handles) g_bs->free_pool(handles);
+    if (enable && present) pci_open_path(eth[present & 1U ? 0 : 1].seg, eth[present & 1U ? 0 : 1].bus);
     if (!present) out("[Q8B] G10 no TC956x Ethernet enumerated by UEFI\n");
     return present;
 }

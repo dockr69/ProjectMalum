@@ -17,6 +17,7 @@ constexpr uint32_t CH_CONTROL = 0x3100, CH_TX_CONTROL = 0x3104, CH_RX_CONTROL = 
 constexpr uint32_t kTe = 1u << 0, kSsShift = 29, kRe = 1u << 0, kAcs = 1u << 1, kCst = 1u << 2;
 constexpr uint32_t kPr = 1u << 0, kPm = 1u << 4, kHpf = 1u << 10, kAe = 1u << 31;
 constexpr uint32_t kSwr = 1u << 0, kEame = 1u << 11, kUndef = 1u << 0, kPblx8 = 1u << 16, kSt = 1u << 0;
+constexpr uint32_t kBlenAll = 0x7fu << 1, kEnLpi = 1u << 15; /* AXI bursts of 4..256 beats; low power requests */
 constexpr uint32_t kOwrq3 = 3u << 24; /* XGMAC 3.01a erratum: at most 3 outstanding RX descriptor writes */
 constexpr uint32_t kPbl = 32, kFifoBytes = 32768, kOsrLimit = 31;
 constexpr uint32_t kMdioBusy = 1u << 22, kMdioSaddr = 1u << 18, kMdioRead = 3u << 16, kMdioWrite = 1u << 16;
@@ -154,7 +155,7 @@ bool Mac::init(const Env &e, uint32_t port, const uint8_t mac[6]) noexcept {
     port_ = port;
     base_ = kMacBase[port];
     speed_ = 0;
-    tx_head_ = tx_tail_ = rx_head_ = rx_dropped_ = 0;
+    tx_head_ = tx_tail_ = rx_head_ = rx_dropped_ = rx_taken_ = 0;
     rx_skip_ = false;
 
     /* from reset, in dwmac-tc956x's order */
@@ -180,8 +181,10 @@ bool Mac::init(const Env &e, uint32_t port, const uint8_t mac[6]) noexcept {
         if (!reset) e_.delay_us(100);
     }
     if (!reset) return false;
-    /* 36-bit addresses (EAME); burst lengths stay at their reset value, undefined-length bursts allowed */
-    wr(DMA_SYSBUS_MODE, rd(DMA_SYSBUS_MODE) | kEame | kOsrLimit << 24 | kOsrLimit << 16 | kUndef);
+    /* 36-bit addresses (EAME) and the AXI master as dwmac-tc956x sets it: every burst length allowed. Without the
+     * lengths the reset value decides whether the DMA may issue a burst at all. */
+    wr(DMA_SYSBUS_MODE,
+       rd(DMA_SYSBUS_MODE) | kEame | kOsrLimit << 24 | kOsrLimit << 16 | kBlenAll | kEnLpi | kUndef);
     wr(TX_EDMA_CTRL, 0x3fffffffu);
     wr(RX_EDMA_CTRL, 0x3fffffffu);
     wr(CH_CONTROL, rd(CH_CONTROL) | kPblx8);
@@ -283,6 +286,7 @@ uint32_t Mac::rx_poll(void (*deliver)(void *, const uint8_t *, uint32_t), void *
             ++delivered;
         }
         arm_rx(i);
+        ++rx_taken_;
         rx_head_ = (i + 1) % kRingDescs;
     }
     return delivered;

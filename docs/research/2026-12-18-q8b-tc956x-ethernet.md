@@ -94,3 +94,19 @@ dwmac-tc956x.c, Armbian sc8280xp-edge patches 0020-0035/0080, Radxa Dragon Q8B s
 - BAR sizes; whether UEFI leaves the switch powered and enumerated (gate G10 lists class-02 functions).
 - MAC address source (Armbian 0031 reads it from firmware/EEPROM).
 - The 1G link fix Armbian carries for this board (0035 "select MAC speed before the first ...").
+
+## Addendum 2026-12-23: first board runs, link up at 2500 Mb/s but no traffic
+
+- Observed (eMAC1, 11 minutes up): Opkts stays at 63 whatever is sent, the interface's queue backs up (over 100
+  packets), Ipkts 0. Opkts counts frames handed to the ring, not completed ones, and 63 is the ring's capacity:
+  no TX descriptor was ever seen completed. The first suspects are therefore the paths both rings share (the
+  chip's access to host memory, MAC clocks), not only the cable side.
+- Compared with Linux RFC v2 and mainline stmmac: clocks, resets, TAMAP, PMA, XPCS, ring registers and descriptors
+  match. Differences: Linux writes DMA_SYSBUS_MODE (0x3004) BLEN 7:1 (all burst lengths) and EN_LPI 15, we left the
+  reset value; Linux turns on bus mastering in every bridge above the function, the loader only asked UEFI for it
+  on the functions. Both are done now. Neither is proven to be the cause.
+- The driver logs a snapshot about 5 s and 35 s after link up (`eMACn diag`, malum-kext/tc956x_diag.*), the loader
+  `G10 path` lines with each bridge's command register and Device Control/Status before XNU starts.
+- Debug registers used: DMA_DEBUG_STATUS0 0x3020, channel 0 current TX/RX descriptor 0x3144/0x314c, current buffers
+  0x3150-0x315c, status 0x3160 (FBE 12); MTL TXQ0/RXQ0 debug 0x1108/0x1148 (TXQ not empty 4; RXQ packets 29:16);
+  MMC at 0x800 (tx all 0x1c, tx good 0x8c, rx all 0x100, rx broadcast 0x118, rx CRC 0x128, rx FIFO overflow 0x190).

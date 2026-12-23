@@ -8,7 +8,8 @@ from pathlib import Path
 
 TESTS = Path(__file__).resolve().parent
 KEXT = TESTS.parent / "malum-kext"
-SOURCES = ["tc956x_common.cpp", "tc956x_mac.cpp", "qep8121_phy.cpp"]
+SOURCES = ["tc956x_common.cpp", "tc956x_mac.cpp", "tc956x_diag.cpp", "qep8121_phy.cpp"]
+LOADER = TESTS.parent / "malum-xlate" / "q8b"
 
 
 class TestTc956x(unittest.TestCase):
@@ -107,6 +108,21 @@ class TestTc956x(unittest.TestCase):
     def test_serdes_fifo_follows_link(self) -> None:
         self.scenario("serdes_fifo_follows_link")
 
+    def test_axi_master_as_linux(self) -> None:
+        """Burst lengths written, not left at whatever the reset value is."""
+        self.scenario("axi_master_as_linux")
+
+    def test_diag_has_no_side_effects(self) -> None:
+        self.scenario("diag_has_no_side_effects")
+
+    def test_diag_leaves_a_dead_port_alone(self) -> None:
+        self.scenario("diag_leaves_a_dead_port_alone")
+
+    def test_diag_tells_causes_apart(self) -> None:
+        self.scenario("diag_tells_causes_apart")
+
+    def test_diag_schedule(self) -> None:
+        self.scenario("diag_schedule")
 
 
 class TestEthPort(unittest.TestCase):
@@ -160,6 +176,23 @@ class TestEthPort(unittest.TestCase):
 
     def test_filter_passthrough(self) -> None:
         self.scenario("filter_passthrough")
+
+
+class TestLoaderBridges(unittest.TestCase):
+    """malum-xlate/q8b/efi_pci.c against a fake UEFI (tests/efi_pci_driver.c)."""
+
+    def test_every_bridge_above_the_mac_masters_the_bus(self) -> None:
+        cc = shutil.which("clang") or shutil.which("gcc")
+        if not cc:
+            self.skipTest("no host C compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "efi_pci_driver"
+            subprocess.run([cc, "-std=c11", "-g", "-Wall", "-Wextra", "-Werror", "-I", LOADER,
+                            TESTS / "efi_pci_driver.c", LOADER / "efi_pci.c", LOADER / "q8b_layout.c", "-o", exe],
+                           check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("path 0004:02:03.0 command 0x0002 -> 0x0006 devctl 0x2810", r.stdout)
 
 
 if __name__ == "__main__":
