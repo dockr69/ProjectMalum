@@ -67,7 +67,27 @@ static void fill_and_sample(void) {
     for (unsigned x = 0; x < 3; ++x) assert(rgb[3*x] == scaled[12+4*x+2]);
 }
 
+/* An opaque fill writes what malum_write makes of each pixel, and nothing beside it */
+static void fills(void) {
+    static uint8_t got[8192], want[8192];
+    for (unsigned format = 1; format < 600; ++format) {
+        const size_t unit = malum_bpp(format);
+        if (unit > 8) continue;
+        for (unsigned width = 1; width <= 17; ++width) {
+            const MalumBitmap dst = {got + 1, 20 * unit + 3, 9 * (20 * unit + 3), 20, 9, format};
+            memset(got, 77, sizeof got);
+            memset(want, 77, sizeof want);
+            const uint32_t color = 0x81c3a55a * (width | 1);
+            for (unsigned y = 2; y < 7; ++y)
+                for (unsigned x = 3; x < 3 + width; ++x) malum_write(want + 1 + y * dst.pitch, x, format, color);
+            malum_fill(dst, (MalumLayer){3, 2, width, 5}, color, false);
+            assert(!memcmp(got, want, sizeof got));
+        }
+    }
+}
+
 int main(void) {
+    fills();
     fill_and_sample();
     edges();
     opacity();
