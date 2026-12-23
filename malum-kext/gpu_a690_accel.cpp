@@ -210,7 +210,7 @@ uint32_t sleep_unlocked(void *ctx, uint32_t us) noexcept {
     return slept;
 }
 
-/* ---- MalumA690UserClient ---- */
+/* ---- IOAccelA690UserClient ---- */
 CustomMetaClass g_svc_meta{};
 CustomMetaClass g_uc_meta{};
 uint64_t *g_svc_vptr;
@@ -389,7 +389,9 @@ bool start(const gpu_spike::Handoff &h) noexcept {
         return false;
     }
     void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
-    const bool metas = g_uc_meta.init("MalumA690UserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize,
+    /* "IOAccel...": the graphics clients that the sandboxes of WindowServer and applications let through, as on the
+     * Pi 5 (IOAccelV3DUserClient) */
+    const bool metas = g_uc_meta.init("IOAccelA690UserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize,
                                       no_alloc) &&
                        g_svc_meta.init("MalumA690Accelerator", &kpi_gMetaClass_IOService, kSvcInstanceSize,
                                        no_alloc);
@@ -422,7 +424,7 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     if (!kpi_IOService_init(svc, nullptr)) return false;
     kpi_IORegistryEntry_setName(svc, "MalumA690Accelerator", nullptr);
     kpi_IORegistryEntry_setPropStr(svc, "IOClass", "MalumA690Accelerator");
-    kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "MalumA690UserClient");
+    kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "IOAccelA690UserClient");
     kpi_IORegistryEntry_setPropStr(svc, "model", "Qualcomm Adreno 690");
     kpi_IORegistryEntry_setPropU64(svc, "malum-gpu-abi", 1ULL, 32u);
     kpi_IORegistryEntry_setPropU64(svc, "gpu-id", a690svc::kGpuId, 32u);

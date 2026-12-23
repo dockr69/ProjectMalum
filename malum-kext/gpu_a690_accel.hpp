@@ -1,5 +1,5 @@
 #pragma once
-/* The A690 P3 service in IOKit: `MalumA690Accelerator` (an IOService) and its `MalumA690UserClient`. The logic
+/* The A690 P3 service in IOKit: `MalumA690Accelerator` (an IOService) and its `IOAccelA690UserClient`. The logic
  * is host-tested elsewhere (a690svc::Service, a690uc::dispatch); this file only wires it to the kernel:
  * one IOLock around the service, buffer backings as IOBufferMemoryDescriptors (mapped to the client by
  * clientMemoryForType with the buffer's handle as the type), client page tables from uncached DMA chunks.

@@ -32,6 +32,9 @@ uint32_t sleep_unlocked(void *, uint32_t us) {
 
 int call(Service &svc, uint32_t client, uint32_t sel, std::vector<uint64_t> in, uint64_t *out, uint32_t nout,
          const void *sin = nullptr, size_t sin_size = 0, uint32_t *written = nullptr) {
+    /* XNU always passes its inline structure buffer, also with nothing in it (board, 2026-12-23) */
+    static const uint64_t kInline[512] = {};
+    if (!sin && !sin_size) sin = kInline;
     Call c{sel, in.empty() ? nullptr : in.data(), uint32_t(in.size()), out, nout, sin, sin_size, nullptr,
            sleep_unlocked};
     g_locked = true;

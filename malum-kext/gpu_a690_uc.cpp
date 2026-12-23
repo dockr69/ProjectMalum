@@ -40,8 +40,8 @@ int submit(a690svc::Service &svc, uint32_t client, const Call &c) noexcept {
 int dispatch(a690svc::Service &svc, uint32_t client, Call &c) noexcept {
     if (c.selector >= kSelectors) return a690svc::kInval;
     const Shape &s = kShape[c.selector];
-    if (c.nin != s.nin || (s.nin && !c.in) || c.nout < s.nout || (s.nout && !c.out) || (s.sin != (c.sin != nullptr)) ||
-        (!s.sin && c.sin_size != 0))
+    if (c.nin != s.nin || (s.nin && !c.in) || c.nout < s.nout || (s.nout && !c.out) ||
+        (s.sin ? !c.sin : c.sin_size != 0)) /* the size says whether there is a structure, the pointer is always set */
         return a690svc::kInval;
     for (uint32_t i = 0; i < c.nin; ++i)
         if (c.selector != kGemNew && !fits32(c.in[i])) return a690svc::kInval;
