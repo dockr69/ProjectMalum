@@ -412,7 +412,8 @@ class TestA690Probe(unittest.TestCase):
         src = TESTS.parent / "malum-xlate" / "q8b" / "a690_probe.c"
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([cc, "-arch", "arm64", "-O2", "-Wall", "-Wextra", "-Werror", "-o", Path(tmp) / "p", src,
-                            "-framework", "IOKit"], check=True)
+                            "-framework", "IOKit", "-framework", "IOSurface",
+                        "-framework", "CoreFoundation"], check=True)
         text = src.read_text()
         self.assertIn("offsetof(struct SubmitBlob, bos) + sizeof b.bos", text)
 

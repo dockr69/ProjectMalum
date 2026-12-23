@@ -164,19 +164,33 @@ IOSurfaceRoot *surface_root() noexcept {
     return root;
 }
 
+/* Why a surface was refused: the client only sees "not found". The first few, since a desktop asks again per draw. */
+uint64_t surface_refused(uint32_t surface, const char *why) noexcept {
+    static uint32_t notes = 0;
+    if (notes < 8u) {
+        ++notes;
+        klog("[Q8B-GPU] surface %u not imported: %s\n", surface, why);
+    }
+    return 0;
+}
+
 /* The surface's memory descriptor, wired and retained, so mem_free gives it back like one of ours. The lookup checks
  * that the task may use the surface. Dirty lines go out once; from then on the client orders the caches. */
 uint64_t open_surface(void *, uint32_t, uint32_t surface, uint64_t *size) noexcept {
-    IOSurfaceRoot *root = g_call_task ? surface_root() : nullptr;
-    IOSurface *s = root ? kpi_IOSurfaceRoot_lookupSurface(root, surface, g_call_task) : nullptr;
-    if (!s) return 0;
+    if (!g_call_task) return surface_refused(surface, "the caller is not the client's opener");
+    IOSurfaceRoot *root = surface_root();
+    if (!root) return surface_refused(surface, "no IOSurfaceRoot");
+    IOSurface *s = kpi_IOSurfaceRoot_lookupSurface(root, surface, g_call_task);
+    if (!s) return surface_refused(surface, "unknown to the client's task");
     IOMemoryDescriptor *md = kpi_IOSurface_getMemoryDescriptor(s);
     /* wiring it and looking up its pages is only valid for this type: for any other the kernel panics */
-    if (md && !request_memory::is_general(md)) md = nullptr;
-    const uint64_t bytes = md ? kpi_IOMemoryDescriptor_getLength(md) : 0;
+    const bool general = md && request_memory::is_general(md);
+    const uint64_t bytes = general ? kpi_IOMemoryDescriptor_getLength(md) : 0;
+    const char *why = !md ? "no memory" : !general ? "memory of another type" : nullptr;
     uint64_t cookie = 0;
-    if (bytes != 0 && bytes <= a690vm::kMaxBoBytes &&
-        kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) == kIOReturnSuccess) {
+    if (!why && (bytes == 0 || bytes > a690vm::kMaxBoBytes)) why = "size";
+    if (!why && kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess) why = "not wired";
+    if (!why) {
         if (IOMemoryMap *map = kpi_IOMemoryDescriptor_map(md, 0u)) {
             if (void *va = reinterpret_cast<void *>(kpi_IOMemoryMap_getVirtualAddress(map))) {
                 cpu_cache_clean_inv(va, size_t(bytes));
@@ -186,10 +200,13 @@ uint64_t open_surface(void *, uint32_t, uint32_t surface, uint64_t *size) noexce
             }
             kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
         }
-        if (cookie == 0) kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
+        if (cookie == 0) {
+            kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
+            why = "not mapped";
+        }
     }
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(s));
-    return cookie;
+    return why ? surface_refused(surface, why) : cookie;
 }
 
 void *obj_alloc(void *, size_t n) noexcept {
