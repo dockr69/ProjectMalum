@@ -356,7 +356,9 @@ void wr(void *, Win w, uint32_t off, uint32_t v) {
     if (w == Win::Gpu && off == 0x0807 * 4) cp_runs_ring(v);
     if (w == Win::Gpu && off == 0xf400 * 4 && v == 0) g.trust_after_kick = g.wptr_kicks;
     if (w != Win::Gmu) return;
-    if (off == gmu_off(0x23b07) && (v & 2u)) reg(Win::Gmu, gmu_off(0x23b08)) |= 2u; /* RSCC ack */
+    /* RSCC ack: only once its sequencer and the PDC are programmed (board, 2026-12-23) */
+    if (off == gmu_off(0x23b07) && (v & 2u) && reg(Win::Rscc, 0x610) && reg(Win::Pdc, 0x4500) == 0x80000001u)
+        reg(Win::Gmu, gmu_off(0x23b08)) |= 2u;
     if (off == gmu_off(0x23b07) && v == 1) { /* RSCC power-off request: the RSC reports the GPU off */
         reg(Win::Rscc, 0x0004 * 4) |= 1u << 16;
         g.events.emplace_back("rsc_off");

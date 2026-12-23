@@ -11,7 +11,8 @@ namespace {
 
 constexpr uint32_t gmu_off(uint32_t word) { return (word - 0x1a800) * 4; }
 constexpr uint32_t kRsccControlReq = gmu_off(0x23b07), kRsccControlAck = gmu_off(0x23b08);
-constexpr uint32_t kRsccSeqBusyDrv0 = 0x0101 * 4; /* in the RSCC window */
+constexpr uint32_t kRsccSeqBusyDrv0 = 0x0101 * 4, kRscStatus0Drv0 = 0x0004 * 4; /* in the RSCC window */
+constexpr uint32_t kCxFalnextIntf = gmu_off(0x1f8f1), kCxFalIntf = gmu_off(0x1f8f0);
 constexpr uint32_t kHost2GmuIntrSet = gmu_off(0x1f994), kGmu2HostIntrInfo = gmu_off(0x1f992),
                    kGmu2HostIntrClr = gmu_off(0x1f991);
 constexpr uint32_t kItcmOff = gmu_off(gmu::kItcmWindowWord), kDtcmOff = gmu_off(gmu::kDtcmWindowWord);
@@ -134,7 +135,19 @@ int step_gmu(State &s) noexcept {
         return kInval;
     }
 
-    /* a6xx_rpmh_start, once after UEFI (spec 5.3) */
+    /* a6xx_gmu_rpmh_init: the sequencer's program first (without it nothing answers the request below), and once
+     * to sleep, which ends in the state the start expects */
+    apply(e, gmu::kRscc, gmu::kRsccWrites);
+    e.barrier(e.ctx);
+    e.wr(e.ctx, Win::Gmu, kRsccControlReq, 1);
+    if (!poll(e, Win::Rscc, kRscStatus0Drv0, 1u << 16, 1u << 16, 100, 10000))
+        e.log("[Q8B-GPU] step 4: the GPU RSC did not go to sleep (status 0x%08x)\n",
+              e.rd(e.ctx, Win::Rscc, kRscStatus0Drv0), 0); /* Linux goes on, too */
+    e.wr(e.ctx, Win::Gmu, kRsccControlReq, 0);
+
+    /* a6xx_rpmh_start (spec 5.3) */
+    e.wr(e.ctx, Win::Gmu, kCxFalnextIntf, 1);
+    e.wr(e.ctx, Win::Gmu, kCxFalIntf, 1);
     e.wr(e.ctx, Win::Gmu, kRsccControlReq, 1u << 1);
     if (!poll(e, Win::Gmu, kRsccControlAck, 1u << 1, 1u << 1, 100, 10000) ||
         !poll(e, Win::Rscc, kRsccSeqBusyDrv0, ~0u, 0, 100, 10000)) {
@@ -144,7 +157,6 @@ int step_gmu(State &s) noexcept {
     }
     e.wr(e.ctx, Win::Gmu, kRsccControlReq, 0);
 
-    apply(e, gmu::kRscc, gmu::kRsccWrites);
     if (int rc = load_firmware(s); rc != kOk) return rc;
     gmu::hfi_table_init(hfi);
     e.barrier(e.ctx);
