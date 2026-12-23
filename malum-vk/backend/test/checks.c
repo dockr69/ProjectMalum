@@ -134,6 +134,36 @@ static void released(void) {
     mfrp_pipeline_destroy(pl);
     if (why[0]) printf("  %s\n", why);
 }
+/* The plug-in fills buffers after the draws that read them, until the pass ends. */
+static void filled_late(void) {
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_full", .fs_name = "f_uniform", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    for (unsigned offset = 0; offset <= 20; offset += 20) { /* 20 is not aligned for the GPU */
+        const uint32_t target = filled(32 * 128, 0), uniform = filled(256, 0);
+        const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, 2)};
+        struct mfrp_pass *p = pl ? mfrp_pass_begin(&d, why, sizeof why) : NULL;
+        struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+        st.fs.buffers[0].handle = uniform;
+        st.fs.buffers[0].offset = offset;
+        const struct mfrp_draw dr = {.primitive = 3, .vertex_count = 3, .instance_count = 1};
+        const bool drawn = p && mfrp_draw(p, &st, &dr, why, sizeof why);
+        struct mvk_bo bo;
+        static const float value[8] = {0, 0, 0, 0, 1, 1, 1, 1};
+        if (mvk_bo_get(uniform, &bo)) memcpy((char *)bo.map + offset, value, sizeof value);
+        expect(drawn && mfrp_pass_end(p, NULL, why, sizeof why) && all(target, 0xff),
+               offset ? "constants filled after the draw, unaligned" : "constants filled after the draw");
+        mvk_bo_release(uniform);
+        mvk_bo_release(target);
+    }
+    mfrp_pipeline_destroy(pl);
+    if (why[0]) printf("  %s\n", why);
+}
 /* Sizes whose products do not fit in 32 or 64 bits */
 static void huge_kernels(void) {
     static const struct {
@@ -410,6 +440,7 @@ static void pipelines_in_threads(void) {
     expect(!bad, "pipelines made in several threads");
 }
 unsigned checks(void) {
+    filled_late();
     pipelines_in_threads();
     pipeline_file();
     device_layer();

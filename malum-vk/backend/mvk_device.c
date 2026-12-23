@@ -380,7 +380,18 @@ void mvk_use_end(struct mvk_use *u) {
         unref(h->s);
         free(h);
     }
+    for (struct mvk_late *l = u->late, *n; l; l = n) {
+        n = l->next;
+        free(l);
+    }
     memset(u, 0, sizeof *u);
+}
+bool mvk_use_copy(struct mvk_use *u, void *to, const void *from, uint64_t size) {
+    struct mvk_late *l = malloc(sizeof *l);
+    if (!l) return false;
+    *l = (struct mvk_late){u->late, from, to, size};
+    u->late = l;
+    return true;
 }
 struct mvk_object *mvk_use_object(struct mvk_use *u) {
     struct mvk_object *o = calloc(1, sizeof *o);
@@ -453,6 +464,8 @@ bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, 
     VkFence done;
     MVK_TRY(vk.CreateFence(gpu.dev, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &done),
             err, err_size);
+    for (const struct mvk_late *l = u->late; l; l = l->next)
+        memcpy(l->to, l->from, l->size);
     sync_held(u);
     pthread_mutex_lock(&gpu.lock);
     VkResult r = vk.QueueSubmit(

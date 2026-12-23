@@ -117,9 +117,16 @@ struct mvk_use {
     } *objects;
     VkDescriptorPool sets;  /* the newest pool */
     struct mvk_hold *holds; /* the buffers, whatever their handles name by now */
+    struct mvk_late {
+        struct mvk_late *next;
+        const void *from;
+        void *to;
+        uint64_t size;
+    } *late; /* copies by the CPU when the job starts: the plug-in fills buffers until then */
 };
 bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size);
 void mvk_use_end(struct mvk_use *u);
+bool mvk_use_copy(struct mvk_use *u, void *to, const void *from, uint64_t size); /* in mvk_run */
 /* Memory for an image that lives as long as its pass; what is there from before is undefined. The driver takes long
  * to map and unmap memory for the GPU, so some is kept for the next pass. *size: rounded up. */
 VkDeviceMemory mvk_memory_get(uint64_t *size, uint32_t type);

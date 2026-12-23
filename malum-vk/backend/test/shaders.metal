@@ -62,6 +62,16 @@ struct Dual {
 fragment Dual f_dual(Varying in [[stage_in]]) {
     return {in.color, in.color.wzyx};
 }
+/* Two bytes of constants, alone and among others */
+fragment float4 f_half(Varying in [[stage_in]], constant half &scale [[buffer(5)]], constant half *more [[buffer(0)]]) {
+    return float4(scale, more[0], more[1], more[3]);
+}
+/* As CoreAnimation dithers */
+fragment half4 f_noise(Varying in [[stage_in]], constant half &scale [[buffer(5)]],
+                       texture2d<half> noise [[texture(9)]]) {
+    constexpr sampler s(address::repeat, filter::nearest);
+    return half4(0.5h) + (noise.sample(s, in.position.xy / 32) - half4(0.5h)) * scale;
+}
 fragment float4 f_uniform(Varying in [[stage_in]], constant Uniform &u [[buffer(0)]]) {
     return in.color * u.tint + u.offset;
 }

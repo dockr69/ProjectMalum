@@ -80,7 +80,8 @@ static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform,
             uint8_t *p = mvk_use_upload(u, size, &out->buffer, &out->offset);
             if (!p) return mvk_fail(err, err_size, "no memory for a copy of buffer %u", slot);
             const uint64_t n = there < size ? there : size;
-            memcpy(p, (const uint8_t *)bo.map + at, n);
+            if (!mvk_use_copy(u, p, (const uint8_t *)bo.map + at, n))
+                return mvk_fail(err, err_size, "no memory for a copy of buffer %u", slot);
             memset(p + n, 0, size - n);
             out->range = size;
             return true;

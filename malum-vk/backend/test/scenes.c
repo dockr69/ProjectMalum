@@ -249,6 +249,33 @@ static void basics(void) {
     draw(3, 0, 3);
     scene_check();
 }
+static void halves(void) {
+    static const uint16_t h[12] = {0x3400, 0x3800, 0x3a00, 0x3555, 0x3b00, 0x3700, 0x3666, 0x3999, 0x3100}, tiny = 0x1c04;
+    for (unsigned i = 0; i < 6; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "constants of two bytes at %u%s", i * 4, i == 5 ? ", as bytes" : "");
+        simple(n, "v_plain", "f_half", RGBA16F, 2);
+        struct mfrp_draw_state *st = quad(0);
+        st->fs.buffers[0].handle = st->fs.buffers[5].handle = memory(h, sizeof h);
+        st->fs.buffers[5].offset = i == 5 ? 0 : i * 4;
+        st->fs.buffers[0].offset = i == 5 ? 0 : i / 2 * 4;
+        if (i == 5) st->fs.buffers[5] = (struct mfcs_buffer){.bytes = h, .bytes_len = 2};
+        scene_check();
+    }
+    static const uint32_t f[] = {10, 12, 20, 22, 25, 70, 80, 115};
+    for (unsigned i = 0; i < sizeof f / sizeof *f; i++) {
+        char n[64];
+        snprintf(n, sizeof n, "noise of format %u", f[i]);
+        simple(n, "v_full", "f_noise", RGBA16F, 2);
+        struct mfrp_draw_state *st = draw(3, 0, 3);
+        const struct mfcs_texture t = texture(f[i], 32, 32, 0);
+        paint(&t);
+        st->fs.textures[9] = t;
+        st->fs.buffers[5] = (struct mfcs_buffer){.bytes = &tiny, .bytes_len = 2};
+        s.slack = 0.001f;
+        scene_check();
+    }
+}
 /* Metal's wide 10-bit format: written with every blending that is supported, cleared, read and filtered */
 static void wide(void) {
     static const uint8_t blend[][2] = {{1, 0}, {1, 5}, {4, 5}, {1, 1}, {1, 0}, {0, 4}, {0, 1},
@@ -690,6 +717,28 @@ static void formats(void) {
         scene_check();
     }
 }
+/* Textures of a size that the GPU keeps in tiles, small ones are linear */
+static void large(void) {
+    static const uint32_t f[] = {1, 10, 25, 30, 55, 65, 70, 80, 90, 115, 125, 554};
+    for (unsigned i = 0; i < 2 * sizeof f / sizeof *f; i++) {
+        const uint32_t w = i & 1 ? 517 : 1100, h = i & 1 ? 301 : 40;
+        char n[64];
+        snprintf(n, sizeof n, "read %u x %u of format %u", w, h, f[i / 2]);
+        begin(n, "v_full", "f_read");
+        target(0, RGBA32F, 0);
+        const struct mfcs_texture out = texture(RGBA32F, w, h, 0), t = texture(f[i / 2], w, h, 0);
+        s.pass.color[0] = attachment(&out, 0);
+        s.pass.width = w;
+        s.pass.height = h;
+        s.written[s.textures - 1] = out;
+        paint(&t);
+        struct mfrp_draw_state *st = draw(3, 0, 3);
+        st->viewport[2] = w;
+        st->viewport[3] = h;
+        st->fs.textures[0] = t;
+        scene_check();
+    }
+}
 static void inside_a_pass(void) {
     simple("barrier", "v_plain", "f_color", BGRA8, 2);
     s.pipeline[1].vs_name = "v_full";
@@ -867,10 +916,12 @@ void scenes(void) {
     basics();
     blending();
     wide();
+    halves();
     depth_and_stencil();
     vertex_fetch();
     sampling();
     formats();
+    large();
     inside_a_pass();
     counting();
     kernels();
