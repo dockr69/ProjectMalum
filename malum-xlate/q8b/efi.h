@@ -201,8 +201,10 @@ typedef struct {
     uint64_t frame_buffer_size;
 } efi_gop_mode;
 
-typedef struct {
-    void *query_mode, *set_mode, *blt;
+typedef struct efi_gop {
+    efi_status (*query_mode)(struct efi_gop *self, uint32_t number, uint64_t *size, efi_gop_mode_info **info);
+    efi_status (*set_mode)(struct efi_gop *self, uint32_t number);
+    void *blt;
     efi_gop_mode *mode;
 } efi_gop;
 

@@ -11,6 +11,7 @@
  */
 #include "efi.h"
 #include "efi_out.h"
+#include "efi_gop.h"
 #include "efi_pci.h"
 #include "efi_rproc.h"
 #include "q8b_abi.h"
@@ -25,8 +26,6 @@ static const efi_guid kSimpleFsGuid = {
     0x964e5b22, 0x6459, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
 static const efi_guid kFileInfoGuid = {
     0x09576e92, 0x6d3f, 0x11d2, {0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b}};
-static const efi_guid kGopGuid = {
-    0x9042a9de, 0x23dc, 0x4a38, {0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a}};
 static const efi_guid kDtbTableGuid = {
     0xb1b621d5, 0xf19c, 0x41a5, {0x83, 0x0b, 0xd9, 0x15, 0x2c, 0x69, 0xaa, 0xe0}};
 
@@ -233,44 +232,6 @@ static void ensure_malum_dir(efi_file *root) {
 static void save_log(efi_file *root, const char16 *name) {
     efi_status st = write_file(root, name, g_log, g_log_len);
     if (st) out_status("writing the log file", st);
-}
-
-struct framebuffer {
-    uint64_t base, size, stride, width, height, depth;
-    uint32_t pixel_format; /* EFI_PIXEL_RGBX_8BPC or EFI_PIXEL_BGRX_8BPC when base != 0 */
-};
-
-static void query_gop(struct framebuffer *fb) {
-    efi_gop *gop;
-    *fb = (struct framebuffer){0};
-    efi_status st = g_bs->locate_protocol(&kGopGuid, 0, (void **)&gop);
-    if (st) {
-        out("[Q8B] GOP: none (no firmware framebuffer)\n");
-        return;
-    }
-    const efi_gop_mode_info *info = gop->mode->info;
-    out("[Q8B] GOP: ");
-    out_dec(info->horizontal_resolution);
-    out("x");
-    out_dec(info->vertical_resolution);
-    out(" stride=");
-    out_dec(info->pixels_per_scan_line);
-    out(" format=");
-    out_dec(info->pixel_format);
-    out_kv(" base=", gop->mode->frame_buffer_base);
-    out_kv(" size=", gop->mode->frame_buffer_size);
-    if (info->pixel_format != EFI_PIXEL_RGBX_8BPC && info->pixel_format != EFI_PIXEL_BGRX_8BPC) {
-        out(" (not a 32-bpp direct format; not passed on)\n");
-        return;
-    }
-    out("\n");
-    fb->base = gop->mode->frame_buffer_base;
-    fb->size = gop->mode->frame_buffer_size;
-    fb->stride = (uint64_t)info->pixels_per_scan_line * 4;
-    fb->width = info->horizontal_resolution;
-    fb->height = info->vertical_resolution;
-    fb->depth = 32;
-    fb->pixel_format = info->pixel_format;
 }
 
 /* The firmware's DTB configuration table, or NULL (*why says which) if there is none or it is no FDT. */
@@ -732,6 +693,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     const unsigned eth_present = g10_eth_inventory(eth, 1);
 
     struct framebuffer fb;
+    gop_prefer_1080p();
     query_gop(&fb);
     uint8_t *drv;
     uint64_t drv_size;

@@ -83,8 +83,8 @@ def build_loader(out: Path, clang: str, lld_link: str, min_phys: int = 0, test_e
     defines = ((f"MQ8B_TEST_MIN_PHYS={min_phys:#x}ULL",) if min_phys else ()) + \
         ((f"MQ8B_TEST_ETH_ID={test_eth_id:#x}U", f"MQ8B_TEST_ETH_BAR0={test_eth_bar0}U") if test_eth_id else ()) + \
         (("MQ8B_TEST_LATE_DS",) if test_late_ds else ())
-    efi = build_efi(out, clang, lld_link, ["efi_loader.c", "efi_out.c", "efi_pci.c", "efi_rproc.c", "q8b_layout.c",
-                                           "efi_jump.S"], "BOOTAA64.EFI", defines=defines)
+    efi = build_efi(out, clang, lld_link, ["efi_loader.c", "efi_out.c", "efi_gop.c", "efi_pci.c", "efi_rproc.c",
+                                           "q8b_layout.c", "efi_jump.S"], "BOOTAA64.EFI", defines=defines)
     print(f"[Q8B] UEFI loader {efi} ({efi.stat().st_size} bytes)")
     return efi
 
