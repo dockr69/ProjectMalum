@@ -369,6 +369,7 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
 }
 
 /* ---- MalumA690Accelerator ---- */
+bool g_ready = false; /* clients can be opened */
 const OSMetaClass *svc_getMetaClass(const void *) noexcept { return g_svc_meta.as_meta(); }
 void dtor_noop(void *) noexcept {}
 
@@ -466,6 +467,12 @@ bool build_service(bool cp_switch) noexcept {
 
 } // namespace
 
+IOReturn open_client(IOService *provider, task_t task, void *security, OSDictionary *props,
+                     IOUserClient **handler) noexcept {
+    if (!__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return kIOReturnUnsupported;
+    return svc_newUserClient5(provider, task, security, 0u, props, handler);
+}
+
 bool start(const gpu_spike::Handoff &h) noexcept {
     if (g_svc || !h.ring || !h.fence || !h.flush || !h.set_ttbr0 || !h.kick) return false;
     g_h = h;
@@ -484,8 +491,7 @@ bool start(const gpu_spike::Handoff &h) noexcept {
         return false;
     }
     void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
-    /* "IOAccel...": the graphics clients that the sandboxes of WindowServer and applications let through, as on the
-     * Pi 5 (IOAccelV3DUserClient) */
+    /* Named as the Pi 5's (IOAccelV3DUserClient). Sandboxes go by the provider's class instead: open_client */
     const bool metas = g_uc_meta.init("IOAccelA690UserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize,
                                       no_alloc) &&
                        g_svc_meta.init("MalumA690Accelerator", &kpi_gMetaClass_IOService, kSvcInstanceSize,
@@ -527,6 +533,7 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     IOService *resources = kpi_IOService_getResourceService();
     if (!resources || !kpi_IOService_attach(svc, resources)) return false;
     kpi_IOService_start(svc, resources);
+    __atomic_store_n(&g_ready, true, __ATOMIC_RELEASE);
     kpi_IOService_registerService(svc, 0u);
     klog("[Q8B-GPU] MalumA690Accelerator registered (P3 service, ABI 1)\n");
     return true;

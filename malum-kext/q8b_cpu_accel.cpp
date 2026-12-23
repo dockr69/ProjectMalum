@@ -4,6 +4,7 @@
 #include "q8b_cpu_accel.hpp"
 
 #include "cpu_accel_proto.hpp"
+#include "gpu_a690_accel.hpp"
 #include "q8b_devtree.hpp"
 #include "v3d_service_class.hpp"
 #include "vma2_kpi.hpp"
@@ -118,6 +119,8 @@ IOReturn uc_externalMethod(void *, uint32_t selector, IOExternalMethodArguments 
 
 IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t type, OSDictionary *props,
                             IOUserClient **handler) noexcept {
+    if (task && handler && type == gpu_a690_accel::kOpenType)
+        return gpu_a690_accel::open_client(static_cast<IOService *>(self), task, security, props, handler);
     if (!task || type != 0u) return kIOReturnBadArgument;
     char name[32]{};
     kpi_proc_selfname(name, sizeof(name));
