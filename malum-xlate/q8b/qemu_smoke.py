@@ -259,6 +259,7 @@ def main() -> int:
         clang = build_q8b.find_tool("clang", args.llvm_bin)
         el2 = build_q8b.build_stub(out, clang, build_q8b.find_tool("llvm-objcopy", args.llvm_bin))
         efi = build_q8b.build_loader(out, clang, build_q8b.find_tool("lld-link", args.llvm_bin))
+        c.check(b".linux\0\0" in efi.read_bytes()[:0x400], "loader: has the .linux section Radxa's BIOS hands EL2 over to")
         payload_elf = out / "qemu_payload.elf"
         subprocess.run([clang, "--target=aarch64-none-elf", "-nostdlib", "-fuse-ld=lld", "-Wl,-Ttext=0", "-Wl,--image-base=0",
                         "-Wl,--build-id=none", str(Q8B_DIR / "qemu_payload.S"), "-o", str(payload_elf)],

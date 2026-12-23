@@ -891,6 +891,11 @@ fail:
     return st;
 }
 
+/* Radxa's BIOS takes an image for Linux if it has a PE section named exactly ".linux" (as a unified kernel image
+ * does), and only then hands EL2 over at ExitBootServices (Hypervisor Override = Enabled). Without it the BIOS
+ * prints "Booting Unknown OS" and stays at EL1 (board log 2026-12-23). Only the name counts. */
+__attribute__((section(".linux"), used)) static const char g_linux_marker[] = "Malum loader, not a Linux kernel";
+
 efi_status efi_main(efi_handle image, efi_system_table *st) {
     g_st = st;
     g_bs = st->boot_services;

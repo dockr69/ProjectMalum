@@ -390,6 +390,7 @@ first one changes nothing on the board.
    UART0; it is GENI `uart17` at `0x884000`). Without a UART, the screen shows the same output (gate G6).
 2. **Firmware.** In the BIOS, under `Radxa Platform Configuration → Hypervisor Settings`, set
    `Hypervisor Override = Enabled`. Set it back to `Auto` to boot Radxa OS or Windows again.
+   The BIOS applies it only to images it takes for Linux; the loader has a `.linux` section for that.
 3. **Probe.** Copy `build/q8b/BOOTAA64.EFI` to `EFI/BOOT/BOOTAA64.EFI` on a FAT32 USB stick with no
    `malum/bundle.bin` and boot from it. The loader prints gates G1–G5 and G8–G11 and the memory map, writes
    `malum/probe.txt` and the firmware DTB as `malum/fw.dtb` to the stick, and returns to the firmware.
