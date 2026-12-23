@@ -89,7 +89,9 @@ bool find_partition(const Mem &m, uint16_t remote_host, Part &out) noexcept {
     return have_global;
 }
 
-bool find_item(const Mem &m, const Part &p, uint16_t item, uint32_t &off, uint32_t &len) noexcept {
+bool find_item(const Mem &m, const Part &p, uint16_t item, uint32_t &off, uint32_t &len,
+               bool *absent) noexcept {
+    if (absent) *absent = false;
     uint32_t free_unc, free_cached;
     if (!rd(m, uint64_t(p.base) + 12, free_unc) || !rd(m, uint64_t(p.base) + 16, free_cached)) return false;
     if (free_unc > p.size || free_cached > p.size) return false;
@@ -110,6 +112,7 @@ bool find_item(const Mem &m, const Part &p, uint16_t item, uint32_t &off, uint32
         }
         e = data + size;
     }
+    if (e != free_unc) return false; // too many items, or the last one runs past the end mark
     // cached: down from the end to offset_free_cached
     const uint32_t slot = align_up(kEntryHeader, p.cacheline);
     if (slot > p.size) return false;
@@ -127,19 +130,22 @@ bool find_item(const Mem &m, const Part &p, uint16_t item, uint32_t &off, uint32
         }
         c -= int64_t(size) + slot;
     }
+    if (absent) *absent = c <= int64_t(free_cached);
     return false;
 }
 
 Dsp probe(const Mem &m, const DspSpec &dsp) noexcept {
     uint32_t magic = 0;
-    if (m.size < kTableSize || !rd(m, m.size - kTableSize, magic) || magic != kMagicToc) return {State::kNoTable, 0};
+    if (m.size < kTableSize || !rd(m, m.size - kTableSize, magic) || magic != kMagicToc) return {State::kNoTable, 0, false};
     Part p{};
-    if (!find_partition(m, dsp.host, p)) return {State::kNoPartition, 0};
+    if (!find_partition(m, dsp.host, p)) return {State::kNoPartition, 0, false};
     uint32_t off, len;
-    if (!find_item(m, p, dsp.item, off, len)) return {State::kNoItem, 0};
+    const bool own = !p.global;
+    bool absent = false;
+    if (!find_item(m, p, dsp.item, off, len, &absent)) return {absent ? State::kNoItem : State::kCorrupt, 0, own};
     uint32_t smp, counts;
     if (len < kSmp2pEntryAt || !rd(m, off, smp) || smp != kMagicSmp || !rd(m, uint64_t(off) + 12, counts))
-        return {State::kBadItem, 0};
+        return {State::kBadItem, 0, own};
     uint32_t valid = counts >> 16;
     if (valid > kSmp2pEntries) valid = kSmp2pEntries;
     for (uint32_t i = 0; i < valid; ++i) {
@@ -148,15 +154,16 @@ Dsp probe(const Mem &m, const DspSpec &dsp) noexcept {
         if (!name_is(m, e, "slave-kernel")) continue;
         uint32_t v;
         if (!rd(m, e + kSmp2pName, v)) break;
-        return {(v & kBitFatal) ? State::kFatal : (v & kBitReady) ? State::kReady : State::kNotReady, v};
+        return {(v & kBitFatal) ? State::kFatal : (v & kBitReady) ? State::kReady : State::kNotReady, v, own};
     }
-    return {State::kNoEntry, 0};
+    return {State::kNoEntry, 0, own};
 }
 
 const char *state_name(State s) noexcept {
     switch (s) {
     case State::kNoTable: return "no SMEM partition table";
     case State::kNoPartition: return "no SMEM partition for it";
+    case State::kCorrupt: return "damaged SMEM partition";
     case State::kNoItem: return "no SMP2P item (not booted)";
     case State::kBadItem: return "SMP2P item without $SMP";
     case State::kNoEntry: return "no slave-kernel entry";

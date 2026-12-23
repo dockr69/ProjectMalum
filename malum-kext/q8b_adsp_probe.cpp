@@ -36,7 +36,7 @@ void run_if_requested() noexcept {
     if (find_partition(m, kAdsp.host, p))
         klog("[Q8B-ADSP] SMEM partition for adsp at +0x%x size 0x%x%s\n", p.base, p.size, p.global ? " (global)" : "");
     const DspSpec dsps[] = {kAdsp, kCdsp};
-    Dsp last[2] = {{State::kNoTable, 0xffffffffu}, {State::kNoTable, 0xffffffffu}};
+    Dsp last[2] = {{State::kNoTable, 0xffffffffu, false}, {State::kNoTable, 0xffffffffu, false}};
     for (uint32_t i = 0; i <= kPolls; ++i) {
         bool all_done = true;
         for (uint32_t k = 0; k < 2; ++k) {

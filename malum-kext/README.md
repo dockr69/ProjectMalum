@@ -149,6 +149,8 @@ These are the kext's defaults. Your packed image can already set some, like `mal
 | `malum_adsp_probe` | `0` | Q8B kext only: `1` maps SMEM read-only and logs what the ADSP published (`[Q8B-ADSP]`), for the HDMI audio work. Changes nothing. |
 | `malum_thermal` | `1` | Q8B: `0` turns off the tsens thermal guard (QEMU profiles set it; the board has no other protection). |
 | `malum_thermal_crit` | `105` | Q8B: power-off limit in °C for the thermal guard, clamped to 40..105 (40 = board test of the power-off). |
+| `malum_fan` | `1` | Q8B: `0` leaves the fan's PMIC PWM channel alone (the fan keeps what the firmware set). The fan is also left alone when the ADSP has booted, when anything read is unexpected, or with `malum_thermal=0` ([research note](../docs/research/2026-12-23-q8b-fan.md)). |
+| `malum_fan_pct` | curve | Q8B: hold the fan at this speed in percent (30..100). An unreadable sensor or the critical temperature still means 100. |
 | `malum_usb_host` | `0` | Q8B: `1` starts the xHCI host on the multiport DWC3 (USB-A ports) after the GDSC/clock/SMMU preflight. |
 | `malum_disp_probe` | `0` | Q8B: `1` logs the DP2 and MDP registers UEFI left (read-only board probe). |
 | `malum_gpu_spike` | `0` | Q8B: run the A690 bring-up up to step N (1..12); board-only, needs cooling confirmed. |
