@@ -117,7 +117,7 @@ static int rv_texel_row(RvLines *l, const RvTex *t, int y, int x0, int x1, int k
     for (int i = 0; i < 2; ++i)
         if (l->base[i] == t->base && l->y[i] == y && l->x0[i] <= x0 && l->x1[i] >= x1) return i;
     const size_t offset = (size_t)y * t->pitch;
-    if (offset + (size_t)x1 * malum_bpp(t->pf) > t->len) return -1;
+    if (offset + (size_t)x1 * malum_bpp(t->pf) > t->len || !rv_holds(t, x0, y, x1, y + 1)) return -1;
     const uint8_t *alpha = NULL;
     if (t->alpha) {
         const size_t cover = (size_t)y * t->alphaPitch;

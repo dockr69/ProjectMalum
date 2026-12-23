@@ -130,6 +130,13 @@ static void one(unsigned seed, int big) {
         if (!below(6)) /* any triangle, slivers too */
             for (int i = 0; i < 6; ++i)
                 v[k + i].x += between(-9, 9), v[k + i].y += below(2) ? 0 : between(-9, 9), v[k + i].g = unit();
+        if (!below(12)) { /* far outside the target, where floats are coarser than a pixel */
+            const float away = between(1, 9) * (below(2) ? 1e5f : below(2) ? 1e7f : 1e9f);
+            for (int i = 0; i < 6; ++i) {
+                if (v[k + i].x > x) v[k + i].x += away; else v[k + i].x -= below(2) ? away : 0;
+                if (v[k + i].y > y) v[k + i].y += away; else v[k + i].y -= below(2) ? away : 0;
+            }
+        }
         if (!below(200)) v[k].x = __builtin_nanf("");
         if (!below(200)) v[k].u0 = __builtin_nanf("");
         if (!below(100)) v[k + 1].v0 = 1e25f;

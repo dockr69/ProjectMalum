@@ -104,7 +104,20 @@ typedef struct {
     int linear;     /* bilinear filtering */
     int alphaOnly;  /* use only .a, broadcast */
     int mip;        /* MFWS_MIP_*: how smaller levels are used (GPU path only) */
+#if MALUM_CPU_COMPOSITOR
+    int heldX0, heldY0, heldX1, heldY1; /* base is a copy of these texels only (raster_bands.inc); 0: of all */
+#endif
 } RvTex;
+
+/* Whether the texels [x0, x1) x [y0, y1) are there to be read, as far as a partial copy is concerned. */
+static inline int rv_holds(const RvTex *t, int x0, int y0, int x1, int y1) {
+#if MALUM_CPU_COMPOSITOR
+    return !t->heldX1 || (x0 >= t->heldX0 && y0 >= t->heldY0 && x1 <= t->heldX1 && y1 <= t->heldY1);
+#else
+    (void)t, (void)x0, (void)y0, (void)x1, (void)y1;
+    return 1;
+#endif
+}
 
 typedef struct {
     uint8_t *dst;
@@ -288,7 +301,7 @@ static inline uint32_t rv_texel(const RvTex *t, int x, int y) {
         y = t->h - 1;
     size_t off = (size_t)y * t->pitch;
     NSUInteger bpp = malum_bpp(t->pf);
-    if (off + (size_t)(x + 1) * bpp > t->len) return 0u;
+    if (off + (size_t)(x + 1) * bpp > t->len || !rv_holds(t, x, y, x + 1, y + 1)) return 0u;
     const uint8_t *row = t->base + off;
     if (t->pf == 80u || t->pf == 81u) return ((const uint32_t *)row)[x];
     const uint8_t *aRow = NULL;
@@ -330,7 +343,8 @@ static inline uint32_t rv_sample(const RvTex *t, float s, float tt) {
         if (fx == 0u && fy == 0u) {
             c = rv_texel(t, x0, y0);
         } else if ((t->pf == 80u || t->pf == 81u) && x0 >= 0 && y0 >= 0 && x0 + 1 < t->w && y0 + 1 < t->h &&
-                   (size_t)(y0 + 1) * t->pitch + (size_t)(x0 + 2) * 4u <= t->len) {
+                   (size_t)(y0 + 1) * t->pitch + (size_t)(x0 + 2) * 4u <= t->len &&
+                   rv_holds(t, x0, y0, x0 + 2, y0 + 2)) {
             const uint32_t *r0 = (const uint32_t *)(t->base + (size_t)y0 * t->pitch) + x0;
             const uint32_t *r1 = (const uint32_t *)((const uint8_t *)r0 + t->pitch);
             c = rv_bilerp_swar(r0[0], r0[1], r1[0], r1[1], fx, fy);

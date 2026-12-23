@@ -14,7 +14,8 @@ enum {
     RV_BAND_ROWS = 32,
     RV_BAND_MIN_PIXELS = 1 << 14, /* smaller draws stay on this thread */
     RV_STAGE_SLOTS = 16,
-    RV_STAGE_BYTES = 8 << 20 /* larger copies are not made */
+    RV_STAGE_BYTES = 8 << 20, /* larger copies are not made */
+    RV_FAR = 16384 /* corners and texels further out than this are not worked out here: floats get too coarse */
 };
 
 typedef struct {
@@ -135,6 +136,10 @@ static int rv_tri_texels(const RvVert *v, const RvTex *t, int second, float reac
             if (s < lo) lo = s;
             if (s > hi) hi = s;
         }
+        for (int i = 0; i < 3; ++i) { /* the corners as well, the sums above and in the rasteriser start there */
+            const double s = c[i][k] * scale;
+            if (!(s > -2.0 * RV_FAR && s < 2.0 * RV_FAR)) return 0;
+        }
         /* the rasteriser adds the gradient up in floats along the row */
         const double far = (hi > -lo ? hi : -lo) + 1.0;
         const double spare = 3.0 + reach + 2.5e-7 * (area.x1 - area.x0 + 8) * far;
@@ -168,14 +173,15 @@ static int rv_stage_texture(RvStage *s, int which, const RvTex *from, RvBox box,
                   from->pitch, columns * bpp, (int)rows, 0);
     t->base = memory - ((size_t)box.y0 * pitch + (size_t)box.x0 * bpp);
     t->pitch = pitch;
-    t->len = PTRDIFF_MAX;
+    t->len = (size_t)(box.y1 - 1) * pitch + (size_t)box.x1 * bpp;
+    t->heldX0 = box.x0, t->heldY0 = box.y0, t->heldX1 = box.x1, t->heldY1 = box.y1;
     if (cover) {
         uint8_t *plane = memory + pitch * rows;
         rv_stage_copy(plane, columns, from->alpha + (size_t)box.y0 * from->alphaPitch + box.x0,
                       from->alphaPitch, columns, (int)rows, 0);
         t->alpha = plane - ((size_t)box.y0 * columns + (size_t)box.x0);
         t->alphaPitch = columns;
-        t->alphaLen = PTRDIFF_MAX;
+        t->alphaLen = (size_t)(box.y1 - 1) * columns + (size_t)box.x1;
     }
     return 1;
 }
@@ -234,7 +240,9 @@ static void rv_band(void *context, size_t index) {
                       target.y1 - target.y0, 0);
         R.dst = copy - ((size_t)target.y0 * pitch + (size_t)target.x0 * dbpp);
         R.dstPitch = pitch;
-        R.dstLen = PTRDIFF_MAX;
+        R.dstLen = (size_t)(target.y1 - 1) * pitch + (size_t)target.x1 * dbpp;
+        /* nothing may be drawn beside the copy; the box holds all triangles, so this takes no pixel away */
+        R.clipX0 = target.x0, R.clipY0 = target.y0, R.clipX1 = target.x1, R.clipY1 = target.y1;
     }
 
     const RvTex *source[2] = {&b->R->t0, &b->R->t1};
@@ -295,7 +303,8 @@ static uint32_t rv_raster_draw(RvRaster *R, const RvVert *verts, const uint8_t *
         if (!ok[k] || !ok[k + 1] || !ok[k + 2]) continue;
         ++tris;
         for (int i = 0; i < 3; ++i)
-            if (!rv_isfinite(verts[k + i].x) || !rv_isfinite(verts[k + i].y)) whole = 1;
+            if (!(__builtin_fabsf(verts[k + i].x) <= RV_FAR && __builtin_fabsf(verts[k + i].y) <= RV_FAR))
+                whole = 1; /* not finite, too */
         if (whole) continue;
         const RvBox box = rv_tri_box(&verts[k], clip);
         if (box.y0 >= box.y1) continue;
@@ -303,7 +312,7 @@ static uint32_t rv_raster_draw(RvRaster *R, const RvVert *verts, const uint8_t *
         if (box.y0 < b.y0) b.y0 = box.y0;
         if (box.y1 > b.y1) b.y1 = box.y1;
     }
-    if (whole) { /* a texture that is also the target is read as the rows get written */
+    if (whole) { /* far corners; or a texture that is also the target and is read as the rows get written */
         for (NSUInteger k = 0; k + 2 < count; k += b.step)
             if (ok[k] && ok[k + 1] && ok[k + 2]) rv_raster_tri(R, &verts[k], &verts[k + 1], &verts[k + 2]);
         return tris;
