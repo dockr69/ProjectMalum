@@ -233,7 +233,12 @@ The first WindowServer run crashed at every first commit: WindowServer drops the
 (`mfcs_perf_take(NULL)`), which no application does, so the test above had not shown it. `test/checks.c` has it now.
 
 QEMU's screen is 800x600, and the 1920x1080 desktop is fitted into it: the menu bar 75 pixels down is the black border
-of that, not a fault. The black wallpaper and the empty Dock icons are open.
+of that, not a fault. The wallpaper is missing on purpose: `build_nvme_image.py` disables WallpaperAgent
+(`IDLE_AGENTS`).
+
+The Dock's icons were empty because applications got a device that runs no kernel: MetalPerformanceShaders aborts in
+iconservicesagent then. Without a GPU only WindowServer gets a device now (`rv_gpu_for_apps`), and applications draw on
+the CPU. In QEMU all icons are there.
 
 **Not run:** anything on an A690.
 
