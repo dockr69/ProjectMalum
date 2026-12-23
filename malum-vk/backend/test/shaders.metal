@@ -116,6 +116,11 @@ vertex ShapeOut v_shape(constant Shape &s [[buffer(0)]], ushort v [[vertex_id]])
 fragment float4 f_shape(ShapeOut in [[stage_in]]) {
     return length(in.at) < 0.5f ? float4(in.at + 0.5f, 0, 1) : float4(0, 0, 1, 1);
 }
+/* A component that a comparison picks: the index has one bit */
+fragment float4 f_picked(ShapeOut in [[stage_in]], constant half4 &pick [[buffer(1)]]) {
+    const half2 two = half2(pick.xy) + half2(in.at.yx);
+    return float4(two[in.at.x > 0.13f], pick[in.at.y > 0.26f ? 1 : 0], 0, 1);
+}
 /* Single bytes, read and written by neighbours at the same time */
 kernel void k_bytes(uint i [[thread_position_in_grid]], uint l [[thread_index_in_threadgroup]],
                     const device uchar *in [[buffer(0)]], device uchar *out [[buffer(1)]],

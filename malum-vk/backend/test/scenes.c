@@ -279,13 +279,17 @@ static void halves(void) {
 static void shapes(void) {
     static const uint16_t index[] = {0, 4, 1, 5, 2, 6, 3, 7, 0, 4, 4, 5, 7, 6};
     static const float shape[] = {1.75f, 0, 0, -1.75f, -0.875f, 0.875f, 0.125f, 0.125f, 0.125f, 0.125f, 1};
-    for (unsigned i = 0; i < 3; i++) {
-        simple(i ? i == 1 ? "shape, its inside" : "shape, both" : "shape, its rim", "v_shape", "f_shape", RGBA8, 2);
+    static const uint16_t pick[4] = {0x3400, 0x3800, 0x3a00, 0x3c00};
+    static const char *name[] = {"shape, its rim", "shape, its inside", "shape, both", "shape, picked components"};
+    for (unsigned i = 0; i < 4; i++) {
+        simple(name[i], "v_shape", i == 3 ? "f_picked" : "f_shape", RGBA8, 2);
         const uint32_t constants = memory(shape, sizeof shape), indices = memory(index, sizeof index);
         for (unsigned k = 0; k < 2; k++) {
             if (i < 2 && k != i) continue;
             struct mfrp_draw *d = &s.draw[s.draws].d;
-            draw(4, 0, k ? 4 : 10)->vs.buffers[0].handle = constants;
+            struct mfrp_draw_state *st = draw(4, 0, k ? 4 : 10);
+            st->vs.buffers[0].handle = constants;
+            st->fs.buffers[1] = (struct mfcs_buffer){.bytes = pick, .bytes_len = sizeof pick};
             d->indexed = 1;
             d->index.handle = indices;
             d->index.offset = k ? 20 : 0;

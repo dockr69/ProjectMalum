@@ -758,6 +758,10 @@ static nir_def *load_dispatch_param(nir_builder *b, unsigned offset) {
                         .align_mul = 16, .align_offset = 0, .range_base = 0, .range = ~0u);
 }
 
+/* The index of a vector's element: unsigned, and of any size, such as the one bit of a comparison */
+static nir_def *lane_index(nir_builder *b, nir_def *i) {
+    return i->bit_size == 1 ? nir_b2i32(b, i) : nir_u2u32(b, i);
+}
 static nir_def *cast_compute_sysval(nir_builder *b, nir_def *v, LLVMTypeRef ty) {
     unsigned n, bits;
     bool f;
@@ -4974,7 +4978,7 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         if (c->failed) break;
         set_def(c, inst,
                 LLVMIsAConstantInt(idx) ? nir_channel(b, v, (unsigned)LLVMConstIntGetZExtValue(idx))
-                                        : nir_vector_extract(b, v, nir_u2u32(b, getd(c, idx))));
+                                        : nir_vector_extract(b, v, lane_index(b, getd(c, idx))));
         break;
     }
     case LLVMInsertElement: {
@@ -4986,7 +4990,7 @@ static void emit_inst(struct ctx *c, LLVMValueRef inst, struct outputs *outs) {
         set_def(c, inst,
                 LLVMIsAConstantInt(idx)
                     ? nir_vector_insert_imm(b, v, s, (unsigned)LLVMConstIntGetZExtValue(idx))
-                    : nir_vector_insert(b, v, s, nir_u2u32(b, getd(c, idx))));
+                    : nir_vector_insert(b, v, s, lane_index(b, getd(c, idx))));
         break;
     }
     case LLVMShuffleVector: {
