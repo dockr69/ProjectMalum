@@ -52,6 +52,9 @@ class Profile:
     # cpuN reg and the virtual MPIDR are n << shift, matching the physical MPIDR and GICR_TYPER affinity
     # (AppleARMGICv3 and XNU's find_gicr_pe_base match GICR_TYPER[47:32] against them)
     cpu_aff_shift: int = 0
+    # The core (its MPIDR >> cpu_aff_shift) that is XNU's CPU n. This build's scheduler knows no core types and takes
+    # the idle CPU with the lowest number, so the fast ones come first; CPU 0 is the core the firmware starts.
+    cores: tuple[int, ...] = tuple(range(8))
 
 
 PROFILES = {
@@ -61,10 +64,11 @@ PROFILES = {
     # GICR covers exactly the 113 frames QEMU implements: AppleARMGICv3 reads every frame up to the region end
     # when a frame matches no CPU, and QEMU aborts reads past the last one.
     "qemu-aff1": Profile((0x08000000, 0x10000, 0x080A0000, 113 * 0x20000, 0x08080000, 0x20000),
-                         0x09000000, 0x09010000, "QEMU virt (Q8B loader test)", "QEMU virt", 8),
+                         0x09000000, 0x09010000, "QEMU virt (Q8B loader test)", "QEMU virt", 8, (0, 4, 5, 6, 7, 1, 2, 3)),
     # SC8280XP: GICD 0x17a00000, GICR 0x17a60000 (8 x 0x20000), ITS 0x17a40000 (Linux sc8280xp.dtsi).
     "q8b": Profile((0x17A00000, 0x10000, 0x17A60000, 0x100000, 0x17A40000, 0x20000),
-                   None, None, "Radxa Dragon Q8B", "Qualcomm SC8280XP", 8),
+                   None, None, "Radxa Dragon Q8B", "Qualcomm SC8280XP", 8,
+                   (0, 4, 5, 6, 7, 1, 2, 3)),  # 0-3: Cortex-A78C, 4-7: Cortex-X1C
 }
 
 _SENTINEL64 = 0x4D51384200000000
@@ -223,7 +227,7 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
         for name in ("timebase-frequency", "clock-frequency", "fixed-frequency"):
             dt.set(node, name, struct.pack("<Q", fx.u64(qb.FIX_TIMEBASE)))
         dt.set(node, "state", b"running\x00" if i == 0 else b"waiting\x00")
-        dt.set(node, "reg", struct.pack("<I", i << p.cpu_aff_shift))
+        dt.set(node, "reg", struct.pack("<I", p.cores[i] << p.cpu_aff_shift))
 
     dt.set("/device-tree/arm-io", "ranges", struct.pack("<QQQ", 0, ARM_IO_BASE, ARM_IO_SIZE))
     gic = [v - ARM_IO_BASE if i % 2 == 0 else v for i, v in enumerate(p.gic)]
