@@ -314,8 +314,20 @@ static void device_layer(void) {
     mvk_plugin_release(a);
     mvk_plugin_release(b);
 }
+/* WindowServer drops the measurements of a frame it does not log */
+static void measurements(void) {
+    struct mfcs_perf_frame frame;
+    memset(&frame, 0xff, sizeof frame);
+    mfcs_perf_take(&frame);
+    unsigned set = 0;
+    for (size_t i = 0; i < sizeof frame; i++)
+        set += ((const unsigned char *)&frame)[i] != 0;
+    expect(!set, "nothing is measured");
+    mfcs_perf_take(NULL);
+}
 unsigned checks(void) {
     device_layer();
+    measurements();
     argument_buffers();
     stencil_rows();
     heaps();

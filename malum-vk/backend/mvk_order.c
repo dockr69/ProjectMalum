@@ -155,7 +155,7 @@ void mf_waitstat_set_extra(int (*fn)(char *buf, size_t cap, double seconds, uint
     (void)fn;
 }
 void mfcs_perf_take(struct mfcs_perf_frame *out) {
-    memset(out, 0, sizeof *out);
+    if (out) memset(out, 0, sizeof *out); /* NULL: the frame's measurements are not wanted */
 }
 void mfcs_perf_scanout(uint64_t acquire_ns, int slot, int fresh, int full, int fused, int same_source,
                        int other_slot, int lost, int remapped) {
