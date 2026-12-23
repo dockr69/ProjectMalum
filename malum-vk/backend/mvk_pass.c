@@ -116,6 +116,7 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
         if (!a->pixel_format || !a->handle) continue;
         if (first) {
             const struct mfcs_texture t = {.handle = a->handle,
+                                           .va = a->va,
                                            .offset = a->offset,
                                            .width = a->width,
                                            .height = a->height,
@@ -144,6 +145,7 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
             return mvk_fail(err, err_size, "depth and stencil in different textures are not supported");
         if (first) {
             const struct mfcs_texture t = {.handle = a->handle,
+                                           .va = a->va,
                                            .offset = a->offset,
                                            .width = a->width,
                                            .height = a->height,
@@ -359,10 +361,13 @@ static bool memory_of(struct mfrp_pass *p, const struct mfcs_buffer *b, VkBuffer
         *size = b->bytes_len;
         return d != NULL;
     }
-    if (!mvk_use_bo(&p->use, b->handle, &bo) || b->offset >= bo.size) return false;
+    uint64_t at;
+    if (!mvk_use_bo(&p->use, b->handle, &bo) || !mvk_bo_at(&bo, b->va, &at)) return false;
+    at += b->offset;
+    if (at >= bo.size) return false;
     *buffer = bo.buffer;
-    *offset = b->offset;
-    *size = bo.size - b->offset;
+    *offset = at;
+    *size = bo.size - at;
     return true;
 }
 int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,

@@ -48,7 +48,8 @@ static uint32_t regions(const struct mvk_image *i, VkBufferImageCopy *r) {
     uint32_t n = 0;
     for (unsigned l = 0; l < at_least_one(t->levels); l++) {
         const uint32_t w = level_size(t->width, l), h = level_size(t->height, l);
-        const uint32_t offset = l ? t->level_offset[l] : t->offset, pitch = l ? t->level_pitch[l] : t->pitch;
+        const uint64_t offset = i->base + (l ? t->level_offset[l] : t->offset);
+        const uint32_t pitch = l ? t->level_pitch[l] : t->pitch;
         const uint32_t rows = (h + f->block - 1) / f->block * f->block;
         const VkImageSubresourceLayers all = {f->aspect, l, 0, is_3d(t) ? 1 : at_least_one(t->layers)};
         const VkExtent3D size = {w, h, is_3d(t) ? level_size(at_least_one(t->layers), l) : 1};
@@ -64,8 +65,8 @@ static uint32_t regions(const struct mvk_image *i, VkBufferImageCopy *r) {
     return n;
 }
 /* What the copies reach must be in the buffer, and rows must be whole pixels: nobody has checked before. */
-static bool fits(const struct mfcs_texture *t, const struct mvk_format *f, uint64_t size, char *err,
-                 size_t err_size) {
+static bool fits(const struct mfcs_texture *t, const struct mvk_format *f, uint64_t base, uint64_t size,
+                 char *err, size_t err_size) {
     const uint32_t bytes = t->pixel_format == 260 ? 5 : f->bytes;
     if (t->levels > MFCS_MAX_LEVELS || !t->width || !t->height || t->width > 16384 || t->height > 16384 ||
         t->layers > 2048)
@@ -78,7 +79,8 @@ static bool fits(const struct mfcs_texture *t, const struct mvk_format *f, uint6
     if (at_least_one(t->levels) > 32u - (unsigned)__builtin_clz(largest))
         return mvk_fail(err, err_size, "%u levels of %u x %u pixels", t->levels, t->width, t->height);
     for (unsigned l = 0; l < at_least_one(t->levels); l++) {
-        const uint64_t offset = l ? t->level_offset[l] : t->offset, pitch = l ? t->level_pitch[l] : t->pitch;
+        const uint64_t offset = base + (l ? t->level_offset[l] : t->offset),
+                       pitch = l ? t->level_pitch[l] : t->pitch;
         const uint64_t row = (uint64_t)(level_size(t->width, l) + f->block - 1) / f->block * bytes;
         const uint64_t rows = (level_size(t->height, l) + f->block - 1) / f->block,
                        layers = is_3d(t) ? level_size(at_least_one(t->layers), l) : at_least_one(t->layers);
@@ -95,9 +97,9 @@ static bool fits(const struct mfcs_texture *t, const struct mvk_format *f, uint6
     return true;
 }
 static bool same_memory(const struct mfcs_texture *a, const struct mfcs_texture *b) {
-    return a->handle == b->handle && a->offset == b->offset && a->pixel_format == b->pixel_format &&
-           a->width == b->width && a->height == b->height && a->pitch == b->pitch && a->kind == b->kind &&
-           at_least_one(a->layers) == at_least_one(b->layers) &&
+    return a->handle == b->handle && a->va == b->va && a->offset == b->offset &&
+           a->pixel_format == b->pixel_format && a->width == b->width && a->height == b->height &&
+           a->pitch == b->pitch && a->kind == b->kind && at_least_one(a->layers) == at_least_one(b->layers) &&
            at_least_one(a->levels) == at_least_one(b->levels) &&
            (a->levels < 2 || (!memcmp(a->level_offset + 1, b->level_offset + 1, (a->levels - 1) * 4) &&
                               !memcmp(a->level_pitch + 1, b->level_pitch + 1, (a->levels - 1) * 4)));
@@ -125,7 +127,9 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
         (storage && !mvk_format_supported(mvk_linear(f->vk), VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT)))
         FAIL("the GPU driver cannot use pixel format %u as asked (features 0x%llx)", t->pixel_format,
              (unsigned long long)needs);
-    if (!fits(t, f, bo.size, err, err_size)) return NULL;
+    uint64_t base;
+    if (!mvk_bo_at(&bo, t->va, &base)) FAIL("texture of %u x %u: not at its address", t->width, t->height);
+    if (!fits(t, f, base, bo.size, err, err_size)) return NULL;
     const uint32_t layers = is_3d(t) ? 1 : at_least_one(t->layers);
     const bool cube = t->kind == MFCS_TEX_CUBE || t->kind == MFCS_TEX_CUBE_ARRAY;
     const bool one = t->kind == MFCS_TEX_1D || t->kind == MFCS_TEX_1D_ARRAY;
@@ -156,7 +160,7 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
                           NULL, &o->memory) != VK_SUCCESS ||
         vk.BindImageMemory(gpu.dev, o->image, o->memory, 0) != VK_SUCCESS)
         goto memory;
-    *i = (struct mvk_image){list->first, *t, f, usage, o->image, bo.buffer, false};
+    *i = (struct mvk_image){list->first, *t, f, usage, o->image, bo.buffer, base, false};
     list->first = i;
     const VkImageMemoryBarrier2 b = {
         VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,

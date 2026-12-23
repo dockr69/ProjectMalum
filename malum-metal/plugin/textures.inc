@@ -314,7 +314,7 @@
     return rv_kind_mtl(_rvKind);
 }
 - (void *)contents { return _contents; }
-- (uint32_t)gpuVa { return _gpuVa; }
+- (mf_gpu_va)gpuVa { return _gpuVa; }
 - (uint32_t)boHandle { return _boHandle; }
 - (id)device { return _device; }
 - (BOOL)conformsToProtocol:(Protocol *)aProtocol {

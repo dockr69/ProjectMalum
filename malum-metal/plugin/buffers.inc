@@ -42,7 +42,7 @@ static rv_lock_t gRvRebackLock;
  * a BO the next time the GPU needs it, so one refusal does not leave it without GPU memory for good.
  * At most every 100 ms per texture while the kernel keeps refusing. The host memory stays until
  * -dealloc: a caller may still hold a pointer into it. Returns the GPU address, 0 if none yet. */
-static uint32_t rv_tex_reback(MalumV3DTexture *t) {
+static mf_gpu_va rv_tex_reback(MalumV3DTexture *t) {
     if (!t || t->_gpuVa || !t->_rvBoMissed || !t->_contents || !gDev.conn) return t ? t->_gpuVa : 0u;
     const uint64_t now = rv_uptime_ns();
     if (now < __atomic_load_n(&t->_rvBoRetryNs, __ATOMIC_RELAXED)) return 0u;
@@ -77,7 +77,7 @@ static uint32_t rv_tex_reback(MalumV3DTexture *t) {
             t->_boHandle = (uint32_t)out3[0];
             t->_rvBoMissed = 0;
             rv_tex_mark_cpu_wrote(t); /* the GPU reads it from memory first */
-            __atomic_store_n(&t->_gpuVa, (uint32_t)out3[1], __ATOMIC_RELEASE);
+            __atomic_store_n(&t->_gpuVa, (mf_gpu_va)out3[1], __ATOMIC_RELEASE);
             static int sLogs = 0;
             if (sLogs < 16) {
                 ++sLogs;
@@ -178,7 +178,7 @@ static int rv_set_owner(uint32_t identity) {
     if (gDev.useHwBo && _conn) {
         uint64_t out3[3] = {0, 0, 0};
         if (rv_create_bo(_conn, _length, out3)) {
-            _boHandle = (uint32_t)out3[0]; _gpuVa = (uint32_t)out3[1];
+            _boHandle = (uint32_t)out3[0]; _gpuVa = (mf_gpu_va)out3[1];
             if (noMap && _boHandle && _gpuVa) {
                 _rvNoMap = YES;
                 rv_note_alloc((int64_t)_length);
@@ -412,7 +412,7 @@ static BOOL rv_owned_texture(MalumV3DTexture *t) {
     return root && root->_ownedBoMap && root->_boHandle && root->_boHandle == t->_boHandle &&
            !root->_iosurface && !root->_parentBuf;
 }
-static BOOL rv_buf_gpu(MalumV3DBuffer *b, uint32_t *handle, uint32_t *va) {
+static BOOL rv_buf_gpu(MalumV3DBuffer *b, uint32_t *handle, mf_gpu_va *va) {
     *handle = 0;
     *va = 0;
     if (!b) return NO;
@@ -435,7 +435,7 @@ static BOOL rv_buf_gpu(MalumV3DBuffer *b, uint32_t *handle, uint32_t *va) {
                 if (rv_gpu_bo_map(gDev.conn, (uint32_t)out3[0], &addr, &sz) == KERN_SUCCESS && addr &&
                     sz >= b->_length) {
                     b->_mirHandle = (uint32_t)out3[0];
-                    b->_mirVa = (uint32_t)out3[1];
+                    b->_mirVa = (mf_gpu_va)out3[1];
                     b->_mirMap = (void *)(uintptr_t)addr;
                     b->_mirMapLen = sz;
                     if (gDev.isWindowServer) {

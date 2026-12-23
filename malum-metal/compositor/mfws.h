@@ -15,6 +15,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "mf_gpu_va.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -203,7 +204,7 @@ struct mfws_vertex {
 
 struct mfws_surface {
     uint32_t handle;    /* kernel BO handle on the shared connection (0 = CPU-only staging upload) */
-    uint32_t va;        /* GPU address of BO byte 0 */
+    mf_gpu_va va;       /* GPU address of BO byte 0 */
     uint32_t bo_offset; /* byte offset within the BO (e.g. buffer-backed texture) */
     uint32_t width, height, pitch, len;
     uint32_t bpp;               /* 1, 2, 4 or 8 (1 with fmt BGRA8 means R8: old callers) */

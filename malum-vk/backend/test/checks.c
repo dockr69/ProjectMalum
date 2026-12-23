@@ -155,7 +155,45 @@ static void huge_kernels(void) {
         mfcs_pipeline_destroy(p);
     }
 }
+/* A buffer of a heap has the heap's handle, and only its address says where it is. */
+static void heaps(void) {
+    static const uint32_t p[4] = {0, 64, 0x77777777};
+    char why[300] = "";
+    size_t size;
+    const void *air = metal_bitcode("pectin_fill_buffer", &size);
+    struct mfcs_pipeline *k = mfcs_pipeline_create(air, size, "pectin_fill_buffer", NULL, why, sizeof why);
+    const uint32_t h = filled(65536, 0), t = filled(65536, 0);
+    struct mvk_bo bo, tb;
+    if (!k || !mvk_bo_get(h, &bo) || !mvk_bo_get(t, &tb)) return expect(false, "a kernel and a heap");
+    expect(bo.address >> 32 && tb.address >= bo.address + bo.size,
+           "addresses are above 4 GB and do not overlap");
+    struct mfcs_bindings b = {.buffers = {{.handle = h, .va = bo.address + 4096, .offset = 256},
+                                          {.bytes = p, .bytes_len = sizeof p}}};
+    expect(mfcs_dispatch(k, &b, (uint32_t[3]){1, 1, 1}, (uint32_t[3]){16, 1, 1}, NULL, why, sizeof why),
+           "a fill");
+    const uint8_t *m = bo.map;
+    expect(!m[256] && !m[4351] && m[4352] == 0x77 && m[4415] == 0x77 && !m[4416],
+           "it writes at the buffer's place");
+    b.buffers[0].va = bo.address + 65536;
+    expect(!mfcs_dispatch(k, &b, (uint32_t[3]){1, 1, 1}, (uint32_t[3]){16, 1, 1}, NULL, why, sizeof why),
+           "an address behind the memory is refused");
+    b.buffers[0].va = bo.address - 4;
+    expect(!mfcs_dispatch(k, &b, (uint32_t[3]){1, 1, 1}, (uint32_t[3]){16, 1, 1}, NULL, why, sizeof why),
+           "an address before the memory is refused");
+    struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(t, 80, 128, 2)};
+    d.color[0].va = tb.address + 8192;
+    expect(runs(&d), "a pass on a texture of a heap");
+    m = tb.map;
+    expect(!m[0] && !m[8191] && m[8192] == 255 && m[12287] == 255 && !m[12288],
+           "it draws at the texture's place");
+    d.color[0].va = tb.address + 65536 - 4;
+    expect(!runs(&d), "a texture that leaves the heap is refused");
+    mfcs_pipeline_destroy(k);
+    mvk_bo_release(h);
+    mvk_bo_release(t);
+}
 unsigned checks(void) {
+    heaps();
     huge_kernels();
     padded_stencil();
     levels();

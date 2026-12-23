@@ -206,16 +206,9 @@ A back end implements the functions of three headers. The V3D is the only one so
 
 ### What remains before a second back end fits
 
-1. **GPU addresses are 32 bits wide**, and an A690 address never fits. Not widened: the plug-in stores and adds them as
-   `uint32_t`, so wider fields in the headers alone would hide the truncation instead of removing it. It has to change
-   in one step, and that step changes the Pi 5 binary:
-   - `mfcs.h`: `va` in `mfcs_buffer`, `mfcs_texture` and `mfrp_attachment`, `resolve_va` in `mfrp_attachment`, the `va`
-     argument of `mfrp_ws_lookup`; `mfws.h`: `va` in `mfws_surface`
-   - `gpu_device.h`: `va` of `rv_gpu_import_surface`, `src` and `dst` of a copy (`rv_gpu_bo_create` and the scanout
-     calls already answer in 64 bits)
-   - plug-in objects: `_gpuVa`, `_mirVa`, `_csMirVa`, `_uifGpuVa` (`objects.inc`), the `(uint32_t)` casts of `out3[1]`
-     and `out[1]`, the functions that return an address (`malum_tex_ensure_gpu_va`, `rv_tex_reback`, `rv_buf_gpu`,
-     `-gpuVa`), `gDisplay.gpuVa` with its `UINT32_MAX` checks, `MalumTfuImage` and `MalumTfuCopy` (`transfer.h`)
+1. **GPU addresses: done.** `mf_gpu_va` (`malum-air2v3d/runtime/mf_gpu_va.h`) has 32 bits, or 64 with `MF_GPU_VA64`. The
+   Pi 5 bundle is byte-identical to the one before. With 64 bits the plug-in compiles without an address being cut,
+   except where `V3D_VA` marks code only the V3D runs. That build has not been linked or run yet.
 2. **The V3D's memory layouts show through `mfcs.h`:** 4x textures (`MFCS_TEX_2D_MS`, rows twice as wide and twice as
    many) and the stencil plane (`mfrp_zs_pitch`, `mfrp_s8_pitch`). `device.inc` sizes textures by them. A second back
    end needs a function that returns size and pitch.
@@ -231,7 +224,7 @@ A back end implements the functions of three headers. The V3D is the only one so
 
 ## What follows for the tasks
 
-- **D3:** the cut is made; the list above is what is left, with the 64-bit addresses first.
+- **D3:** the cut is made and addresses can have 64 bits; the rest of the list above is left.
 - **D4:** mostly answered. ir3 comes with Turnip, and one Mesa version serves both. What is left is vertex and fragment
   functions.
 - **D6:** done, see "The plug-in's own programs". The four embedded kernels run through the new back end; the fixed
@@ -362,6 +355,8 @@ How it works, and what follows from it:
 - **Every texture is copied** into an image before a pass and back after it. That is right on any GPU, but slow:
   using IOSurface memory directly, and keeping images between passes, is still to do.
 - **A pass holds its buffers** until it has run. An application may release one as soon as it is encoded.
+- **An address says where in a buffer something is.** What an application places in a heap has the heap's handle and an
+  address of its own. `mvk_bo_create` gives out addresses from 4 GB up; they are names, not the GPU's own.
 - **Nothing uninitialised is shown.** New buffers are 0, and an attachment with load action "don't care" is cleared.
 - **sRGB images cannot be written in Vulkan.** The shader encodes, and the image is bound in its linear format.
 

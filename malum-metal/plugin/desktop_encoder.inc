@@ -1913,13 +1913,13 @@ static MalumMeshSource malum_mesh_source(MalumV3DRenderCommandEncoder *encoder) 
     if (!texture) return source;
 
     if (!getenv("MALUM_NO_TMU")) {
-        const uint32_t address = malum_tex_ensure_uif_va(texture);
+        const uint32_t address = V3D_VA(malum_tex_ensure_uif_va(texture));
         const MalumTexture layout = malum_texture(texture->_width, texture->_height, texture->_uifMaxLevel);
         if (address &&
             malum_sampler(&gDev.hwCtx, layout, address, true, true, false, &source.image, &source.sampler))
             return source;
     }
-    source.linear = malum_tex_ensure_gpu_va(texture);
+    source.linear = V3D_VA(malum_tex_ensure_gpu_va(texture));
     if (source.linear) {
         source.handle = texture->_boHandle;
         source.input.constants.texW = (uint32_t)texture->_width;
@@ -2126,8 +2126,8 @@ static int gMalumPresentSeq = 0;
         bool queued = false;
         if (batch.engine->initialized && !getenv("MALUM_WS_NO_HW") &&
             malum_desktop_input(&input, layer.source, texture_coverage(src), target, destination)) {
-            const uint32_t targetAddress = malum_tex_ensure_gpu_va(_colorTex);
-            const uint32_t sourceAddress = malum_tex_ensure_gpu_va(src);
+            const uint32_t targetAddress = V3D_VA(malum_tex_ensure_gpu_va(_colorTex));
+            const uint32_t sourceAddress = V3D_VA(malum_tex_ensure_gpu_va(src));
             queued = malum_desktop_draw(&batch, target, targetAddress, _colorTex->_boHandle, &input,
                                         sourceAddress, src->_boHandle, destination, clip);
         }
@@ -2191,7 +2191,7 @@ static int gMalumPresentSeq = 0;
                 malum_draw(&gDev.hwCtx, (MalumDraw){
                                             .pipe = MALUM_MESH_SAMPLER,
                                             .layout = &malum_mesh,
-                                            .vertex = _vbufs[0]->_gpuVa + (uint32_t)_voffs[0],
+                                            .vertex = V3D_VA(_vbufs[0]->_gpuVa) + (uint32_t)_voffs[0],
                                             .first = (uint32_t)vstart,
                                             .count = (uint32_t)vcount,
                                             .limit = (uint32_t)(vstart + vcount),
@@ -2203,7 +2203,7 @@ static int gMalumPresentSeq = 0;
                                         });
             } else {
                 malum_reference(&gDev.hwCtx, _vbufs[0]->_boHandle);
-                malum_draw_mesh(&gDev.hwCtx, _vbufs[0]->_gpuVa + (uint32_t)_voffs[0], (uint32_t)vstart,
+                malum_draw_mesh(&gDev.hwCtx, V3D_VA(_vbufs[0]->_gpuVa) + (uint32_t)_voffs[0], (uint32_t)vstart,
                                 (uint32_t)vcount, &mesh.input.constants, mesh.linear, mesh.handle,
                                 !!_cullBack);
             }
@@ -2305,9 +2305,9 @@ static int gMalumPresentSeq = 0;
                            (MalumDraw){
                                .pipe = pipeId,
                                .layout = &malum_mesh,
-                               .vertex = _vbufs[0]->_gpuVa + (uint32_t)_voffs[0],
+                               .vertex = V3D_VA(_vbufs[0]->_gpuVa) + (uint32_t)_voffs[0],
                                .limit = maxIdx,
-                               .index = idxBuf->_gpuVa + (uint32_t)ibo,
+                               .index = V3D_VA(idxBuf->_gpuVa) + (uint32_t)ibo,
                                .index_bytes = (uint32_t)(idxBuf->_length - ibo),
                                .index_width = it == 1 ? 4u : 2u,
                                .count = (uint32_t)ic,

@@ -7,7 +7,8 @@
 uint32_t mvk_storage_mask(const struct mf_air_info *info, const struct mfcs_buffer *b) {
     uint32_t mask = 0;
     for (unsigned i = 0; i < MFCS_MAX_BUFFERS; i++)
-        if (info->buffer_mask >> i & 1 && b[i].handle && !b[i].bytes && b[i].offset % gpu.uniform_align)
+        if (info->buffer_mask >> i & 1 && b[i].handle && !b[i].bytes &&
+            (b[i].va + b[i].offset) % gpu.uniform_align)
             mask |= 1u << i;
     return mask;
 }
@@ -43,13 +44,17 @@ static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform,
     } else if (b->handle) {
         struct mvk_bo bo;
         if (!mvk_use_bo(u, b->handle, &bo)) return mvk_fail(err, err_size, "buffer %u: unknown memory", slot);
-        if (b->offset >= bo.size)
+        uint64_t at;
+        if (!mvk_bo_at(&bo, b->va, &at))
+            return mvk_fail(err, err_size, "buffer %u: not at its address", slot);
+        at += b->offset;
+        if (at >= bo.size)
             return mvk_fail(err, err_size, "buffer %u: offset %u in %llu bytes", slot, b->offset,
                             (unsigned long long)bo.size);
-        if (b->offset % (uniform ? gpu.uniform_align : gpu.storage_align))
+        if (at % (uniform ? gpu.uniform_align : gpu.storage_align))
             return mvk_fail(err, err_size, "buffer %u: offset %u is not supported", slot, b->offset);
         /* Metal lets a function read past the length it was told, up to the end of the buffer. */
-        *out = (VkDescriptorBufferInfo){bo.buffer, b->offset, bo.size - b->offset};
+        *out = (VkDescriptorBufferInfo){bo.buffer, at, bo.size - at};
     } else
         return true;
     if (uniform && out->range > gpu.uniform_range) out->range = gpu.uniform_range;

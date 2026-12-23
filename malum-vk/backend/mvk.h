@@ -80,6 +80,7 @@ struct mvk_bo {
     VkBuffer buffer;
     VkDeviceMemory memory;
     uint64_t size;
+    uint64_t address; /* the plug-in's name for byte 0: unique, above 4 GB, not the GPU's own address */
     void *map;
 };
 uint32_t mvk_bo_create(uint64_t size);
@@ -110,6 +111,12 @@ void mvk_use_end(struct mvk_use *u);
 struct mvk_object *mvk_use_object(struct mvk_use *u);
 /* A buffer for commands: every one they name must come from here. false: no such buffer, or no memory */
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
+/* Where in the buffer 'va' is: what is in a heap has the heap's handle and an address of its own. 0: at byte 0.
+ * false: not in this buffer */
+static inline bool mvk_bo_at(const struct mvk_bo *bo, uint64_t va, uint64_t *at) {
+    *at = va ? va - bo->address : 0;
+    return *at < bo->size;
+}
 VkCommandBuffer mvk_use_commands(struct mvk_use *u); /* begun; VK_NULL_HANDLE on failure */
 /* 'size' bytes for the GPU to read, NULL: none left */
 void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_t *offset);
@@ -141,6 +148,7 @@ struct mvk_image {
     VkImageUsageFlags usage;
     VkImage image;
     VkBuffer buffer; /* its memory, which the mvk_use holds */
+    uint64_t base;   /* what the offsets in 't' count from */
     bool written;    /* copied back at the end */
 };
 struct mvk_images {

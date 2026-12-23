@@ -187,6 +187,8 @@ uint32_t mvk_bo_create(uint64_t size) {
         return 0;
     }
     s->refs = 1;
+    static uint64_t next = 1ull << 32; /* never used again, so an old one is found out */
+    s->bo.address = __atomic_fetch_add(&next, (size + 0x1ffff) & ~0xffffull, __ATOMIC_RELAXED);
     memset(s->bo.map, 0, size); /* another process's data must not be seen, as from the V3D's kernel driver */
     pthread_mutex_lock(&gpu.lock);
     uint32_t i = 0;

@@ -58,7 +58,8 @@ static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mi
     if (!obj || !malum_is_cls(obj, "MalumV3DTexture")) return;
     MalumV3DTexture *t = (MalumV3DTexture *)obj;
     if (t->_parentBuf) {
-        uint32_t bh = 0, bva = 0;
+        uint32_t bh = 0;
+        mf_gpu_va bva = 0;
         if (rv_buf_gpu(t->_parentBuf, &bh, &bva)) rv_mirror_note(mir, t->_parentBuf);
         mt->handle = bh;
         mt->va = bva;
@@ -711,7 +712,8 @@ static struct mfrp_stage_bindings *rv_stage(MalumV3DAppRenderEncoder *e, int s) 
     MalumV3DBuffer *b = (MalumV3DBuffer *)buf;
     rv_cb_use(_cb, buf);
     [self rvKeep:buf];
-    uint32_t bh = 0, bva = 0;
+    uint32_t bh = 0;
+    mf_gpu_va bva = 0;
     if (!rv_buf_gpu(b, &bh, &bva)) {
         char m[160];
         snprintf(m, sizeof(m), "buffer %lu (%lu bytes) has no GPU memory", (unsigned long)idx,
@@ -1232,7 +1234,8 @@ struct rv_indirect {
     if (ib && malum_is_cls(ib, "MalumV3DBuffer")) {
         MalumV3DBuffer *b = (MalumV3DBuffer *)ib;
         [self rvKeep:ib];
-        uint32_t bh = 0, bva = 0;
+        uint32_t bh = 0;
+        mf_gpu_va bva = 0;
         if (rv_buf_gpu(b, &bh, &bva)) {
             if (_mir.ranged)
                 (void)rv_mirror_slot(&_mir, b); /* the indices it reads: rv_app_note_draw */

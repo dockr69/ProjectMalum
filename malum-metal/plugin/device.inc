@@ -151,7 +151,7 @@ static id rv_addon_desktop_device(mach_port_t port) {
     }
     if (gDev.isWindowServer && gDev.conn && !gDisplay.cpu[0] &&
         malum_refresh_display(&gDisplay, gDev.conn) == MalumDisplayReplaced) {
-        MALUM_TRACE("Mapped display %ux%u pitch=%u size=%u gpuVa=0x%x", gDisplay.mode.width,
+        MALUM_TRACE("Mapped display %ux%u pitch=%u size=%u gpuVa=0x%" MF_VA_X, gDisplay.mode.width,
                     gDisplay.mode.height, gDisplay.mode.pitch, gDisplay.mode.size, gDisplay.gpuVa);
     }
     return self;
@@ -713,7 +713,7 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
         uint64_t out3[3] = {0, 0, 0};
         if (rv_create_bo(gDev.conn, bytes, out3)) {
             tex->_boHandle = (uint32_t)out3[0];
-            tex->_gpuVa = (uint32_t)out3[1];
+            tex->_gpuVa = (mf_gpu_va)out3[1];
             mach_vm_address_t addr = 0;
             mach_vm_size_t sz = 0;
             if (rv_gpu_bo_map(gDev.conn, tex->_boHandle, &addr, &sz) == KERN_SUCCESS && addr) {
@@ -1866,7 +1866,8 @@ static void malum_warn_stub_library(void) {
     buf->_ioLockOpts = lockOpts;
     buf->_contents = base;
     buf->_length = sz;
-    uint32_t h = 0, va = 0;
+    uint32_t h = 0;
+    mf_gpu_va va = 0;
     if (gDev.conn && rv_gpu_import_surface(gDev.conn, IOSurfaceGetID(surf), &h, &va) && h && va) {
         buf->_boHandle = h;
         buf->_gpuVa = va;

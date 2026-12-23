@@ -9,6 +9,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 MFCS = ROOT / "malum-air2v3d/runtime/mfcs.h"
 MFWS = ROOT / "malum-metal/compositor/mfws.h"
+GPU_VA = ROOT / "malum-air2v3d/runtime/mf_gpu_va.h"
 PLUGIN = ROOT / "malum-metal/plugin"
 
 # Types, functions and packet names of the V3D back end (v3d/mfv3d.h, malum-kext/v3d_jobs.h)
@@ -44,16 +45,16 @@ class TestMetalBackendInterface(unittest.TestCase):
             self.skipTest("no clang")
         with tempfile.TemporaryDirectory() as work:
             # copies, so that no header beside them can be found
-            for header in (MFCS, MFWS):
+            for header in (MFCS, MFWS, GPU_VA):
                 shutil.copy(header, work)
             for names in (("mfcs.h",), ("mfws.h",), ("mfcs.h", "mfws.h"), ("mfws.h", "mfcs.h")):
                 source = "".join(f'#include "{name}"\n' for name in names)
-                for language in ("c", "c++"):
+                for language, width in (("c", ""), ("c++", ""), ("c", "-DMF_GPU_VA64"), ("c++", "-DMF_GPU_VA64")):
                     std = "c11" if language == "c" else "c++20"
-                    with self.subTest(headers=names, language=language):
+                    with self.subTest(headers=names, language=language, width=width):
                         result = subprocess.run(
                             [cc, "-x", language, f"-std={std}", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
-                             "-I", work, "-"], input=source, capture_output=True, text=True)
+                             *filter(None, [width]), "-I", work, "-"], input=source, capture_output=True, text=True)
                         self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_headers_name_no_v3d_types(self):
@@ -66,6 +67,40 @@ class TestMetalBackendInterface(unittest.TestCase):
         for part in parts:
             for pattern in (KERNEL_CALL, SELECTOR, re.compile(r"\b(?:MalumTfuJob|malum_request|mf_iokit_\w+)\b")):
                 self.assertEqual(found(pattern, part), [])
+
+    def test_addresses_are_not_cut_to_32_bits(self):
+        # clang's -Wshorten-64-to-32 finds the implicit ones, but not a cast; V3D_VA marks what only the V3D runs
+        cast = re.compile(r"\(uint32_t\)\s*(?:\w+->|out3?\[1\])(?:_?\w*[vV]a\b)?")
+        address = re.compile(r"[vV]a\b|out3?\[1\]")
+        narrow = re.compile(r"\buint32_t (?:\w+(?: = \w+)?, )*\*?\w*[vV]a\b(?! \*?\w)")
+        for part in sorted(PLUGIN.glob("*.inc")):
+            for line in found(narrow, part) + [x for x in found(cast, part) if address.search(x)]:
+                self.assertIn("V3D_VA(", line)
+
+    def test_copy_plans_above_4_gigabytes(self):
+        cc = shutil.which("clang")
+        if not cc:
+            self.skipTest("no clang")
+        source = """#include "transfer.h"
+int main(void) {
+    const uint64_t high = 1ull << 32;
+    MalumTfuCopy c;
+    /* 64 x 64 pixels that begin or end at 4 GB */
+    const int above = malum_tfu_copy_plan((MalumTfuImage){(mf_gpu_va)(high + 4096), 0, 256},
+                                          (MalumTfuImage){4096, 0, 256}, 64, 64, &c) && c.iia == high + 4096;
+    const int last = malum_tfu_copy_plan((MalumTfuImage){(mf_gpu_va)(high - 16384), 0, 256},
+                                         (MalumTfuImage){4096, 0, 256}, 64, 64, &c);
+    const int across = malum_tfu_copy_plan((MalumTfuImage){(mf_gpu_va)(high - 16320), 0, 256},
+                                           (MalumTfuImage){4096, 0, 256}, 64, 64, &c);
+    return above | last << 1 | across << 2;
+}
+"""
+        for flags, expected in (([], 2), (["-DMF_GPU_VA64"], 7)):
+            with self.subTest(flags=flags), tempfile.TemporaryDirectory() as work:
+                program = Path(work, "plan")
+                subprocess.run([cc, "-x", "c", "-std=c11", *flags, "-I", ROOT / "malum-metal", "-", "-o", program],
+                               input=source, text=True, check=True)
+                self.assertEqual(subprocess.run([program]).returncode, expected)
 
 
 if __name__ == "__main__":

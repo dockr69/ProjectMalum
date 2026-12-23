@@ -12,7 +12,7 @@ O="$WORK/backend"
 mkdir -p "$O"
 T="$REPO/malum-vk/turnip"
 python3 -I "$T/link_lavapipe.py" "$WORK/build-lvp" "$O/backend_test" "$("$LLVM_CONFIG" --includedir)" \
-    -I "$HERE" -I "$T" -I "$REPO/malum-air2v3d/runtime" -I "$REPO/malum-metal/v3d" \
+    -DMF_GPU_VA64 -I "$HERE" -I "$T" -I "$REPO/malum-air2v3d/runtime" -I "$REPO/malum-metal/v3d" \
     "$HERE"/mvk_*.c "$HERE/test/main.c" "$HERE/test/checks.c" "$HERE/test/scenes.c" "$HERE/test/metal.m" \
     "$T/air_vk.c" "$T/air_vk_compute.c" "$T/air_vk_options_lvp.c" "$REPO/malum-air2v3d/runtime/air2nir.c" "$PASSES"
 R="$REPO/malum-air2v3d/runtime"

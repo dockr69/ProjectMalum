@@ -1,5 +1,6 @@
 #pragma once
 #include "context.h"
+#include "../../malum-air2v3d/runtime/mf_gpu_va.h"
 
 typedef struct {
     uint64_t generation;
@@ -9,7 +10,8 @@ typedef struct {
 typedef struct {
     MalumDisplayMode mode;
     uint8_t *cpu[MALUM_DISPLAY_BUFFERS], *retired[MALUM_DISPLAY_BUFFERS]; // by scanout buffer index
-    uint32_t handle, gpuVa;
+    uint32_t handle;
+    mf_gpu_va gpuVa;
     int flipState; // 0 before negotiation, 1 while flipping, -1 for a single buffer
     double nextCheck;
 } MalumDisplay;
@@ -100,6 +102,6 @@ static inline MalumDisplayChange malum_refresh_display(MalumDisplay *display, ma
     display->mode = next;
     display->flipState = 0;
     display->handle = mapped ? (uint32_t)gpu[0] : 0;
-    display->gpuVa = mapped ? (uint32_t)gpu[1] : 0;
+    display->gpuVa = mapped ? (mf_gpu_va)gpu[1] : 0;
     return MalumDisplayReplaced;
 }

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compiles C sources with the flags Mesa compiled lvp_device.c with and links them with Lavapipe into a program.
 
-link_lavapipe.py BUILD_DIR OUTPUT LLVM_INCLUDE_DIR [-I DIR]... SOURCE...
+link_lavapipe.py BUILD_DIR OUTPUT LLVM_INCLUDE_DIR [-I DIR | -DNAME]... SOURCE...
 BUILD_DIR: Mesa's build of libvulkan_lvp. Objects go next to OUTPUT. A source ending in .o is linked as it is, one
 ending in .m is compiled without Mesa's flags and with ARC."""
 import json
@@ -17,9 +17,10 @@ TARGET = "src/gallium/targets/lavapipe/libvulkan_lvp.dylib"
 def main():
     b, output, llvm, *rest = sys.argv[1:]
     include = []
-    while rest[0] == "-I":
-        include += ["-I" + rest[1]]
-        rest = rest[2:]
+    while rest[0].startswith("-"):
+        n = 2 if rest[0] == "-I" else 1
+        include += ["".join(rest[:n])]
+        rest = rest[n:]
     commands = json.loads(Path(b, "compile_commands.json").read_text())
     cc = next(c for c in commands if c["file"].endswith("lavapipe/lvp_device.c"))
     flags = shlex.split(cc["command"])

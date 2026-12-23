@@ -261,7 +261,7 @@ static int gMalumCommitLog = 0;
                 /* Client 3D Metal apps (MALUM_METAL_APP): open a real batched Hardware V3D 7.1.7 3D pass! */
                 if (!gIsWindowServer && getenv("MALUM_METAL_APP") && gDev.hwCtx.initialized && bpp == 4 &&
                     (tex->_pitch & 3u) == 0) {
-                    uint32_t dstVa = malum_tex_ensure_gpu_va(tex);
+                    uint32_t dstVa = V3D_VA(malum_tex_ensure_gpu_va(tex));
                     const MalumRenderTarget target = {
                         .address = dstVa,
                         .handle = tex->_boHandle,
@@ -548,7 +548,7 @@ static MalumV3DTexture *malum_create_present_stage(MalumV3DMTLDevice *dev, uint3
     tex->_pixelFormat = 80u;
     tex->_bytesLen = bytes;
     tex->_boHandle = (uint32_t)out3[0];
-    tex->_gpuVa = (uint32_t)out3[1];
+    tex->_gpuVa = (mf_gpu_va)out3[1];
     tex->_ownedBoMap = addr;
     tex->_contents = (void *)(uintptr_t)addr;
     return tex;
@@ -631,7 +631,7 @@ static MalumV3DTexture *rv_direct_target(MalumV3DMTLDevice *dev, uint32_t sid, u
     t->_pixelFormat = 80u;
     t->_bytesLen = (NSUInteger)bytes;
     t->_boHandle = (uint32_t)out[3];
-    t->_gpuVa = (uint32_t)out[1];
+    t->_gpuVa = (mf_gpu_va)out[1];
     t->_contents = cpu;
     t->_iosurface = NULL;
     t->_parentBuf = nil;
@@ -706,7 +706,9 @@ static void malum_stage_dual_scanout(MalumV3DMTLDevice *device, MalumV3DTexture 
     uint32_t held = 0; /* the take the stage holds */
     struct Conversion {
         MalumDisplayMode mode;
-        uint32_t sid, handle, va, take;
+        uint32_t sid, handle;
+        mf_gpu_va va;
+        uint32_t take;
     };
     static struct Conversion
         history[MALUM_DISPLAY_BUFFERS]; /* the last conversion into each scanout buffer */
@@ -853,7 +855,7 @@ static void malum_stage_dual_scanout(MalumV3DMTLDevice *device, MalumV3DTexture 
 /* Persistent non-owning texture wrappers around the kernel HVS scanout buffers
  * (0xFB00 .. 0xFB03). Never released with a live _boHandle so MalumV3DTexture -dealloc
  * never calls DESTROY_BO on the kernel-owned scanout BOs. */
-static MalumV3DTexture *malum_scanout_texture(MalumV3DMTLDevice *dev, int idx, uint32_t va, uint32_t handle,
+static MalumV3DTexture *malum_scanout_texture(MalumV3DMTLDevice *dev, int idx, mf_gpu_va va, uint32_t handle,
                                               uint8_t *cpu) {
     static MalumV3DTexture *gScanTex[MALUM_DISPLAY_BUFFERS];
     if (idx < 0 || idx >= MALUM_DISPLAY_BUFFERS || !va || !handle || !cpu || !gDev.conn ||
@@ -890,7 +892,7 @@ static MalumV3DTexture *malum_scanout_texture(MalumV3DMTLDevice *dev, int idx, u
  * then flips to it; SCANOUT_ACQUIRE hands out a buffer the display does not read (with two buffers it
  * waits for the previous flip to be taken over), so the buffer being written is never on screen. Without the kernel support (or with
  * /private/tmp/malum_off containing "flip") the single framebuffer is written in place as before. */
-static int malum_scanout_acquire(uint32_t *outVa, uint8_t **outCpu, uint32_t *outHandle) {
+static int malum_scanout_acquire(mf_gpu_va *outVa, uint8_t **outCpu, uint32_t *outHandle) {
     if (outHandle) *outHandle = 0u;
     if (gDisplay.flipState < 0 || !gDev.conn || !gDisplay.gpuVa) return -1;
     if (rv_off("flip")) return -1;
@@ -921,7 +923,7 @@ static int malum_scanout_acquire(uint32_t *outVa, uint8_t **outCpu, uint32_t *ou
                           (unsigned long long)out[0], (unsigned long long)out[3], (unsigned long long)out[1],
                           handle, gDisplay.cpu[1]);
     gDisplay.flipState = 1;
-    *outVa = (uint32_t)out[1];
+    *outVa = (mf_gpu_va)out[1];
     *outCpu = gDisplay.cpu[out[0]];
     if (outHandle) *outHandle = handle;
     return (int)out[0];
@@ -941,7 +943,7 @@ static void malum_fb_follow(BOOL sizeMismatch) {
         MALUM_PRESENT_LOG("Display mapping unavailable or changing, will retry");
         break;
     case MalumDisplayReplaced:
-        MALUM_PRESENT_LOG("Display %ux%u -> %ux%u, generation %llu, pitch=%u gpuVa=0x%x", before.width,
+        MALUM_PRESENT_LOG("Display %ux%u -> %ux%u, generation %llu, pitch=%u gpuVa=0x%" MF_VA_X, before.width,
                           before.height, gDisplay.mode.width, gDisplay.mode.height,
                           (unsigned long long)gDisplay.mode.generation, gDisplay.mode.pitch, gDisplay.gpuVa);
         break;
@@ -1079,7 +1081,7 @@ static int malum_present_timing_fd(void) {
                                gDisplay.mode.height, &fitX, &fitY, &fitW, &fitH);
     /* Acquire the tear-free scanout backbuffer before encoding the format-conversion/scale pass
      * so we can render directly into the HVS backbuffer and eliminate the 5.7 ms scanout TFU copy. */
-    uint32_t scanVa = gDisplay.gpuVa;
+    mf_gpu_va scanVa = gDisplay.gpuVa;
     uint8_t *scanCpu = gDisplay.cpu[0];
     uint32_t scanHandle = gDisplay.handle;
     const double timingAcquire = timingFd >= 0 ? rv_host_seconds() : 0.0;
@@ -1196,7 +1198,7 @@ static int malum_present_timing_fd(void) {
             if (gDisplay.gpuVa && tfuSrc && tfuSrc->_width == gDisplay.mode.width &&
                 tfuSrc->_height == gDisplay.mode.height && (tfuSrc->_pitch & 3u) == 0 &&
                 (gDisplay.mode.pitch & 3u) == 0) {
-                uint32_t srcVa = malum_tex_ensure_gpu_va(tfuSrc);
+                mf_gpu_va srcVa = malum_tex_ensure_gpu_va(tfuSrc);
                 if (srcVa) {
                     /* Skip 8.3 MB CPU DCache clean+invalidate when 100% of draws ran on V3D GPU (mfws_flush already synced). */
                     if (tfuSrc == _presentTex && _cpuWrotePresent && tfuSrc->_boHandle) {

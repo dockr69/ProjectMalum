@@ -9,14 +9,15 @@
     MalumV3DMTLDevice *_device;
     mach_port_t _conn;
     uint32_t _boHandle;
-    uint32_t _gpuVa;
+    mf_gpu_va _gpuVa;
     NSUInteger _length;
     void *_contents;
     BOOL _isNoCopy;
     id _deallocator;
     NSString *_label;
     /* GPU mirror of a buffer without a BO of its own (see rv_buf_gpu) */
-    uint32_t _mirHandle, _mirVa;
+    uint32_t _mirHandle;
+    mf_gpu_va _mirVa;
     void *_mirMap;
     mach_vm_size_t _mirMapLen;
     /* newBufferWithIOSurface: the surface's memory (locked while the buffer lives); _boHandle /
@@ -56,9 +57,9 @@
     MalumV3DMTLDevice *_device;
     mach_port_t _conn;
     uint32_t _boHandle;
-    uint32_t _gpuVa;
+    mf_gpu_va _gpuVa;
     uint32_t _uifBoHandle;
-    uint32_t _uifGpuVa;
+    mf_gpu_va _uifGpuVa;
     uint32_t _uifLevel0Off;
     uint32_t _uifMaxLevel;
     int _uifDirty;
@@ -82,7 +83,8 @@
     float *_depthBuf;
     /* WindowServer: GPU copy of a host-memory texture (no BO, IOSurface or buffer) bound to an
      * AIR compute kernel - CoreImage's small intermediates (see rv_cs_tex_mirror) */
-    uint32_t _csMirH, _csMirVa;
+    uint32_t _csMirH;
+    mf_gpu_va _csMirVa;
     void *_csMirMap;
     NSUInteger _csMirLen;
     /* texture view (newTextureViewWithPixelFormat:...): the texture whose storage
@@ -141,7 +143,7 @@
 - (NSUInteger)pixelFormat;
 - (NSUInteger)textureType;
 - (void *)contents;
-- (uint32_t)gpuVa;
+- (mf_gpu_va)gpuVa;
 - (uint32_t)boHandle;
 - (uint64_t)gpuResourceID;
 - (void)didModifyData;

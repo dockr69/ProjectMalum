@@ -45,7 +45,7 @@ static BOOL rv_cs_tex_mirror(struct mfcs_texture *mt, MalumV3DTexture *t) {
             return NO;
         }
         t->_csMirH = (uint32_t)out3[0];
-        t->_csMirVa = (uint32_t)out3[1];
+        t->_csMirVa = (mf_gpu_va)out3[1];
         t->_csMirMap = (void *)(uintptr_t)addr;
         t->_csMirLen = len;
         if (t->_iosurface) {
@@ -375,7 +375,8 @@ MALUM_COMMAND_ERRORS("compute command encoder")
             b->buffers[i].bytes_len = (uint32_t)_csBytesLen[i];
         } else if (_boundBufs[i]) {
             MalumV3DBuffer *bb = _boundBufs[i];
-            uint32_t bh = 0, bva = 0;
+            uint32_t bh = 0;
+            mf_gpu_va bva = 0;
             if (!rv_buf_gpu(bb, &bh, &bva)) {
                 snprintf(emsg, sizeof(emsg), "buffer %d (%lu bytes) has no GPU memory", i,
                          (unsigned long)bb->_length);
@@ -394,7 +395,8 @@ MALUM_COMMAND_ERRORS("compute command encoder")
         if (!t) continue;
         struct mfcs_texture *mt = &b->textures[i];
         if (t->_parentBuf) {
-            uint32_t bh = 0, bva = 0;
+            uint32_t bh = 0;
+            mf_gpu_va bva = 0;
             if (rv_buf_gpu(t->_parentBuf, &bh, &bva)) rv_mirror_note(&mir, t->_parentBuf);
             mt->handle = bh;
             mt->va = bva;
@@ -634,7 +636,7 @@ fail:
                 uint64_t dtUs = 0;
                 const MalumBindings bindings = {
                     ubo,
-                    {b0->_gpuVa, isSaxpy ? b1->_gpuVa : 0u, isSaxpy ? b2->_gpuVa : 0u},
+                    {V3D_VA(b0->_gpuVa), isSaxpy ? V3D_VA(b1->_gpuVa) : 0u, isSaxpy ? V3D_VA(b2->_gpuVa) : 0u},
                 };
                 if (malum_compute(&gDev.hwCtx, isSaxpy, bindings, numWgs, pre, &dtUs)) {
                     _cb->_gpuDurationSec += (double)dtUs / 1e6;

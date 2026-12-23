@@ -301,8 +301,8 @@ static void malum_note_present_reject(MalumV3DTexture *t, const char *where) {
                       (unsigned)IOSurfaceGetID(t->_iosurface), gDisplay.mode.width, gDisplay.mode.height);
 }
 
-static uint32_t rv_tex_reback(MalumV3DTexture *tex);
-static inline uint32_t malum_tex_ensure_gpu_va(MalumV3DTexture *tex) {
+static mf_gpu_va rv_tex_reback(MalumV3DTexture *tex);
+static inline mf_gpu_va malum_tex_ensure_gpu_va(MalumV3DTexture *tex) {
     if (!tex) return 0u;
     if (tex->_gpuVa) return tex->_gpuVa;
     if (tex->_viewOf) {
@@ -312,7 +312,8 @@ static inline uint32_t malum_tex_ensure_gpu_va(MalumV3DTexture *tex) {
     }
     if (tex->_iosurface && gDev.conn) {
         uint32_t sid = IOSurfaceGetID(tex->_iosurface);
-        uint32_t h = 0, va = 0;
+        uint32_t h = 0;
+        mf_gpu_va va = 0;
         if (sid && rv_gpu_import_surface(gDev.conn, sid, &h, &va)) {
             tex->_boHandle = h;
             tex->_gpuVa = va;
@@ -446,11 +447,11 @@ static void rv_tex_ms_cpu_refused(MalumV3DTexture *t, const char *what) {
              what, (unsigned long)t->_width, (unsigned long)t->_height);
     malum_public_log(b);
 }
-static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
+static inline mf_gpu_va malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
     if (!tex || !gDev.conn || (tex->_pixelFormat != 80u && tex->_pixelFormat != 81u)) return 0u;
     if (tex->_viewOf) return 0u; /* a view's own sampling copy would miss writes through the root */
     if (tex->_width < 64 || tex->_height < 64 || (tex->_width & 15u) != 0 || (tex->_height & 7u) != 0) return 0u;
-    uint32_t linVa = malum_tex_ensure_gpu_va(tex);
+    mf_gpu_va linVa = malum_tex_ensure_gpu_va(tex);
     if (!linVa) return 0u;
     if (!tex->_uifGpuVa) {
         uint32_t w = (uint32_t)tex->_width, h = (uint32_t)tex->_height;
@@ -460,7 +461,7 @@ static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
         uint64_t out3[3] = {0, 0, 0}; uint32_t oc = 3;
         if (rv_gpu_bo_create(gDev.conn, &ubytes, out3, &oc) != KERN_SUCCESS) return 0u;
         tex->_uifBoHandle = (uint32_t)out3[0];
-        tex->_uifGpuVa = (uint32_t)out3[1];
+        tex->_uifGpuVa = (mf_gpu_va)out3[1];
         tex->_uifLevel0Off = surface.base;
         tex->_uifMaxLevel = maxLevel;
         tex->_uifDirty = 1;
@@ -472,7 +473,8 @@ static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
         }
         const MalumTexture image =
             malum_texture((uint32_t)tex->_width, (uint32_t)tex->_height, tex->_uifMaxLevel);
-        if (malum_upload_texture(gDev.conn, image, linVa, tex->_uifGpuVa + tex->_uifLevel0Off,
+        if (malum_upload_texture(gDev.conn, image, V3D_VA(linVa),
+                                 V3D_VA(tex->_uifGpuVa) + tex->_uifLevel0Off,
                                  (uint32_t)(tex->_pitch >> 2))) {
             tex->_uifDirty = 0;
         } else {
@@ -540,7 +542,7 @@ static inline uint32_t malum_tex_ensure_uif_va(MalumV3DTexture *tex) {
 static BOOL v3d_hw_rcl_clear_bgra(mach_port_t conn, MalumV3DTexture *tex, uint32_t bgra, double *outSec) {
     return tex && malum_clear(&gDev.clear, conn,
                               (MalumRenderTarget){
-                                  .address = tex->_gpuVa,
+                                  .address = V3D_VA(tex->_gpuVa),
                                   .handle = tex->_boHandle,
                                   .width = tex->_width,
                                   .height = tex->_height,

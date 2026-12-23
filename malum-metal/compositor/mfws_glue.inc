@@ -147,7 +147,7 @@ static int rv_gpu_surface_desc(struct mfws_surface *s, MalumV3DTexture *t, int i
         }
         return 1;
     }
-    uint32_t va = malum_tex_ensure_gpu_va(t);
+    mf_gpu_va va = malum_tex_ensure_gpu_va(t);
     if (va && t->_boHandle) {
         uintptr_t ioBase = t->_iosurface ? (uintptr_t)IOSurfaceGetBaseAddress(t->_iosurface) : 0u;
         size_t ioLen = t->_iosurface ? IOSurfaceGetAllocSize(t->_iosurface) : 0u;

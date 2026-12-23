@@ -898,7 +898,7 @@ static void rv_ws_air_note_draw(MalumV3DRenderCommandEncoder *e, RvWsAir *w, con
     struct rv_ws_air_views v = {e, dst};
     rv_mirror_note_draw(ms, t, st, dr, mir->b, mir->n, e->_vbufs, e->_fbufs, 16, rv_ws_air_viewed, &v, ib);
 }
-static const void *rv_ws_air_uploaded(void *ctx, uint32_t handle, uint32_t va, size_t *size) {
+static const void *rv_ws_air_uploaded(void *ctx, uint32_t handle, mf_gpu_va va, size_t *size) {
     const struct rv_mirror_set *ms = ctx;
     for (NSUInteger i = 0; ms && i < ms->uploaded; ++i) {
         MalumV3DBuffer *b = ms->b[i];
@@ -1262,7 +1262,8 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
                 sb->buffers[i].bytes = malum_inline_bytes(slot);
                 sb->buffers[i].bytes_len = (uint32_t)slot->length;
             } else if (b) {
-                uint32_t bh = 0, bva = 0;
+                uint32_t bh = 0;
+                mf_gpu_va bva = 0;
                 const NSUInteger off = s ? e->_foffs[i] : e->_voffs[i];
                 if (!rv_buf_gpu(b, &bh, &bva)) {
                     bad = "buffer without GPU memory";
@@ -1329,7 +1330,8 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
     dr.vertex_count = (uint32_t)cnt;
     dr.instance_count = 1;
     if (indexed) {
-        uint32_t bh = 0, bva = 0;
+        uint32_t bh = 0;
+        mf_gpu_va bva = 0;
         if (!malum_is_cls(ibObj, "MalumV3DBuffer") || !rv_buf_gpu((MalumV3DBuffer *)ibObj, &bh, &bva)) {
             rv_mirror_free(&mir);
             rv_ws_air_decline(pso, "index buffer without GPU memory");

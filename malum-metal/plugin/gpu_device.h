@@ -44,8 +44,11 @@ RV_GPU_CALL kern_return_t rv_gpu_bo_unmap(mach_port_t conn, uint32_t handle, mac
     return IOConnectUnmapMemory64(conn, handle, mach_task_self(), address);
 }
 /* An IOSurface's memory as a buffer; released like one. */
-RV_GPU_CALL bool rv_gpu_import_surface(mach_port_t conn, uint32_t sid, uint32_t *handle, uint32_t *va) {
-    return malum_import(conn, sid, handle, va);
+RV_GPU_CALL bool rv_gpu_import_surface(mach_port_t conn, uint32_t sid, uint32_t *handle, mf_gpu_va *va) {
+    uint32_t address;
+    if (!malum_import(conn, sid, handle, &address)) return false;
+    *va = address;
+    return true;
 }
 
 /* --- copies -------------------------------------------------------------- */
@@ -57,9 +60,9 @@ typedef MalumTfuJob RvGpuCopy;
 #define rv_gpu_copy_set(c, src, src_row, dst, dst_row, width, height)                                        \
     do {                                                                                                     \
         memset((c), 0, sizeof(*(c)));                                                                        \
-        (c)->iia = (src);                                                                                    \
+        (c)->iia = V3D_VA(src);                                                                                    \
         (c)->iis = (src_row);                                                                                \
-        (c)->ioa = (dst);                                                                                    \
+        (c)->ioa = V3D_VA(dst);                                                                                    \
         (c)->ios = ((height) << 16) | (width);                                                               \
         (c)->ioc = (dst_row) << 16;                                                                          \
         (c)->icfg = (101u << 16);                                                                            \
@@ -67,9 +70,9 @@ typedef MalumTfuJob RvGpuCopy;
 /* The same for a plan of malum_tfu_copy_plan (transfer.h), which has checked it for this back end */
 RV_GPU_CALL void rv_gpu_copy_set_plan(RvGpuCopy *c, const MalumTfuCopy *plan) {
     memset(c, 0, sizeof(*c));
-    c->iia = plan->iia;
+    c->iia = V3D_VA(plan->iia);
     c->iis = plan->iis;
-    c->ioa = plan->ioa;
+    c->ioa = V3D_VA(plan->ioa);
     c->ios = plan->ios;
     c->ioc = plan->ioc;
     c->icfg = (101u << 16);

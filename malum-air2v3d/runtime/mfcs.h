@@ -22,6 +22,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "mf_gpu_va.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -55,7 +56,7 @@ enum { MFCS_BORDER_TRANSPARENT_BLACK = 0, MFCS_BORDER_OPAQUE_BLACK = 1, MFCS_BOR
 
 struct mfcs_buffer {
     uint32_t handle;   /* kernel BO handle (0 = unbound) */
-    uint32_t va;       /* GPU address of BO byte 0 */
+    mf_gpu_va va;      /* GPU address of BO byte 0 */
     uint32_t offset;   /* byte offset of the binding in the BO */
     uint32_t size;     /* bytes from offset (0 = rest of the BO) */
     const void *bytes; /* setBytes: data copied into mfcs' own BO (handle ignored) */
@@ -70,7 +71,7 @@ struct mfcs_buffer {
 
 struct mfcs_texture {
     uint32_t handle; /* 0 = unbound */
-    uint32_t va;
+    mf_gpu_va va;
     uint32_t offset; /* byte offset of pixel (0,0) in the BO */
     uint32_t width, height, pitch;
     uint32_t pixel_format; /* MTLPixelFormat */
@@ -334,13 +335,17 @@ struct mfrp_attachment {
     /* memory (handle 0 = none); in a 4x pass (mfrp_pass_desc.samples) a multisample texture in
     * V3D's sample layout (MFCS_TEX_2D_MS): width / height the pixels', pitch of rows twice as wide,
     * twice as many rows */
-    uint32_t handle, va, offset, width, height, pitch;
+    uint32_t handle;
+    mf_gpu_va va;
+    uint32_t offset, width, height, pitch;
     uint8_t load;  /* MTLLoadAction: 0 don't care, 1 load, 2 clear */
     uint8_t store; /* 0 = don't care, else the contents are kept (4x: the samples) */
     /* colour attachments of a 4x pass: the resolve texture (resolve_handle 0 = none; same pixel
     * format, the pass's pixel size) and whether the pass stores the resolve
     * (MultisampleResolve / StoreAndMultisampleResolve) */
-    uint32_t resolve_handle, resolve_va, resolve_offset, resolve_pitch;
+    uint32_t resolve_handle;
+    mf_gpu_va resolve_va;
+    uint32_t resolve_offset, resolve_pitch;
     uint8_t resolve;
     uint8_t resolve_gpu_clean, resolve_no_post_sync;
     double clear[4];      /* colour; depth in [0], stencil in [1] for the depth/stencil attachment */
@@ -439,7 +444,7 @@ void mfrp_track_output(struct mfrp_pass *pass, struct mfrp_output output);
 void mfrp_pass_set_prepare_split(struct mfrp_pass *pass, void (*prepare)(void *), void *ctx);
 /* Called after WS mirrors are uploaded, immediately before pass end. Only narrows
  * the supertile range when verified positions or a scissor bound every draw. */
-typedef const void *(*mfrp_ws_lookup)(void *ctx, uint32_t handle, uint32_t va, size_t *size);
+typedef const void *(*mfrp_ws_lookup)(void *ctx, uint32_t handle, mf_gpu_va va, size_t *size);
 void mfrp_ws_bound_draws(struct mfrp_pass *pass, mfrp_ws_lookup lookup, void *ctx);
 int mfrp_draw(struct mfrp_pass *pass, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
               size_t err_size);
