@@ -65,11 +65,23 @@ static int pci_bar_number(efi_pci_io *io, uint32_t index) {
     return reg == index ? number : -1;
 }
 
-/* The iATUs of the SC8280XP's PCIe controllers with something behind them on the Q8B (board DTB, reg "atu"), by the
- * segment number Radxa's UEFI gives them. The firmware is using these links, so the registers are reachable. */
+/* The SC8280XP's PCIe controllers with something behind them on the Q8B, by segment (board DTB: linux,pci-domain,
+ * reg "atu") and their register blocks in GCC (gcc-sc8280xp.c). */
 #define SC8280XP_ROOT_PORT 0x010e17cbU
-static uint64_t pci_atu_base(uint64_t seg) {
-    return seg == 2 ? 0x3c001000ULL : seg == 4 ? 0x30001000ULL : 0; /* pcie2a (M.2), pcie4 (QPS615) */
+static const struct pci_controller {
+    uint64_t seg, atu, gcc;
+} kControllers[] = {
+    {2, 0x3c001000, 0x0019d000}, /* pcie@1c20000, 2A: M.2 */
+    {4, 0x34001000, 0x001a0000}, /* pcie@1c10000, 3A: QPS615 Ethernet */
+};
+
+static uint32_t mmio32(uint64_t at) { return *(volatile const uint32_t *)(uintptr_t)at; }
+
+/* Power (GDSCR bit 31) and the slave_q2a, slave, cfg and aux clocks (CBCR bit 31 = off): reading a controller
+ * without them stops the SoC. GCC itself is always on. */
+static int pci_controller_on(const struct pci_controller *c) {
+    return (mmio32(c->gcc + 0x04) >> 31) && !((mmio32(c->gcc + 0x10) | mmio32(c->gcc + 0x14) | mmio32(c->gcc + 0x24) |
+                                            mmio32(c->gcc + 0x28)) >> 31);
 }
 
 /* 1 if UEFI enumerated an SC8280XP root port as function 0 of this segment: then it is the board, not QEMU. */
@@ -100,13 +112,19 @@ static int pci_is_sc8280xp(uint64_t want) {
 static int pci_bus_to_cpu(efi_pci_io *io, uint64_t *cpu, uint64_t size) {
     uint64_t seg, bus, dev, fn;
     if (io->get_location(io, &seg, &bus, &dev, &fn)) return -1;
-    const uint64_t atu = pci_atu_base(seg);
-    if (!atu || !pci_is_sc8280xp(seg)) return 0;
+    if (!pci_is_sc8280xp(seg)) return 0;
+    const struct pci_controller *c = 0;
+    for (size_t i = 0; i < sizeof(kControllers) / sizeof(kControllers[0]); ++i)
+        if (kControllers[i].seg == seg) c = &kControllers[i];
+    if (!c || !pci_controller_on(c)) {
+        out(c ? " [controller without power or clocks]" : " [unknown controller]");
+        return -1;
+    }
     for (uint32_t n = 0; n < MQ8B_ATU_REGIONS; ++n) {
         uint32_t w[MQ8B_ATU_WORDS];
         struct mq8b_atu r;
         for (uint32_t i = 0; i < MQ8B_ATU_WORDS; ++i)
-            w[i] = *(volatile const uint32_t *)(uintptr_t)(atu + n * MQ8B_ATU_STRIDE + 4U * i);
+            w[i] = mmio32(c->atu + n * MQ8B_ATU_STRIDE + 4U * i);
         if (!mq8b_atu_decode(w, &r)) continue;
         out_kv(" [iATU ", r.base);
         out_kv("..", r.limit);

@@ -17,7 +17,7 @@ struct Controller {
 inline constexpr uint64_t kWindowSize = 0x40000000;
 inline constexpr Controller kControllers[] = {
     {"pcie2a (M.2)", 0x0019d000, 0x3c000000, 0x500000000},
-    {"pcie4 (Ethernet)", 0x0016b000, 0x30000000, 0x400000000},
+    {"pcie3a (Ethernet)", 0x001a0000, 0x34000000, 0x480000000},
 };
 inline constexpr uint32_t kGdscr = 0x04, kSlaveQ2aCbcr = 0x10, kSlaveCbcr = 0x14, kCfgCbcr = 0x24, kAuxCbcr = 0x28;
 inline constexpr uint32_t kLinkStatus = 0x80; /* DesignWare: PCIe capability at 0x70, link control/status at + 0x10 */

@@ -3,7 +3,8 @@
 using namespace malum::q8b_pcie;
 
 static_assert(controller_of(0x510000000) == &kControllers[0]);  /* the SSD's BAR0 */
-static_assert(controller_of(0x410500000) == &kControllers[1]);  /* the TC956x */
+static_assert(controller_of(0x490500000) == &kControllers[1]);  /* the TC956x */
+static_assert(controller_of(0x410500000) == nullptr);           /* pcie4, domain 6: nothing behind it */
 static_assert(controller_of(0x40000000) == nullptr);            /* the bus address that stopped the board */
 static_assert(controller_of(0x540000000) == nullptr && controller_of(0x4ffffffff) == nullptr);
 static_assert(power_problems(0x80000000, 1, 1, 1, 1) == 0);
