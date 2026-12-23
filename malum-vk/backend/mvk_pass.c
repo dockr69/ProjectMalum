@@ -30,6 +30,7 @@ struct mfrp_pass {
     bool open;  /* the segment is rendering */
     bool drawn; /* something, since the segment began */
     bool wrote; /* a draw may have written to buffers */
+    bool read;  /* the last draw read the targets */
 };
 
 /* What nobody cares for is cleared to 0: a new image holds what the GPU's memory held before, whoever's it was. */
@@ -373,6 +374,21 @@ static bool memory_of(struct mfrp_pass *p, const struct mfcs_buffer *b, VkBuffer
     *size = bo.size - at;
     return true;
 }
+/* Turnip keeps the order only among draws that read the targets themselves. Between those and the others, either way: */
+static void order_targets(VkCommandBuffer cb) {
+    const VkPipelineStageFlags2 stages =
+        VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT;
+    const VkMemoryBarrier2 m = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,
+                                NULL,
+                                stages,
+                                VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
+                                stages,
+                                VK_ACCESS_2_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT |
+                                    VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT};
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                                   .dependencyFlags = VK_DEPENDENCY_BY_REGION_BIT,
+                                                   .memoryBarrierCount = 1, .pMemoryBarriers = &m});
+}
 int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struct mfrp_draw *dr, char *err,
               size_t err_size) {
     static const VkPrimitiveTopology topology[] = {
@@ -426,6 +442,9 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
         vk.CmdBindIndexBuffer(cb, buffer, offset,
                               dr->index_type ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
     }
+    const bool reads = v->set[1].layout.color_reads;
+    if (p->drawn && reads != p->read) order_targets(cb);
+    p->read = reads;
     vk.CmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, v->pipeline);
     vk.CmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, v->layout, 0, 2, sets, 0, NULL);
     set_state(p, cb, st);

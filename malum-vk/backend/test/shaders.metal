@@ -145,6 +145,16 @@ fragment Two f_two(Varying in [[stage_in]]) {
 fragment float4 f_fetch(Varying in [[stage_in]], float4 before [[color(0)]]) {
     return before.gbra * 0.5 + in.color * 0.5;
 }
+/* One draw makes a mask, the next one reads it */
+struct Mask {
+    float4 m [[color(1)]];
+};
+fragment Mask f_mask(Varying in [[stage_in]]) {
+    return {in.color.bgra};
+}
+fragment float4 f_masked(Varying in [[stage_in]], float4 before [[color(0)]], float4 m [[color(1)]]) {
+    return before.gbra * 0.5 + m * in.color * 0.5;
+}
 struct Deep {
     float4 color [[color(0)]];
     float depth [[depth(any)]];

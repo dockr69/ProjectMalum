@@ -387,6 +387,30 @@ static void blending(void) {
     quad(1);
     quad(0);
     scene_check();
+    for (unsigned size = W; size <= 256; size *= 2) {
+        char n[64];
+        snprintf(n, sizeof n, "masks between draws, %u wide", size);
+        begin(n, "v_plain", "f_mask");
+        s.pipeline[1].vs_name = "v_plain";
+        s.pipeline[1].fs_name = "f_masked";
+        for (unsigned i = 0; i < 2; i++) {
+            target(i, i ? RGBA8 : RGBA16F, 1);
+            const struct mfcs_texture t = texture(i ? RGBA8 : RGBA16F, size, size, 0);
+            paint(&t);
+            s.pass.color[i] = attachment(&t, 1);
+            s.written[i] = t;
+            vertices(i);
+        }
+        s.pass.width = s.pass.height = size;
+        s.pipeline[1].color[1].write_mask = 0;
+        for (unsigned i = 0; i < DRAWS; i++) {
+            struct mfrp_draw_state *st = quad(i / 2 % 3);
+            st->viewport[2] = st->viewport[3] = size;
+            s.draw[i].pipeline = i & 1;
+        }
+        s.slack = 0.004f;
+        scene_check();
+    }
 }
 static void depth_and_stencil(void) {
     static const uint32_t formats[] = {D32F, 250, D32FS8};
