@@ -39,6 +39,7 @@
 #define LR_PINTID_SHIFT 32
 
 #define INTID_MAINTENANCE 25U /* PPI 9 on the SC8280XP (firmware DTB) and on QEMU virt */
+#define INTID_HYP_TIMER 26U   /* PPI 10, CNTHP: only diagnostic stubs use it */
 #define INTID_VTIMER 27U      /* PPI 11; XNU's pe_fiq.c hard-codes it */
 #define INTID_SPECIAL 1020U   /* 1020-1023: none pending / spurious */
 #define INTID_LPI 8192U
@@ -238,7 +239,15 @@ static void refill(struct vgic_cpu *v) {
     __asm__ volatile("isb" ::: "memory");
 }
 
-void mq8b_vgic_handle(uint32_t cpu, int fiq) {
+void mq8b_vgic_enable_hyp_timer(uint32_t cpu) {
+    const uint64_t sgi = g_vgic[cpu < MQ8B_VGIC_MAX_CPUS ? cpu : 0].frame + GICR_SGI;
+    const uint32_t shift = 8U * (INTID_HYP_TIMER & 3U);
+    wr32(sgi + GICR_IPRIORITYR + 24U, rd32(sgi + GICR_IPRIORITYR + 24U) & ~(0xffU << shift)); /* highest */
+    wr32(sgi + GICR_ISENABLER0, 1U << INTID_HYP_TIMER);
+}
+
+int mq8b_vgic_handle(uint32_t cpu, int fiq) {
+    int hyp_timer = 0;
     struct vgic_cpu *v = &g_vgic[cpu < MQ8B_VGIC_MAX_CPUS ? cpu : 0];
     for (;;) {
         uint64_t intid;
@@ -255,10 +264,14 @@ void mq8b_vgic_handle(uint32_t cpu, int fiq) {
             SYSREG_WR(ICC_EOIR0, intid); /* priority drop only (EOImode 1) */
         else
             SYSREG_WR(ICC_EOIR1, intid);
-        int hw = intid >= 16U && intid < INTID_SPECIAL && intid != INTID_MAINTENANCE;
+        if (intid == INTID_HYP_TIMER) {
+            __asm__ volatile("msr cnthp_ctl_el2, xzr\n isb"); /* level: off before it is deactivated */
+            hyp_timer = 1;
+        }
+        int hw = intid >= 16U && intid < INTID_SPECIAL && intid != INTID_MAINTENANCE && intid != INTID_HYP_TIMER;
         /* SGIs and the maintenance PPI end here; LPIs have no active state */
         if (!hw && intid < INTID_SPECIAL) SYSREG_WR(ICC_DIR, intid);
-        if (intid == INTID_MAINTENANCE) continue;
+        if (intid == INTID_MAINTENANCE || intid == INTID_HYP_TIMER) continue;
         int group0 = intid == INTID_VTIMER;
         if (v->count || inject((uint32_t)intid, group0)) {
             if (v->count < QUEUE_LEN) {
@@ -273,6 +286,7 @@ void mq8b_vgic_handle(uint32_t cpu, int fiq) {
     }
     refill(v);
     __asm__ volatile("isb" ::: "memory");
+    return hyp_timer;
 }
 
 /* ISS of an MSR/MRS trap without Rt (bits 9:5) and direction (bit 0): Op0 3, Op2 5, Op1 0, CRn 12, CRm 11 */

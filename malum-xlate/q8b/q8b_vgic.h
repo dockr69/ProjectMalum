@@ -23,6 +23,7 @@ struct mq8b_vgic_state {
 void mq8b_vgic_read_state(uint32_t cpu, struct mq8b_vgic_state *s);
 /* The state mq8b_vgic_init_cpu found before it cleared what the firmware had left active or pending. */
 const struct mq8b_vgic_state *mq8b_vgic_found(uint32_t cpu);
+void mq8b_vgic_enable_hyp_timer(uint32_t cpu);
 /* 1 if a list register holds a pending interrupt for XNU. */
 int mq8b_vgic_virtual_pending(void);
 
@@ -33,8 +34,9 @@ int mq8b_vgic_virtual_pending(void);
 const char *mq8b_vgic_init_cpu(uint32_t cpu, uint64_t mpidr, uint64_t gicr_base, uint64_t gicr_size,
                                int group0);
 
-/* Handles the physical interrupts pending for this CPU: fiq selects Group 0 (ICC_IAR0) over Group 1. */
-void mq8b_vgic_handle(uint32_t cpu, int fiq);
+/* Handles the physical interrupts pending for this CPU: fiq selects Group 0 (ICC_IAR0) over Group 1. Returns 1 if
+ * EL2's own timer (CNTHP, INTID 26, for diagnostic stubs) was among them; it is stopped then, not given to XNU. */
+int mq8b_vgic_handle(uint32_t cpu, int fiq);
 
 /* If iss (ESR_EL2.ISS of an EC 0x18 trap) is a write to ICC_SGI1R_EL1, re-issues it with value and
  * returns 1; else returns 0. */
