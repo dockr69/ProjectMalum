@@ -1,6 +1,5 @@
 /* The Vulkan device, buffers, memory for a pass's uploads, command buffers */
 #include "mvk.h"
-#include <libkern/OSCacheControl.h>
 #include <stdarg.h>
 
 struct mvk_functions vk;
@@ -239,8 +238,17 @@ uint32_t mvk_bo_import(uint32_t surface) {
     }
     return enter(s);
 }
+/* Not sys_dcache_flush: since macOS 27 it is only a barrier, as Apple's GPUs see the CPU's caches. The A690 does not. */
+void mvk_flush(const void *memory, uint64_t size) {
+#ifdef __aarch64__
+    enum { LINE = 64 }; /* the smallest line of the machines this runs on */
+    for (uintptr_t p = (uintptr_t)memory & ~(uintptr_t)(LINE - 1); p < (uintptr_t)memory + size; p += LINE)
+        __asm__ volatile("dc civac, %0" ::"r"(p) : "memory");
+    __asm__ volatile("dsb sy" ::: "memory");
+#endif
+}
 void mvk_bo_sync(const struct mvk_bo *bo) {
-    if (bo->surface) sys_dcache_flush(bo->map, bo->size);
+    if (bo->surface) mvk_flush(bo->map, bo->size);
 }
 bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo) {
     pthread_mutex_lock(&gpu.lock);
