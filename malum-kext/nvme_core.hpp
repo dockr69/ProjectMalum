@@ -77,6 +77,13 @@ bool register_block_classes(const BlockNames &names) noexcept;
  * of it (bring-up checks; block I/O goes through the IOBlockStorageDevice). */
 bool read_block(uint64_t lba, uint8_t *out, uint32_t out_bytes) noexcept;
 
+#ifdef MALUM_Q8B
+/* Does the drive's DMA see the CPU caches? Reads LBA 1 into cached memory whose lines are dirty and compares it with
+ * the uncached scratch page. If it does not, turns cache maintenance on and tries again. False (nothing may use the
+ * drive then) if the data is still wrong. Before register_block_device. */
+bool check_dma_coherency() noexcept;
+#endif
+
 bool is_online() noexcept;
 
 /* Before power goes away (halt, restart, the thermal guard's power-off): takes the controller offline under its

@@ -76,6 +76,10 @@ bool register_nvme() noexcept {
     hw.tag = "[Q8B-NVME]";
     klog("[Q8B-NVME] BAR0 0x%llx size 0x%llx from the loader\n", reg[0], reg[1]);
     if (!nvme_core::start(hw, nvme_core::Identity{})) return false;
+    if (!nvme_core::check_dma_coherency()) {
+        klog("[Q8B-NVME] the disk is not published: its data cannot be trusted\n");
+        return false;
+    }
     if (!nvme_core::register_block_device(kNames)) {
         klog("[Q8B-NVME] block device registration failed\n");
         return false;

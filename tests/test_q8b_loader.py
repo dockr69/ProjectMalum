@@ -391,8 +391,14 @@ class TestSmmu(HarnessTestCase):
         # dma-coherent master stays coherent); PRIVCFG, INSTCFG and MemAttr kept as read
         self.assertEqual(self.run_harness("gbpa_write", "0x100000", "0"), "0x80001000")
         self.assertEqual(self.run_harness("gbpa_write", "0x1000", "0"), "0x80001000")
-        self.assertEqual(self.run_harness("gbpa_write", "0x3f3f1f", "0"), "0x802f100f")
+        self.assertEqual(self.run_harness("gbpa_write", "0x3f0f1f", "0"), "0x802f100f")  # non-shareable
+        self.assertEqual(self.run_harness("gbpa_write", "0x3f3f15", "0"), "0x802f1005")  # not write-back
         self.assertEqual(self.run_harness("gbpa_write", "0x0", "1"), "0x80101000")
+
+    def test_gbpa_bypass_keeps_a_coherent_override(self) -> None:
+        # what the Q8B's BIOS leaves: write-back, outer shareable; without it NVMe DMA missed the CPU caches
+        self.assertEqual(self.run_harness("gbpa_write", "0x10201f", "0"), "0x8000201f")
+        self.assertEqual(self.run_harness("gbpa_write", "0x10201f", "1"), "0x8010201f")
 
     def test_gbpa_readback_decides_success(self) -> None:
         # a write-ignored GBPA reads back with ABORT still set: that is a failure, not "bypass"
