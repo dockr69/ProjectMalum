@@ -54,6 +54,7 @@ private:
     bool serdes_start() noexcept;
     bool xpcs_alive() const noexcept;
     void trace(const char *step) const noexcept;
+    void xpcs_dump() const noexcept;
     bool xpcs_and_mac_speed(uint32_t mbps, uint32_t mac_ss) noexcept;
     bool xpcs_reset() noexcept;
     uint16_t xpcs_rd(uint32_t mmd, uint32_t reg) const noexcept;

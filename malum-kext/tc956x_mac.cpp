@@ -99,6 +99,26 @@ void Mac::trace(const char *step) const noexcept {
     e_.trace(step, port_, v);
 }
 
+/* The XPCS's blocks (MMDs): which exist, which are on, and the state of its power sequence. */
+void Mac::xpcs_dump() const noexcept {
+    if (!e_.trace) return;
+    static constexpr struct {
+        const char *name;
+        uint8_t mmd;
+        uint16_t reg[8];
+    } kBlocks[] = {{"pma mmd1", 1, {0, 1, 2, 3, 5, 6, 7, 8}},
+                   {"pcs mmd3", 3, {0, 1, 5, 6, 7, 8, 0x14, 0x20}},
+                   {"pcs mmd3 vendor", 3, {0x8000, 0x8001, 0x8002, 0x8005, 0x8006, 0x8007, 0x800b, 0x8010}},
+                   {"an mmd7", 7, {0, 1, 2, 3, 5, 6, 0x8000, 0x8001}},
+                   {"vs mmd30", 30, {0, 1, 2, 3, 5, 6, 8, 9}},
+                   {"mii mmd31", 31, {0, 1, 2, 3, 4, 0x8000, 0x8001, 0x8010}}};
+    for (const auto &b : kBlocks) {
+        uint32_t v[8];
+        for (uint32_t i = 0; i < 8; ++i) v[i] = uint32_t(b.reg[i]) << 16 | xpcs_rd(b.mmd, b.reg[i]);
+        e_.trace(b.name, port_, v);
+    }
+}
+
 bool Mac::xpcs_alive() const noexcept {
     xpcs_wr(kVend2, DIG_CTRL1, xpcs_rd(kVend2, DIG_CTRL1) | kDig2G5);
     return xpcs_rd(kVend2, DIG_CTRL1) & kDig2G5;
@@ -111,6 +131,12 @@ bool Mac::serdes_start() noexcept {
     trace("XPCS released");
     if (e_.bar4.rd(kEmacCtl[port_]) == 0xffffffffu) return false; /* the function is gone: touch nothing more */
     if (ready && xpcs_alive()) return true;
+    xpcs_dump();
+    /* The vendor's driver selects the PCS type (MMD 3 CTRL2 = 1, 10GBASE-X family) before anything SGMII. */
+    xpcs_wr(3, 7, (xpcs_rd(3, 7) & ~0xfu) | 1u);
+    trace("PCS type 1");
+    if (ready && xpcs_alive()) return true;
+    xpcs_dump();
 
     pma_with_xpcs_ = true; /* the vendor's driver: both together, then wait */
     ready = pma_init();

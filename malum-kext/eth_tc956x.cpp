@@ -55,7 +55,7 @@ void delay_us(uint32_t us) noexcept {
 }
 
 void trace(const char *step, uint32_t port, const uint32_t v[8]) noexcept {
-    klog("[Q8B-ETH] eMAC%u serdes %s: emac_ctl %08x rst %08x id %08x/%08x ctrl:dig %08x viewport %08x pma %08x %08x\n",
+    klog("[Q8B-ETH] eMAC%u serdes %s: %08x %08x %08x %08x %08x %08x %08x %08x\n",
          port, step, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
 }
 

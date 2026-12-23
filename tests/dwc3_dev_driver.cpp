@@ -261,6 +261,48 @@ bool disconnect_ends_transfers() {
     return true;
 }
 
+/* No host: off the bus after kQuietMs, back kOffBusMs later; after kQuickReplugs attempts the slow pace. */
+bool silent_host_replugs() {
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    for (uint32_t i = 0; i < 2 * dwc3::kQuietMs; ++i)
+        CHECK(!dwc3::dev_poll()); /* off the bus: nothing to watch */
+    hw.connect(true);
+    uint32_t replugs = 0, off = 0;
+    for (uint32_t i = 0; i < 100000u; ++i) {
+        replugs += dwc3::dev_poll();
+        off += !(g_core[DCTL] & kRunStop);
+    }
+    CHECK(replugs == dwc3::kQuickReplugs);
+    CHECK(off == replugs * dwc3::kOffBusMs);
+    CHECK(g_core[DCTL] & kRunStop);
+    int on = 0, gone = 0;
+    for (const auto &c : g_calls)
+        on += c == "cable 1", gone += c == "cable 0";
+    CHECK(on == int(replugs) && gone == int(replugs));
+    return true;
+}
+/* An address and running frames: left alone. The frames stop: replug. halt(): never back on the bus. */
+bool live_host_is_left_alone() {
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    hw.connect(true);
+    hw.set_address(5);
+    for (uint32_t i = 0; i < 3 * dwc3::kQuietMs; ++i) {
+        g_core[DSTS] = (g_core[DSTS] & ~(0x3fffu << 3)) | ((i * 8u) & 0x3fffu) << 3;
+        CHECK(!dwc3::dev_poll());
+    }
+    uint32_t replugs = 0;
+    for (uint32_t i = 0; i < dwc3::kQuietMs + 100u; ++i)
+        replugs += dwc3::dev_poll();
+    CHECK(replugs == 1u && !(g_core[DCTL] & kRunStop) && !(g_core[DCFG] & (0x7fu << 3)));
+    (void)hw.halt();
+    for (uint32_t i = 0; i < 2 * dwc3::kQuietMs; ++i)
+        CHECK(!dwc3::dev_poll());
+    CHECK(!(g_core[DCTL] & kRunStop));
+    return true;
+}
+
 /* GET_DESCRIPTOR(device, 18): setup, IN data, then the OUT status only after XferNotReady(Status). */
 bool control_in_transfer() {
     CHECK(dwc3::dev_init(env()));
@@ -450,6 +492,8 @@ const Case kCases[] = {
     {"halt_acks_events_and_latches", halt_acks_events_and_latches},
     {"halt_falls_back_to_soft_reset", halt_falls_back_to_soft_reset},
     {"disconnect_ends_transfers", disconnect_ends_transfers},
+    {"silent_host_replugs", silent_host_replugs},
+    {"live_host_is_left_alone", live_host_is_left_alone},
     {"control_in_transfer", control_in_transfer},
     {"control_in_zlp", control_in_zlp},
     {"activate_ends_running_transfer", activate_ends_running_transfer},
