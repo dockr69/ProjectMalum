@@ -68,7 +68,6 @@ uint8_t *Mac::desc(bool rx, uint32_t i) const noexcept {
 
 bool Mac::pma_init() noexcept {
     bit(kRstCtrl[port_], kRstPma, true);
-    if (pma_with_xpcs_) bit(kRstCtrl[port_], kRstXpcs, true);
     wr(PMA + 0x01b8, 0); /* CML_GL_PM_CFG0: normal operation */
     for (uint32_t i = 0; i < 5; ++i) {
         wr(PMA + 0x1080 + 0x14 * i, 0); /* HWT_REFCK_R_EN */
@@ -76,7 +75,6 @@ bool Mac::pma_init() noexcept {
         wr(PMA + 0x1888 + 0x8 * i, kPmaCommCfg);
     }
     bit(kRstCtrl[port_], kRstPma, false);
-    if (pma_with_xpcs_) bit(kRstCtrl[port_], kRstXpcs, false);
     for (uint32_t t = 0; t < 20000; ++t) { /* 1 s in 50 us steps, as Linux */
         if (e_.bar4.rd(kEmacCtl[port_]) & kInitDone) return true;
         e_.delay_us(50);
@@ -124,31 +122,21 @@ bool Mac::xpcs_alive() const noexcept {
     return xpcs_rd(kVend2, DIG_CTRL1) & kDig2G5;
 }
 
-bool Mac::serdes_start() noexcept {
-    pma_with_xpcs_ = false; /* Linux: the XPCS leaves reset once the PMA is ready */
-    bool ready = pma_init();
-    bit(kRstCtrl[port_], kRstXpcs, false);
-    trace("XPCS released");
-    if (e_.bar4.rd(kEmacCtl[port_]) == 0xffffffffu) return false; /* the function is gone: touch nothing more */
-    if (ready && xpcs_alive()) return true;
-    xpcs_dump();
-    /* The vendor's driver selects the PCS type (MMD 3 CTRL2 = 1, 10GBASE-X family) before anything SGMII. */
+/* MMD 31, with everything SGMII, reads zero and keeps nothing until the PCS type is 1 (10GBASE-X family), and its
+ * soft reset loses the type again (board, 2026-12-23). */
+void Mac::xpcs_type() const noexcept {
     xpcs_wr(3, 7, (xpcs_rd(3, 7) & ~0xfu) | 1u);
-    trace("PCS type 1");
-    if (ready && xpcs_alive()) return true;
-    xpcs_dump();
+}
 
-    pma_with_xpcs_ = true; /* the vendor's driver: both together, then wait */
-    ready = pma_init();
-    trace("both released");
-    if (ready && xpcs_alive()) return true;
-
-    for (uint32_t b = 24; b <= 26; ++b) bit(kClkCtrl[0], b, true); /* PLL, SGMII, REFCLKO: off in both drivers */
-    bit(kClkCtrl[port_], kClk125, true);
-    bit(kClkCtrl[port_], kClk312, true);
-    ready = pma_init();
-    trace("all clocks on");
-    return ready; /* a dead XPCS shows in the diagnostic; the PHY's MDIO works without it */
+/* The XPCS leaves reset once the PMA is ready, as in Linux. */
+bool Mac::serdes_start() noexcept {
+    const bool ready = pma_init();
+    bit(kRstCtrl[port_], kRstXpcs, false);
+    if (e_.bar4.rd(kEmacCtl[port_]) == 0xffffffffu) return false; /* the function is gone: touch nothing more */
+    xpcs_type();
+    trace("XPCS started");
+    if (!xpcs_alive()) xpcs_dump(); /* it shows in the diagnostic, too; the PHY's MDIO works without it */
+    return ready;
 }
 
 uint16_t Mac::xpcs_rd(uint32_t mmd, uint32_t reg) const noexcept {
@@ -167,7 +155,9 @@ bool Mac::xpcs_reset() noexcept {
     xpcs_wr(kVend2, BMCR, kBmcrReset);
     for (uint32_t t = 0; t < 12; ++t) { /* 600 ms in 50 ms steps, as Linux */
         e_.delay_us(50000);
-        if (!(xpcs_rd(kVend2, BMCR) & kBmcrReset)) return true;
+        if ((xpcs_rd(kVend2, BMCR) | xpcs_rd(3, 0)) & kBmcrReset) continue;
+        xpcs_type();
+        return true;
     }
     return false;
 }

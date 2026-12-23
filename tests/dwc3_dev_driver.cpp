@@ -322,6 +322,22 @@ bool live_host_is_left_alone() {
     return true;
 }
 
+/* The host is there and sends frames, but gave up before it opened the network's bulk endpoints: replug. */
+bool half_configured_host_replugs() {
+    CHECK(dwc3::dev_init(env()));
+    const auto hw = dwc3::dev_backend();
+    hw.connect(true);
+    hw.set_address(5);
+    CHECK(hw.activate(0x82, 3, 16)); /* the notification endpoint alone is not a network */
+    uint32_t replugs = 0;
+    for (uint32_t i = 0; i < dwc3::kQuietMs + 100u; ++i) {
+        g_core[DSTS] = (g_core[DSTS] & ~(0x3fffu << 3)) | ((i * 8u) & 0x3fffu) << 3;
+        replugs += dwc3::dev_poll();
+    }
+    CHECK(replugs == 1u);
+    return true;
+}
+
 /* GET_DESCRIPTOR(device, 18): setup, IN data, then the OUT status only after XferNotReady(Status). */
 bool control_in_transfer() {
     CHECK(dwc3::dev_init(env()));
@@ -513,6 +529,7 @@ const Case kCases[] = {
     {"disconnect_ends_transfers", disconnect_ends_transfers},
     {"silent_host_replugs", silent_host_replugs},
     {"live_host_is_left_alone", live_host_is_left_alone},
+    {"half_configured_host_replugs", half_configured_host_replugs},
     {"control_in_transfer", control_in_transfer},
     {"control_in_zlp", control_in_zlp},
     {"activate_ends_running_transfer", activate_ends_running_transfer},

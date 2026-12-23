@@ -373,7 +373,10 @@ bool host_watch(Action *out, uint32_t &n, bool &back) noexcept {
         return false;
     }
     const uint32_t frame = (rd(DSTS) >> 3) & 0x3fffu;
-    const bool alive = frame != g_frame && (rd(DCFG) & kDcfgDevaddrMask);
+    bool bulk = false; /* the network is open: the host set the interface with the data endpoints */
+    for (const EpState &e : g_ep)
+        bulk |= e.active && e.type == 2u;
+    const bool alive = bulk && frame != g_frame && (rd(DCFG) & kDcfgDevaddrMask);
     g_frame = frame;
     if (alive) {
         g_quiet = g_replugs = 0;

@@ -120,6 +120,9 @@ class TestDwc3Dev(unittest.TestCase):
     def test_live_host_is_left_alone(self):
         self.run_case("live_host_is_left_alone")
 
+    def test_half_configured_host_replugs(self):
+        self.run_case("half_configured_host_replugs")
+
     def test_control_in_transfer(self):
         self.run_case("control_in_transfer")
 

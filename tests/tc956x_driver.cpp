@@ -63,6 +63,12 @@ void model_bar4(uint32_t off, uint32_t v) {
     if (r >= XPCS && r < XPCS + XPCS_VIEWPORT) {
         const uint32_t csr = g_xpcs_page[p] << 8 | (r - XPCS) >> 2;
         if (csr == 0x1f0000 && (v & kBmcrReset)) ++g_xpcs_resets;
+        // Board, 2026-12-23: MMD 31 keeps nothing until the PCS type is 1, and its soft reset loses the type.
+        if (csr >> 16 == 31 && (g_xpcs[0x030007] & 0xfu) != 1u) return;
+        if (csr == 0x1f0000 && (v & kBmcrReset)) {
+            g_xpcs[0x030007] = 0x8c01u & ~0xfu;
+            std::erase_if(g_xpcs, [](const auto &e) { return e.first >> 16 == 31; });
+        }
         g_xpcs[csr] = v & 0xffffu & ~((csr & 0xffffu) == 0 ? kBmcrReset : 0u); // BMCR reset self-clears
     }
     if (r == MDIO_DATA && (v & kMdioBusy) && !g_mdio_stuck) {
@@ -339,6 +345,7 @@ bool port_bring_up() {
     CHECK((mreg(1, TX_CONFIG) & 1u) && (mreg(1, RX_CONFIG) & 1u));
     CHECK((mreg(1, TX_CONFIG) >> 29) == 2u); // 2500 over GMII
     CHECK(m.speed() == 2500);
+    CHECK((g_xpcs[0x030007] & 0xfu) == 1u && (g_xpcs[0x1f8000] & 4u)); // the MII block is on and set to 2.5G
     // XPCS released only after the PMA reports INIT_DONE
     const int xpcs_out = last_write(4, kRstCtrl[1]);
     CHECK(xpcs_out > find_write(4, kMacBase[1] + PMA + 0x1888));
