@@ -124,12 +124,21 @@ static inline void malum_fill(MalumBitmap dst, MalumLayer area, uint32_t value, 
     if (rows <= area.y) return;
     if (area.height > rows - area.y) area.height = rows - area.y;
     const bool composite = blend && (value >> 24) != 255;
+    if (!composite) { /* every pixel is the same: convert one, then copy */
+        uint8_t *first = dst.base + area.y * dst.pitch;
+        const size_t bytes = area.width * unit;
+        malum_write(first, area.x, dst.format, value);
+        first += area.x * unit;
+        for (size_t done = unit; done < bytes; done *= 2)
+            memcpy(first + done, first, done < bytes - done ? done : bytes - done);
+        for (size_t y = 1; y < area.height; ++y)
+            memcpy(first + y * dst.pitch, first, bytes);
+        return;
+    }
     for (size_t y = 0; y < area.height; ++y) {
         uint8_t *row = dst.base + (area.y + y) * dst.pitch;
-        for (size_t x = area.x; x < right; ++x) {
-            uint32_t pixel = composite ? malum_over(value, malum_read(row, x, dst.format)) : value;
-            malum_write(row, x, dst.format, pixel);
-        }
+        for (size_t x = area.x; x < right; ++x)
+            malum_write(row, x, dst.format, malum_over(value, malum_read(row, x, dst.format)));
     }
 }
 
