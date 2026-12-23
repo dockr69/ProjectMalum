@@ -442,6 +442,8 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
     return 1;
 }
 int mfrp_draw_ready(const struct mfrp_draw_state *st, char *err, size_t err_size) {
+    /* Never 0: what the plug-in draws meanwhile is an approximation, and stays on a screen that nothing changes.
+     * CoreAnimation makes its special pipelines on a thread of its own, so little is left to wait for here. */
     const struct mvk_variant_key key = variant_key(st, 3, false);
-    return mvk_variant_ready(st->pipeline, &key, err, err_size);
+    return mvk_variant_get(st->pipeline, &key, err, err_size) ? 1 : -1;
 }

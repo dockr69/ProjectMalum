@@ -251,20 +251,21 @@ static void basics(void) {
 }
 /* Metal's wide 10-bit format: written with every blending that is supported, cleared, read and filtered */
 static void wide(void) {
-    static const uint8_t blend[5][2] = {{1, 0}, {1, 5}, {4, 5}, {1, 1}, {1, 0}};
-    for (unsigned i = 0; i < 5; i++) {
+    static const uint8_t blend[][2] = {{1, 0}, {1, 5}, {4, 5}, {1, 1}, {1, 0}, {0, 4}, {0, 1},
+                                       {5, 5}, {2, 1}, {8, 5}, {9, 8}, {10, 1}, {4, 9}};
+    for (unsigned i = 0; i < sizeof blend / sizeof *blend; i++) {
         char n[64];
         snprintf(n, sizeof n, "format 554 %s %u", i == 4 ? "cleared" : "blend", i);
         simple(n, "v_plain", "f_color", 554, 2);
         const double clear[4] = {0.25, -0.25, 1.25, 1};
         memcpy(s.pass.color[0].clear, clear, sizeof clear);
         struct mfrp_color_desc *c = &s.pipeline[0].color[0];
-        c->blend = i > 0 && i < 4;
+        c->blend = i && i != 4;
         c->src_rgb = c->src_a = blend[i][0];
         c->dst_rgb = c->dst_a = blend[i][1];
         quad(0);
-        if (i < 4) quad(1);
-        if (i == 3) s.slack = 0.01f; /* two roundings */
+        if (i != 4) quad(1);
+        if (i > 2) s.slack = 0.01f; /* two roundings */
         scene_check();
     }
     simple("format 554 sampled", "v_full", "f_sample", RGBA16F, 2);

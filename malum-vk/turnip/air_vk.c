@@ -221,14 +221,32 @@ static nir_def *xr_decode(nir_builder *b, nir_def *v) {
                       : nir_fmul_imm(b, nir_fadd_imm(b, nir_channel(b, v, i), -XR_ZERO), 1 / XR_SCALE);
     return nir_vec(b, c, v->num_components);
 }
-/* zero: what stands for 0; NULL: XR_ZERO */
-static nir_def *xr_encode(nir_builder *b, nir_def *v, nir_def *zero) {
+/* One channel's blend factor; the format has no alpha, so the destination's is 1. */
+static nir_def *xr_factor(nir_builder *b, unsigned f, nir_def *v, unsigned channel) {
+    nir_def *a = v->num_components > 3 ? nir_channel(b, v, 3) : nir_imm_floatN_t(b, 1, v->bit_size);
+    switch (f) {
+    case 1:
+    case 8:
+        return nir_imm_floatN_t(b, 1, v->bit_size);
+    case 2:
+        return nir_channel(b, v, channel);
+    case 3:
+        return nir_fsub_imm(b, 1, nir_channel(b, v, channel));
+    case 4:
+        return a;
+    case 5:
+        return nir_fsub_imm(b, 1, a);
+    default: /* 0, 9; 10: the smaller of alpha and 1 - 1 */
+        return nir_imm_floatN_t(b, 0, v->bit_size);
+    }
+}
+static nir_def *xr_encode(nir_builder *b, nir_def *v, unsigned src, unsigned dst) {
     nir_def *c[4];
     for (unsigned i = 0; i < v->num_components && i < 4; i++) {
         c[i] = nir_channel(b, v, i);
         if (i == 3) continue;
-        c[i] = nir_fmul_imm(b, c[i], XR_SCALE);
-        c[i] = zero ? nir_fadd(b, c[i], zero) : nir_fadd_imm(b, c[i], XR_ZERO);
+        nir_def *zero = nir_fmul_imm(b, nir_fsub_imm(b, 1, xr_factor(b, dst, v, i)), XR_ZERO);
+        c[i] = nir_fadd(b, nir_fmul_imm(b, nir_fmul(b, c[i], xr_factor(b, src, v, i)), XR_SCALE), zero);
     }
     return nir_vec(b, c, v->num_components);
 }
@@ -254,7 +272,7 @@ static bool xr(nir_builder *b, nir_instr *in, void *data) {
     case nir_intrinsic_image_store:
         if (!nir_src_is_const(i->src[0]) || !((uint64_t)x->write >> (nir_src_as_uint(i->src[0]) & 63) & 1)) return false;
         b->cursor = nir_before_instr(in);
-        nir_src_rewrite(&i->src[3], xr_encode(b, i->src[3].ssa, NULL));
+        nir_src_rewrite(&i->src[3], xr_encode(b, i->src[3].ssa, 1, 0));
         return true;
     case nir_intrinsic_load_tlb_color_brcm: { /* one component */
         if (!(x->color >> (nir_src_as_uint(i->src[0]) & 7) & 1)) return false;
@@ -267,14 +285,12 @@ static bool xr(nir_builder *b, nir_instr *in, void *data) {
         if (!v || v->data.mode != nir_var_shader_out || v->data.location < FRAG_RESULT_DATA0 ||
             v->data.location >= FRAG_RESULT_DATA0 + 8)
             return false;
-        const uint8_t bit = (uint8_t)(1u << (v->data.location - FRAG_RESULT_DATA0));
-        if (!(x->color & bit)) return false;
+        const unsigned n = v->data.location - FRAG_RESULT_DATA0;
+        if (!(x->color >> n & 1)) return false;
         b->cursor = nir_before_instr(in);
-        nir_def *value = i->src[1].ssa, *zero = NULL;
-        if (x->added & bit) zero = nir_imm_floatN_t(b, 0, value->bit_size);
-        if (x->premultiplied & bit && value->num_components == 4)
-            zero = nir_fmul_imm(b, nir_channel(b, value, 3), XR_ZERO);
-        nir_src_rewrite(&i->src[1], xr_encode(b, value, zero));
+        const bool on = x->blend[n].on;
+        nir_src_rewrite(&i->src[1],
+                        xr_encode(b, i->src[1].ssa, on ? x->blend[n].src : 1, on ? x->blend[n].dst : 0));
         return true;
     }
     default:

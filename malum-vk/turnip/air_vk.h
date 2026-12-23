@@ -49,11 +49,15 @@ struct air_vk_dispatch {
  * of sRGB formats, so the caller binds these as the linear format of the same bits. */
 void air_vk_encode_srgb(struct nir_shader *s, uint32_t slots);
 /* Before air_vk_lower: Metal's BGR10_XR holds 0 at 384 and 1 at 894 of 1023; Vulkan has no such format. The caller
- * binds the plain 10-bit one, and the shader converts. Blending works on the stored values, see mvk_pipeline.c. */
+ * binds the plain 10-bit one, and the shader converts. Blending works on the
+ * stored values s x + z: with factors f and g, s (f x + g y) + z = (s f x + z (1 - g)) + g (s y + z). The shader
+ * puts out the first term. */
 struct air_vk_xr {
     uint32_t read, write; /* textures (masks) */
     uint8_t color;        /* render targets written, and read as [[color(n)]] */
-    uint8_t premultiplied, added; /* of these: blended with the destination times 1 - alpha, or times 1 */
+    struct {
+        uint8_t on, src, dst; /* MTLBlendFactor, added; the pipeline blends with ONE and dst */
+    } blend[8];
 };
 void air_vk_encode_xr(struct nir_shader *s, const struct air_vk_xr *x);
 /* For a kernel, before air_vk_lower. */

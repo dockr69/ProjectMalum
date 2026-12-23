@@ -51,18 +51,20 @@ static bool translate(struct mfrp_pipeline *p, const struct mfrp_pipeline_desc *
     free(vary);
     return p->stage[0].nir && (p->stage[1].nir || !d->fs_bitcode || !d->rasterization_enabled);
 }
-/* Blending in Metal's XR format. It stores s x + z for x, and the GPU blends what is stored; so what the shader puts
- * out for a source x is s x + z (what the destination's factor leaves of z). */
+/* Blending in Metal's XR format is done by the shader in part (air_vk_encode_xr), which does not know what is there. */
 static bool blend_xr(struct mfrp_pipeline *p, unsigned target, char *err, size_t err_size) {
     const struct mfrp_color_desc *c = &p->d.color[target];
-    const uint8_t bit = (uint8_t)(1u << target);
-    p->xr.color |= bit;
-    if (!c->blend || (c->src_rgb == 1 && !c->dst_rgb && !c->op_rgb)) return true;
-    if (!c->op_rgb && c->src_rgb == 4 && c->dst_rgb == 5) return true; /* alpha z + (1 - alpha) z */
-    if (!c->op_rgb && c->src_rgb == 1 && c->dst_rgb == 5) return p->xr.premultiplied |= bit, true;
-    if (!c->op_rgb && c->src_rgb == 1 && c->dst_rgb == 1) return p->xr.added |= bit, true;
-    return mvk_fail(err, err_size, "colour attachment %u: blending %u, %u, %u in format %u is not supported",
-                    target, c->src_rgb, c->dst_rgb, c->op_rgb, c->pixel_format);
+    p->xr.color |= (uint8_t)(1u << target);
+    if (!c->blend) return true;
+    /* bits; not the source's colour times the destination: the GPU takes what the shader puts out for it */
+    static const uint16_t src = 0x73f, dst = 0x333;
+    if (c->op_rgb || c->src_rgb > 10 || c->dst_rgb > 9 || !(src >> c->src_rgb & 1) || !(dst >> c->dst_rgb & 1))
+        return mvk_fail(err, err_size, "colour attachment %u: blending %u, %u, %u in format %u is not supported",
+                        target, c->src_rgb, c->dst_rgb, c->op_rgb, c->pixel_format);
+    p->xr.blend[target].on = 1;
+    p->xr.blend[target].src = c->src_rgb;
+    p->xr.blend[target].dst = c->dst_rgb;
+    return true;
 }
 static bool check(struct mfrp_pipeline *p, char *err, size_t err_size) {
     const struct mfrp_pipeline_desc *d = &p->d;
@@ -305,6 +307,10 @@ static bool build(const struct mfrp_pipeline *p, struct mvk_variant *v, nir_shad
             factor(c->dst_rgb), (VkBlendOp)c->op_rgb, /* the same numbers */
             factor(c->src_a),   factor(c->dst_a),
             (VkBlendOp)c->op_a, writes ? write_mask(c->write_mask) : 0};
+        if (c->pixel_format == MVK_XR) {
+            ba[i].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+            if (c->dst_rgb > 7) ba[i].dstColorBlendFactor = c->dst_rgb == 8 ? VK_BLEND_FACTOR_ONE : VK_BLEND_FACTOR_ZERO;
+        }
     }
     const VkPipelineColorBlendStateCreateInfo bs = {
         VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
@@ -456,16 +462,6 @@ const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct 
     pthread_mutex_unlock(&compiler.lock);
     return r > 0 ? v : NULL;
 }
-int mvk_variant_ready(struct mfrp_pipeline *p, const struct mvk_variant_key *key, char *err, size_t err_size) {
-    compiler.drawing = pthread_self();
-    pthread_mutex_lock(&compiler.lock);
-    struct mvk_variant *v = find(p, key);
-    if (v) enqueue(v);
-    const int r = answer(p, v, err, err_size);
-    pthread_mutex_unlock(&compiler.lock);
-    return r;
-}
-
 /* --- questions the plug-in asks ------------------------------------------ */
 int mfrp_pipeline_writes_memory(const struct mfrp_pipeline *p) {
     return p->stage[0].nir->info.writes_memory || (p->stage[1].nir && p->stage[1].nir->info.writes_memory);

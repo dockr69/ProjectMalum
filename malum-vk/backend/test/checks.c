@@ -370,7 +370,7 @@ static void pipeline_file(void) {
     unlink(path);
     rmdir(dir);
 }
-/* Pipelines made in several threads at once: nobody waits in mfrp_draw_ready, each becomes ready, and one may be
+/* Pipelines made in several threads at once: mfrp_draw_ready answers when it is, and one may be
  * destroyed while it is still being compiled. */
 static struct mfrp_pipeline_desc thread_desc[4];
 static void *make_pipelines(void *number) {
@@ -384,10 +384,7 @@ static void *make_pipelines(void *number) {
         d.color[0].dst_a = (uint8_t)(1 + i);
         struct mfrp_pipeline *p = mfrp_pipeline_create(&d, why, sizeof why);
         struct mfrp_draw_state st = {.pipeline = p};
-        int r = p ? 0 : -1;
-        for (unsigned k = 0; k < 20000 && !r && i % 3; k++, usleep(1000))
-            r = mfrp_draw_ready(&st, why, sizeof why);
-        bad += r != (i % 3 != 0);
+        bad += !p || (i % 3 && mfrp_draw_ready(&st, why, sizeof why) != 1);
         mfrp_pipeline_destroy(p);
     }
     return (void *)bad;

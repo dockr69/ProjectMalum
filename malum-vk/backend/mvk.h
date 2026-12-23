@@ -262,6 +262,4 @@ struct mfrp_pipeline {
 /* waits for the compiler; NULL: failed */
 const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct mvk_variant_key *key,
                                           char *err, size_t err_size);
-/* does not: 1 ready, 0 being compiled, -1 failed */
-int mvk_variant_ready(struct mfrp_pipeline *p, const struct mvk_variant_key *key, char *err, size_t err_size);
 #endif
