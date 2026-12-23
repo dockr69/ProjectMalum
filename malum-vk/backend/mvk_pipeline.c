@@ -292,7 +292,8 @@ static bool build(const struct mfrp_pipeline *p, struct mvk_variant *v, nir_shad
                                              .pColorBlendState = &bs,
                                              .pDynamicState = &dy,
                                              .layout = v->layout};
-    MVK_TRY(vk.CreateGraphicsPipelines(gpu.dev, VK_NULL_HANDLE, 1, &gi, NULL, &v->pipeline), err, err_size);
+    MVK_TRY(vk.CreateGraphicsPipelines(gpu.dev, mvk_cache(), 1, &gi, NULL, &v->pipeline), err, err_size);
+    mvk_cache_changed();
     return true;
 }
 const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct mvk_variant_key *key,

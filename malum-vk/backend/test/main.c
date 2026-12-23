@@ -229,6 +229,7 @@ int main(int argc, char **argv) {
     run.only = argv + i;
     char why[300] = "";
     if (argc < 2 || !metal_open(argv[1])) return 2;
+    mvk_cache_use(NULL); /* what is compared here is compiled here */
     if (!mvk_open(why, sizeof why)) return fprintf(stderr, "%s\n", why), 2;
     const unsigned broken = run.part || *run.only ? 0 : checks();
     scenes();

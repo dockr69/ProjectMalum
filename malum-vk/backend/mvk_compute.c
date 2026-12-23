@@ -115,7 +115,8 @@ static bool build(const struct mfcs_pipeline *p, struct kernel_variant *v, nir_s
                                                       &nc, 0, VK_SHADER_STAGE_COMPUTE_BIT, VK_NULL_HANDLE,
                                                       "main", NULL},
                                             .layout = v->layout};
-    MVK_TRY(vk.CreateComputePipelines(gpu.dev, VK_NULL_HANDLE, 1, &ci, NULL, &v->pipeline), err, err_size);
+    MVK_TRY(vk.CreateComputePipelines(gpu.dev, mvk_cache(), 1, &ci, NULL, &v->pipeline), err, err_size);
+    mvk_cache_changed();
     return true;
 }
 static const struct kernel_variant *variant(struct mfcs_pipeline *p, const struct kernel_key *key, char *err,

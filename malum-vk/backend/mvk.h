@@ -44,11 +44,11 @@
     F(CmdSetStencilReference) F(CmdSetStencilTestEnable) F(CmdSetStencilWriteMask) F(CmdSetViewport)        \
     F(CreateBuffer) F(CreateCommandPool) F(CreateComputePipelines) F(CreateDescriptorPool)                  \
     F(CreateDescriptorSetLayout) F(CreateFence) F(CreateGraphicsPipelines) F(CreateImage)                   \
-    F(CreateImageView) F(CreatePipelineLayout) F(CreateQueryPool) F(CreateSampler) F(DestroyBuffer)         \
+    F(CreateImageView) F(CreatePipelineCache) F(CreatePipelineLayout) F(CreateQueryPool) F(CreateSampler) F(DestroyBuffer)         \
     F(DestroyCommandPool) F(DestroyDescriptorPool) F(DestroyDescriptorSetLayout) F(DestroyFence)            \
     F(DestroyImage) F(DestroyImageView) F(DestroyPipeline) F(DestroyPipelineLayout) F(DestroyQueryPool)     \
     F(EndCommandBuffer) F(FreeMemory) F(GetBufferMemoryRequirements) F(GetDeviceQueue)                      \
-    F(GetImageMemoryRequirements) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit)                        \
+    F(GetImageMemoryRequirements) F(GetPipelineCacheData) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit)                        \
     F(UpdateDescriptorSets) F(WaitForFences)
 /* clang-format on */
 struct mvk_functions {
@@ -182,6 +182,14 @@ void mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i);
 void mvk_images_drop(struct mvk_images *l); /* forgets them; the objects are the mvk_use's */
 VkSampler mvk_sampler(const struct mfcs_sampler *s, bool compare); /* compare: for sample_compare */
 struct mfcs_sampler mvk_inline_sampler(uint64_t bits);             /* AIR's packed constexpr sampler */
+
+/* --- mvk_cache.c --------------------------------------------------------- */
+VkPipelineCache mvk_cache(void);     /* every pipeline is made with it */
+void mvk_cache_changed(void);        /* after a pipeline was made: the file follows in a few seconds */
+void mvk_cache_use(const char *dir); /* before the first pipeline, in place of the user's cache directory; NULL: no file */
+/* The file: NULL unless this build of the plug-in wrote it and it is whole. The caller frees. */
+void *mvk_cache_read(const char *path, size_t *size);
+bool mvk_cache_write(const char *path, void *data, size_t size);
 
 /* --- mvk_bind.c ---------------------------------------------------------- */
 /* The translator and Mesa's NIR passes are used by one thread at a time (mvk_pipeline.c). */
