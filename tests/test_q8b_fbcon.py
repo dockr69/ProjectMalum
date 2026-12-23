@@ -26,7 +26,8 @@ class TestFbcon(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.tmp = Path(tempfile.mkdtemp(prefix="malum-q8b-fbcon-"))
         cls.harness = cls.tmp / "fbcon"
-        flags = ["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", f"-I{Q8B_DIR}"]
+        flags = ["-std=c11", "-O1", "-g", "-Wall", "-Wextra", "-Werror", f"-I{Q8B_DIR}",
+                 "-DMQ8B_FBCON_COUNT_STORE()=(void)({ extern unsigned long g_stores; ++g_stores; })"]
         srcs = [str(REPO_ROOT / "tests" / "q8b_fbcon_harness.c"), str(Q8B_DIR / "q8b_fbcon.c")]
         san = ["-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
         if subprocess.run([CC, *flags, *san, *srcs, "-o", str(cls.harness)], capture_output=True).returncode:
@@ -68,6 +69,20 @@ class TestFbcon(unittest.TestCase):
         self.assertEqual(self.cell(screen, 0, 0), GLYPH_A)
         self.assertEqual(self.cell(screen, 0, 1), ["." * 8] * 8)  # cleared ahead of the cursor
         self.assertEqual(self.cell(screen, 0, 2), GLYPH_A)
+
+    def test_a_shorter_line_over_an_old_one_leaves_nothing_behind(self) -> None:
+        _, screen = self.render(32, 24, 128, "AAAA\nA\nA\nxA")  # row 0 again
+        self.assertEqual(self.cell(screen, 1, 0), GLYPH_A)
+        self.assertEqual([self.cell(screen, c, 0) for c in (2, 3)], [["." * 8] * 8] * 2)
+        _, screen = self.render(32, 24, 128, "AAAA\\r \nA\nA\n")
+        self.assertTrue(all(set(line) == {"."} for line in screen[:8]))
+
+    def test_few_stores_per_character_at_4k(self) -> None:
+        """XNU waits for every character: at about 0.5 us a store the text has to cost less than the UART's 87 us."""
+        text = ("AppleVPKeyStore: operation failed (sel: 17 ret: e00002f0, -1)\n" * 300)
+        r = subprocess.run([str(self.harness), "stores", "3840", "2160", "15360", text], capture_output=True, text=True,
+                           check=True)
+        self.assertLess(int(r.stdout.splitlines()[1]) / len(text), 170)
 
     def test_long_line_wraps_and_carriage_return(self) -> None:
         state, screen = self.render(16, 16, 64, "xxA")  # 2 columns: 'A' starts row 1

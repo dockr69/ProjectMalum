@@ -13,5 +13,7 @@ struct framebuffer {
  * firmware offers it. Any failure leaves the present mode. */
 void gop_prefer_1080p(void);
 void query_gop(struct framebuffer *fb);
+/* A black screen for the EL2 stub's text: the firmware's fill is fast, the stub's own (no cache) took 4 s at 4K. */
+void gop_clear(void);
 
 #endif

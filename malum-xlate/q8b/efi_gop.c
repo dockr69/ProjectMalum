@@ -67,3 +67,11 @@ void query_gop(struct framebuffer *fb) {
     fb->depth = 32;
     fb->pixel_format = info->pixel_format;
 }
+
+void gop_clear(void) {
+    efi_gop *gop;
+    uint32_t black = 0;
+    if (g_bs->locate_protocol(&kGopGuid, 0, (void **)&gop) || !gop->blt) return;
+    (void)gop->blt(gop, &black, 0, 0, 0, 0, 0, gop->mode->info->horizontal_resolution,
+                   gop->mode->info->vertical_resolution, 0);
+}

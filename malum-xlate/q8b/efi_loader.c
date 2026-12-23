@@ -853,6 +853,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     out("\n[Q8B] exiting boot services; further output comes from the EL2 stub console. If the board powers off"
         " instead, the firmware kept it at EL1: set BIOS Hypervisor Override = Enabled\n");
     save_log(root, u"\\malum\\boot.txt");
+    if (!fb_err) gop_clear();
 
     /* The map buffer is allocated before the final GetMemoryMap so the key stays valid; on a stale
      * key the spec allows one more GetMemoryMap into the same buffer, without allocating. */

@@ -12,8 +12,10 @@
 
 #include "q8b_fbcon.h"
 
+unsigned long g_stores; /* framebuffer stores by q8b_fbcon.c */
+
 int main(int argc, char **argv) {
-    if (argc != 6 || strcmp(argv[1], "render")) {
+    if (argc != 6 || (strcmp(argv[1], "render") && strcmp(argv[1], "stores"))) {
         fprintf(stderr, "usage: see the header comment\n");
         return 2;
     }
@@ -26,6 +28,10 @@ int main(int argc, char **argv) {
         fb[i] = 0xdeadbeefU;
     struct mq8b_fbcon c;
     mq8b_fbcon_init(&c, (uint64_t)(uintptr_t)fb, stride, w, h);
+    if (c.base) /* the loader hands over a cleared screen */
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x)
+                fb[(size_t)y * (stride / 4) + x] = MQ8B_FBCON_BG;
     for (const char *s = argv[5]; *s; ++s) {
         char ch = *s;
         if (ch == '\\' && s[1] == 'o') {
@@ -37,6 +43,11 @@ int main(int argc, char **argv) {
         mq8b_fbcon_putc(&c, ch);
     }
     printf("%s %u %u %u %u %u\n", c.base ? "on" : "off", c.scale, c.cols, c.rows, c.col, c.row);
+    if (!strcmp(argv[1], "stores")) {
+        printf("%lu\n", g_stores);
+        free(fb);
+        return 0;
+    }
     for (uint32_t y = 0; y < h; ++y) {
         for (uint32_t x = 0; x < stride / 4; ++x) {
             uint32_t px = fb[(size_t)y * (stride / 4) + x];

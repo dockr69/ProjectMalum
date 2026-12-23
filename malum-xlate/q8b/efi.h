@@ -204,7 +204,9 @@ typedef struct {
 typedef struct efi_gop {
     efi_status (*query_mode)(struct efi_gop *self, uint32_t number, uint64_t *size, efi_gop_mode_info **info);
     efi_status (*set_mode)(struct efi_gop *self, uint32_t number);
-    void *blt;
+    /* operation 0 = EfiBltVideoFill with the one pixel at `buffer` */
+    efi_status (*blt)(struct efi_gop *self, void *buffer, uint32_t operation, uint64_t sx, uint64_t sy, uint64_t dx,
+                      uint64_t dy, uint64_t width, uint64_t height, uint64_t delta);
     efi_gop_mode *mode;
 } efi_gop;
 

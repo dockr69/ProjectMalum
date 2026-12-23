@@ -119,13 +119,12 @@ static inline void mmio_write32(uint64_t addr, uint32_t v) {
     *(volatile uint32_t *)addr = v;
 }
 
-/* Polled TX as in Linux qcom_geni_serial_poll_put_char(): the SE stays configured by firmware as a
- * FIFO-mode UART; each character is one UART_START_TX command of length 1. */
-static void geni_putc(uint64_t base, char c) {
-    mmio_write32(base + 0x618, 1u);       /* SE_GENI_M_IRQ_CLEAR = M_CMD_DONE_EN */
-    mmio_write32(base + 0x270, 1u);       /* SE_UART_TX_TRANS_LEN */
-    mmio_write32(base + 0x600, 1u << 27); /* SE_GENI_M_CMD0 = UART_START_TX << M_OPCODE_SHFT */
-    mmio_write32(base + 0x700, (uint32_t)(unsigned char)c); /* SE_GENI_TX_FIFOn */
+static uint32_t g_geni_sending;
+
+/* Waits until the character handed to the UART last is out. */
+static void geni_drain(uint64_t base) {
+    if (!g_geni_sending) return;
+    g_geni_sending = 0u;
     for (uint32_t i = 0; i < CONSOLE_SPIN_LIMIT; ++i) {
         if (mmio_read32(base + 0x610) & 1u) { /* SE_GENI_M_IRQ_STATUS & M_CMD_DONE_EN */
             mmio_write32(base + 0x618, 1u);
@@ -133,6 +132,19 @@ static void geni_putc(uint64_t base, char c) {
         }
     }
     g_handoff.console_kind = MQ8B_CONSOLE_NONE;
+}
+
+/* Polled TX as in Linux qcom_geni_serial_poll_put_char(): the SE stays configured by firmware as a
+ * FIFO-mode UART; each character is one UART_START_TX command of length 1. Returns while it is being sent, so the
+ * ~87 us go into the screen copy or XNU; the next character waits for it. */
+static void geni_putc(uint64_t base, char c) {
+    geni_drain(base);
+    if (g_handoff.console_kind != MQ8B_CONSOLE_GENI) return;
+    mmio_write32(base + 0x618, 1u);       /* SE_GENI_M_IRQ_CLEAR = M_CMD_DONE_EN */
+    mmio_write32(base + 0x270, 1u);       /* SE_UART_TX_TRANS_LEN */
+    mmio_write32(base + 0x600, 1u << 27); /* SE_GENI_M_CMD0 = UART_START_TX << M_OPCODE_SHFT */
+    mmio_write32(base + 0x700, (uint32_t)(unsigned char)c); /* SE_GENI_TX_FIFOn */
+    g_geni_sending = 1u;
 }
 
 static void pl011_putc(uint64_t base, char c) {
@@ -229,11 +241,11 @@ static void con_unlock(void) {
 
 static void uart_putc(char c) {
     con_lock();
-    mq8b_fbcon_putc(&g_fbcon, c);
     if (g_handoff.console_kind == MQ8B_CONSOLE_GENI)
         geni_putc(g_handoff.console_base, c);
     else if (g_handoff.console_kind == MQ8B_CONSOLE_PL011)
         pl011_putc(g_handoff.console_base, c);
+    mq8b_fbcon_putc(&g_fbcon, c); /* while the UART sends */
     con_unlock();
 }
 
@@ -268,8 +280,13 @@ static void uart_puts(const char *s) {
 }
 
 #ifdef TARGET_Q8B
-/* GENI sends each character to completion (M_CMD_DONE); a PL011 drains until UARTFR.BUSY clears. */
+/* GENI: the last character's M_CMD_DONE; a PL011 drains until UARTFR.BUSY clears. */
 static void uart_flush(void) {
+    if (g_handoff.console_kind == MQ8B_CONSOLE_GENI) {
+        con_lock();
+        geni_drain(g_handoff.console_base);
+        con_unlock();
+    }
     if (g_handoff.console_kind != MQ8B_CONSOLE_PL011) return;
     for (uint32_t i = 0; i < 1000000u && (mmio_read32(g_handoff.console_base + 0x18) & (1u << 3)); ++i) {
         __asm__ volatile("yield");
