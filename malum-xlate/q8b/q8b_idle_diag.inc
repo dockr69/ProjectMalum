@@ -4,7 +4,7 @@
  * ago, or nothing at all happened for ten, the state of the timer and the interrupt controller is printed.
  * Included by malum_el2.c after the console; needs the GIC relay. */
 #define IDLE_DIAG_REPORTS 4U
-#define SAMPLE_REPORTS 12U
+#define SAMPLE_REPORTS 30U
 #define SAMPLE_SECONDS 2ULL
 #define SAMPLE_FRAMES 14U
 
@@ -124,11 +124,6 @@ static void sample_print(const TrapFrame *tf) {
     sample_arm();
 }
 
-#define SC8280XP_GICR 0x17a60000ULL
-#define SC8280XP_GICD 0x17a00000ULL
-#define QEMU_VIRT_GICR 0x080a0000ULL
-#define QEMU_VIRT_GICD 0x08000000ULL
-
 /* Fires EL2's timer after 10 ms with interrupts masked and reports whether the CPU sees it (ISR_EL1.I). */
 static int irq_self_test(const char *what, uint64_t cpu) {
     struct mq8b_vgic_state s;
@@ -151,28 +146,11 @@ static int irq_self_test(const char *what, uint64_t cpu) {
     return (isr & 0xc0ULL) != 0;
 }
 
-/* Before XNU: does the GIC deliver at all? If not, enables Non-secure Group 1 in the distributor and tries again. */
+/* Before XNU: does the GIC deliver at all? */
 static void diag_start(uint64_t cpu) {
-    const uint64_t gicd = g_handoff.gicr_base == SC8280XP_GICR    ? SC8280XP_GICD
-                          : g_handoff.gicr_base == QEMU_VIRT_GICR ? QEMU_VIRT_GICD
-                                                                  : 0;
     mq8b_vgic_enable_hyp_timer((uint32_t)cpu);
     con_lock();
-    if (gicd) {
-        uart_puts(EL2_TAG "SELFTEST GICD_CTLR=");
-        uart_hex(mmio_read32(gicd));
-        uart_puts(" TYPER=");
-        uart_hex(mmio_read32(gicd + 4ULL));
-        uart_puts("\n");
-    }
-    if (!irq_self_test("as found", cpu) && gicd) {
-        mmio_write32(gicd, mmio_read32(gicd) | 0x10u); /* ARE_NS */
-        mmio_write32(gicd, mmio_read32(gicd) | 0x02u); /* EnableGrp1A */
-        uart_puts(EL2_TAG "SELFTEST GICD_CTLR now ");
-        uart_hex(mmio_read32(gicd));
-        uart_puts("\n");
-        irq_self_test("distributor on", cpu);
-    }
+    irq_self_test("before XNU", cpu);
     con_unlock();
     sample_arm();
 }

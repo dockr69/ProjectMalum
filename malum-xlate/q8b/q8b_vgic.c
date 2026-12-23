@@ -40,6 +40,7 @@
 
 #define INTID_MAINTENANCE 25U /* PPI 9 on the SC8280XP (firmware DTB) and on QEMU virt */
 #define INTID_HYP_TIMER 26U   /* PPI 10, CNTHP: only diagnostic stubs use it */
+#define INTID_PMU 23U         /* PPI 7, the PMU interrupt in XNU's device tree (cpus/cpuN "interrupts") */
 #define INTID_VTIMER 27U      /* PPI 11; XNU's pe_fiq.c hard-codes it */
 #define INTID_SPECIAL 1020U   /* 1020-1023: none pending / spurious */
 #define INTID_LPI 8192U
@@ -53,6 +54,7 @@
 #define GICR_SGI 0x10000U /* SGI_base frame */
 #define GICR_IGROUPR0 0x080U
 #define GICR_ISENABLER0 0x100U
+#define GICR_ICENABLER0 0x180U
 #define GICR_ISPENDR0 0x200U
 #define GICR_ICPENDR0 0x280U
 #define GICR_ISACTIVER0 0x300U
@@ -64,6 +66,7 @@
 struct vgic_cpu {
     uint32_t queue[QUEUE_LEN]; /* intid | 1 << 31 for Group 0 */
     uint32_t head, count;
+    uint32_t masked, reported; /* PPIs masked because XNU does not handle them; the part the stub has reported */
     uint64_t frame;               /* this CPU's redistributor */
     struct mq8b_vgic_state found; /* as the firmware left it */
 };
@@ -239,6 +242,13 @@ static void refill(struct vgic_cpu *v) {
     __asm__ volatile("isb" ::: "memory");
 }
 
+uint32_t mq8b_vgic_newly_masked(uint32_t cpu) {
+    struct vgic_cpu *v = &g_vgic[cpu < MQ8B_VGIC_MAX_CPUS ? cpu : 0];
+    const uint32_t fresh = v->masked & ~v->reported;
+    v->reported |= fresh;
+    return fresh;
+}
+
 void mq8b_vgic_enable_hyp_timer(uint32_t cpu) {
     const uint64_t sgi = g_vgic[cpu < MQ8B_VGIC_MAX_CPUS ? cpu : 0].frame + GICR_SGI;
     const uint32_t shift = 8U * (INTID_HYP_TIMER & 3U);
@@ -257,6 +267,9 @@ int mq8b_vgic_handle(uint32_t cpu, int fiq) {
             SYSREG_RD(ICC_IAR1, intid);
         intid &= 0xffffffULL;
         if (intid >= INTID_SPECIAL && intid < INTID_LPI) break;
+#ifdef MQ8B_IDLE_DIAG
+        mq8b_diag_irq((uint32_t)intid);
+#endif
         /* The maintenance PPI is level: it stays asserted while UIE is set and at most one list register is
          * valid. Refill first (which fills the list registers or clears UIE), or it would fire again at once. */
         if (intid == INTID_MAINTENANCE) refill(v);
@@ -267,6 +280,16 @@ int mq8b_vgic_handle(uint32_t cpu, int fiq) {
         if (intid == INTID_HYP_TIMER) {
             __asm__ volatile("msr cnthp_ctl_el2, xzr\n isb"); /* level: off before it is deactivated */
             hyp_timer = 1;
+        }
+        /* AppleARMGICv3 enables every PPI of the CPU at start, also those the firmware left asserted (PPI 18 on the
+         * Q8B). XNU has no handler for them, so a level one would fire again for good: mask it here instead. */
+        if (intid >= 16U && intid < 32U && intid != INTID_VTIMER && intid != INTID_PMU &&
+            intid != INTID_MAINTENANCE && intid != INTID_HYP_TIMER) {
+            wr32(v->frame + GICR_SGI + GICR_ICENABLER0, 1U << intid);
+            __asm__ volatile("dsb sy" ::: "memory");
+            SYSREG_WR(ICC_DIR, intid);
+            v->masked |= 1U << intid;
+            continue;
         }
         int hw = intid >= 16U && intid < INTID_SPECIAL && intid != INTID_MAINTENANCE && intid != INTID_HYP_TIMER;
         /* SGIs and the maintenance PPI end here; LPIs have no active state */

@@ -526,7 +526,32 @@ static void q8b_gic_state_print(const char *what, const struct mq8b_vgic_state *
 
 #ifdef MQ8B_IDLE_DIAG
 #include "q8b/q8b_idle_diag.inc"
+#include "q8b/q8b_gic_trace.inc"
 #endif
+
+#define SC8280XP_GICR 0x17a60000ULL
+#define SC8280XP_GICD 0x17a00000ULL
+#define QEMU_VIRT_GICR 0x080a0000ULL
+#define QEMU_VIRT_GICD 0x08000000ULL
+#define GICD_CTLR_GRP1A 0x02u /* Non-secure view of a GIC with DS = 0 */
+#define GICD_CTLR_ARE_NS 0x10u
+
+/* The board's firmware leaves Non-secure Group 1 off in the distributor (GICD_CTLR = 0x10), and XNU, which expects
+ * DS = 1, sets other bits before its driver starts: no interrupt would arrive, not even the timer. */
+static void q8b_distributor_on(void) {
+    const uint64_t gicd = g_handoff.gicr_base == SC8280XP_GICR    ? SC8280XP_GICD
+                          : g_handoff.gicr_base == QEMU_VIRT_GICR ? QEMU_VIRT_GICD
+                                                                  : 0;
+    if (!gicd || g_handoff.gic_ds) return;
+    const uint32_t found = mmio_read32(gicd);
+    if (!(found & GICD_CTLR_ARE_NS)) mmio_write32(gicd, found | GICD_CTLR_ARE_NS);
+    mmio_write32(gicd, found | GICD_CTLR_ARE_NS | GICD_CTLR_GRP1A);
+    uart_puts(EL2_TAG "G8 GICD_CTLR=");
+    uart_hex(found);
+    uart_puts(" -> ");
+    uart_hex(mmio_read32(gicd));
+    uart_puts("\n");
+}
 
 /* Gate G8 fallback: route this CPU's physical IRQs and FIQs to EL2 and relay them through the virtual CPU
  * interface (q8b/q8b_vgic.h). On failure the CPU keeps native delivery and the reason is printed. */
@@ -541,7 +566,7 @@ static void el2_gic_relay_cpu(uint64_t cpu_id, uint64_t hcr) {
     if (!err) {
         hcr |= HCR_IMO | HCR_FMO;
 #ifdef MQ8B_IDLE_DIAG
-        hcr |= HCR_TWI;
+        hcr |= HCR_TWI | gic_trace_init();
 #endif
         if (cpu_id < MAX_CPUS) g_relay_hcr[cpu_id] = hcr;
         __asm__ volatile("msr hcr_el2, %0\nisb" ::"r"(hcr) : "memory");
@@ -559,6 +584,11 @@ static void el2_gic_relay_cpu(uint64_t cpu_id, uint64_t hcr) {
     }
     uart_puts("\n");
     if (!err) q8b_gic_state_print("G8 found", mq8b_vgic_found((uint32_t)cpu_id));
+    if (!err && cpu_id == 0) q8b_distributor_on();
+#ifdef MQ8B_TEST_STUCK_PPI
+    /* QEMU only: INTID 28 (CNTHV, out of XNU's reach) asserted for good, like the PPI 18 the board leaves pending */
+    __asm__ volatile("msr S3_4_C14_C3_2, xzr\n msr S3_4_C14_C3_1, %0\n isb" ::"r"(1ULL));
+#endif
 #ifdef MQ8B_IDLE_DIAG
     if (!err) diag_start(cpu_id);
 #endif
@@ -720,6 +750,16 @@ void el2_handle_irq(TrapFrame *tf) {
 #ifdef TARGET_Q8B
     if (g_handoff.gic_relay) {
         const int hyp_timer = mq8b_vgic_handle((uint32_t)cpu, 0);
+        const uint32_t masked = mq8b_vgic_newly_masked((uint32_t)cpu);
+        if (masked) {
+            con_lock();
+            uart_puts("\n" EL2_TAG "G8 masked PPIs XNU has no handler for, cpu=");
+            uart_hex(cpu);
+            uart_puts(" INTIDs=");
+            uart_hex(masked);
+            uart_puts("\n");
+            con_unlock();
+        }
 #ifdef MQ8B_IDLE_DIAG
         if (hyp_timer) sample_print(tf);
 #else
@@ -789,6 +829,7 @@ void el2_handle_sync(TrapFrame *tf) {
         idle_diag_wfi(tf);
         return;
     }
+    if (ec == 0x24u && gic_trace_abort(tf, iss | (esr & (1ULL << 24)), far)) return;
 #endif
 
     if (ec == 0x18u) {

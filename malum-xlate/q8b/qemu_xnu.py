@@ -288,6 +288,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                          "the bundle uses profile qemu-aff1")
     ap.add_argument("--gic-relay", action="store_true",
                     help="force the stub's GIC relay on (gate G8 fallback for a GIC with DS = 0; QEMU's has DS = 1)")
+    ap.add_argument("--stuck-ppi", action="store_true",
+                    help="keep INTID 28 asserted, like the PPI the board's firmware leaves pending: the relay must mask it")
     ap.add_argument("--idle-diag", action="store_true", help="the diagnostic EL2 stub (build_q8b.py --idle-diag)")
     ap.add_argument("--ds0", action="store_true",
                     help="emulate the board's likely GIC (DS = 0) for the relay: XNU's Group 0 setting is patched out, "
@@ -364,7 +366,8 @@ def main() -> int:
         clang = build_q8b.find_tool("clang", args.llvm_bin)
         el2_elf, el2_bin = build_q8b.build_stub(out, clang, build_q8b.find_tool("llvm-objcopy", args.llvm_bin),
                                                 (("MQ8B_TEST_PCIE_SMMU_ABORT",) if args.smmu_abort_test else ()) +
-                                                (("MQ8B_IDLE_DIAG",) if args.idle_diag else ()))
+                                                (("MQ8B_IDLE_DIAG",) if args.idle_diag else ()) +
+                                                (("MQ8B_TEST_STUCK_PPI",) if args.stuck_ppi else ()))
         efi = build_q8b.build_loader(out, clang, build_q8b.find_tool("lld-link", args.llvm_bin), args.min_phys)
         bundle = make_bundle.make_bundle(el2_elf=el2_elf.read_bytes(), el2_bin=el2_bin.read_bytes(),
                                          kernel=bytes(kernel), stock_dt=args.dt.read_bytes(),

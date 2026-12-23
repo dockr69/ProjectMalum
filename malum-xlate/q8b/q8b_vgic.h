@@ -23,6 +23,9 @@ struct mq8b_vgic_state {
 void mq8b_vgic_read_state(uint32_t cpu, struct mq8b_vgic_state *s);
 /* The state mq8b_vgic_init_cpu found before it cleared what the firmware had left active or pending. */
 const struct mq8b_vgic_state *mq8b_vgic_found(uint32_t cpu);
+/* PPIs (bit = INTID) masked since the last call because XNU has no handler for them, each reported once. */
+uint32_t mq8b_vgic_newly_masked(uint32_t cpu);
+void mq8b_diag_irq(uint32_t intid); /* diagnostic stubs: malum_el2.c */
 void mq8b_vgic_enable_hyp_timer(uint32_t cpu);
 /* 1 if a list register holds a pending interrupt for XNU. */
 int mq8b_vgic_virtual_pending(void);
