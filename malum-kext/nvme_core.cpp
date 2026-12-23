@@ -6,6 +6,7 @@
 
 #include "nvme_core.hpp"
 #include "quiesce_policy.hpp"
+#include "request_memory.hpp"
 #include "vma2_kpi.hpp"
 
 namespace malum::nvme_core {
@@ -398,12 +399,13 @@ bool nvme_identify_and_smart(NvmeDriver &d) noexcept {
 }
 
 /* Explicit ARM64 cache maintenance on host block buffer before WRITE and after READ, for a device that does
- * not snoop the CPU caches (Hw::cache_maintenance). */
-void cache_sync_md_slice(const NvmeDriver &d, IOMemoryDescriptor *md, uint64_t offset,
+ * not snoop the CPU caches (Hw::cache_maintenance). false: the memory cannot be mapped, so a write would store
+ * stale memory and a read would be hidden by stale lines. */
+bool cache_sync_md_slice(const NvmeDriver &d, IOMemoryDescriptor *md, uint64_t offset,
                          uint64_t bytes) noexcept {
-    if (!d.cache_maintenance || !md || bytes == 0ULL) return;
+    if (!d.cache_maintenance || !md || bytes == 0ULL) return true;
     IOMemoryMap *mp = kpi_IOMemoryDescriptor_map(md, 0u);
-    if (!mp) return;
+    if (!mp) return false;
     const uintptr_t va = kpi_IOMemoryMap_getVirtualAddress(mp);
     const uint64_t md_len = kpi_IOMemoryDescriptor_getLength(md);
     if (va != 0u && offset < md_len) {
@@ -412,16 +414,18 @@ void cache_sync_md_slice(const NvmeDriver &d, IOMemoryDescriptor *md, uint64_t o
         cpu_cache_clean_inv(reinterpret_cast<void *>(va + static_cast<uintptr_t>(offset)), sync_len);
     }
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(mp));
+    return va != 0u;
 }
 
-bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_offset, uint64_t lba,
+/* kIOReturnNoMemory: the CPU's caches cannot be kept right for this memory; it has to go through a buffer. */
+IOReturn nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_offset, uint64_t lba,
                           uint32_t nblocks, bool is_write) noexcept {
-    if (nblocks == 0u || lba >= d.info.total_blocks || nblocks > (d.info.total_blocks - lba)) return false;
+    if (nblocks == 0u || lba >= d.info.total_blocks || nblocks > (d.info.total_blocks - lba)) return kIOReturnIOError;
     const uint64_t total_bytes = static_cast<uint64_t>(nblocks) * d.info.sector_bytes;
-    if (total_bytes > d.info.max_transfer_bytes) return false;
+    if (total_bytes > d.info.max_transfer_bytes) return kIOReturnIOError;
 
     /* Flush dirty CPU lines before DMA WRITE (or evict stale lines before DMA READ) */
-    cache_sync_md_slice(d, md, md_offset, total_bytes);
+    if (!cache_sync_md_slice(d, md, md_offset, total_bytes)) return kIOReturnNoMemory;
 
     auto *prp_list = d.prp_list_dma.as<volatile uint64_t>();
     uint64_t prp1 = 0ULL;
@@ -431,9 +435,8 @@ bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_off
 
     while (done < total_bytes) {
         uint64_t seg_len = 0ULL;
-        const uint64_t pa =
-            kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md, md_offset + done, &seg_len, 0u);
-        if (pa == 0ULL || seg_len == 0ULL) return false;
+        const uint64_t pa = request_memory::segment(md, md_offset + done, &seg_len);
+        if (pa == 0ULL || seg_len == 0ULL) return kIOReturnIOError;
 
         uint64_t rem_seg = seg_len;
         uint64_t cur_pa = pa;
@@ -444,14 +447,14 @@ bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_off
             if (chunk > (total_bytes - done)) chunk = total_bytes - done;
             /* PRP entries describe whole pages: every chunk but the last must end on a page
              * boundary, or the controller would read/write past it into the wrong memory. */
-            if (done + chunk < total_bytes && ((cur_pa + chunk) & (kPrpPageSize - 1u)) != 0ULL) return false;
+            if (done + chunk < total_bytes && ((cur_pa + chunk) & (kPrpPageSize - 1u)) != 0ULL) return kIOReturnIOError;
 
             const uint64_t dma_addr = d.to_dma(cur_pa);
             if (done == 0ULL) {
                 prp1 = dma_addr;
             } else {
-                if (page_off != 0ULL) return false;
-                if (list_count >= kMaxPrpListEntries) return false;
+                if (page_off != 0ULL) return kIOReturnIOError;
+                if (list_count >= kMaxPrpListEntries) return kIOReturnIOError;
                 prp_list[list_count++] = dma_addr;
             }
             cur_pa += chunk;
@@ -481,9 +484,7 @@ bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_off
         /* Reads are idempotent: retry once (after any reset above). Failed writes are never replayed. */
         ok = submit_io_cmd_locked(d, io, 5000000ULL);
     }
-    if (!is_write) {
-        cache_sync_md_slice(d, md, md_offset, total_bytes);
-    }
+    if (!is_write && !cache_sync_md_slice(d, md, md_offset, total_bytes)) return kIOReturnNoMemory;
     if (ok) {
         if (is_write) {
             ++d.write_ops;
@@ -491,7 +492,7 @@ bool nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_off
             ++d.read_ops;
         }
     }
-    return ok;
+    return ok ? kIOReturnSuccess : kIOReturnIOError;
 }
 
 /* =========================================================================
@@ -591,36 +592,71 @@ IOReturn blk_doSynchronize(void *self, uint64_t, uint64_t, uint32_t) noexcept {
     return blk_doSynchronizeCache(self);
 }
 
+/* Reads or writes the request from byte 'moved' on, straight from or into buffer. moved: what is done by the end. */
+IOReturn direct_rw(NvmeDriver &d, IOMemoryDescriptor *buffer, uint64_t block, uint64_t nblks, bool is_write,
+                   uint64_t &moved) noexcept {
+    const uint64_t sb = d.info.sector_bytes;
+    const uint32_t max_blks_per_cmd = d.info.max_transfer_bytes / d.info.sector_bytes;
+    platform::ScopedIoLock guard(d.lock);
+    for (uint64_t done = moved / sb; done < nblks; done = moved / sb) {
+        const uint64_t left = nblks - done;
+        const uint32_t chunk = left > max_blks_per_cmd ? max_blks_per_cmd : static_cast<uint32_t>(left);
+        const IOReturn st = nvme_rw_chunk_locked(d, buffer, moved, block + done, chunk, is_write);
+        if (st != kIOReturnSuccess) return st;
+        moved += chunk * sb;
+    }
+    return kIOReturnSuccess;
+}
+
+/* The same through a buffer of our own, for a request whose memory the drive can't be pointed at. */
+IOReturn bounced_rw(NvmeDriver &d, IOMemoryDescriptor *buffer, uint64_t block, uint64_t nblks, bool is_write,
+                    uint64_t &moved) noexcept {
+    const uint64_t sb = d.info.sector_bytes;
+    const uint64_t total = nblks * sb;
+    const uint64_t most = d.info.max_transfer_bytes / sb * sb;
+    const uint64_t step = total - moved < most ? total - moved : most;
+    auto *own = kpi_IOBufferMemoryDescriptor_withOptions(kIODirectionInOut, step, 4096u);
+    if (!own) return kIOReturnNoMemory;
+    auto *md = reinterpret_cast<IOMemoryDescriptor *>(own);
+    void *bytes = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(own);
+    IOReturn st = kIOReturnNoMemory;
+    if (bytes && kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) == kIOReturnSuccess) {
+        st = kIOReturnSuccess;
+        while (moved < total && st == kIOReturnSuccess) {
+            const uint64_t n = total - moved < step ? total - moved : step;
+            uint64_t part = 0ULL;
+            if (is_write && kpi_IOMemoryDescriptor_readBytes(buffer, moved, bytes, n) != n) {
+                st = kIOReturnIOError;
+                break;
+            }
+            st = direct_rw(d, md, block + moved / sb, n / sb, is_write, part);
+            if (!is_write && kpi_IOMemoryDescriptor_writeBytes(buffer, moved, bytes, part) != part) {
+                st = kIOReturnIOError;
+                break;
+            }
+            moved += part;
+        }
+        kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
+    }
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(own));
+    return st;
+}
+
 IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block, uint64_t nblks,
                               IOStorageAttributes *, IOStorageCompletion *completion) noexcept {
     if (!g_nvme || !g_nvme->online || !buffer) return kIOReturnBadArgument;
-    const IODirection dir = kpi_IOMemoryDescriptor_getDirection(buffer);
-    const bool is_write = (dir == kIODirectionOut);
-    const uint32_t max_blks_per_cmd = g_nvme->info.max_transfer_bytes / g_nvme->info.sector_bytes;
-    if (max_blks_per_cmd == 0u) return kIOReturnIOError;
+    NvmeDriver &d = *g_nvme;
+    const bool is_write = kpi_IOMemoryDescriptor_getDirection(buffer) == kIODirectionOut;
+    if (d.info.max_transfer_bytes < d.info.sector_bytes) return kIOReturnIOError;
 
-    if (g_nvme->activity) g_nvme->activity();
-    uint64_t done_blks = 0ULL;
-    bool ok = true;
-    {
-        platform::ScopedIoLock guard(g_nvme->lock);
-        while (done_blks < nblks) {
-            const uint32_t chunk = ((nblks - done_blks) > max_blks_per_cmd)
-                                       ? max_blks_per_cmd
-                                       : static_cast<uint32_t>(nblks - done_blks);
-            if (!nvme_rw_chunk_locked(*g_nvme, buffer, done_blks * g_nvme->info.sector_bytes,
-                                      block + done_blks, chunk, is_write)) {
-                ok = false;
-                break;
-            }
-            done_blks += chunk;
-        }
-    }
-
-    const uint64_t bytes = done_blks * g_nvme->info.sector_bytes;
-    const IOReturn st = ok ? kIOReturnSuccess : kIOReturnIOError;
+    if (d.activity) d.activity();
+    uint64_t moved = 0ULL;
+    IOReturn st = request_memory::has_segments(buffer) ? direct_rw(d, buffer, block, nblks, is_write, moved)
+                                                       : kIOReturnNoMemory;
+    if (st == kIOReturnNoMemory && nblks != 0u) st = bounced_rw(d, buffer, block, nblks, is_write, moved);
+    if (st == kIOReturnNoMemory && moved == 0ULL) return st;
     if (completion && completion->action) {
-        completion->action(completion->target, completion->parameter, st, bytes);
+        completion->action(completion->target, completion->parameter, st, moved);
     }
     return kIOReturnSuccess;
 }

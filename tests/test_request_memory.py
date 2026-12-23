@@ -51,6 +51,16 @@ class TestRequestMemory(unittest.TestCase):
                         + source[at:source.index("IOReturn blk_doAsyncReadWrite(")]
                         + cut(source, "IOReturn blk_doAsyncReadWrite("))
 
+    def test_nvme_core(self):
+        source = (KEXT / "nvme_core.cpp").read_text()
+        at = source.index("IOReturn direct_rw(") if "IOReturn direct_rw(" in source else source.index(
+            "IOReturn blk_doAsyncReadWrite(")
+        chunk = source.index("cache_sync_md_slice(const NvmeDriver")
+        self.run_driver("nvme_core_request_memory_driver", "nvme_request.inc",
+                        source[source.rindex("\n", 0, chunk):source.index("/* =====", chunk)]
+                        + source[at:source.index("IOReturn blk_doAsyncReadWrite(")]
+                        + cut(source, "IOReturn blk_doAsyncReadWrite("))
+
 
 if __name__ == "__main__":
     unittest.main()

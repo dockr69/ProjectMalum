@@ -7,6 +7,7 @@
 #include "gpu_a690_uc.hpp"
 #include "malum_platform.hpp"
 #include "q8b_thermal_kext.hpp"
+#include "request_memory.hpp"
 #include "vma2_kpi.hpp"
 
 namespace malum::gpu_a690_accel {
@@ -166,6 +167,8 @@ uint64_t open_surface(void *, uint32_t, uint32_t surface, uint64_t *size) noexce
     IOSurface *s = root ? kpi_IOSurfaceRoot_lookupSurface(root, surface, g_call_task) : nullptr;
     if (!s) return 0;
     IOMemoryDescriptor *md = kpi_IOSurface_getMemoryDescriptor(s);
+    /* wiring it and looking up its pages is only valid for this type: for any other the kernel panics */
+    if (md && !request_memory::is_general(md)) md = nullptr;
     const uint64_t bytes = md ? kpi_IOMemoryDescriptor_getLength(md) : 0;
     uint64_t cookie = 0;
     if (bytes != 0 && bytes <= a690vm::kMaxBoBytes &&
