@@ -114,6 +114,12 @@ class TestDwc3Dev(unittest.TestCase):
     def test_disconnect_ends_transfers(self):
         self.run_case("disconnect_ends_transfers")
 
+    def test_silent_host_replugs(self):
+        self.run_case("silent_host_replugs")
+
+    def test_live_host_is_left_alone(self):
+        self.run_case("live_host_is_left_alone")
+
     def test_control_in_transfer(self):
         self.run_case("control_in_transfer")
 

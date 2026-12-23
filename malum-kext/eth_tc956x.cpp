@@ -54,6 +54,11 @@ void delay_us(uint32_t us) noexcept {
         kpi_IODelay(us);
 }
 
+void trace(const char *step, uint32_t port, const uint32_t v[8]) noexcept {
+    klog("[Q8B-ETH] eMAC%u serdes %s: %08x %08x %08x %08x %08x %08x %08x %08x\n",
+         port, step, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+}
+
 bool dma_area(DmaArea &out) noexcept {
     IOBufferMemoryDescriptor *md = kpi_IOBufferMemoryDescriptor_withOptions(
         kIOMemoryPhysicallyContiguous | kIODirectionBoth, kMacDmaBytes, 4096u);
@@ -72,6 +77,7 @@ Env env(uint32_t port) noexcept {
     e.bar4 = port == 0 ? Mmio{bar4_rd<0>, bar4_wr<0>} : Mmio{bar4_rd<1>, bar4_wr<1>};
     e.sync = sync;
     e.delay_us = delay_us;
+    e.trace = trace;
     return e;
 }
 
@@ -203,6 +209,7 @@ bool backend(eth::EthHw &out) noexcept {
     }
     /* both functions sit behind the same controller */
     if (!q8b_pcie::reachable("[Q8B-ETH]", g_fn[0].bar4 ? g_fn[0].bar4 : g_fn[1].bar4)) return false;
+    q8b_pcie::open_ethernet_path("[Q8B-ETH]");
     if (q8b_pcie::on_board())
         if (const q8b_pcie::Controller *c = q8b_pcie::controller_of(g_fn[0].bar4 ? g_fn[0].bar4 : g_fn[1].bar4))
             (void)g_root.map(c->ecam, 0x100);

@@ -110,3 +110,16 @@ dwmac-tc956x.c, Armbian sc8280xp-edge patches 0020-0035/0080, Radxa Dragon Q8B s
 - Debug registers used: DMA_DEBUG_STATUS0 0x3020, channel 0 current TX/RX descriptor 0x3144/0x314c, current buffers
   0x3150-0x315c, status 0x3160 (FBE 12); MTL TXQ0/RXQ0 debug 0x1108/0x1148 (TXQ not empty 4; RXQ packets 29:16);
   MMC at 0x800 (tx all 0x1c, tx good 0x8c, rx all 0x100, rx broadcast 0x118, rx CRC 0x128, rx FIFO overflow 0x190).
+
+## Addendum 2026-12-23, evening: bus mastering found, XPCS next
+
+- Proven on the board: the firmware clears bus mastering in its bridges at ExitBootServices. The root port, the
+  switch's upstream port (01:00.0) and downstream port (02:03.0) all read command 0x0003 in macOS. With only the root
+  port fixed the MAC still got `DMA BUS ERROR`; with all three fixed the bus error is gone and the DMA fetches frames
+  from host memory. Config space of these functions through the ECAM window is safe to read.
+- Then frames stay in the MAC's FIFO (MTL TXQ debug 0x12, MMC counts 0), and every XPCS register reads 0, also bits
+  the driver has just set. Register addresses and the viewport match Linux and the vendor's driver.
+- Never access the XPCS while its reset (RSTCTRLn bit 31) is asserted: the function reads all ones from then on, and
+  the next accesses end in an SError panic (esr 0xbe000011).
+- At 1000 Mb/s and below this XPCS sends nothing unless BMCR AN stays enabled at a fixed speed (Armbian's Q8B patch
+  0131, from Linux work on the TC9564).

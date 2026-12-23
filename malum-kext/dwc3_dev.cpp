@@ -60,6 +60,7 @@ bool g_ready = false, g_cable_pending = false;
 bool g_stopped = false; /* hw_halt ran: the gadget never goes back on the bus */
 EpState g_ep[32]{};
 uint32_t g_evt_pos = 0, g_dsts_speed = 0;
+uint32_t g_ticks = 0, g_frame = 0, g_quiet = 0, g_replugs = 0, g_off_bus = 0; /* host watch, in dev_poll calls */
 Ep0 g_ep0 = Ep0::Idle;
 Ep0Plan g_plan{};
 bool g_status_ready = false, g_status_req = false;
@@ -318,6 +319,39 @@ void device_event(const Event &e, Action *out, uint32_t &n) noexcept {
     }
 }
 
+/* The host watch (dwc3_dev.hpp dev_poll). True: went off the bus. `back`: time to return. */
+bool host_watch(Action *out, uint32_t &n, bool &back) noexcept {
+    constexpr uint32_t kEvery = 64u;
+    if (g_off_bus) {
+        back = --g_off_bus == 0u;
+        if (back) push(out, n, Action{Action::Cable, 0, true, 1, 0, {}});
+        return false;
+    }
+    if (++g_ticks % kEvery) return false;
+    if (!(rd(DCTL) & kDctlRunStop)) {
+        g_quiet = 0;
+        return false;
+    }
+    const uint32_t frame = (rd(DSTS) >> 3) & 0x3fffu;
+    const bool alive = frame != g_frame && (rd(DCFG) & kDcfgDevaddrMask);
+    g_frame = frame;
+    if (alive) {
+        g_quiet = g_replugs = 0;
+        return false;
+    }
+    g_quiet += kEvery;
+    if (g_quiet < (g_replugs < kQuickReplugs ? kQuietMs : kSlowQuietMs)) return false;
+    g_quiet = 0;
+    ++g_replugs;
+    end_all(false);
+    wr(DCFG, rd(DCFG) & ~kDcfgDevaddrMask);
+    arm_setup();
+    wr(DCTL, rd(DCTL) & ~(kDctlRunStop | kDctlCsftrst));
+    push(out, n, Action{Action::Cable, 0, false, 0, 0, {}});
+    g_off_bus = kOffBusMs;
+    return true;
+}
+
 void ep0_event(const Event &e, Action *out, uint32_t &n) noexcept {
     if (e.type == kEpEvtXferNotReady) {
         if ((e.status & 3u) == 2u) { /* Status phase */
@@ -399,6 +433,7 @@ bool dev_init(const Env &env) noexcept {
     Locked l;
     g_ready = false;
     g_stopped = false;
+    g_ticks = g_frame = g_quiet = g_replugs = g_off_bus = 0u;
     for (EpState &e : g_ep)
         e = EpState{};
     wr(DCTL, (rd(DCTL) & ~kDctlRunStop) | kDctlCsftrst);
@@ -453,8 +488,9 @@ UsbHw dev_backend() noexcept {
                  hw_set_address, hw_connect,    hw_ep0_idle, hw_ready, hw_halt};
 }
 
-void dev_poll() noexcept {
-    if (!g_ready) return;
+bool dev_poll() noexcept {
+    if (!g_ready) return false;
+    bool replugged = false, back = false, first = true;
     Action actions[2u * kChunk];
     for (;;) {
         uint32_t n = 0u;
@@ -465,6 +501,8 @@ void dev_poll() noexcept {
                 g_cable_pending = false;
                 push(actions, n, Action{Action::Cable, 0, true, 1, 0, {}});
             }
+            if (first) replugged = host_watch(actions, n, back);
+            first = false;
             const uint32_t pending = rd(GEVNTCOUNT) & 0xfffcu;
             const uint32_t take = pending < 4u * kChunk ? pending : 4u * kChunk;
             if (take) g_env.sync(g_env.dma.va, kEventBytes);
@@ -486,7 +524,8 @@ void dev_poll() noexcept {
         }
         for (uint32_t i = 0; i < n; ++i)
             run(actions[i]);
-        if (!more) return;
+        if (back) hw_connect(true); /* the family's goOnBus normally did it already */
+        if (!more) return replugged;
     }
 }
 

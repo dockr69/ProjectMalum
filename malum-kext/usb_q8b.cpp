@@ -47,7 +47,7 @@ void delay_us(uint32_t us) noexcept {
 /* Events are polled: no interrupt handler is registered for the controller's SPI. */
 void poll_thread(void *) noexcept {
     for (;;) {
-        dwc3::dev_poll();
+        if (dwc3::dev_poll()) klog("[Q8B-USB] no host answers: off the bus and on again\n");
         kpi_IOSleep(1u);
     }
 }

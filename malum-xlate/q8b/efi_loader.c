@@ -208,6 +208,24 @@ static efi_status read_file(efi_file *root, const char16 *name, uint8_t **data, 
     return st;
 }
 
+/* \malum\trial.bin is started once: it is deleted before it runs, so that a build that hangs or resets the board
+ * leaves the next start to bundle.bin. If it cannot be deleted it is not started. */
+static efi_status read_bundle(efi_file *root, uint8_t **data, uint64_t *size) {
+    static const char16 kTrial[] = u"\\malum\\trial.bin";
+    efi_file *f;
+    if (read_file(root, kTrial, data, size) == EFI_SUCCESS) {
+        if (root->open(root, &f, kTrial, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS)
+            f->delete_file(f);
+        if (root->open(root, &f, kTrial, EFI_FILE_MODE_READ, 0) == EFI_NOT_FOUND) {
+            out("[Q8B] trial bundle: started this once, then bundle.bin again\n");
+            return EFI_SUCCESS;
+        }
+        out("[Q8B] trial bundle: could not be deleted, not started\n");
+        g_bs->free_pool(*data);
+    }
+    return read_file(root, u"\\malum\\bundle.bin", data, size);
+}
+
 static efi_status write_file(efi_file *root, const char16 *name, const void *data, uint64_t size) {
     efi_file *f;
     if (root->open(root, &f, name, EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0) == EFI_SUCCESS)
@@ -968,7 +986,7 @@ efi_status efi_main(efi_handle image, efi_system_table *st) {
 
     uint8_t *bundle;
     uint64_t bundle_size;
-    efi_status rc = read_file(root, u"\\malum\\bundle.bin", &bundle, &bundle_size);
+    efi_status rc = read_bundle(root, &bundle, &bundle_size);
     if (rc == EFI_NOT_FOUND) {
         out("[Q8B] no \\malum\\bundle.bin: probe only\n");
         struct framebuffer fb;

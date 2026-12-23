@@ -5,6 +5,7 @@
 #include "tc956x_diag.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <map>
 #include <string>
@@ -94,6 +95,12 @@ void bar0_wr(uint32_t off, uint32_t v) noexcept {
 }
 uint32_t bar4_rd(uint32_t off) noexcept {
     const int p = mac_port(off);
+    // Board, 2026-12-23: one read of an XPCS in reset and the function reads all ones from then on.
+    if (p >= 0 && off - kMacBase[p] >= XPCS && off - kMacBase[p] <= XPCS + XPCS_VIEWPORT &&
+        (g_bar4[kRstCtrl[p]] & 1u << 31)) {
+        std::printf("XPCS %d read while in reset\n", p);
+        std::exit(1);
+    }
     if (p >= 0 && off - kMacBase[p] >= XPCS && off - kMacBase[p] < XPCS + XPCS_VIEWPORT)
         return g_xpcs[g_xpcs_page[p] << 8 | (off - kMacBase[p] - XPCS) >> 2];
     return g_bar4[off];
@@ -107,9 +114,10 @@ void sync(void *, uint32_t) noexcept {}
 void delay_us(uint32_t us) noexcept {
     g_log.push_back({-1, 0, us});
 }
+void trace(const char *, uint32_t, const uint32_t[8]) noexcept {}
 
 Env env() {
-    return Env{{bar0_rd, bar0_wr}, {bar4_rd, bar4_wr}, {g_dma, kDmaPa, sizeof g_dma}, sync, delay_us};
+    return Env{{bar0_rd, bar0_wr}, {bar4_rd, bar4_wr}, {g_dma, kDmaPa, sizeof g_dma}, sync, delay_us, trace};
 }
 
 void reset_model() {
@@ -471,9 +479,9 @@ bool speed_change_reinits_pma() {
     CHECK((g_bar4[kEmacCtl[0]] & 0xfu) == 5u && (mreg(0, TX_CONFIG) >> 29) == 3u && m.speed() == 1000);
     CHECK((g_xpcs[0x1f8001] >> 1 & 3u) == 2u && !(g_xpcs[0x1f8001] & 8u)); // C37 SGMII, MAC side
     CHECK(!(g_xpcs[0x1f8000] & 4u) && !(g_xpcs[0x1f8000] & (1u << 9)));   // no 2G5_EN, no MAC_AUTO_SW
-    CHECK(g_xpcs[0x1f0000] == ((1u << 6) | (1u << 8)));                   // BMCR: 1000 full, AN off
+    CHECK(g_xpcs[0x1f0000] == ((1u << 6) | (1u << 8) | (1u << 12)));      // BMCR: 1000 full, AN kept
     CHECK(m.set_speed(100));
-    CHECK(g_xpcs[0x1f0000] == ((1u << 13) | (1u << 8)) && (g_bar4[kEmacCtl[0]] & 0xfu) == 6u);
+    CHECK(g_xpcs[0x1f0000] == ((1u << 13) | (1u << 8) | (1u << 12)) && (g_bar4[kEmacCtl[0]] & 0xfu) == 6u);
     CHECK(g_xpcs_resets == 2); // SGMII to SGMII: no reset
     CHECK(m.set_speed(2500));
     CHECK(g_xpcs_resets == 3);

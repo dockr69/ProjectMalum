@@ -68,6 +68,7 @@ uint8_t *Mac::desc(bool rx, uint32_t i) const noexcept {
 
 bool Mac::pma_init() noexcept {
     bit(kRstCtrl[port_], kRstPma, true);
+    if (pma_with_xpcs_) bit(kRstCtrl[port_], kRstXpcs, true);
     wr(PMA + 0x01b8, 0); /* CML_GL_PM_CFG0: normal operation */
     for (uint32_t i = 0; i < 5; ++i) {
         wr(PMA + 0x1080 + 0x14 * i, 0); /* HWT_REFCK_R_EN */
@@ -75,11 +76,79 @@ bool Mac::pma_init() noexcept {
         wr(PMA + 0x1888 + 0x8 * i, kPmaCommCfg);
     }
     bit(kRstCtrl[port_], kRstPma, false);
+    if (pma_with_xpcs_) bit(kRstCtrl[port_], kRstXpcs, false);
     for (uint32_t t = 0; t < 20000; ++t) { /* 1 s in 50 us steps, as Linux */
         if (e_.bar4.rd(kEmacCtl[port_]) & kInitDone) return true;
         e_.delay_us(50);
     }
     return false;
+}
+
+void Mac::trace(const char *step) const noexcept {
+    /* Never while the XPCS is in reset: one read of it then and the whole function reads all ones until the next
+     * power-up (board, 2026-12-23). */
+    if (!e_.trace || (e_.bar4.rd(kRstCtrl[port_]) & 1u << kRstXpcs)) return;
+    const uint32_t v[8] = {e_.bar4.rd(kEmacCtl[port_]),
+                           e_.bar4.rd(kRstCtrl[port_]),
+                           uint32_t(xpcs_rd(3, 2)) << 16 | xpcs_rd(3, 3), /* the PCS's own ID */
+                           uint32_t(xpcs_rd(kVend2, 2)) << 16 | xpcs_rd(kVend2, 3),
+                           uint32_t(xpcs_rd(kVend2, BMCR)) << 16 | xpcs_rd(kVend2, DIG_CTRL1),
+                           rd(XPCS + XPCS_VIEWPORT),
+                           rd(PMA + 0x1888),
+                           rd(PMA + 0x1080)};
+    e_.trace(step, port_, v);
+}
+
+/* The XPCS's blocks (MMDs): which exist, which are on, and the state of its power sequence. */
+void Mac::xpcs_dump() const noexcept {
+    if (!e_.trace) return;
+    static constexpr struct {
+        const char *name;
+        uint8_t mmd;
+        uint16_t reg[8];
+    } kBlocks[] = {{"pma mmd1", 1, {0, 1, 2, 3, 5, 6, 7, 8}},
+                   {"pcs mmd3", 3, {0, 1, 5, 6, 7, 8, 0x14, 0x20}},
+                   {"pcs mmd3 vendor", 3, {0x8000, 0x8001, 0x8002, 0x8005, 0x8006, 0x8007, 0x800b, 0x8010}},
+                   {"an mmd7", 7, {0, 1, 2, 3, 5, 6, 0x8000, 0x8001}},
+                   {"vs mmd30", 30, {0, 1, 2, 3, 5, 6, 8, 9}},
+                   {"mii mmd31", 31, {0, 1, 2, 3, 4, 0x8000, 0x8001, 0x8010}}};
+    for (const auto &b : kBlocks) {
+        uint32_t v[8];
+        for (uint32_t i = 0; i < 8; ++i) v[i] = uint32_t(b.reg[i]) << 16 | xpcs_rd(b.mmd, b.reg[i]);
+        e_.trace(b.name, port_, v);
+    }
+}
+
+bool Mac::xpcs_alive() const noexcept {
+    xpcs_wr(kVend2, DIG_CTRL1, xpcs_rd(kVend2, DIG_CTRL1) | kDig2G5);
+    return xpcs_rd(kVend2, DIG_CTRL1) & kDig2G5;
+}
+
+bool Mac::serdes_start() noexcept {
+    pma_with_xpcs_ = false; /* Linux: the XPCS leaves reset once the PMA is ready */
+    bool ready = pma_init();
+    bit(kRstCtrl[port_], kRstXpcs, false);
+    trace("XPCS released");
+    if (e_.bar4.rd(kEmacCtl[port_]) == 0xffffffffu) return false; /* the function is gone: touch nothing more */
+    if (ready && xpcs_alive()) return true;
+    xpcs_dump();
+    /* The vendor's driver selects the PCS type (MMD 3 CTRL2 = 1, 10GBASE-X family) before anything SGMII. */
+    xpcs_wr(3, 7, (xpcs_rd(3, 7) & ~0xfu) | 1u);
+    trace("PCS type 1");
+    if (ready && xpcs_alive()) return true;
+    xpcs_dump();
+
+    pma_with_xpcs_ = true; /* the vendor's driver: both together, then wait */
+    ready = pma_init();
+    trace("both released");
+    if (ready && xpcs_alive()) return true;
+
+    for (uint32_t b = 24; b <= 26; ++b) bit(kClkCtrl[0], b, true); /* PLL, SGMII, REFCLKO: off in both drivers */
+    bit(kClkCtrl[port_], kClk125, true);
+    bit(kClkCtrl[port_], kClk312, true);
+    ready = pma_init();
+    trace("all clocks on");
+    return ready; /* a dead XPCS shows in the diagnostic; the PHY's MDIO works without it */
 }
 
 uint16_t Mac::xpcs_rd(uint32_t mmd, uint32_t reg) const noexcept {
@@ -110,7 +179,9 @@ bool Mac::set_speed(uint32_t mbps) noexcept {
     if (!s) return false;
     const uint32_t ctl = e_.bar4.rd(kEmacCtl[port_]) & ~(kSpSelMask | kPhyInfMask | kInvSgmSigDet);
     e_.bar4.wr(kEmacCtl[port_], ctl | s->sp_sel | kPhyInfPcs | kLpiHwClkEn);
-    return pma_init() && xpcs_and_mac_speed(mbps, s->mac_ss);
+    const bool ok = pma_init() && xpcs_and_mac_speed(mbps, s->mac_ss);
+    trace("speed set");
+    return ok;
 }
 
 bool Mac::xpcs_and_mac_speed(uint32_t mbps, uint32_t mac_ss) noexcept {
@@ -129,7 +200,9 @@ bool Mac::xpcs_and_mac_speed(uint32_t mbps, uint32_t mac_ss) noexcept {
         xpcs_wr(kVend2, AN_CTRL, (xpcs_rd(kVend2, AN_CTRL) & ~(kAnPcsModeMask | kAnTxConfigPhy)) | kAnSgmii);
         xpcs_wr(kVend2, DIG_CTRL1, dig);
         xpcs_wr(kVend2, AN_INTR_STS, 0);
-        xpcs_wr(kVend2, BMCR, (mbps == 1000 ? kBmcrSpeed1000 : mbps == 100 ? kBmcrSpeed100 : 0) | kBmcrFull);
+        /* AN stays enabled at a fixed speed: without it this XPCS sends nothing at 1000 and below (Linux) */
+        xpcs_wr(kVend2, BMCR,
+                (mbps == 1000 ? kBmcrSpeed1000 : mbps == 100 ? kBmcrSpeed100 : 0) | kBmcrFull | kBmcrAn);
     }
     wr(TX_CONFIG, (rd(TX_CONFIG) & ~(7u << kSsShift)) | mac_ss << kSsShift);
     speed_ = mbps;
@@ -171,8 +244,7 @@ bool Mac::init(const Env &e, uint32_t port, const uint8_t mac[6]) noexcept {
     const uint32_t ctl = e_.bar4.rd(kEmacCtl[port]) & ~(kSpSelMask | kPhyInfMask | kInvSgmSigDet);
     e_.bar4.wr(kEmacCtl[port], ctl | 4u | kPhyInfPcs | kLpiHwClkEn);
     bit(rst, kRstMac, false);
-    if (!pma_init()) return false;
-    bit(rst, kRstXpcs, false);
+    if (!serdes_start()) return false;
 
     wr(DMA_MODE, rd(DMA_MODE) | kSwr);
     bool reset = false;
