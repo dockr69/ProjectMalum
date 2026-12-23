@@ -187,7 +187,7 @@ static int malum_surface_kind(MalumV3DTexture *t) {
             const char *suffix = n + 3;
             while (*suffix >= '0' && *suffix <= '9')
                 ++suffix;
-            if (suffix != n + 3 && (strcmp(suffix, ":CaptureSurface") == 0 || strncmp(suffix, ":DisplayStream", 14) == 0))
+            if (suffix != n + 3 && (strcmp(suffix, ":CaptureSurface") == 0 || strstr(suffix, ":DisplayStream") == suffix))
                 kind = 2;
         }
         t->_rvSurfKind = kind;
