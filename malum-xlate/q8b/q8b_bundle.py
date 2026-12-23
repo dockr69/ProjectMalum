@@ -52,6 +52,7 @@ FIX_NVME_BAR0_SIZE = 11
 FIX_USB_DMA = 12
 FIX_ETH0_BAR0, FIX_ETH0_BAR0_SIZE, FIX_ETH0_BAR4, FIX_ETH0_BAR4_SIZE = 13, 14, 15, 16  # TC956x function 0 (G10)
 FIX_ETH1_BAR0, FIX_ETH1_BAR0_SIZE, FIX_ETH1_BAR4, FIX_ETH1_BAR4_SIZE = 17, 18, 19, 20  # TC956x function 1
+FIX_UNIX_TIME = 21
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ PCIE_SMMU_MODES = {"none": 0, "leave": 1, "bypass": 2}  # q8b_abi.h MQ8B_PSMMU_*
 
 KERNEL_OFFSET = 0x100000
 CONSOLE_PAGE_OFFSET = KERNEL_OFFSET - 0x4000
+RTC_PAGE_OFFSET = CONSOLE_PAGE_OFFSET + 0x2000  # in the same 16 KiB page
 DEFAULT_VIRT_BASE = 0xFFFFFE0006F04000  # malum_pack.py VIRT_BASE
 DEFAULT_MEM_SIZE = 0xBC000000  # malum_pack.py MEM_SIZE
 PHYS_ALIGN = 32 << 20  # XNU maps the kernel with 32 MiB L2 blocks; PA and VA must agree modulo this
@@ -255,12 +257,23 @@ def check_gpu_fw(sqe: bytes, gmu: bytes) -> None:
         raise ValueError(f"GMU firmware is {len(gmu)} bytes; it has to hold at least one 16-byte block header")
 
 
+def rtc_page() -> bytes:
+    """The console page with a PL031's registers at RTC_PAGE_OFFSET, in plain RAM: the loader writes the time to its
+    data register, and XNU reads it once at boot. Enabled, and with the PrimeCell identification."""
+    page = bytearray(0x4000)
+    at = RTC_PAGE_OFFSET - CONSOLE_PAGE_OFFSET
+    struct.pack_into("<I", page, at + 0x0C, 1)
+    struct.pack_into("<8I", page, at + 0xFE0, 0x31, 0x10, 0x04, 0x00, 0x0D, 0xF0, 0x05, 0xB1)
+    return bytes(page)
+
+
 def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, console: str,
           mem_size: int = DEFAULT_MEM_SIZE, virt_base: int = DEFAULT_VIRT_BASE, cmdline: str = "",
           trustcache: bytes = b"", ramdisk: bytes = b"", devicetree: DtFactory | None = None,
           console_page: bool = False, watchdog: str = "none", cpu_aff_shift: int = 0,
           gic_relay: str = "off", pcie_smmu: str = "none", usb_gadget: UsbGadget | None = None,
-          gpu_fw: tuple[bytes, bytes] | None = None) -> bytes:
+          gpu_fw: tuple[bytes, bytes] | None = None, rtc_time: int | None = None) -> bytes:
+    """rtc_time: put a PL031 stand-in into the console page; this time counts if the firmware's clock is earlier."""
     file_bytes, mem_bytes = elf_load_extent(el2_elf)
     psmmu_mode, psmmu_base = parse_pcie_smmu(pcie_smmu)
     wdt_mode, wdt_base = parse_watchdog(watchdog)
@@ -301,7 +314,9 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
     if trustcache:
         segments.append(Segment(SEG_MANAGED, trustcache, align_up(len(trustcache), page), 0))
     if console_page:
-        segments.append(Segment(SEG_MANAGED, b"", 0x4000, CONSOLE_PAGE_OFFSET))
+        segments.append(Segment(SEG_MANAGED, b"" if rtc_time is None else rtc_page(), 0x4000, CONSOLE_PAGE_OFFSET))
+        if rtc_time is not None:
+            fixups.append(Fixup(FIX_UNIX_TIME, len(segments) - 1, 4, RTC_PAGE_OFFSET - CONSOLE_PAGE_OFFSET, rtc_time))
     if ramdisk:
         segments.append(Segment(SEG_MANAGED, ramdisk, align_up(len(ramdisk), page), rd_offset))
     if gpu_fw is not None and fw_place is not None:

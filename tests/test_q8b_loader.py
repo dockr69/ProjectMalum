@@ -7,6 +7,7 @@ here only when MALUM_Q8B_QEMU=1.
 """
 from __future__ import annotations
 
+import calendar
 import os
 import random
 import shutil
@@ -117,6 +118,19 @@ class TestAbi(HarnessTestCase):
                                qb.FIX_ETH1_BAR0, qb.FIX_ETH1_BAR0_SIZE, qb.FIX_ETH1_BAR4, qb.FIX_ETH1_BAR4_SIZE])
         self.assertEqual((int(got["fix.nvme_bar0"]), int(got["fix.nvme_bar0_size"]), int(got["fix.usb_dma"])),
                          (qb.FIX_NVME_BAR0, qb.FIX_NVME_BAR0_SIZE, qb.FIX_USB_DMA))
+
+    def test_firmware_clock(self) -> None:
+        """The clock XNU gets: EFI_TIME as UTC seconds; a clock earlier than the bundle (addend) does not count."""
+        def seconds(*t: int, zone: int = 0x7FF) -> list[int]:
+            raw = struct.pack("<HBBBBBxIhBx", *t, 0, zone, 0)
+            return [int(v) for v in self.run_harness("time", raw.hex(), "1798000000").split()]
+        for t in ((1970, 1, 1, 0, 0, 0), (2000, 2, 29, 23, 59, 59), (2026, 12, 23, 17, 45, 1), (2100, 3, 1, 0, 0, 0),
+                  (2028, 12, 31, 12, 0, 0), (1972, 2, 29, 1, 2, 3)):
+            want = calendar.timegm(t)
+            self.assertEqual(seconds(*t), [want, max(want, 1798000000)])
+        self.assertEqual(seconds(2026, 12, 23, 18, 0, 0, zone=-60)[0], calendar.timegm((2026, 12, 23, 17, 0, 0)))
+        for bad in ((0, 0, 0, 0, 0, 0), (1969, 1, 1, 0, 0, 0), (2026, 13, 1, 0, 0, 0), (2026, 1, 1, 24, 0, 0)):
+            self.assertEqual(seconds(*bad), [0, 1798000000])
 
     def test_eth_functions_reach_their_fixups(self) -> None:
         """G10 Ethernet: each TC956x function's BARs go to its own four fixup kinds; a function UEFI did not
@@ -630,7 +644,7 @@ class TestValidate(HarnessTestCase):
         off = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT)
         orig = struct.unpack_from(qb.FIXUP_FMT, good, off)
         cases = [
-            ((0, qb.FIX_ETH1_BAR4_SIZE + 1), "ERR unknown fixup kind"),
+            ((0, qb.FIX_UNIX_TIME + 1), "ERR unknown fixup kind"),
             ((1, 3), "ERR fixup names a missing segment"),
             ((2, 3), "ERR fixup width is not 4 or 8"),
             ((3, 1), "ERR fixup reserved field is not zero"),

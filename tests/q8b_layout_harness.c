@@ -172,6 +172,24 @@ int main(int argc, char **argv) {
         free(b);
         return 0;
     }
+    if (argc == 4 && !strcmp(argv[1], "time")) { /* EFI_TIME in hex, addend: the seconds, what the fixup writes */
+        uint8_t t[16], cell[4] = {0};
+        for (int i = 0; i < 16; ++i) {
+            unsigned v;
+            if (sscanf(argv[2] + 2 * i, "%2x", &v) != 1) return 2;
+            t[i] = (uint8_t)v;
+        }
+        struct mq8b_runtime rt = {.unix_time = mq8b_unix_time(t)};
+        struct {
+            struct mq8b_bundle_header h;
+            struct mq8b_fixup f;
+        } b = {{.fixup_count = 1}, {.kind = MQ8B_FIX_UNIX_TIME, .width = 4, .addend = strtoull(argv[3], 0, 10)}};
+        uint8_t *dest[1] = {cell};
+        if (mq8b_apply_fixups((const uint8_t *)&b, dest, &rt)) return 1;
+        printf("%llu %u\n", (unsigned long long)rt.unix_time,
+               cell[0] | cell[1] << 8 | cell[2] << 16 | (unsigned)cell[3] << 24);
+        return 0;
+    }
     if (argc == 3 && !strcmp(argv[1], "fbmacos")) {
         printf("%s\n", mq8b_fb_for_macos((uint32_t)num(argv[2])) ? "yes" : "no");
         return 0;
@@ -305,7 +323,7 @@ int main(int argc, char **argv) {
             memcpy(dest[i], b + s.file_offset, s.file_size);
         }
         struct mq8b_runtime rt = {num(argv[3]), num(argv[4]), num(argv[5]), num(argv[6]),
-                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10]), 0, 0, 0, {{0}}};
+                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10]), 0, 0, 0, 0, {{0}}};
         if (argc == 13) {
             struct mq8b_nvme n = {.bar0 = num(argv[11]), .bar0_size = num(argv[12])};
             rt.nvme_bar0 = rt.nvme_bar0_size = 0x5a5a5a5a5a5a5a5aULL; /* must be overwritten either way */

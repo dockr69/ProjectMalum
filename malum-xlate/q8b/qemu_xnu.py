@@ -21,6 +21,7 @@ it drives a qemu-xhci with a keyboard and a mouse and must publish both as IOHID
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import os
 import re
 import select
@@ -285,6 +286,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                     help="QEMU -smp and the bundle's CPU count; above 1 exercises the stub's PSCI CPU_ON relay")
     ap.add_argument("--mem-size", type=lambda s: int(s, 0), default=make_bundle.qb.DEFAULT_MEM_SIZE,
                     help="RAM for XNU in bytes; QEMU gets enough to hold it")
+    ap.add_argument("--no-rtc", action="store_true",
+                    help="hide QEMU's PL031, like the board: XNU gets the loader's stand-in with the firmware's time")
     ap.add_argument("--aff1", action="store_true",
                     help="the board's MPIDR layout (CPU n = Aff1 n): QEMU gets 113 vCPUs, vCPU 16n being CPU n, and "
                          "the bundle uses profile qemu-aff1")
@@ -357,6 +360,9 @@ def bundle_kwargs(args: argparse.Namespace) -> dict:
 
 def main() -> int:
     args = parse_args()
+    if args.no_rtc:
+        profiles = make_bundle.q8b_dt.PROFILES
+        profiles.update({name: dataclasses.replace(p, rtc_pa=None) for name, p in profiles.items()})
     kernel = bytearray(args.kernel.read_bytes())
     if args.ds0:
         q8b_kernel.patch_emulate_ds0(kernel)

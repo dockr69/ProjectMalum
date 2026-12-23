@@ -109,7 +109,9 @@ class TestDeviceTree(unittest.TestCase):
         gic = struct.unpack("<6Q", dt.get("/device-tree/arm-io/gic", "reg"))
         self.assertEqual([base + gic[i] for i in (0, 2, 4)], [0x17A00000, 0x17A60000, 0x17A40000])
         self.assertEqual(gic[3], 8 * 0x20000)
-        for gone in ("/device-tree/arm-io/pl031-rtc", "/device-tree/arm-io/pcie", "/device-tree/arm-io/gfx",
+        rtc = struct.unpack("<2Q", dt.get("/device-tree/arm-io/pl031-rtc", "reg"))  # the RAM stand-in
+        self.assertEqual((base + rtc[0], rtc[1]), (PHYS + qb.RTC_PAGE_OFFSET, 0x1000))
+        for gone in ("/device-tree/arm-io/pcie", "/device-tree/arm-io/gfx",
                      "/device-tree/port-virtual-1", "/device-tree/cpus/cpu1"):
             self.assertNotIn(gone, dt.nodes)
         self.assertNotIn("has-xart", dt.nodes["/device-tree/defaults"])
@@ -776,11 +778,12 @@ class TestBundleLayout(HarnessTestCase):
                 for i in range(h[3])]
 
     def test_layout_is_accepted_by_the_loader_validator(self) -> None:
-        blob = self.bundle()
-        self.assertEqual(self.validate(blob), "OK")
-        loads = {s[5]: s for s in self.segments(blob) if s[0] == qb.SEG_MANAGED}
-        self.assertEqual(loads[0][3], 0x5000)  # TrustCache at phys_base
-        self.assertEqual(loads[qb.CONSOLE_PAGE_OFFSET][3:5], (0, 0x4000))  # zeroed console page
+        for rtc_time, file_size in ((None, 0), (1798000000, 0x4000)):  # zeroed console page, or with the RTC stand-in
+            blob = self.bundle(rtc_time=rtc_time)
+            self.assertEqual(self.validate(blob), "OK")
+            loads = {s[5]: s for s in self.segments(blob) if s[0] == qb.SEG_MANAGED}
+            self.assertEqual(loads[0][3], 0x5000)  # TrustCache at phys_base
+            self.assertEqual(loads[qb.CONSOLE_PAGE_OFFSET][3:5], (file_size, 0x4000))
         self.assertIn(qb.KERNEL_OFFSET, loads)
 
     def test_dt_fixups_land_in_the_dt_segment(self) -> None:

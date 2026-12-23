@@ -32,8 +32,13 @@ struct mq8b_runtime {
     uint64_t fb_depth;
     uint64_t nvme_bar0, nvme_bar0_size; /* set through mq8b_rt_set_nvme */
     uint64_t usb_dma; /* MQ8B_FIX_USB_DMA: 1 when the gadget's stream will bypass apps_smmu */
+    uint64_t unix_time; /* UEFI GetTime in UTC seconds, 0 if it has none */
     uint64_t eth[2][4]; /* per TC956x function: BAR0, BAR0 size, BAR4, BAR4 size (mq8b_rt_set_eth) */
 };
+
+/* UTC seconds since 1970 for a UEFI EFI_TIME (16 bytes, little-endian; an unspecified time zone counts as UTC), 0 if
+ * it is no valid date from 1970 on. */
+uint64_t mq8b_unix_time(const uint8_t t[16]);
 
 /* An NVMe controller (class 01/08/02) as UEFI enumerated it (gate G10). bar0 is a CPU physical address. */
 struct mq8b_nvme {

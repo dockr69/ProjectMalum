@@ -13,6 +13,7 @@ import argparse
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Callable
 from pathlib import Path
 
@@ -117,7 +118,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
                     devicetree=dt, console_page=console == "relay",
                     watchdog=STUB_WATCHDOG[profile] if watchdog is None else watchdog, gic_relay=relay,
                     pcie_smmu=STUB_PCIE_SMMU[profile] if pcie_smmu is None else pcie_smmu, usb_gadget=gadget,
-                    gpu_fw=gpu_fw)
+                    gpu_fw=gpu_fw, rtc_time=int(time.time()) if q8b_dt.PROFILES[profile].rtc_pa is None else None)
 
 
 GPU_FW_FILES = ("a660_sqe.fw", "a660_gmu.bin")  # upstream's A690 entry (a6xx_catalog.c); linux-firmware qcom/

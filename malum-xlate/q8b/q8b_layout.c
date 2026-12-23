@@ -124,7 +124,7 @@ const char *mq8b_validate(const uint8_t *bundle, uint64_t size) {
 
     for (uint32_t i = 0; i < h.fixup_count; ++i) {
         struct mq8b_fixup f = fixup_at(bundle, &h, i);
-        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_ETH1_BAR4_SIZE) return "unknown fixup kind";
+        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_UNIX_TIME) return "unknown fixup kind";
         if (f.segment >= h.segment_count) return "fixup names a missing segment";
         if (f.width != 4 && f.width != 8) return "fixup width is not 4 or 8";
         if (f.reserved != 0) return "fixup reserved field is not zero";
@@ -260,13 +260,34 @@ int mq8b_fixup_find(const uint8_t *bundle, uint32_t kind, uint32_t *segment, uin
     return 0;
 }
 
+uint64_t mq8b_unix_time(const uint8_t t[16]) {
+    static const uint16_t before[12] = {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334};
+    const uint32_t year = t[0] | (uint32_t)t[1] << 8, month = t[2], day = t[3];
+    if (year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31 || t[4] > 23 || t[5] > 59 ||
+        t[6] > 59)
+        return 0;
+    const uint32_t past = year - 1; /* full years, for the leap days in them */
+    const int leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    const uint64_t leap_days = (past / 4 - past / 100 + past / 400) - (1969 / 4 - 1969 / 100 + 1969 / 400);
+    const uint64_t days = (year - 1970) * 365ULL + leap_days +
+                          before[month - 1] + (leap && month > 2) + day - 1;
+    const uint64_t s = days * 86400 + t[4] * 3600ULL + t[5] * 60ULL + t[6];
+    const int zone = (int16_t)(t[12] | t[13] << 8); /* minutes to add for UTC; 0x7ff = unspecified */
+    if (zone < -1440 || zone > 1440) return s;
+    const int64_t utc = (int64_t)s + zone * 60;
+    return utc < 0 ? 0 : (uint64_t)utc;
+}
+
 const char *mq8b_apply_fixups(const uint8_t *bundle, uint8_t *const *seg_dest,
                               const struct mq8b_runtime *rt) {
     struct mq8b_bundle_header h = mq8b_header(bundle);
     for (uint32_t i = 0; i < h.fixup_count; ++i) {
         struct mq8b_fixup f = fixup_at(bundle, &h, i);
         uint64_t v;
-        if (!add_ok(mq8b_fixup_value(f.kind, rt), f.addend, &v)) return "fixup value overflows 64 bits";
+        if (f.kind == MQ8B_FIX_UNIX_TIME)
+            v = rt->unix_time > f.addend ? rt->unix_time : f.addend;
+        else if (!add_ok(mq8b_fixup_value(f.kind, rt), f.addend, &v))
+            return "fixup value overflows 64 bits";
         if (f.width == 4 && v > 0xffffffffULL) return "fixup value does not fit in 4 bytes";
         uint8_t *dst = seg_dest[f.segment] + f.offset;
         for (uint8_t b = 0; b < f.width; ++b)

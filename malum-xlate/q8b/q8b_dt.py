@@ -46,7 +46,7 @@ ARM_IO_SIZE = (1 << 40) - ARM_IO_BASE  # covers device MMIO and DRAM, which hold
 class Profile:
     gic: tuple[int, ...]  # GICD, GICR, GITS (physical address, size) pairs
     uart_pa: int | None  # real PL011, None if the platform has none
-    rtc_pa: int | None  # PL031, None removes pl031-rtc
+    rtc_pa: int | None  # PL031, None: a page of RAM stands in (q8b_bundle.rtc_page)
     product: str
     soc: str
     # cpuN reg and the virtual MPIDR are n << shift, matching the physical MPIDR and GICR_TYPER affinity
@@ -233,10 +233,9 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
     else:
         uart_off = fx.u64(qb.FIX_PHYS, qb.CONSOLE_PAGE_OFFSET - ARM_IO_BASE)
     dt.set("/device-tree/arm-io/uart0", "reg", struct.pack("<QQ", uart_off, 0x1000))
-    if p.rtc_pa is None:
-        _drop(dt, "/device-tree/arm-io/pl031-rtc")
-    else:
-        dt.set("/device-tree/arm-io/pl031-rtc", "reg", struct.pack("<QQ", p.rtc_pa - ARM_IO_BASE, 0x1000))
+    # Without any clock IOKit waits for one for tens of seconds: a RAM page with the firmware's time stands in.
+    rtc = p.rtc_pa - ARM_IO_BASE if p.rtc_pa is not None else fx.u64(qb.FIX_PHYS, qb.RTC_PAGE_OFFSET - ARM_IO_BASE)
+    dt.set("/device-tree/arm-io/pl031-rtc", "reg", struct.pack("<QQ", rtc, 0x1000))
     for name in DROP_ARM_IO:
         _drop(dt, f"/device-tree/arm-io/{name}")
     _drop(dt, "/device-tree/port-virtual-1")

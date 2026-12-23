@@ -234,6 +234,20 @@ static void save_log(efi_file *root, const char16 *name) {
     if (st) out_status("writing the log file", st);
 }
 
+/* EFI_RUNTIME_SERVICES.GetTime (the first function after the 24-byte table header) in UTC seconds, 0 without a clock.
+ * macOS gets it as a PL031 (q8b_dt.py): without any clock it waits for one at boot, and its date is 1970. */
+static uint64_t firmware_time(void) {
+    typedef efi_status (*get_time_fn)(uint8_t *time, void *capabilities);
+    uint8_t t[16] = {0};
+    const efi_status st = (*(const get_time_fn *)((const uint8_t *)g_st->runtime_services + 24))(t, 0);
+    const uint64_t s = st ? 0 : mq8b_unix_time(t);
+    out("[Q8B] firmware clock: ");
+    if (st) out("none");
+    else out_dec(s);
+    out("\n");
+    return s;
+}
+
 /* The firmware's DTB configuration table, or NULL (*why says which) if there is none or it is no FDT. */
 /* The firmware's own DTB, remembered at its first lookup: a DTB installed later for qebspil (\malum\dsp.dtb)
  * replaces the table entry, but G5 and the census keep reading the firmware's. */
@@ -765,6 +779,7 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     rt.fb_width = fb_macos ? fb.width : 0;
     rt.fb_height = fb_macos ? fb.height : 0;
     rt.fb_depth = fb_macos ? fb.depth : 0;
+    rt.unix_time = firmware_time();
     mq8b_rt_set_nvme(&rt, nvme_count ? &nvme[0] : 0);
     mq8b_rt_set_eth(&rt, eth_present & 1u ? &eth[0] : 0, eth_present & 2u ? &eth[1] : 0);
     uint64_t apps_smmu = 0;
