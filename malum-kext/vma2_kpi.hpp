@@ -220,6 +220,8 @@ void kpi_IODelay(unsigned int microseconds);
 void kpi_IOSleep(unsigned int milliseconds);
 void *kpi_current_proc(void);             /* the calling thread's proc (no reference taken) */
 uint64_t kpi_proc_uniqueid(void *proc);   /* never reused while the system runs */
+void kpi_task_reference(malum::task_t task);
+void kpi_task_deallocate(malum::task_t task); /* drops a reference */
 uintptr_t kpi_ml_io_map(uint64_t phys_addr, uint64_t size);
 uintptr_t kpi_ml_static_ptovirt(uint64_t paddr); /* 0 outside XNU's static mapping */
 void *kpi_IOMallocData(size_t size);

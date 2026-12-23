@@ -21,7 +21,9 @@ inline constexpr IOOptionBits kIOMapWriteCombineCache = 0x400u;
 struct UcState {
     uint32_t client;
     uint32_t open;
-    task_t task; /* whose surfaces it may import; the client is closed before its task goes */
+    /* Whose surfaces it may import. Referenced while open: the connection's port can be sent to another process,
+     * and the client then outlives the process that opened it. */
+    task_t task;
 };
 static_assert(kUcStateOffset + sizeof(UcState) <= kUcInstanceSize);
 UcState &uc_state(void *self) noexcept {
@@ -143,7 +145,8 @@ uint64_t mem_phys(void *, uint64_t cookie, uint64_t off) noexcept {
     return kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md_of(cookie), off, &len, 0u);
 }
 
-/* The task of the call being served (set and used under the lock). */
+/* The task of the call being served (set and used under the lock); none if another process than the client's opener
+ * calls, which imports no surfaces in the opener's name. */
 task_t g_call_task;
 
 IOSurfaceRoot *surface_root() noexcept {
@@ -265,12 +268,16 @@ OSObject *no_alloc(const OSMetaClass *) noexcept { return nullptr; }
 void uc_close_client(void *self) noexcept {
     kpi_IOLockLock(g_lock);
     UcState &st = uc_state(self);
+    task_t task = nullptr;
     if (st.open) {
         const int rc = g_svc->close(st.client); /* the client is gone either way (a zombie until idle) */
         if (rc != a690svc::kOk) klog("[Q8B-GPU] client %u closed with %d (retired later)\n", st.client, rc);
         st.open = 0;
+        task = st.task;
+        st.task = nullptr;
     }
     kpi_IOLockUnlock(g_lock);
+    if (task) kpi_task_deallocate(task); /* may be the last one, which tears the task down: not under the lock */
 }
 
 void uc_dtor_d1(void *self) noexcept {
@@ -319,8 +326,12 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
     kpi_IOLockLock(g_lock);
     tick();
     const UcState &st = uc_state(self);
-    g_call_task = st.task; /* an import does not sleep, so no other call replaces it before its use */
+    /* an import does not sleep, so no other call replaces it before its use */
+    const uint64_t proc = selector == a690uc::kGemImport && st.open ? caller_proc() : 0;
+    const SlotOwner &owner = owner_of(st.client);
+    g_call_task = proc && owner.client == st.client && owner.proc == proc ? st.task : nullptr;
     const int rc = st.open ? a690uc::dispatch(*g_svc, st.client, c) : a690svc::kNoEnt;
+    g_call_task = nullptr;
     kpi_IOLockUnlock(g_lock);
     args->scalarOutputCount = c.nout;
     return IOReturn(a690uc::to_ioreturn(rc));
@@ -348,6 +359,7 @@ IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t ty
         /* no new client on a GPU whose reset failed (it stays stopped until a reboot) */
         const int orc = proc_banned(proc) || g_reset_failed ? a690svc::kIo : g_svc->open(client);
         if (orc == a690svc::kOk) {
+            kpi_task_reference(task);
             uc_state(mem) = UcState{client, 1u, task};
             owner_of(client) = SlotOwner{client, proc};
         }
