@@ -276,7 +276,24 @@ static void halves(void) {
         scene_check();
     }
 }
-/* Values that are the same at every vertex arrive exactly: one byte off, and a letter is scrambled */
+static void shapes(void) {
+    static const uint16_t index[] = {0, 4, 1, 5, 2, 6, 3, 7, 0, 4, 4, 5, 7, 6};
+    static const float shape[] = {1.75f, 0, 0, -1.75f, -0.875f, 0.875f, 0.125f, 0.125f, 0.125f, 0.125f, 1};
+    for (unsigned i = 0; i < 3; i++) {
+        simple(i ? i == 1 ? "shape, its inside" : "shape, both" : "shape, its rim", "v_shape", "f_shape", RGBA8, 2);
+        const uint32_t constants = memory(shape, sizeof shape), indices = memory(index, sizeof index);
+        for (unsigned k = 0; k < 2; k++) {
+            if (i < 2 && k != i) continue;
+            struct mfrp_draw *d = &s.draw[s.draws].d;
+            draw(4, 0, k ? 4 : 10)->vs.buffers[0].handle = constants;
+            d->indexed = 1;
+            d->index.handle = indices;
+            d->index.offset = k ? 20 : 0;
+        }
+        scene_check();
+    }
+}
+/* Places in memory that are made of values that were interpolated, and single bytes there */
 static void letters(void) {
     static struct { float x, y, w, h, first, row; } l[64];
     static uint8_t bytes[200000];
@@ -952,6 +969,7 @@ void scenes(void) {
     wide();
     halves();
     letters();
+    shapes();
     depth_and_stencil();
     vertex_fetch();
     sampling();

@@ -92,6 +92,30 @@ fragment half4 f_letter(LetterOut l [[stage_in]], const device uchar *bytes [[bu
     const float2 p = min(floor(l.in), float2(l.right, l.bottom));
     return half4(bytes[int(p.y * l.row + p.x + l.first)] / 255.0h);
 }
+/* The corners of a rectangle and of a smaller one inside it, from the index alone, as RenderBox makes them */
+struct Shape {
+    packed_float2 x, y, origin;
+    float inset[4];
+    float aspect;
+};
+struct ShapeOut {
+    float4 position [[position]];
+    float2 at;
+};
+vertex ShapeOut v_shape(constant Shape &s [[buffer(0)]], ushort v [[vertex_id]]) {
+    const ushort c = v & 3;
+    float2 p(c == 0 || c == 3 ? 0.0f : 1.0f, c > 1 ? 1.0f : 0.0f);
+    if (v > 3) {
+        const float4 inset(s.inset[0], s.inset[1], s.inset[2], s.inset[3]);
+        float2 by = select(float2(inset[c]), -float2(inset[c]), p > 0.5f);
+        by.x /= s.aspect;
+        p += by;
+    }
+    return {float4(fma(p.xx, float2(s.x), fma(p.yy, float2(s.y), float2(s.origin))), 0, 1), (p - 0.5f) * float2(s.aspect, 1)};
+}
+fragment float4 f_shape(ShapeOut in [[stage_in]]) {
+    return length(in.at) < 0.5f ? float4(in.at + 0.5f, 0, 1) : float4(0, 0, 1, 1);
+}
 /* Single bytes, read and written by neighbours at the same time */
 kernel void k_bytes(uint i [[thread_position_in_grid]], uint l [[thread_index_in_threadgroup]],
                     const device uchar *in [[buffer(0)]], device uchar *out [[buffer(1)]],
