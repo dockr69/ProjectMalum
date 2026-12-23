@@ -643,6 +643,18 @@ static void el2_setup_cpu(uint64_t cpu_id) {
     __asm__ volatile("msr cptr_el2, %0" :: "r"(0x33ffULL));
     __asm__ volatile("msr vpidr_el2, %0" :: "r"(midr));
     __asm__ volatile("msr vmpidr_el2, %0" :: "r"(0x80000000ULL | (cpu_id << CPU_AFF_SHIFT)));
+#ifdef TARGET_Q8B
+    /* EL1's TLB entries carry VTTBR_EL2.VMID even while HCR_EL2.VM = 0, and a broadcast TLBI only reaches cores with
+     * the sender's VMID. Reset leaves the register unknown and the firmware used it on the boot core: with different
+     * values the other cores keep reading through replaced mappings. One VMID for all, and no entries from before. */
+    uint64_t vttbr = 0;
+    __asm__ volatile("mrs %0, vttbr_el2" : "=r"(vttbr));
+    __asm__ volatile("msr vttbr_el2, xzr\n isb\n tlbi alle1\n dsb nsh\n isb" ::: "memory");
+    con_lock();
+    uart_puts("[Q8B-EL2] VTTBR_EL2 set to 0, cpu="); uart_hex(cpu_id);
+    uart_puts(" firmware left "); uart_hex(vttbr); uart_puts("\n");
+    con_unlock();
+#endif
 #ifdef TARGET_PI5
     /* Enable this core's banked GIC-400 PPI 27 (virtual timer), SGIs 0..15 and CPU interface. */
     volatile uint32_t *gicd = (volatile uint32_t *)GICD_BASE;

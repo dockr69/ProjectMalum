@@ -45,10 +45,10 @@ QEMU_SMMUV3 = 0x09050000  # QEMU hw/arm/virt.c base_memmap[VIRT_SMMU], with -M v
 QEMU_AFF1_VCPUS = 113  # q8b_dt.py profile qemu-aff1: vCPU 16n has MPIDR n << 8 for n = 0..7
 
 
-def qemu_ram_gib(min_phys: int) -> int:
-    """QEMU virt RAM starts at 1 GiB. Above min_phys it must hold the 0xBC000000-byte managed range, the
+def qemu_ram_gib(min_phys: int, mem_size: int = make_bundle.qb.DEFAULT_MEM_SIZE) -> int:
+    """QEMU virt RAM starts at 1 GiB. Above min_phys it must hold the managed range (mem_size), the
     32 MiB placement alignment and edk2's own allocations at the top of RAM (1 GiB of slack)."""
-    return max(4, (min_phys + 0x140000000 - 0x40000000 + (1 << 30) - 1) >> 30)
+    return max(4, (min_phys + mem_size + 0x44000000 + (1 << 30) - 1) >> 30)
 
 
 def nvme_args(image: Path | None) -> tuple[str, ...]:
@@ -283,6 +283,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                          "where the free DRAM lies above 4 GiB); QEMU gets enough RAM to reach it")
     ap.add_argument("--cpus", type=int, choices=range(1, 9), default=1, metavar="1..8",
                     help="QEMU -smp and the bundle's CPU count; above 1 exercises the stub's PSCI CPU_ON relay")
+    ap.add_argument("--mem-size", type=lambda s: int(s, 0), default=make_bundle.qb.DEFAULT_MEM_SIZE,
+                    help="RAM for XNU in bytes; QEMU gets enough to hold it")
     ap.add_argument("--aff1", action="store_true",
                     help="the board's MPIDR layout (CPU n = Aff1 n): QEMU gets 113 vCPUs, vCPU 16n being CPU n, and "
                          "the bundle uses profile qemu-aff1")
@@ -345,7 +347,7 @@ def bundle_kwargs(args: argparse.Namespace) -> dict:
     return dict(trustcache=make_bundle.trustcache_blob(args.trustcache, args.extra_bins),
                 profile="qemu-aff1" if args.aff1 else "qemu", console=args.console,
                 pauth_off=not args.keep_pauth,
-                cpus=args.cpus, gic_relay="force" if args.gic_relay else None,
+                cpus=args.cpus, mem_size=args.mem_size, gic_relay="force" if args.gic_relay else None,
                 pcie_smmu=f"bypass:{QEMU_SMMUV3:#x}" if args.smmuv3 else None,
                 kext=(lambda k: make_bundle.inject_q8b_kext(k, args.kc_ref or args.kernel, args.usb_loopback,
                                                             args.eth_crossover, args.usb_host))
@@ -379,7 +381,7 @@ def main() -> int:
         (esp / "malum" / "bundle.bin").write_bytes(bundle)
         qemu_smoke.TIMEOUT_S = args.timeout
         # edk2 passes its DTB, which gate G8 reads, only without ACPI: --gic-relay sees DS = 1, --ds0 nothing
-        qemu = dict(cpu=args.cpu, acpi=not args.gic_relay or args.ds0, mem=f"{qemu_ram_gib(args.min_phys)}G",
+        qemu = dict(cpu=args.cpu, acpi=not args.gic_relay or args.ds0, mem=f"{qemu_ram_gib(args.min_phys, args.mem_size)}G",
                     smp=QEMU_AFF1_VCPUS if args.aff1 else args.cpus,
                     extra=nvme_args(args.nvme) + (usb_host_args(work) if args.usb_host else ())
                     + (("-monitor", f"unix:{args.monitor},server,nowait") if args.monitor else ()),

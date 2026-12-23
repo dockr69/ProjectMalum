@@ -153,6 +153,8 @@ def main() -> None:
     ap.add_argument("--cmdline", default=CMDLINE)
     ap.add_argument("--cpus", type=int, choices=range(1, 9), default=1, metavar="1..8",
                     help="CPUs handed to XNU (default 1; more needs the stub's PSCI CPU_ON relay, Stage 2)")
+    ap.add_argument("--mem-size", type=lambda s: int(s, 0), default=qb.DEFAULT_MEM_SIZE,
+                    help="RAM for XNU in bytes (default %(default)#x); the loader needs one free range of this size")
     ap.add_argument("--watchdog", choices=("report", "disable", "none"),
                     help="APSS watchdog (gate G7): report (q8b default) prints its state, disable stops it")
     ap.add_argument("--gic-relay", choices=("off", "auto", "force"),
@@ -173,7 +175,8 @@ def main() -> None:
                        kernel=args.kernel.read_bytes(), stock_dt=args.dt.read_bytes(),
                        trustcache=trustcache_blob(args.trustcache, args.extra_bins), profile=args.profile,
                        console=args.console, root_dev=args.root_dev, extra_args=args.extra_args,
-                       cmdline=args.cmdline, cpus=args.cpus, gic_relay=args.gic_relay, usb_gadget=args.usb_gadget,
+                       cmdline=args.cmdline, cpus=args.cpus, mem_size=args.mem_size, gic_relay=args.gic_relay,
+                       usb_gadget=args.usb_gadget,
                        pcie_smmu=None if args.pcie_smmu is None else
                        "none" if args.pcie_smmu == "none" else f"{args.pcie_smmu}:{PCIE_SMMU:#x}",
                        kext=(lambda k: inject_q8b_kext(k, args.kc_ref or args.kernel)) if args.kext else None,
