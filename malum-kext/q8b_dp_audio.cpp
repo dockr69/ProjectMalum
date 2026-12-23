@@ -99,15 +99,15 @@ Result enable(const Bus &b, uint32_t channels, uint32_t lane_mbps) noexcept {
     return b.rd(b.ctx, kAudioCfg) & kAudioOn ? Result::kOk : Result::kNotHeld;
 }
 
-uint32_t rate_at_60hz(const Bus &b) noexcept {
+uint32_t rate_at(const Bus &b, uint32_t refresh_mhz) noexcept {
     const uint64_t m = b.rd(b.ctx, kMvid), n = b.rd(b.ctx, kNvid);
     const uint32_t total = b.rd(b.ctx, kTotal);
     const uint64_t pixels = uint64_t{total >> 16} * (total & 0xffff);
-    if (!m || !n || !pixels || m > 0xffffff || n > 0xffffff) return 0;  // both are 24-bit values
+    if (!refresh_mhz || !m || !n || !pixels || m > 0xffffff || n > 0xffffff) return 0;  // both are 24-bit values
     static constexpr uint32_t kRates[] = {1620, 2700, 5400, 8100};
     for (const uint32_t mbps : kRates) {
         const uint64_t mhz = m * mbps * 100'000'000u / n / pixels;  // link clock: 100 kHz per Mbit/s; in 1/1000 Hz
-        if (mhz >= 59'100 && mhz <= 60'900) return mbps;
+        if (mhz * 10 >= uint64_t{refresh_mhz} * 9 && mhz * 10 <= uint64_t{refresh_mhz} * 11) return mbps;
     }
     return 0;
 }
