@@ -14,6 +14,9 @@ LLVM_CONFIG="${LLVM_CONFIG:-/opt/homebrew/opt/llvm/bin/llvm-config}"
 M="$WORK/mesa" B="$WORK/build" G="$REPO/build/graphics/out"
 VK="$REPO/malum-vk" R="$REPO/malum-air2v3d/runtime"
 [ -f "$B/build.ninja" ] || { echo "no Turnip in $B: run malum-vk/turnip/build_air_probe.sh" >&2; exit 1; }
+# a tree patched before 0003 existed builds as well, but takes no IOSurface: the desktop would stay on the CPU
+grep -q drmMalumBoSize "$M/src/freedreno/vulkan/tu_knl_drm_msm.cc" ||
+    { echo "$M lacks patch 0003: run malum-vk/turnip/build_air_probe.sh" >&2; exit 1; }
 ninja -C "$B" src/freedreno/vulkan/libvulkan_freedreno.dylib > "$WORK/ninja.log" ||
     { tail -20 "$WORK/ninja.log" >&2; exit 1; }
 mkdir -p "$OUT"
