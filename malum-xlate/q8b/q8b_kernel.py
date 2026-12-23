@@ -230,6 +230,39 @@ def patch_reset_mpidr(img: bytearray, text_exec: tuple[int, int] = TEXT_EXEC) ->
     return LINK_BASE + sites[0] + 4
 
 
+# AppleVirtualPlatform's IOMemoryDescriptor::withPhysicalAddress(address, length, direction) calls for devices of
+# Apple's virtual machine at fixed addresses: the words before each `bl`
+AVP_FIXED_DEVICES = (
+    ("AppleVirtualPlatformUtilStorage::initialize (0x30010000)", (0x52A60020, 0x52800062)),
+    ("AppleVirtualPlatformARMPE::readDMAConfigRegister (0x4ffff8)", (0x0A190120, 0x93407D01, 0x52800062)),
+    ("AppleVirtualPlatformARMPE::readStringRegisters (0x400000)", (0x8A090300, 0x52800042)),
+)
+MOV_X0_0 = 0xD2800000  # mov x0, #0
+
+
+def patch_avp_fixed_devices(img: bytearray, text_exec: tuple[int, int] = TEXT_EXEC) -> list[int]:
+    """AppleVirtualPlatform reads three devices of Apple's virtual machine at fixed physical addresses, whatever the
+    device tree says. On the Pi 5 those are RAM; on the SC8280XP they are Qualcomm registers, and the first access
+    stops the SoC. Each caller handles a null descriptor, so the call becomes one. Returns the patched VAs; refuses
+    unless every site is unique."""
+    lo, size = text_exec
+    hi = lo + size
+    if not (0 <= lo <= hi <= len(img) and lo % 4 == 0):
+        raise ValueError("__TEXT_EXEC range lies outside the image")
+    calls = []
+    for name, words in AVP_FIXED_DEVICES:
+        sites = [at + 4 * len(words) for at in _find_words(img, words, lo, hi - 4 * len(words) - 8)]
+        # bl withPhysicalAddress; cbz x0, <failure path>
+        sites = [at for at in sites if struct.unpack_from("<I", img, at)[0] >> 26 == 0x25
+                 and struct.unpack_from("<I", img, at + 4)[0] & 0xFF00001F == 0xB4000000]
+        if len(sites) != 1:
+            raise ValueError(f"{name}: expected 1 site, found {len(sites)}")
+        calls.append(sites[0])
+    for at in calls:
+        struct.pack_into("<I", img, at, MOV_X0_0)
+    return [LINK_BASE + at for at in calls]
+
+
 MOV_W9_IGROUPR0 = 0x12AFC009  # mov w9, #0x81ffffff (GICR_IGROUPR0: INTIDs 25-30 Group 0)
 MOV_W9_ALL_GROUP1 = 0x12800009  # mov w9, #0xffffffff
 

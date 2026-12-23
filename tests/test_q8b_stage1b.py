@@ -167,7 +167,8 @@ class TestDeviceTree(unittest.TestCase):
 
         with mock.patch.object(make_bundle.qb, "build", fake_build), \
                 mock.patch.multiple(make_bundle.q8b_kernel, patch_pauth_off=mock.DEFAULT,
-                                    patch_reset_mpidr=mock.DEFAULT, patch_console_relay=mock.DEFAULT):
+                                    patch_reset_mpidr=mock.DEFAULT, patch_avp_fixed_devices=mock.DEFAULT,
+                                    patch_console_relay=mock.DEFAULT):
             common = dict(el2_elf=b"", el2_bin=b"", kernel=b"", stock_dt=stock_dt(), trustcache=b"",
                           profile="q8b", console="relay", mem_size=0xBC000000, random_seed=bytes(256))
             make_bundle.make_bundle(**common)
@@ -386,6 +387,37 @@ class TestPAuthOffPatch(unittest.TestCase):
         self.assertEqual(words[5], qk._movk_seq(1, qk.SCTLR_EL1_PAUTH)[2])
 
 
+class AvpFixedDevicesTests(unittest.TestCase):
+    """AppleVirtualPlatform's fixed device addresses, which are Qualcomm registers on the board."""
+    TEXT = (0x1000, 0x2000)
+    BL, CBZ = 0x940040B7, 0xB40011E0
+
+    def image(self) -> tuple[bytearray, list[int]]:
+        img, calls = bytearray(struct.pack("<I", qk.NOP) * 0x1000), []
+        for i, (_, words) in enumerate(qk.AVP_FIXED_DEVICES):
+            at = 0x1400 + 0x100 * i
+            struct.pack_into(f"<{len(words) + 2}I", img, at, *words, self.BL, self.CBZ)
+            calls.append(at + 4 * len(words))
+        return img, calls
+
+    def test_each_call_becomes_a_null_descriptor(self) -> None:
+        img, calls = self.image()
+        self.assertEqual(qk.patch_avp_fixed_devices(img, self.TEXT), [qk.LINK_BASE + at for at in calls])
+        for at in calls:
+            self.assertEqual(struct.unpack_from("<2I", img, at), (0xD2800000, self.CBZ))
+
+    def test_refusals_leave_the_image_unchanged(self) -> None:
+        for what, offset, word in (("no call", 0, qk.NOP), ("result not checked", 4, qk.NOP)):
+            for call in range(3):
+                with self.subTest(what, call=call):
+                    img, calls = self.image()
+                    struct.pack_into("<I", img, calls[call] + offset, word)
+                    before = bytes(img)
+                    with self.assertRaises(ValueError):
+                        qk.patch_avp_fixed_devices(img, self.TEXT)
+                    self.assertEqual(bytes(img), before)
+
+
 class TestResetMpidrPatch(unittest.TestCase):
     TEXT = (0x1000, 0x2000)
 
@@ -474,6 +506,7 @@ class TestMakeBundleKext(unittest.TestCase):
 
         with mock.patch.object(mb.q8b_kernel, "patch_pauth_off", patch("pauth")), \
                 mock.patch.object(mb.q8b_kernel, "patch_reset_mpidr", patch("mpidr")), \
+                mock.patch.object(mb.q8b_kernel, "patch_avp_fixed_devices", patch("avp")), \
                 mock.patch.object(mb.q8b_kernel, "patch_console_relay", patch("relay")), \
                 mock.patch.object(mb.qb, "build", lambda **kw: captured.update(kw) or b""):
             mb.make_bundle(el2_elf=b"", el2_bin=b"", kernel=b"\0" * 16, stock_dt=b"", trustcache=b"",
