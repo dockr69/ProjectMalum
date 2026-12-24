@@ -1,7 +1,6 @@
 /* Samples every CPU's idle time and feeds the governor, on a thread of its own; see q8b_cpufreq.hpp. */
 #include "q8b_cpufreq_kext.hpp"
 #include "q8b_cpufreq.hpp"
-#include "vma2_kpi.hpp"
 
 namespace malum::q8b_cpufreq_kext {
 

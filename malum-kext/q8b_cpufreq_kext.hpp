@@ -2,7 +2,7 @@
 /* The Q8B's CPU clock governor in the kernel (q8b_cpufreq.hpp). Boot-arg malum_cpufreq=0: the clocks stay as the
  * firmware left them. */
 
-class MmioRegion;
+#include "vma2_kpi.hpp"
 
 namespace malum::q8b_cpufreq_kext {
 
