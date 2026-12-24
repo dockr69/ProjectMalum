@@ -5,6 +5,9 @@
 
 #include "iomfb_pi5.hpp"
 #include "vma2_kpi.hpp"
+#ifdef MALUM_Q8B
+#include "iomfb_pace.hpp"
+#endif
 
 namespace malum::display::iomfb {
 
@@ -757,6 +760,42 @@ bool clean_queue_gated(void *self) noexcept {
     return at<void *>(self, off::kQueueFirst) != nullptr;
 }
 
+#ifdef MALUM_Q8B
+struct TimerOs {
+    IOLock *mutex;
+    void lock() noexcept { kpi_IOLockLock(mutex); }
+    void unlock() noexcept { kpi_IOLockUnlock(mutex); }
+    void sleep(void *channel) noexcept { (void)kpi_IOLockSleep(mutex, channel, kThreadUnint); }
+    void wake(void *channel) noexcept { kpi_IOLockWakeup(mutex, channel, true); }
+    void wait_until(uint64_t us) noexcept {
+        const uint64_t now = now_usec();
+        if (now + 1000u <= us) kpi_IOSleep(static_cast<unsigned int>((us - now) / 1000u));
+        const uint64_t after = now_usec();
+        if (after < us) udelay(static_cast<uint32_t>(us - after));
+    }
+};
+SwapTimer<TimerOs> g_timer{};
+bool g_timer_runs;
+
+/* The client has drawn the picture itself, there is only its tick to wait for: SwapEnd does not wait with the gate
+ * held, which kept WindowServer from beginning the next picture. */
+bool show_later(void *self, void *req) noexcept {
+    if (!g_timer_runs || !__atomic_load_n(&g_client_draws, __ATOMIC_RELAXED)) return false;
+    const uint64_t at_us = next_tick(g_last_frame_us, g_period_us, now_usec());
+    if (!at_us) return false;
+    const uint8_t updates = at<uint8_t>(req, off::kLayerUpdates);
+    if (IOSurface *s = (updates & 1u) ? at<IOSurface *>(req, off::kLayer0Surface) : nullptr) set_layer0(s);
+    if (updates & 2u)
+        set_cursor(at<IOSurface *>(req, off::kCursorSurface), read_s32(req, off::kCursorX),
+                   read_s32(req, off::kCursorY));
+    ++g_swaps;
+    ++g_window_swaps;
+    g_last_frame_us = at_us;
+    g_timer.arm(req, at_us);
+    return true;
+}
+#endif
+
 /* Take queued swaps one at a time; each is drawn and completed before the next (AppleParavirtDisplay completes
  * asynchronously from its host's vsync interrupt and then calls swap_begin_gated again; here the vsync wait is
  * inside program_swap, so the loop does the same work in order). */
@@ -776,6 +815,9 @@ void mfb_swap_begin_gated(void *self) noexcept {
         *prev_next = next;
 
         if ((at<uint32_t>(req, off::kSwapStatus) & ~8u) == 0u) {
+#ifdef MALUM_Q8B
+            if (show_later(self, req)) return; /* it stays the current swap until swap_shown_gated */
+#endif
             program_swap(self, req);
             vcall<void>(self, kpi::kSlotMfbSwapCompleteGated);
         } else {
@@ -783,6 +825,23 @@ void mfb_swap_begin_gated(void *self) noexcept {
         }
     }
 }
+
+#ifdef MALUM_Q8B
+IOReturn swap_shown_gated(OSObject *self, void *req, void *, void *, void *) noexcept {
+    if (at<void *>(self, off::kCurrentSwap) != req) return kIOReturnSuccess;
+    kpi_IOMFBLegacy_note_vbl_ISR(self, g_period_ns);
+    vcall<void>(self, kpi::kSlotMfbSwapCompleteGated);
+    mfb_swap_begin_gated(self);
+    return kIOReturnSuccess;
+}
+void timer_thread(void *) noexcept {
+    for (;;) {
+        void *const req = g_timer.next();
+        kpi_IOWorkLoop_runAction(vcall<void *>(g_self, kpi::kSlotGetWorkLoop), swap_shown_gated,
+                                 static_cast<OSObject *>(g_self), req, nullptr, nullptr, nullptr);
+    }
+}
+#endif
 
 IOReturn mfb_do_power_state_change_gated(void *self) noexcept {
     const bool desired =
@@ -1161,6 +1220,12 @@ IOService *start(IOService *provider, const Scanout &scanout) noexcept {
         klog("[MALUM-IOMFB] attach to provider failed\n");
         return nullptr;
     }
+#ifdef MALUM_Q8B
+    uint32_t swap_async = 1u;
+    (void)kpi_PE_parse_boot_argn("malum_swap_async", &swap_async, sizeof(swap_async));
+    g_timer.os.mutex = swap_async ? kpi_IOLockAlloc() : nullptr;
+    g_timer_runs = g_timer.os.mutex && kpi_IOCreateThread(timer_thread, nullptr) != nullptr;
+#endif
     (void)kpi_IOCreateThread(start_thread, nullptr);
     klog("[MALUM-IOMFB] MalumHDMIFramebuffer created (%ux%u stride %u), starting\n", g_out.width,
          g_out.height, g_out.stride);

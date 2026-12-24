@@ -86,6 +86,22 @@ class TestA690Vm(unittest.TestCase):
                         "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "gpu_a690_vm.cpp"], check=True)
 
 
+class TestSwapPace(unittest.TestCase):
+    """A swap waits for its tick on the timer's thread, not with the display's gate held."""
+
+    def test_scenarios(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "iomfb_pace"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, TESTS / "iomfb_pace_driver.cpp", "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 7, r.stdout)
+
+
 class TestA690Queue(unittest.TestCase):
     """P3: submissions from two clients through the kernel ring against a fake CP."""
 
