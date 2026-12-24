@@ -76,9 +76,19 @@ def wifi_probe_level(cmdline: str) -> int:
     return 0
 
 
+def wifi_level(cmdline: str) -> int:
+    """How much the kext needs of the MT7925 hand-over: the probe's level, and everything for the driver."""
+    for a in cmdline.split():
+        if a.startswith("malum_q8b_wifi="):
+            if a == "malum_q8b_wifi=1":
+                return 8
+            break
+    return wifi_probe_level(cmdline)
+
+
 def wants_wifi(cmdline: str) -> bool:
-    """True if the boot-args ask for the MT7925 probe: then the DT gets /chosen/malum-wifi and the loader the fixups."""
-    return wifi_probe_level(cmdline) > 0
+    """True if the boot-args ask for the MT7925: then the DT gets /chosen/malum-wifi and the loader the fixups."""
+    return wifi_level(cmdline) > 0
 
 
 def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: bytes, trustcache: bytes,
@@ -130,7 +140,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
         return q8b_dt.build_dt(stock_dt, profile, console=console, mem_size=mem_size, tc_offset=tc_offset,
                                tc_size=tc_size, cpus=cpus, rd_offset=rd_offset, rd_size=rd_size,
                                random_seed=random_seed, usb_gadget=gadget, root_matching=root_dev == "system",
-                               gpu_fw=fw, wifi=wifi_probe_level(cmdline), audio_buffer=hdmi_audio, bt_fw=bt_fw,
+                               gpu_fw=fw, wifi=wifi_level(cmdline), audio_buffer=hdmi_audio, bt_fw=bt_fw,
                                wifi_fw=wifi_fw)
 
     return qb.build(el2_elf=el2_elf, el2_bin=el2_bin, kernel=bytes(img), entry_offset=ENTRY_OFFSET,

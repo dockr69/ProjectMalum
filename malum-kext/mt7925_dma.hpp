@@ -47,7 +47,7 @@ struct Dev {
     Io io;
     Pool pool;
     Ring wm, fwdl, data_tx, rx_mcu, rx_data;
-    uint8_t seq;
+    uint8_t seq, scan_seq;
 };
 
 /* Resets the Wi-Fi subsystem and waits for it to come back (Linux mt792x_wfsys_reset). */

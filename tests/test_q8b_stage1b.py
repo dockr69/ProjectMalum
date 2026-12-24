@@ -220,6 +220,15 @@ class TestDeviceTree(unittest.TestCase):
             with self.subTest(args):
                 self.assertEqual(make_bundle.wants_wifi(f"serial=3 {args}"), want)
 
+    def test_the_wifi_driver_switch_brings_everything_the_card_needs(self) -> None:
+        import make_bundle
+        for args, want in (("", 0), ("malum_q8b_wifi=0", 0), ("malum_q8b_wifi=1", 8),
+                           ("malum_q8b_wifi=1 malum_wifi_probe=2", 8), ("malum_wifi_probe=3", 3),
+                           ("malum_wifi=native", 0)):
+            with self.subTest(args):
+                self.assertEqual(make_bundle.wifi_level(f"serial=3 {args}"), want)
+                self.assertEqual(make_bundle.wants_wifi(f"serial=3 {args}"), want > 0)
+
     def test_dt_has_wifi_dma_memory_from_probe_4(self) -> None:
         node = "/device-tree/chosen/malum-wifi"
         for level in (1, 3):

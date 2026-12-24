@@ -32,6 +32,8 @@ enum class Err : uint8_t {
     kPatchRefused,
     kNotReady,        /* the firmware did not report itself running */
     kNoCapability,
+    kMcuRefused,      /* the MCU answered a command with an error status */
+    kBadClc,          /* the CLC tables of the RAM code file do not hold together */
 };
 const char *err_name(Err e) noexcept;
 

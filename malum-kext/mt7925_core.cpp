@@ -127,6 +127,8 @@ const char *err_name(Err e) noexcept {
     case Err::kPatchRefused: return "patch refused";
     case Err::kNotReady: return "firmware not running";
     case Err::kNoCapability: return "no capability data";
+    case Err::kMcuRefused: return "the MCU refused the command";
+    case Err::kBadClc: return "bad CLC table";
     }
     return "unknown";
 }
