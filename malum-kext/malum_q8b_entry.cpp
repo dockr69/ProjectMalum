@@ -3,6 +3,7 @@
  * (malum-xlate/q8b/make_bundle.py --kext), then always proceeds into _IOFindBSDRoot.
  */
 
+#include "bt_port_q8b.hpp"
 #include "display_q8b.hpp"
 #include "eth_q8b.hpp"
 #include "eth_tc956x.hpp"
@@ -41,7 +42,8 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             const bool classes = malum::nvme_q8b::register_classes() &&
                                  malum::display_q8b::register_classes() &&
                                  malum::usbdev_q8b::register_classes() &&
-                                 malum::eth_q8b::register_classes();
+                                 malum::eth_q8b::register_classes() &&
+                                 malum::bt::q8b::register_port(); /* nothing without malum_bt=1 */
             malum::klog("[MALUM-Q8B] OSMetaClasses registered (ok=%u)\n", classes ? 1u : 0u);
             malum::klog("[MALUM-Q8B] Stage 3a: GOP framebuffer display...\n");
             const bool display = malum::display_q8b::register_display();
@@ -64,6 +66,8 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
 #endif
             /* USB host on the multiport DWC3 (USB-A ports): board only with malum_usb_host=1 for now */
             const bool usb_host = malum::usb_host_q8b::start();
+            /* Bluetooth: the controller half calls malum::bt::q8b::connect() (bt_port_q8b.hpp) from here on;
+             * until then there is no port and nothing is hidden from bluetoothd. */
             (void)malum::q8b_audio::start_if_requested(display); /* silent without malum_q8b_audio=1 */
             /* NVMe write cache and xHCI DMA stopped before PSCI off/reset (halt/restart action) */
             (void)malum::shutdown_q8b::register_quiesce();
