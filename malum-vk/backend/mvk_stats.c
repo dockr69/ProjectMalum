@@ -1,7 +1,8 @@
 /* What the back end's work costs, and the switches to measure it on the board: words in /private/tmp/malum_vk.
  *   stats   every 5 s two lines in the log: passes, draws, jobs, time waited for the GPU, memory copied and flushed;
  *           the time to encode passes, and the plug-in's CPU clears and presents
- *   whole   loaded targets are copied whole again, not only where the scissors reach (to compare) */
+ *   whole   loaded targets are copied whole again, not only where the scissors reach (to compare)
+ *   flushwhole  the CPU's caches of all of a surface are flushed around each job, not only the bytes it uses */
 #include "mvk.h"
 #include "../../malum-metal/switch_file.h"
 #include <fcntl.h>
@@ -14,7 +15,8 @@ struct mvk_stats mvk_stats;
 static struct {
     pthread_mutex_t lock;
     uint64_t looked, logged; /* ns */
-    bool stats, whole;
+    bool stats;
+    char text[MALUM_SWITCH_BYTES];
     struct mvk_stats last;
 } state = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
@@ -42,11 +44,11 @@ static void look(uint64_t now) {
     if (!due) return;
     char text[MALUM_SWITCH_BYTES];
     mvk_switch_read("/private/tmp/malum_vk", text, sizeof text);
-    const bool stats = malum_switch_word(text, "stats"), whole = malum_switch_word(text, "whole");
+    const bool stats = malum_switch_word(text, "stats");
     pthread_mutex_lock(&state.lock);
     if (stats && !state.stats) state.logged = now, state.last = mvk_stats;
     state.stats = stats;
-    state.whole = whole;
+    memcpy(state.text, text, sizeof state.text);
     pthread_mutex_unlock(&state.lock);
 }
 bool mvk_stats_on(void) {
@@ -61,12 +63,15 @@ void mvk_stall(const char *what, uint64_t ns, bool gap) {
         os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s: stall: %{public}s %.0f ms", getprogname(), what,
                (double)ns / 1e6);
 }
-bool mvk_copies_whole(void) {
+bool mvk_switched(const char *word) {
     look(mvk_now());
     pthread_mutex_lock(&state.lock);
-    const bool whole = state.whole;
+    const bool on = malum_switch_word(state.text, word);
     pthread_mutex_unlock(&state.lock);
-    return whole;
+    return on;
+}
+bool mvk_copies_whole(void) {
+    return mvk_switched("whole");
 }
 void mvk_stats_report(void) {
     const uint64_t now = mvk_now();

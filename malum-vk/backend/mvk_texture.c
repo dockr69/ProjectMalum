@@ -115,6 +115,29 @@ static bool fits(const struct mfcs_texture *t, const struct mvk_format *f, uint6
     }
     return true;
 }
+bool mvk_image_range(const struct mfcs_texture *t, const struct mvk_bo *bo, uint64_t *lo, uint64_t *hi) {
+    const struct mvk_format *f = mvk_format(t->pixel_format);
+    uint64_t base;
+    if (!f || !mvk_bo_at(bo, t->va, &base) || !fits(t, f, base, bo->size, NULL, 0)) return false;
+    *lo = UINT64_MAX, *hi = 0;
+    for (unsigned l = 0; l < at_least_one(t->levels); l++) {
+        const uint64_t offset = base + (l ? t->level_offset[l] : t->offset),
+                       pitch = l ? t->level_pitch[l] : t->pitch,
+                       rows = (level_size(t->height, l) + f->block - 1) / f->block,
+                       layers = is_3d(t) ? level_size(at_least_one(t->layers), l) : at_least_one(t->layers);
+        /* a stencil plane ends with its rows, after all of the depth plane */
+        const uint64_t end = offset + pitch * rows * layers;
+        if (offset < *lo) *lo = offset;
+        if (end > *hi) *hi = end;
+    }
+    if (*hi > bo->size) *hi = bo->size;
+    return true;
+}
+void mvk_use_rows(struct mvk_use *u, const struct mvk_image *i, const uint32_t *box, bool written) {
+    const uint64_t first = i->base + i->t.offset, pitch = i->t.pitch;
+    const uint32_t y0 = box ? box[1] : 0, y1 = box ? box[3] : i->t.height;
+    if (y0 < y1 && (!box || box[0] < box[2])) mvk_use_range(u, i->buffer, first + pitch * y0, first + pitch * y1, written);
+}
 static bool same_memory(const struct mfcs_texture *a, const struct mfcs_texture *b) {
     return a->handle == b->handle && a->va == b->va && a->offset == b->offset &&
            a->pixel_format == b->pixel_format && a->width == b->width && a->height == b->height &&
@@ -128,7 +151,7 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
                                 size_t err_size) {
 #define FAIL(...) return mvk_fail(err, err_size, __VA_ARGS__), NULL
     struct mvk_bo bo;
-    if (!mvk_use_bo(u, t->handle, &bo)) FAIL("texture without a buffer (%u)", t->handle);
+    if (!mvk_use_memory(u, t->handle, &bo)) FAIL("texture without a buffer (%u)", t->handle);
     for (struct mvk_image *i = list->first; i; i = i->next)
         if (i->buffer == bo.buffer && same_memory(&i->t, t) && (i->usage & usage) == usage) return i;
     const struct mvk_format *f = mvk_format(t->pixel_format);
@@ -149,6 +172,11 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     uint64_t base;
     if (!mvk_bo_at(&bo, t->va, &base)) FAIL("texture of %u x %u: not at its address", t->width, t->height);
     if (!fits(t, f, base, bo.size, err, err_size)) return NULL;
+    /* a target's pass says what of it it uses */
+    const bool sampled = !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+    uint64_t lo = 0, hi = bo.size;
+    mvk_image_range(t, &bo, &lo, &hi);
+    if (sampled) mvk_use_range(u, bo.buffer, lo, hi, storage);
     const uint32_t layers = is_3d(t) ? 1 : at_least_one(t->layers);
     const bool cube = t->kind == MFCS_TEX_CUBE || t->kind == MFCS_TEX_CUBE_ARRAY;
     const bool one = t->kind == MFCS_TEX_1D || t->kind == MFCS_TEX_1D_ARRAY;

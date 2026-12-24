@@ -554,6 +554,67 @@ static void switch_file(void) {
     expect(!text[0], "a directory is not read");
     unlink(file), unlink(fifo), unlink(link), rmdir(dir);
 }
+static struct mfrp_pipeline *plain_pipeline(const char *vs, const char *fs) {
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = vs, .fs_name = fs, .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(vs, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(fs, &pd.fs_size);
+    if (!strcmp(vs, "v_plain")) {
+        pd.has_vertex_desc = 1;
+        pd.attr[0] = (struct mfrp_vertex_attr){31, 1, 0};
+        pd.attr[1] = (struct mfrp_vertex_attr){31, 1, 16};
+        pd.layout[1] = (struct mfrp_vertex_layout){32, 1, 1};
+    }
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    return mfrp_pipeline_create(&pd, why, sizeof why);
+}
+static uint32_t colour(float r, float g, float b) {
+    const float corner[4][8] = {{-1, -1, 0, 1, r, g, b, 1},
+                                {1, -1, 0, 1, r, g, b, 1},
+                                {-1, 1, 0, 1, r, g, b, 1},
+                                {1, 1, 0, 1, r, g, b, 1}};
+    const uint32_t h = mvk_bo_create(sizeof corner);
+    struct mvk_bo bo;
+    if (mvk_bo_get(h, &bo)) memcpy(bo.map, corner, sizeof corner);
+    return h;
+}
+/* The CPU's caches of a surface are flushed for the rows a pass uses, before and after it. */
+static void flushed_rows(void) {
+    enum { SIDE = 64, PITCH = 4 * SIDE };
+    const uint32_t id = test_surface(SIDE, SIDE), h = id ? mvk_bo_import(id) : 0, red = colour(1, 0, 0);
+    struct mfrp_pipeline *quad = plain_pipeline("v_plain", "f_color");
+    expect(h && quad, "a surface as a buffer");
+    for (unsigned on = 0; on < 1 && h && quad; on++) {
+        struct mfrp_ticket t = {0};
+        char why[300] = "";
+        const struct mfrp_pass_desc d = {.width = SIDE, .height = SIDE,
+                                         .color[0] = {.pixel_format = 80, .handle = h, .width = SIDE,
+                                                      .height = SIDE, .pitch = PITCH, .load = 1, .store = 1}};
+        const uint64_t before = mvk_stats.flushed;
+        for (unsigned k = 0; k < 2; k++) { /* rows 8 to 16, then 16 to 24 */
+            struct mfrp_pass *p = mfrp_pass_begin(&d, why, sizeof why);
+            struct mfrp_draw_state st = {.pipeline = quad, .viewport = {0, 0, SIDE, SIDE, 0, 1},
+                                         .depth_compare = 7, .has_scissor = 1, .scissor = {0, 8 + 8 * k, SIDE, 8}};
+            st.vs.buffers[1].handle = red;
+            const struct mfrp_draw dr = {.primitive = 4, .vertex_count = 4, .instance_count = 1};
+            expect(p && mfrp_draw(p, &st, &dr, why, sizeof why), "a draw into the surface");
+            if (p) mfrp_enqueue(p, &t);
+            expect(p && mfrp_pass_end(p, NULL, why, sizeof why), "a pass into the surface");
+        }
+        expect(mfrp_finish(&t), "it ran");
+        /* unbatched: each pass its rows, before and after; batched: once the rows of both */
+        expect(mvk_stats.flushed - before == 2 * 16 * PITCH,
+               on ? "batched, the rows of both passes are flushed once" : "only the rows drawn are flushed");
+        const uint32_t *pixel = test_surface_memory();
+        expect(pixel[SIDE * 8] == 0xffff0000u && pixel[SIDE * 23 + 63] == 0xffff0000u && !pixel[SIDE * 7] &&
+                   !pixel[SIDE * 24],
+               "what was drawn is in the surface");
+    }
+    mvk_bo_release(h), mvk_bo_release(red);
+    mfrp_pipeline_destroy(quad);
+}
 /* The helper's pointer file: only a whole one of the right owner is believed, and only while it lives. */
 static void pointer_write(const char *path, uint32_t seq, int32_t x, uint32_t pixel, size_t cut) {
     struct {
@@ -596,6 +657,7 @@ static void pointer_file(void) {
 }
 unsigned checks(void) {
     pointer_file();
+    flushed_rows();
     switch_file();
     copied();
     pools_reused();

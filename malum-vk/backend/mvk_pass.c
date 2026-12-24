@@ -172,6 +172,7 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
             p->zs = mvk_image_get(&p->targets, &p->use, copy, &t, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                                   keep && !p->boxed_zs, err, err_size);
             if (!p->zs) return false;
+            mvk_use_range(&p->use, p->zs->buffer, 0, UINT64_MAX, true);
             p->zs_view = mvk_image_view(&p->use, p->zs, MF_AIR_TEX_2D, 0);
             if (!p->zs_view) return mvk_fail(err, err_size, "no memory for the depth attachment");
         }
@@ -204,8 +205,13 @@ static void end_segment(struct mfrp_pass *p, bool last) {
     mvk_barrier(copy);
     mvk_barrier(draw);
     for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
-        if (p->color[i] && (!last || d->color[i].store))
-            MVK_COUNT(target_out, mvk_image_store(draw, p->color[i], p->boxed_color[i] ? p->box : NULL));
+        if (p->color[i]) {
+            /* what is read of the target, and written: the rows of the box */
+            const uint32_t *box = p->boxed_color[i] ? p->box : NULL;
+            const bool stored = !last || d->color[i].store;
+            mvk_use_rows(&p->use, p->color[i], box, stored);
+            if (stored) MVK_COUNT(target_out, mvk_image_store(draw, p->color[i], box));
+        }
     const bool z = d->depth.handle && d->depth.store, s = d->stencil.handle && d->stencil.store;
     if (p->zs && (!last || z || s))
         MVK_COUNT(target_out, mvk_image_store(draw, p->zs, p->boxed_zs ? p->box : NULL));

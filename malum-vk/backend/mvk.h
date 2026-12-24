@@ -103,6 +103,7 @@ static inline bool mvk_stalled(uint64_t ns, bool gap) {
 }
 void mvk_stall(const char *what, uint64_t ns, bool gap); /* logs it if it is one and 'stats' is set */
 bool mvk_copies_whole(void);
+bool mvk_switched(const char *word); /* the switch file has it */
 /* 'text': what is in the switch file at 'path', empty unless it is a regular file of root or of this user */
 void mvk_switch_read(const char *path, char *text, size_t size);
 
@@ -143,7 +144,7 @@ struct mvk_use {
         VkQueryPool queries;
     } *objects;
     VkDescriptorPool sets;  /* the newest pool */
-    struct mvk_hold *holds; /* the buffers, whatever their handles name by now */
+    struct mvk_hold *holds; /* the buffers, whatever their handles name by now, and the bytes used */
     struct mvk_late {
         struct mvk_late *next;
         const void *from;
@@ -161,6 +162,11 @@ void mvk_memory_put(VkDeviceMemory memory, uint64_t size, uint32_t type); /* the
 struct mvk_object *mvk_use_object(struct mvk_use *u);
 /* A buffer for commands: every one they name must come from here. false: no such buffer, or no memory */
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
+/* mvk_use_bo counts all of the buffer as read and written, for the CPU's caches. This one counts nothing: say what
+ * with mvk_use_range. */
+bool mvk_use_memory(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
+void mvk_use_range(struct mvk_use *u, VkBuffer buffer, uint64_t lo, uint64_t hi, bool written);
+bool mvk_use_holds(const struct mvk_use *u, uint32_t handle);
 /* The same for the buffer that has the byte at 'address' */
 bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo);
 /* Where in the buffer 'va' is: what is in a heap has the heap's handle and an address of its own. 0: at byte 0.
@@ -183,6 +189,9 @@ void mvk_sets_put(VkDescriptorPool pool);
 void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_t *offset);
 /* Ends the command buffers, which use what 'u' holds, runs them in order, and waits. */
 bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size);
+/* The same for command buffers that use what several hold */
+bool mvk_run_many(struct mvk_use **u, uint32_t uses, VkCommandBuffer *cb, uint32_t count, char *err,
+                  size_t err_size);
 /* Everything before is done and seen by everything after. */
 void mvk_barrier(VkCommandBuffer cb);
 
@@ -234,6 +243,10 @@ VkImageView mvk_image_view(struct mvk_use *u, const struct mvk_image *i, unsigne
  * nothing. Both return the bytes copied. */
 uint64_t mvk_image_load(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box);
 uint64_t mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box);
+/* The bytes [lo, hi) of the buffer that the texture is in; false: not all of it */
+bool mvk_image_range(const struct mfcs_texture *t, const struct mvk_bo *bo, uint64_t *lo, uint64_t *hi);
+/* A pass uses the rows of the box (x0, y0, x1, y1) of a target of one level, NULL: all of it; for the CPU's caches */
+void mvk_use_rows(struct mvk_use *u, const struct mvk_image *i, const uint32_t *box, bool written);
 void mvk_images_drop(struct mvk_images *l); /* forgets them; the objects are the mvk_use's */
 VkSampler mvk_sampler(const struct mfcs_sampler *s, bool compare); /* compare: for sample_compare */
 struct mfcs_sampler mvk_inline_sampler(uint64_t bits);             /* AIR's packed constexpr sampler */
