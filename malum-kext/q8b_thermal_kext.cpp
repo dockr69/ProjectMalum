@@ -5,6 +5,7 @@
  * Each poll also sets the fan speed (q8b_fan_kext.cpp).
  * Boot-args: malum_thermal=0 turns it off; malum_thermal_crit=<C> lowers the limit (40..105, to test the path).
  */
+#include "q8b_cpufreq_kext.hpp"
 #include "q8b_fan_kext.hpp"
 #include "q8b_thermal.hpp"
 #include "q8b_thermal_kext.hpp"
@@ -85,7 +86,9 @@ bool start() noexcept {
     report_cpu(kBus);
     g_crit = crit_from_bootarg(crit);
     if (g_guard.start(kBus, g_crit) == 0u) return false;
-    return kpi_IOCreateThread(run, nullptr) != nullptr;
+    if (kpi_IOCreateThread(run, nullptr) == nullptr) return false;
+    if (g_maps.epss[0].valid() && g_maps.epss[1].valid()) q8b_cpufreq_kext::start(g_maps.epss);
+    return true;
 }
 
 } // namespace malum::q8b_thermal_kext

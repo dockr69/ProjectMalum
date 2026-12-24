@@ -156,6 +156,7 @@ These are the kext's defaults. Your packed image can already set some, like `mal
 | `malum_q8b_dp_rate` | `0` | Q8B kext only, with `malum_q8b_audio=1`: the DisplayPort lane rate in Mbit/s (`1620`, `2700`, `5400`, `8100`) for the audio packets, when the one inferred from the video mode is wrong, for example with a 30 Hz picture. `0`: inferred. |
 | `malum_thermal` | `1` | Q8B: `0` turns off the tsens thermal guard (QEMU profiles set it; the board has no other protection). |
 | `malum_thermal_crit` | `105` | Q8B: power-off limit in °C for the thermal guard, clamped to 40..105 (40 = board test of the power-off). |
+| `malum_cpufreq` | `1` | Q8B: `0` leaves the CPU clocks as the firmware set them (always at the top). On, both clock domains follow the load, from about 1 GHz to the top. Needs the thermal guard. |
 | `malum_fan` | `1` | Q8B: `0` leaves the fan's PMIC PWM channel alone (the fan keeps what the firmware set). The fan is also left alone when the ADSP has booted, when anything read is unexpected, or with `malum_thermal=0` ([research note](../docs/research/2026-12-23-q8b-fan.md)). |
 | `malum_fan_pct` | curve | Q8B: hold the fan at this speed in percent (30..100). An unreadable sensor or the critical temperature still means 100. |
 | `malum_usb_host` | `0` | Q8B: `1` starts the xHCI host on the multiport DWC3 (USB-A ports) after the GDSC/clock/SMMU preflight. |
