@@ -16,6 +16,7 @@ static bool scan(struct nir_builder *b, nir_intrinsic_instr *i, void *stage) {
     (void)b;
     struct mvk_stage *s = stage;
     const bool load = i->intrinsic == nir_intrinsic_load_ubo;
+    s->stores |= i->intrinsic == nir_intrinsic_store_ssbo;
     if ((i->intrinsic != nir_intrinsic_image_store && !load) || !nir_src_is_const(i->src[0])) return false;
     const uint64_t slot = nir_src_as_uint(i->src[0]);
     if (!load) {

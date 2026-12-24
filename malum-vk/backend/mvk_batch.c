@@ -13,7 +13,7 @@
 #include "mvk.h"
 #include <dlfcn.h>
 
-enum { PENDING = 16, IMAGES = 64, DONE = 4 * PENDING };
+enum { PENDING = 16, IMAGES = 64, DONE = 4 * PENDING, WRITTEN = 4 };
 
 /* x0, y0, x1, y1; empty: x0 >= x1 */
 struct mvk_kept {
@@ -31,6 +31,13 @@ struct pending {
     uint32_t count;
     struct mfrp_ticket *ticket;
     struct mfrp_output output; /* reported as drawn once the job has run */
+    /* what a kernel writes; what passes write is in the kept images */
+    struct {
+        VkBuffer buffer;
+        void *surface;
+        uint64_t size, lo, hi;
+    } wrote[WRITTEN];
+    uint32_t nwrote;
 };
 static struct {
     pthread_mutex_t lock; /* per call, not for a whole pass: WindowServer's stays open over many */
@@ -221,6 +228,12 @@ static bool written(const struct mvk_bo *bo) {
             overlaps(k, bo->buffer, bo->surface, bo->size, 0, bo->size))
             return true;
     }
+    for (uint32_t i = 0; i < batch.count; i++)
+        for (uint32_t w = 0; w < batch.pending[i].nwrote; w++)
+            if (batch.pending[i].wrote[w].buffer == bo->buffer ||
+                (bo->surface && batch.pending[i].wrote[w].surface &&
+                 batch.pending[i].wrote[w].size == bo->size))
+                return true;
     return false;
 }
 /* The CPU reads the buffer, or has written it and cleans its caches: what only reads it may run later, its copies
@@ -412,6 +425,7 @@ bool mvk_batch_end(struct mvk_use *u, const VkCommandBuffer *cb, uint32_t count,
     p->count = count;
     p->ticket = ticket;
     p->output = *output;
+    p->nwrote = 0;
     MVK_COUNT(batched, 1);
     batch.open = 0;
     batch.current = NULL;
@@ -422,6 +436,34 @@ bool mvk_batch_end(struct mvk_use *u, const VkCommandBuffer *cb, uint32_t count,
         ok = submit(MVK_END_OTHER, NULL, NULL);
     unlock();
     return ok;
+}
+void mvk_batch_wrote(const struct mvk_bo *bo, uint64_t lo, uint64_t hi) {
+    lock();
+    for (unsigned i = 0; i < IMAGES; i++) {
+        struct mvk_kept *k = &batch.image[i];
+        if (k->live && !k->target && overlaps(k, bo->buffer, bo->surface, bo->size, lo, hi)) k->live = false;
+    }
+    struct pending *p = batch.count ? &batch.pending[batch.count - 1] : NULL;
+    if (p && p->nwrote < WRITTEN) {
+        p->wrote[p->nwrote].buffer = bo->buffer;
+        p->wrote[p->nwrote].surface = bo->surface;
+        p->wrote[p->nwrote].size = bo->size;
+        p->wrote[p->nwrote].lo = lo;
+        p->wrote[p->nwrote].hi = hi;
+        p->nwrote++;
+    }
+    unlock();
+}
+void mvk_batch_overwritten(const struct mvk_bo *bo, uint64_t lo, uint64_t hi) {
+    lock();
+    for (unsigned i = 0; i < IMAGES; i++) {
+        struct mvk_kept *k = &batch.image[i];
+        if (!k->live || !overlaps(k, bo->buffer, bo->surface, bo->size, lo, hi)) continue;
+        /* rare: kernels write their own textures, not targets */
+        if (k->target && !empty(k->dirty)) submit(MVK_END_OTHER, NULL, NULL);
+        k->live = false;
+    }
+    unlock();
 }
 /* The pass failed: what was before it runs, and its images go before its objects do. */
 void mvk_batch_abort(void) {

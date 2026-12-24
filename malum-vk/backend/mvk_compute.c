@@ -1,4 +1,5 @@
-/* Compute pipelines and dispatches. A dispatch has run when mfcs_dispatch returns. */
+/* Compute pipelines and dispatches. A dispatch has run when mfcs_dispatch returns, unless the caller gave a ticket
+ * and passes are batched. */
 #include "mvk.h"
 #include "vk_internal_exts.h"
 #include "compiler/nir/nir.h"
@@ -189,15 +190,24 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
     key.xr = mvk_xr_mask(&p->stage, b->textures);
     const struct kernel_variant *v = variant(p, &key, err, err_size);
     if (!v) return 0;
-    if (mvk_passlog()) {
-        char line[160];
-        snprintf(line, sizeof line, "compute %s, a job of its own", p->name);
-        mvk_log(line);
-    }
-    mvk_batch_flush(MVK_END_OTHER); /* what is queued runs first */
+    /* Not waited for, where the caller allows it: it joins the batch like a pass (mvk_batch.c) */
+    bool batched =
+        b->ticket && mvk_batch_on() && !p->stage.stores && __builtin_popcount(p->stage.written) <= 4;
     struct mvk_use u;
     struct mvk_images images = {NULL};
     if (!mvk_use_begin(&u, err, err_size)) return 0;
+    if (batched) {
+        mvk_batch_hold(true); /* what it drops of the batch's images is in its own commands */
+        batched = mvk_batch_begin(&u);
+        if (!batched) mvk_batch_hold(false);
+    }
+    images.batched = batched;
+    if (mvk_passlog()) {
+        char line[160];
+        snprintf(line, sizeof line, "compute %s, %s", p->name, batched ? "batched" : "a job of its own");
+        mvk_log(line);
+    }
+    if (!batched) mvk_batch_flush(MVK_END_OTHER); /* what is queued runs first */
     VkCommandBuffer cb[2] = {mvk_use_commands(&u), mvk_use_commands(&u)};
     VkDescriptorSet set;
     const struct mvk_bindings r = {b->buffers, b->textures, b->samplers, NULL};
@@ -216,8 +226,24 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
         for (const struct mvk_image *i = images.first; i; i = i->next)
             if (i->written) mvk_image_store(cb[1], i, NULL);
         mvk_barrier(cb[1]);
-        ok = mvk_run(&u, cb, 2, err, err_size);
     }
+    if (ok && batched) {
+        const struct mfrp_output none = {0};
+        ok = mvk_batch_end(&u, cb, 2, b->ticket, &none, MVK_END_NONE, NULL, NULL);
+        for (const struct mvk_image *i = images.first; i; i = i->next) {
+            struct mvk_bo bo;
+            uint64_t lo = 0, hi;
+            if (!i->written || !mvk_bo_get(i->t.handle, &bo)) continue;
+            hi = bo.size;
+            mvk_image_range(&i->t, &bo, &lo, &hi);
+            mvk_batch_wrote(&bo, lo, hi);
+        }
+        b->queued = 1;
+    } else if (batched)
+        mvk_batch_abort();
+    else if (ok)
+        ok = mvk_run(&u, cb, 2, err, err_size);
+    if (batched) mvk_batch_hold(false);
     mvk_images_drop(&images);
     mvk_use_end(&u);
     return ok;
