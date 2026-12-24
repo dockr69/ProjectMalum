@@ -156,6 +156,27 @@ bool load_mobile_graphics() noexcept {
     return ready;
 }
 
+/* IOMobileFramebuffer.framework counts the children of /arm-io whose device_type is display-subsystem before it looks
+ * for a framebuffer service. With none, WindowServer runs headless, on a made-up 1920x1080 screen. The Pi has the node
+ * in its DeviceTree; here it is published with the screen, so that a boot without one stays headless. */
+bool publish_display_node() noexcept {
+    IORegistryEntry *parent = kpi_gIODTPlane ? kpi_IOBSDRegistryEntryForDeviceTree("/arm-io") : nullptr;
+    if (!parent) return false;
+    static const char type[] = "display-subsystem";
+    OSData *data = kpi_OSData_withBytes(type, sizeof(type));
+    IORegistryEntry *entry = data ? kpi_IORegistryEntry_alloc(&kpi_gMetaClass_IORegistryEntry) : nullptr;
+    bool published = false;
+    if (entry && kpi_IORegistryEntry_init(entry, nullptr) &&
+        kpi_IORegistryEntry_setPropObj(entry, "device_type", reinterpret_cast<OSObject *>(data))) {
+        kpi_IORegistryEntry_setName(entry, "disp0", kpi_gIODTPlane);
+        published = kpi_IORegistryEntry_attachToParent(entry, parent, kpi_gIODTPlane);
+    }
+    if (entry) kpi_OSObject_release(reinterpret_cast<const OSObject *>(entry));
+    if (data) kpi_OSObject_release(reinterpret_cast<const OSObject *>(data));
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(parent));
+    return published;
+}
+
 } // namespace
 
 bool register_classes() noexcept {
@@ -202,7 +223,10 @@ bool register_display() noexcept {
     so.wait_vsync = nullptr;
     so.blank = nullptr;
     g_mfb = display::iomfb::start(prov, so);
-    if (!g_mfb) klog("[Q8B-DISP] IOMobileFramebuffer service could not be created\n");
+    if (!g_mfb)
+        klog("[Q8B-DISP] IOMobileFramebuffer service could not be created\n");
+    else if (!publish_display_node())
+        klog("[Q8B-DISP] /arm-io/disp0 could not be published: WindowServer will be headless\n");
     return g_mfb != nullptr || g_boot_fb != nullptr;
 }
 

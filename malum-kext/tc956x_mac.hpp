@@ -8,9 +8,12 @@
 
 namespace malum::tc956x {
 
-inline constexpr uint32_t kRingDescs = 64, kBufBytes = 2048;
+/* Polled every millisecond, later under load: at 2.5 Gb/s up to 204 full frames arrive in one, and what the ring
+ * cannot hold is lost (64 descriptors gave 148 Mb/s of TCP on a 2.5 Gb/s link). */
+inline constexpr uint32_t kRingDescs = 512, kBufBytes = 2048;
+inline constexpr uint32_t kRingBytes = 2 * kRingDescs * 16;
 /* TX ring, RX ring, then the TX and RX buffers; Env::dma for one Mac must be at least this large. */
-inline constexpr uint32_t kMacDmaBytes = 4096 + 2 * kRingDescs * kBufBytes;
+inline constexpr uint32_t kMacDmaBytes = kRingBytes + 2 * kRingDescs * kBufBytes;
 inline constexpr uint32_t kMaxFrame = 1518; /* without FCS; the MAC strips it */
 
 class Mac {

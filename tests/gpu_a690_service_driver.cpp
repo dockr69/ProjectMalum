@@ -355,13 +355,146 @@ bool one_process_cannot_take_all_slots() {
     return true;
 }
 
+/* Several programs that each submit as much as they are let: nobody is ever refused for good, everybody gets the
+ * same share and waits a bounded time, whether the ring fills (the CP switches tables) or every switch needs an
+ * idle GPU (the CPU does). */
+bool share(bool cpu, uint32_t n, uint32_t nib, uint32_t &fullest) {
+    Fixture f;
+    if (cpu) f.cpu_mode();
+    std::vector<uint32_t> c(n), h(n), got(n, 0);
+    std::vector<uint64_t> last(n);
+    uint64_t iova = 0, gap = 0;
+    for (uint32_t i = 0; i < n; ++i)
+        CHECK(f.svc->open(c[i]) == kOk && f.svc->gem_new(c[i], kPage, 0, h[i], iova) == kOk);
+    g_job_us = 100; /* per indirect buffer */
+    g_lazy = true;
+    for (uint64_t &t : last) t = g_now;
+    fullest = gpu_ring::kRingDwords;
+    const uint64_t round = uint64_t(n) * nib * g_job_us, end = g_now + 40 * round;
+    while (g_now < end) {
+        for (uint32_t i = 0; i < n; ++i) {
+            std::vector<aq::IbRef> ibs(nib, aq::IbRef{h[i], 4, 0});
+            uint32_t fence = 0;
+            const int rc = f.svc->submit(c[i], aq::SubmitReq{ibs.data(), nib, nullptr, 0}, fence);
+            CHECK(rc == kOk || rc == kAgain);
+            if (rc != kOk) continue;
+            ++got[i];
+            if (g_now - last[i] > gap) gap = g_now - last[i];
+            last[i] = g_now;
+        }
+        if (f.ring.space() < fullest) fullest = f.ring.space();
+        delay_us(nullptr, 50);
+    }
+    uint32_t lo = got[0], hi = got[0];
+    for (uint32_t i = 0; i < n; ++i) {
+        lo = got[i] < lo ? got[i] : lo;
+        hi = got[i] > hi ? got[i] : hi;
+        if (g_now - last[i] > gap) gap = g_now - last[i];
+    }
+    CHECK(lo >= 10 && hi - lo <= kMaxInFlight + 1);
+    CHECK(gap <= kMaxInFlight * round);
+    g_job_us = 0;
+    g_lazy = false;
+    run_cp();
+    f.svc->shutdown();
+    return true;
+}
+
+bool clients_share_the_queue() {
+    uint32_t fullest = 0;
+    CHECK(share(false, 40, 16, fullest) && fullest < 100); /* the ring was full */
+    CHECK(share(false, 2, 1, fullest));
+    CHECK(share(true, 4, 4, fullest));
+    std::printf("PASS clients_share_the_queue\n");
+    return true;
+}
+
+/* A client that was refused and then does not come back holds nobody back for long, and one that asks for more
+ * than its share is not in anybody's way. */
+bool a_waiter_that_leaves() {
+    Fixture f;
+    f.cpu_mode();
+    uint32_t a = 0, b = 0, ha = 0, hb = 0, fence = 0;
+    uint64_t iova = 0;
+    CHECK(f.svc->open(a) == kOk && f.svc->gem_new(a, kPage, 0, ha, iova) == kOk);
+    CHECK(f.svc->open(b) == kOk && f.svc->gem_new(b, kPage, 0, hb, iova) == kOk);
+    const aq::IbRef ra{ha, 4, 0}, rb{hb, 4, 0};
+    const aq::SubmitReq qa{&ra, 1, nullptr, 0}, qb{&rb, 1, nullptr, 0};
+    g_lazy = true;
+    for (uint32_t i = 0; i < kMaxInFlight; ++i) CHECK(f.svc->submit(a, qa, fence) == kOk);
+    CHECK(f.svc->submit(a, qa, fence) == kAgain); /* its own limit */
+    run_cp();
+    CHECK(f.svc->submit(a, qa, fence) == kOk);
+    CHECK(f.svc->submit(b, qb, fence) == kAgain); /* a switch: in line */
+    run_cp();
+    CHECK(f.svc->submit(a, qa, fence) == kAgain); /* b's turn first */
+    g_now += kWaiterStaleUs;
+    CHECK(f.svc->submit(a, qa, fence) == kOk); /* b never came back */
+    CHECK(f.svc->submit(b, qb, fence) == kAgain);
+    run_cp();
+    CHECK(f.svc->submit(a, qa, fence) == kAgain);
+    CHECK(f.svc->close(b) == kOk); /* a waiter that closes leaves the line */
+    CHECK(f.svc->submit(a, qa, fence) == kOk);
+    g_lazy = false;
+    run_cp();
+    f.svc->shutdown();
+    std::printf("PASS a_waiter_that_leaves\n");
+    return true;
+}
+
+/* A hang is the fault of who ran it and the loss of whose work the reset drops: everybody else (the desktop with
+ * nothing queued) keeps its fault count, and so its VkDevice. */
+bool faults_are_per_client() {
+    Fixture f;
+    uint32_t bad = 0, queued = 0, idle = 0, hb = 0, hq = 0, hi = 0, fence = 0;
+    uint64_t iova = 0, v = 0;
+    CHECK(f.svc->open(bad) == kOk && f.svc->gem_new(bad, kPage, 0, hb, iova) == kOk);
+    CHECK(f.svc->open(queued) == kOk && f.svc->gem_new(queued, kPage, 0, hq, iova) == kOk);
+    CHECK(f.svc->open(idle) == kOk && f.svc->gem_new(idle, kPage, 0, hi, iova) == kOk);
+    const aq::IbRef ri{hi, 4, 0}, rb{hb, 4, 0}, rq{hq, 4, 0};
+    CHECK(f.svc->submit(idle, aq::SubmitReq{&ri, 1, nullptr, 0}, fence) == kOk); /* done at once */
+    g_hung = true;
+    CHECK(f.svc->submit(bad, aq::SubmitReq{&rb, 1, nullptr, 0}, fence) == kOk);
+    CHECK(f.svc->submit(queued, aq::SubmitReq{&rq, 1, nullptr, 0}, fence) == kOk);
+    f.svc->hang();
+    f.svc->reset_begin();
+    CHECK(f.svc->get_param(bad, kParamFaults, v) == kOk && v == 1);
+    CHECK(f.svc->get_param(queued, kParamFaults, v) == kOk && v == 1);
+    CHECK(f.svc->get_param(idle, kParamFaults, v) == kOk && v == 0);
+    f.svc->shutdown();
+    std::printf("PASS faults_are_per_client\n");
+    return true;
+}
+
+/* The screen is imported like a surface, but it is never mapped with the CPU's caches on: the display's memory has
+ * one write-combined mapping already. */
+bool screen_is_write_combined() {
+    Fixture f;
+    uint32_t c = 0, h = 0, again = 0;
+    uint64_t iova = 0, iova2 = 0, size = 0;
+    CHECK(f.svc->open(c) == kOk);
+    g_surface_owner = c;
+    g_surface_id = kScreenSurface;
+    CHECK(f.svc->gem_import(c, kScreenSurface, h, iova, size) == kOk && size == 3 * kPage);
+    vm::BoInfo bi{};
+    CHECK(f.svc->gem_info(c, h, bi) == kOk && bi.flags == vm::kBoCpuWc);
+    CHECK(f.svc->gem_import(c, kScreenSurface, again, iova2, size) == kOk && again == h && iova2 == iova);
+    CHECK(g_surface_refs == 1);
+    CHECK(f.svc->gem_close(c, h) == kOk && g_surface_refs == 0);
+    f.svc->shutdown();
+    CHECK(g_mem_live == 0);
+    std::printf("PASS screen_is_write_combined\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
     const bool ok = params() && buffer_flags() && submit_wait_and_isolation() && close_is_deferred() &&
                     client_close_retires() && hang_stops_and_counts() && runs_out_cleanly() &&
                     retire_retried_until_idle() && watchdog_declares_hang() && reset_after_hang() &&
-                    one_process_cannot_take_all_slots();
+                    one_process_cannot_take_all_slots() && clients_share_the_queue() && a_waiter_that_leaves() && faults_are_per_client() &&
+                    screen_is_write_combined();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_service\n");
     return 0;

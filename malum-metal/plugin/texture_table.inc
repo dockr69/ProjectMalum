@@ -166,6 +166,8 @@ static uint64_t gPresentPixels, gPresentTicks; /* the last present, for the log 
 #ifdef MALUM_GPU_VULKAN
 /* The pointer is drawn from a queue of its own, over the picture presented last (pointer.h). */
 #include "../pointer.h"
+#include "../screen_pointer.h"
+#include "../slow_copy.h"
 #include "../../malum-vk/backend/mvk_pointer.h"
 extern void os_unfair_lock_lock(void *lock);
 extern void os_unfair_lock_unlock(void *lock);
@@ -174,6 +176,8 @@ static uint32_t gPresentLock; /* gShown, the pointer and the display's pixels */
 static MalumPointer gPointer;
 static uint32_t gPointerImage[MALUM_POINTER_SIDE * MALUM_POINTER_SIDE];
 static uint32_t gPointerScaled[MALUM_POINTER_SHOWN * MALUM_POINTER_SHOWN];
+
+#include "screen_present.inc"
 
 /* With gPresentLock. changed: the image may be another one. */
 static void malum_pointer_place(bool changed) {
@@ -191,7 +195,10 @@ static void malum_pointer_changed(const MalumPointer *head, const uint32_t *imag
     os_unfair_lock_lock(&gPresentLock);
     gPointer = *head;
     if (head->visible) memcpy(gPointerImage, image, 4ull * head->width * head->height);
-    malum_pointer_place(true);
+    if (gScreen.valid)
+        malum_screen_move();
+    else
+        malum_pointer_place(true);
     os_unfair_lock_unlock(&gPresentLock);
 }
 #endif
@@ -216,6 +223,14 @@ static size_t present_texture(MalumBitmap target, MalumV3DTexture *texture, Malu
     const MalumCoverage alpha = texture_coverage(texture);
 #ifdef MALUM_GPU_VULKAN
     os_unfair_lock_lock(&gPresentLock);
+    if (malum_screen_present(target, texture, layer, generation)) {
+        gShown.valid = false; /* its copy of the picture is old */
+        os_unfair_lock_unlock(&gPresentLock);
+        if (start) mvk_plugin_count(MVK_STAGE_PRESENT, mvk_plugin_clock() - start, 0);
+        return 0;
+    }
+    if (gScreen.valid) malum_screen_forget();
+    rv_tex_sync_for_cpu(texture);
 #endif
     const ptrdiff_t written =
         malum_present(&shown, target, source, alpha, layer, bounds, generation, whole, malum_apply);

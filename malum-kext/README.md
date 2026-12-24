@@ -18,7 +18,7 @@ IOKit drivers for the Pi 5's BCM2712 and RP1 hardware. We build them as freestan
 | `apple_usb.cpp/.hpp`, `apple_usb_patches.py`, `apple_usb_dt.py` | **Apple USB stack (experimental, `--apple-usb`)** | Hands both RP1 xHCIs to Apple's own `AppleUSBXHCIPCI` through the `vma2` virtual PCIe bridge: emulated config space, INTx resolver + polled GIC pend, DWC3 host setup, RC_BAR4 DMA addressing, write-combine rings and non-coherent `IODMACommand` for data. Not yet run on hardware; see [`docs/APPLE-USB-STACK.md`](../docs/APPLE-USB-STACK.md) |
 | `nvme_core.cpp/.hpp` | **NVMe 1.4 core** | Admin and I/O queues, Identify, SMART, TRIM, polled completions and the `IOBlockStorageDevice`; the binding supplies BAR0, DMA address translation, cache maintenance and the log tag |
 | `nvme_bcm2712.cpp/.hpp` | **Pi 5 NVMe binding** | PCIe1 bring-up (`pcie_bcm2712`), RP1 DMA window and cache maintenance for `nvme_core` |
-| `nvme_q8b.cpp/.hpp`, `q8b_devtree.hpp`, `malum_q8b_entry.cpp` | **Radxa Dragon Q8B target (`--target q8b`)** | Binds `nvme_core` to the BAR0 the Q8B UEFI loader enumerated (`/chosen/malum-nvme`, read from the IORegistry DeviceTree plane); identity DMA, no cache maintenance. Entry `malum_q8b_before_find_bsd_root`, enabled by boot-arg `malum_q8b=1` (`malum-xlate/q8b/make_bundle.py --kext`) |
+| `nvme_core.cpp`, `nvme_block.cpp`, `nvme_coherency.cpp`, `nvme_q8b.cpp/.hpp`, `q8b_devtree.hpp`, `malum_q8b_entry.cpp` | **Radxa Dragon Q8B target (`--target q8b`)** | Binds `nvme_core` to the BAR0 the Q8B UEFI loader enumerated (`/chosen/malum-nvme`, read from the IORegistry DeviceTree plane); identity DMA, coherent (cacheable queues, no cache maintenance). Entry `malum_q8b_before_find_bsd_root`, enabled by boot-arg `malum_q8b=1` (`malum-xlate/q8b/make_bundle.py --kext`) |
 | `display_q8b.cpp/.hpp` | **Q8B GOP display (`--target q8b`)** | The UEFI GOP framebuffer (`/chosen/malum-fb`) as the scanout of `iomfb_pi5`'s `IOMobileFramebufferLegacy` service plus Apple's `IOBootFramebuffer`; clock-paced, no mode setting |
 | `kext_runtime.cpp` | **Shared runtime** | `memcpy`/`memset` for `-mstrict-align` and the Darwin variadic `IOLog` trampoline, linked into both targets |
 | `gen_vma2_kpi.py` / `vma2_kpi.hpp` | **KPI Linker Generator** | Automatically extracts 88 XNU KPIs and 53 IOKit vtable slot offsets directly from the user's `vma2` kernelcache |
@@ -72,6 +72,7 @@ These are the kext's defaults. Your packed image can already set some, like `mal
 | `malum_fan` | Clock dependent | `pios` up to 2400 MHz ARM, `frosty` above that. You can also pick `pios`, `quiet`, `frosty` or `max`. |
 | `malum_smc` | `1` | `0` turns off the `AppleSMC` subclass and the `IOHIDEventService` thermal sensors. |
 | `malum_pmic_s` | `30` | How often to poll the DA9091 PMIC ADC (`pmic_read_adc`), in seconds. Minimum 5, `0` turns it off. |
+| `malum_nvme_uncached` | `0` | Q8B only. `1` keeps the NVMe queues, PRP list and scratch page in uncached memory, as before, to compare with the default: cacheable memory, used only after the boot check has seen the drive's DMA snoop the CPU caches both ways. |
 | `malum_nvram` | `1` | `0` leaves out the NVRAM controller (`MalumNVRAM`) that lets macOS publish `IONVRAM`, and with it the store below. |
 | `malum_nvram_store` | `1` | `0` neither restores nor saves NVRAM variables, so they last until the next restart. Otherwise they are kept in `PI5NVRAM.BIN` on the startup disk's boot partition, if that file exists (see [INSTALL.md](../docs/INSTALL.md#nvram)). `ioreg -n MalumNVRAM` shows `MalumNVRAMStore`: `on`, or why not. |
 | `malum_led` | `activity` | Pulses ACT dark on SD and NVMe requests. `steady` keeps the firmware level, `off` holds the opposite level. |
@@ -156,6 +157,8 @@ These are the kext's defaults. Your packed image can already set some, like `mal
 | `malum_q8b_dp_rate` | `0` | Q8B kext only, with `malum_q8b_audio=1`: the DisplayPort lane rate in Mbit/s (`1620`, `2700`, `5400`, `8100`) for the audio packets, when the one inferred from the video mode is wrong, for example with a 30 Hz picture. `0`: inferred. |
 | `malum_thermal` | `1` | Q8B: `0` turns off the tsens thermal guard (QEMU profiles set it; the board has no other protection). |
 | `malum_thermal_crit` | `105` | Q8B: power-off limit in °C for the thermal guard, clamped to 40..105 (40 = board test of the power-off). |
+| `malum_gpu_idle` | `1` | Q8B: `0` keeps the GPU at 690 MHz. On, it goes to 270 MHz after 300 ms without work and back before the next submission. |
+| `malum_cpufreq` | `1` | Q8B: `0` leaves the CPU clocks as the firmware set them (always at the top). On, both clock domains follow the load, from about 1 GHz to the top. Needs the thermal guard. |
 | `malum_fan` | `1` | Q8B: `0` leaves the fan's PMIC PWM channel alone (the fan keeps what the firmware set). The fan is also left alone when the ADSP has booted, when anything read is unexpected, or with `malum_thermal=0` ([research note](../docs/research/2026-12-23-q8b-fan.md)). |
 | `malum_fan_pct` | curve | Q8B: hold the fan at this speed in percent (30..100). An unreadable sensor or the critical temperature still means 100. |
 | `malum_usb_host` | `0` | Q8B: `1` starts the xHCI host on the multiport DWC3 (USB-A ports) after the GDSC/clock/SMMU preflight. |
@@ -167,6 +170,9 @@ These are the kext's defaults. Your packed image can already set some, like `mal
 | `malum_gpu_accel` | `0` | Q8B: `1` hands the GPU started by `malum_gpu_spike=9` to the A690 accelerator service. |
 | `malum_gpu_irqprobe` | `0` | Q8B: `1` runs the GPU interrupt line probe after spike step 9 (read-only on the GIC; not with `malum_gpu_accel=1`). |
 | `malum_gpu_cp_switch` | `0` | Q8B: `1` lets the CP switch client page tables on the ring (needs the SCM GPU SMMU aperture), else the CPU switches with the GPU idle. |
+| `malum_gpu_coherent` | `1` | Q8B: `0` maps IOSurfaces for the GPU past the CPU's caches, as before; the plug-in finds out and flushes them. |
+| `malum_swap_async` | `1` | Q8B: `0` = the display driver waits for the tick inside the swap call, with its gate held, as on the Pi 5. Otherwise a thread reports the swap at its tick. |
+| `malum_gpu_screen` | `0` | Q8B: with `1` the display driver copies no pictures while WindowServer has the framebuffer. `1` lets WindowServer (and root) import the firmware's framebuffer as a GPU buffer, so the plug-in can put the finished picture on the screen with the GPU (switch `gpuscreen` in `/private/tmp/malum_vk`). |
 | `malum_iomfb_blank` | `0` | Q8B IOMFB: `1` blanks the scanout when the framebuffer is powered off. |
 | `malum_iomfb_linear` | `0` | Q8B IOMFB: `1` builds the half-float LUT as linear instead of sRGB. |
 | `pi5_res` | Unset | Optional `WxH` override for the framebuffer resolution, e.g. `1920x1080` or `1280x720`. |

@@ -302,7 +302,10 @@ bool rx_delivered_and_flushed() {
     CHECK(g_fam.flushes == 1 && g_fam.received.size() == 2 && p.rx_dropped() == 1);
     for (uint32_t i = 0; i < kRxBudget + 5; ++i) g_hw.rx_q[1].push_back(frame(64, 9));
     p.poll();
-    CHECK(g_hw.rx_q[1].size() == 5 && g_fam.flushes == 2); // budget per tick
+    CHECK(g_hw.rx_q[1].empty() && g_fam.flushes == 3); // a tick takes all that waits, in batches
+    for (uint32_t i = 0; i < kRxBudget * kRxRounds + 5; ++i) g_hw.rx_q[1].push_back(frame(64, 9));
+    p.poll();
+    CHECK(g_hw.rx_q[1].size() == 5 && g_fam.flushes == 3 + kRxRounds); // but it ends
     return true;
 }
 

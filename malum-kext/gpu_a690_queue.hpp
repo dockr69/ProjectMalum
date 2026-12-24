@@ -76,7 +76,11 @@ public:
     int wait(uint32_t seqno, uint32_t timeout_us, uint32_t poll_us) const noexcept;
 
     uint32_t completed() const noexcept { return *fence_; }
+    /* everything submitted is done and the ring is drained */
+    bool idle() const noexcept { return gpu_ring::fence_passed(*fence_, last_) && ring_.idle(); }
     uint32_t last() const noexcept { return last_; }
+    uint64_t now_us() const noexcept { return env_.now_us(env_.ctx); }
+    uint32_t ring_space() const noexcept { return ring_.space(); }
     void fail() noexcept { dead_ = true; }
     /* After fail(): only once every submission completed (the GPU drained after all). */
     void revive() noexcept {

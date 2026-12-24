@@ -52,6 +52,7 @@ int main() {
     CHECK(kInit[1].id == 3 && kInit[1].n == 159 && kInit[1].payload[25] == 0x000500acu);
     CHECK(kInit[3].id == 10 && kInit[3].n == 0);
     CHECK(kVote.id == 30 && kVote.n == 3 && kVote.payload[1] == 8);
+    CHECK(kVoteIdle.id == 30 && kVoteIdle.n == 3 && kVoteIdle.payload[0] == 1 && kVoteIdle.payload[1] == 1);
     for (const Msg &m : kInit) CHECK(m.n + 1 <= 0xff); /* fits an HFI header's size field */
     CHECK(kOobGpuRequest == 0x40000000u && kOobGpuGranted == 0x80000000u);
 

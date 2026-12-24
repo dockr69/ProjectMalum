@@ -130,6 +130,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
         cmdline = f"{cmdline} {extra_args.strip()}"
     if pauth_off:
         q8b_kernel.patch_pauth_off(img)
+    q8b_kernel.require_current_shim(img)
     q8b_kernel.patch_cache_maintenance(img)  # 64-byte D-cache lines, no coherent fabric
     q8b_kernel.patch_reset_mpidr(img)  # cpuN reg / MPIDR carry Aff1 on the Q8B
     q8b_kernel.patch_avp_fixed_devices(img)

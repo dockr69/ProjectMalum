@@ -52,14 +52,19 @@ class TestRequestMemory(unittest.TestCase):
                         + cut(source, "IOReturn blk_doAsyncReadWrite("))
 
     def test_nvme_core(self):
-        source = (KEXT / "nvme_core.cpp").read_text()
-        at = source.index("IOReturn direct_rw(") if "IOReturn direct_rw(" in source else source.index(
-            "IOReturn blk_doAsyncReadWrite(")
-        chunk = source.index("cache_sync_md_slice(const NvmeDriver")
+        core = (KEXT / "nvme_core.cpp").read_text()
+        block = (KEXT / "nvme_block.cpp").read_text()
+        internal = (KEXT / "nvme_core_internal.hpp").read_text()
+        chunk = block.index("cache_sync_md_slice(const NvmeDriver")
         self.run_driver("nvme_core_request_memory_driver", "nvme_request.inc",
-                        source[source.rindex("\n", 0, chunk):source.index("/* =====", chunk)]
-                        + source[at:source.index("IOReturn blk_doAsyncReadWrite(")]
-                        + cut(source, "IOReturn blk_doAsyncReadWrite("))
+                        cut(internal, "inline constexpr IOReturn kBufferHeld", "\n")
+                        + cut(core, "bool ready_for_io_locked(")
+                        + block[block.rindex("\n", 0, chunk):block.index("/* =====", chunk)]
+                        # the driver runs inside one namespace of its own: drop the anonymous one's braces
+                        + block[block.index("IOReturn direct_rw("):block.index("IOReturn blk_doAsyncReadWrite(")]
+                        .replace("\nnamespace {\n", "\n")
+                        + cut(block, "IOReturn blk_doAsyncReadWrite(")
+                        + cut(core, "bool trim_range("))
 
 
 if __name__ == "__main__":

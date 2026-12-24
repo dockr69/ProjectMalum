@@ -76,7 +76,7 @@ int Service::open(uint32_t &client, uint64_t owner) noexcept {
     }
     Client &c = clients_[idx];
     const uint16_t gen = static_cast<uint16_t>(c.gen + 1 == 0x10000 ? 1 : c.gen + 1);
-    c = Client{vm, 0, 0, false, false, gen, true, false, false, owner};
+    c = Client{vm, 0, 0, false, false, gen, true, false, false, owner, 0, 0, {}, 0, 0};
     client = make_id(idx, gen);
     return kOk;
 }
@@ -104,7 +104,7 @@ int Service::get_param(uint32_t client, uint32_t param, uint64_t &value) noexcep
     case kParamChipId: value = kChipId; return kOk;
     case kParamGmemBase: value = kGmemBase; return kOk;
     case kParamPriorities: value = 1; return kOk;
-    case kParamFaults: value = faults_; return kOk;
+    case kParamFaults: value = find(client)->faults; return kOk;
     case kParamVaStart: value = a690vm::kVaBase; return kOk;
     case kParamVaSize: value = a690vm::kVaSize; return kOk;
     default: return kInval;
@@ -136,7 +136,11 @@ int Service::gem_import(uint32_t client, uint32_t surface, uint32_t &handle, uin
     uint64_t bytes = 0;
     const uint64_t cookie = mem_.open_surface(mem_.ctx, client, surface, &bytes);
     if (cookie == 0) return kNoEnt;
-    if (const int rc = c->vm->bo_adopt(cookie, bytes, a690vm::kBoCpuCached, handle, iova); rc != a690vm::kOk)
+    /* the screen's memory is mapped write-combined by its other users: no cached alias of it */
+    const uint32_t mode = surface == kScreenSurface ? a690vm::kBoCpuWc
+                          : mem_.coherent_surfaces     ? a690vm::kBoCpuCached | a690vm::kBoGpuCoherent
+                                                       : a690vm::kBoCpuCached;
+    if (const int rc = c->vm->bo_adopt(cookie, bytes, mode, handle, iova); rc != a690vm::kOk)
         return vm_err(rc);
     size = bytes;
     return kOk;
@@ -159,13 +163,39 @@ int Service::submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &
     if (!c) return kNoEnt;
     if (c->banned) return kIo;
     reap();
-    const int rc = queue_err(q_.submit(*c->vm, client, req, fence));
+    if (q_.dead()) {
+        c->ticket = 0;
+        return kIo;
+    }
+    /* at its own limit: not in line, it holds nobody back */
+    if (c->nsent >= kMaxInFlight && !gpu_ring::fence_passed(q_.completed(), c->sent[c->nsent % kMaxInFlight])) {
+        c->ticket = 0;
+        return kAgain;
+    }
+    const uint64_t now = q_.now_us();
+    const int rc = behind(*c, now) ? kAgain : queue_err(q_.submit(*c->vm, client, req, fence));
+    if (rc == kAgain) {
+        if (!c->ticket) c->ticket = ++tickets_;
+        c->seen_us = now;
+    } else {
+        c->ticket = 0;
+    }
     if (rc == kOk) {
+        c->sent[c->nsent % kMaxInFlight] = fence;
+        c->nsent = c->nsent + 1 == 2 * kMaxInFlight ? kMaxInFlight : c->nsent + 1;
         c->last_seqno = fence;
         c->submitted = true;
         owner_[fence % kOwnerSlots] = client;
     }
     return rc;
+}
+
+bool Service::behind(const Client &c, uint64_t now) const noexcept {
+    for (const Client &o : clients_)
+        if (&o != &c && o.live && !o.banned && o.ticket && now - o.seen_us < kWaiterStaleUs &&
+            (!c.ticket || o.ticket < c.ticket))
+            return true;
+    return false;
 }
 
 int Service::poll(uint32_t client, uint32_t fence) noexcept {
@@ -203,24 +233,29 @@ uint32_t Service::reset_begin() noexcept {
         }
         lost_[nlost_++] = l;
     }
+    for (Client &c : clients_) /* the culprit was counted when the hang was declared */
+        if (c.live && !c.banned && c.submitted && !gpu_ring::fence_passed(l.from, c.last_seqno)) ++c.faults;
     return l.to;
 }
 
 void Service::reset_done() noexcept {
     q_.restart();
     watching_ = false;
+    for (Client &c : clients_) c.nsent = 0; /* nothing is outstanding */
     for (Client &c : clients_)
         if (c.zombie && c.retiring) c.retire_seqno = q_.last(); /* the reset took the GPU off every table */
     reap();
 }
 
 void Service::hang() noexcept {
-    ++faults_;
     hang_us_[nhangs_++ % (kMaxRevives + 1)] = now_us_;
     const uint32_t done = q_.completed();
     culprit_ = done != q_.last() ? owner_[(done + 1) % kOwnerSlots] : 0;
     q_.fail();
-    if (Client *c = find(culprit_)) c->banned = true;
+    if (Client *c = find(culprit_)) {
+        c->banned = true;
+        ++c->faults;
+    }
 }
 
 int Service::retire(a690vm::Vm &vm, uint32_t &seqno) noexcept {
@@ -273,6 +308,15 @@ void Service::reap() noexcept {
             destroy(c);
         }
     }
+}
+
+State Service::state(uint32_t client) noexcept {
+    State st{q_.completed(), q_.last(), q_.ring_space(), 0, 0, q_.dead()};
+    for (const Client &c : clients_) st.waiting += c.live && c.ticket;
+    if (const Client *c = find(client))
+        for (uint32_t i = 0; i < kMaxInFlight && i < c->nsent; ++i)
+            st.outstanding += !gpu_ring::fence_passed(st.completed, c->sent[i]);
+    return st;
 }
 
 bool Service::banned(uint32_t client) const noexcept {

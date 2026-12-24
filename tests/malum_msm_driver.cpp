@@ -31,8 +31,11 @@ struct Conn {
     uint32_t calls[8] = {};
 };
 
+/* what other programs do while this one sleeps */
+void (*g_meanwhile)();
 uint32_t sleep_cb(void *, uint32_t us) {
     delay_us(nullptr, us); /* runs the CP, as time passing on the board would */
+    if (g_meanwhile) g_meanwhile();
     return us;
 }
 
@@ -60,7 +63,7 @@ void unmap(void *ctx, uint32_t handle, void *) {
     static_cast<Conn *>(ctx)->mem.erase(handle);
 }
 uint64_t now_ns(void *) { return g_now * 1000u; }
-void sleep_us(void *, uint32_t us) { delay_us(nullptr, us); }
+void sleep_us(void *, uint32_t us) { sleep_cb(nullptr, us); }
 
 const malum_conn_ops kOps{call, map, unmap, now_ns, sleep_us};
 
@@ -376,11 +379,62 @@ bool surfaces() {
     return true;
 }
 
+/* The desktop beside a program with long frames that submits the next one as soon as the kernel takes it: the
+ * GPU is never idle by itself, and the CPU switches tables, which needs it idle. */
+Env *g_busy;
+uint32_t g_busy_cmd, g_busy_jobs, g_busy_refused;
+void keep_busy() {
+    uint32_t fence = 0;
+    const malum::a690queue::IbRef ib{g_busy_cmd, 16, 0};
+    const int rc = g_busy->f.svc->submit(g_busy->conn.client, malum::a690queue::SubmitReq{&ib, 1, nullptr, 0}, fence);
+    if (rc == kOk) ++g_busy_jobs;
+    else if (rc != kAgain) ++g_busy_refused;
+}
+
+bool beside_a_busy_program() {
+    Env e; /* the program with the long frames */
+    e.f.cpu_mode();
+    e.conn.svc = e.f.svc.get();
+    CHECK(e.f.svc->open(e.conn.client) == kOk);
+    malum_msm_destroy(e.dev);
+    e.dev = malum_msm_create(&kOps, &e.conn);
+    Conn desk{e.f.svc.get(), 0, {}};
+    CHECK(e.f.svc->open(desk.client) == kOk);
+    malum_msm *d = malum_msm_create(&kOps, &desk);
+    const uint32_t theirs = gem_new(e.dev, 4096, MSM_BO_WC), mine = gem_new(d, 4096, MSM_BO_WC);
+    CHECK(theirs && mine);
+    uint32_t fence = 0;
+    CHECK(submit(d, {{0, mine, 0}}, {buf(0, 64)}, fence) == 0);
+    g_busy = &e;
+    g_busy_cmd = theirs;
+    g_busy_jobs = g_busy_refused = 0;
+    g_job_us = 10000;
+    g_lazy = true;
+    g_meanwhile = keep_busy;
+    for (int frame = 0; frame < 20; ++frame) {
+        keep_busy();
+        keep_busy();
+        const uint64_t t0 = g_now;
+        CHECK(submit(d, {{0, mine, 0}}, {buf(0, 64)}, fence) == 0); /* waits its turn, never fails */
+        CHECK(g_now - t0 < 200000);
+        drm_msm_wait_fence w{fence, 0, abs_in(1000000000), 0};
+        CHECK(malum_msm_command(d, DRM_MSM_WAIT_FENCE, &w, sizeof w) == 0);
+    }
+    g_meanwhile = nullptr;
+    CHECK(g_busy_jobs >= 20 && g_busy_refused == 0); /* and the other one is not starved either */
+    g_job_us = 0;
+    g_lazy = false;
+    run_cp();
+    malum_msm_destroy(d);
+    std::printf("PASS beside_a_busy_program\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
     if (!(params() && buffers() && submit_and_wait() && submit_shapes() && syncobjs() && empty_submissions() &&
-          surfaces()))
+          surfaces() && beside_a_busy_program()))
         return 1;
     std::printf("PASS malum_msm\n");
     return 0;

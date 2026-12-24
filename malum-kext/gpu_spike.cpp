@@ -193,7 +193,7 @@ Outcome run(const Env &e, const Firmware &fw, const Request &req, Handoff *out) 
         if (s == 9 && req.last_step == 9 && out)
             *out = Handoff{&state.ring, state.memptrs, kMemptrsIova, kMemptrsIova + gpu_ring::kMemptrsSmmuInfo,
                            state.gpu_user.phys, &state, handoff_flush, handoff_set_ttbr0, handoff_kick,
-                           handoff_recover, handoff_report};
+                           handoff_recover, handoff_report, handoff_clock};
     }
     if (req.irq_probe && reached >= 9) {
         if (out)

@@ -21,11 +21,14 @@ inline constexpr uint64_t kDescTable = 0x3;   /* valid table descriptor, levels 
 inline constexpr uint64_t kDescPage = 0xe43;  /* page, AP read-write, outer shareable, AF, nG, AttrIndx 0 */
 inline constexpr uint64_t kDescPagePriv = 0xe03; /* the same without unprivileged access (AP[1] clear) */
 inline constexpr uint64_t kDescReadOnly = 1ull << 7; /* AP[2] */
+/* AttrIndx 1 (write-back, bank_config's MAIR) and inner shareable, as Linux maps IOMMU_CACHE: the GPU's accesses snoop
+ * the CPU's caches. Memory the CPU maps write-back needs no maintenance then. */
+inline constexpr uint64_t kDescCoherent = 0x104;
 
 /* Access for map(): unprivileged read-write by default. kPermPriv: only privileged GPU accesses (APRIV CP
- * state, the GMU) - for ring, fence and other kernel-owned buffers; kPermReadOnly: no GPU writes. The GMU bank
+ * state, the GMU) - for ring, fence and other kernel-owned buffers; kPermReadOnly: no GPU writes; kPermCoherent: kDescCoherent. The GMU bank
  * is always privileged. */
-enum : uint32_t { kPermRw = 0, kPermPriv = 1u << 0, kPermReadOnly = 1u << 1 };
+enum : uint32_t { kPermRw = 0, kPermPriv = 1u << 0, kPermReadOnly = 1u << 1, kPermCoherent = 1u << 2 };
 inline constexpr uint32_t kEntries = 512;
 
 enum : int { kOk = 0, kNoMem = -12, kExist = -17, kInval = -22, kTimeout = -60 };

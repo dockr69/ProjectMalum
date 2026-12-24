@@ -38,6 +38,7 @@ struct mfrp_pass {
     bool batched, queued, stored_textures;
     uint32_t draws; /* for the pass log, with the first draw's functions */
     char first_drawn[48];
+    bool timed; /* mvk_draw_times.c */
     struct mfrp_ticket *ticket;
     struct mvk_kept *kept[MFRP_MAX_RTS];
     bool open;  /* the segment is rendering */
@@ -168,9 +169,12 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
             const bool whole = a->width <= p->width && a->height <= p->height;
             p->boxed_color[i] = a->load == 1 && whole && (p->batched || !mvk_copies_whole());
             if (p->batched) {
-                p->kept[i] = mvk_batch_target(
-                    &p->targets, &p->use, copy, &t,
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, err, err_size);
+                /* later passes of the batch may sample the image itself */
+                p->kept[i] =
+                    mvk_batch_target(&p->targets, &p->use, copy, &t,
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                     err, err_size);
                 if (!p->kept[i]) return false;
                 p->color[i] = mvk_kept_image(p->kept[i]);
             } else
@@ -179,6 +183,10 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
                                   (a->load == 1 && !p->boxed_color[i]) || !whole, err, err_size);
             if (!p->color[i]) return false;
+            struct mvk_drawn *drawn = &p->textures.drawn[p->textures.ndrawn++];
+            drawn->buffer = p->color[i]->buffer;
+            drawn->lo = p->color[i]->base + a->offset;
+            drawn->hi = drawn->lo + (uint64_t)a->pitch * a->height;
             p->view[i] = mvk_image_view(&p->use, p->color[i], MF_AIR_TEX_2D, 0);
             if (!p->view[i]) return mvk_fail(err, err_size, "no memory for colour attachment %u", i);
         }
@@ -318,6 +326,7 @@ struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, siz
     else if (mvk_use_begin(&p->use, err, err_size)) {
         p->batched = p->textures.batched = batched && mvk_batch_begin(&p->use);
         if (!p->batched) mvk_batch_flush(MVK_END_OTHER); /* what is pending runs first */
+        p->timed = p->batched && mvk_draw_times_on();
         if (begin_segment(p, err, err_size)) return p;
     }
     mfrp_pass_abort(p);
@@ -583,11 +592,13 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
     vk.CmdSetPrimitiveTopology(cb, topology[dr->primitive]);
     /* Metal cuts strips at the largest index, always */
     vk.CmdSetPrimitiveRestartEnable(cb, dr->indexed && (dr->primitive == 2 || dr->primitive == 4));
+    if (p->timed) mvk_draw_times_before(&p->use, copy, cb, p->draws);
     if (dr->indexed)
         vk.CmdDrawIndexed(cb, dr->vertex_count, dr->instance_count, dr->vertex_start, dr->base_vertex,
                           dr->base_instance);
     else
         vk.CmdDraw(cb, dr->vertex_count, dr->instance_count, dr->vertex_start, dr->base_instance);
+    if (p->timed) mvk_draw_times_after(&p->use, cb, pl, st, dr->vertex_count, scissor_of(p, st), reads);
     p->drawn = true;
     grow_box(p, scissor_of(p, st));
     MVK_COUNT(draws, 1);

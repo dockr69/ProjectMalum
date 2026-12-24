@@ -256,14 +256,14 @@ static void texture_kernel(void) {
     run(cb);
     keep_texture(out, 0);
 }
-/* two textured quads, the second behind the first and blended, into 'target' */
-static void draw(id<MTLTexture> target, bool stencil) {
+/* two quads with 't', the second behind the first and blended, into 'target', whose format is 'cf' */
+static void draw_with(id<MTLTexture> t, id<MTLTexture> target, MTLPixelFormat cf, bool stencil) {
     NSError *e = nil;
     const MTLPixelFormat zf = stencil ? MTLPixelFormatDepth32Float_Stencil8 : MTLPixelFormatDepth32Float;
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
     d.vertexFunction = [lib newFunctionWithName:@"quad_vertex"];
     d.fragmentFunction = [lib newFunctionWithName:@"quad_fragment"];
-    d.colorAttachments[0].pixelFormat = target.pixelFormat;
+    d.colorAttachments[0].pixelFormat = cf;
     d.colorAttachments[0].blendingEnabled = YES;
     d.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
     d.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
@@ -283,8 +283,7 @@ static void draw(id<MTLTexture> target, bool stencil) {
     MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
     sd.sAddressMode = MTLSamplerAddressModeRepeat;
     id<MTLSamplerState> s = [dev newSamplerStateWithDescriptor:sd];
-    id<MTLTexture> t = checkers(false),
-                   z = texture(zf, target.width, target.height, false, MTLStorageModePrivate);
+    id<MTLTexture> z = texture(zf, target.width, target.height, false, MTLStorageModePrivate);
     if (!need(p, @"pipeline", e) || !need(zs, @"depth state", nil) || !need(s, @"sampler", nil) || problem)
         return;
     static const float corners[] = {-0.5, -0.5, 0.25, 1, 0, 0, 0.5, -0.5, 0.25, 1, 1, 0,
@@ -322,6 +321,25 @@ static void draw(id<MTLTexture> target, bool stencil) {
            indexBufferOffset:0];
     [c endEncoding];
     run(cb);
+}
+static void draw(id<MTLTexture> target, bool stencil) {
+    draw_with(checkers(false), target, target.pixelFormat, stencil);
+}
+/* What Core Animation keeps flattened layers in: a two-plane format, without a surface */
+static void two_planes(void) {
+    const MTLPixelFormat f = (MTLPixelFormat)550;
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f
+                                                                                 width:128
+                                                                                height:128
+                                                                             mipmapped:NO];
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    d.storageMode = MTLStorageModePrivate;
+    id<MTLTexture> kept = [dev newTextureWithDescriptor:d],
+                   t = texture(MTLPixelFormatBGRA8Unorm, 128, 128, false, MTLStorageModeShared);
+    if (!need(kept, @"two-plane texture", nil) || problem) return;
+    draw_with(checkers(false), kept, f, false);
+    if (!problem) draw_with(kept, t, t.pixelFormat, false);
+    if (!problem) keep_texture(t, 0);
 }
 static void render(void) {
     id<MTLTexture> t = texture(MTLPixelFormatBGRA8Unorm, 128, 128, false, MTLStorageModeShared);
@@ -407,6 +425,7 @@ static const struct {
              {"render", render, 1},
              {"render_stencil", render_stencil, 1},
              {"surface", surface, 1},
+             {"two_planes", two_planes, 2},
              {"without", without, 0}};
 
 static NSData *result(id<MTLDevice> d, NSString *source, unsigned i) {

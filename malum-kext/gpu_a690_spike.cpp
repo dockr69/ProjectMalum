@@ -5,6 +5,7 @@
 #include "gpu_spike_state.hpp"
 #include "kheap.hpp"
 #include "malum_platform.hpp"
+#include "q8b_ddr_vote.hpp"
 #include "q8b_devtree.hpp"
 #include "vma2_kpi.hpp"
 
@@ -75,6 +76,25 @@ void barrier(void *) { platform::dsb_sy(); }
 
 void log(const char *fmt, uint32_t a, uint32_t b) { klog(fmt, a, b); }
 
+/* The DDR vote's two windows, mapped only when boot argument malum_gpu_ddr asks (q8b_ddr_vote.hpp). */
+MmioRegion g_cmd_db, g_rsc;
+
+void ddr_vote_if_requested() noexcept {
+    int level = 0;
+    if (!kpi_PE_parse_boot_argn("malum_gpu_ddr", &level, sizeof(level)) || level < 1 || level > 2) return;
+    if (!g_cmd_db.map(q8b_ddr::kDbPhys, q8b_ddr::kDbSize) || !g_rsc.map(q8b_ddr::kRscPhys, q8b_ddr::kRscSize)) {
+        klog("[Q8B-DDR] mapping failed: nothing done\n");
+        return;
+    }
+    const q8b_ddr::Env env{nullptr,
+                           [](void *, uint32_t off) { return g_cmd_db.rd32(off); },
+                           [](void *, uint32_t off) { return g_rsc.rd32(off); },
+                           [](void *, uint32_t off, uint32_t v) { g_rsc.wr32(off, v); },
+                           delay, log};
+    const int rc = q8b_ddr::run(env, level);
+    klog("[Q8B-DDR] level %d ended with %d\n", level, rc);
+}
+
 } // namespace
 
 bool run_if_requested() noexcept {
@@ -122,6 +142,7 @@ bool run_if_requested() noexcept {
     klog("[Q8B-GPU] spike ended after step %u (err %d)\n", o.reached, o.err);
     if (accel == 1 && !h.ring) klog("[Q8B-GPU] malum_gpu_accel=1 needs malum_gpu_spike=9 reaching step 9\n");
     if (h.ring) (void)gpu_a690_accel::start(h);
+    ddr_vote_if_requested();
     return true;
 }
 

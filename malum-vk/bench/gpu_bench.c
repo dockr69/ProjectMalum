@@ -38,6 +38,7 @@ static VkImage picture;
 static VkImageView view;
 static VkPipeline alu, filling;
 static VkPipelineLayout alu_layout;
+static VkExtent2D extent = {WIDTH, HEIGHT}; /* of the picture */
 static VkDescriptorSet alu_set;
 
 #define CHECK(call)                                                                                          \
@@ -70,10 +71,10 @@ static VkBuffer buffer(void) {
     CHECK(BindBufferMemory(dev, out, allocate(r), 0));
     return out;
 }
-static void make_picture(void) {
+static void make_picture(VkFormat format, VkImageTiling tiling) {
     const VkImageCreateInfo ci = {
-        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
-        .extent = {WIDTH, HEIGHT, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format, .tiling = tiling,
+        .extent = {extent.width, extent.height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
         .usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
     CHECK(CreateImage(dev, &ci, NULL, &picture));
@@ -82,7 +83,7 @@ static void make_picture(void) {
     CHECK(BindImageMemory(dev, picture, allocate(r), 0));
     const VkImageViewCreateInfo vi = {
         VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = picture, .viewType = VK_IMAGE_VIEW_TYPE_2D,
-        .format = VK_FORMAT_B8G8R8A8_UNORM, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        .format = format, .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
     CHECK(CreateImageView(dev, &vi, NULL, &view));
 }
 /* all that came before is done and visible; 'fresh': an image to take into use */
@@ -162,7 +163,7 @@ static void blend(VkCommandBuffer cb, unsigned times) {
     const VkRenderingAttachmentInfo c = {
         VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = view, .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
         .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE};
-    const VkRenderingInfo r = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, {WIDTH, HEIGHT}},
+    const VkRenderingInfo r = {VK_STRUCTURE_TYPE_RENDERING_INFO, .renderArea = {{0, 0}, extent},
                                .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &c};
     barrier(cb, picture);
     CmdBeginRendering(cb, &r);
@@ -206,7 +207,7 @@ static void make_compute(void) {
                                     VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, NULL, &out, NULL};
     UpdateDescriptorSets(dev, 1, &w, 0, NULL);
 }
-static void make_filling(void) {
+static void make_filling(VkFormat format, VkBool32 blends) {
     const VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     VkPipelineLayout layout;
     CHECK(CreatePipelineLayout(dev, &pl, NULL, &layout));
@@ -215,12 +216,11 @@ static void make_filling(void) {
          module(fill_vert_spv, sizeof fill_vert_spv), "main"},
         {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, NULL, 0, VK_SHADER_STAGE_FRAGMENT_BIT,
          module(fill_frag_spv, sizeof fill_frag_spv), "main"}};
-    const VkViewport v = {0, 0, WIDTH, HEIGHT, 0, 1};
-    const VkRect2D scissor = {{0, 0}, {WIDTH, HEIGHT}};
+    const VkViewport v = {0, 0, (float)extent.width, (float)extent.height, 0, 1};
+    const VkRect2D scissor = {{0, 0}, extent};
     const VkPipelineColorBlendAttachmentState over = {
-        VK_TRUE, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
+        blends, VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD,
         VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD, 0xf};
-    const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
     const VkPipelineRenderingCreateInfo rc = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
                                               .colorAttachmentCount = 1, .pColorAttachmentFormats = &format};
     const VkPipelineVertexInputStateCreateInfo vi = {VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
@@ -323,13 +323,34 @@ static void open_gpu(const char *path) {
     CHECK(CreateFence(dev, &fi, NULL, &fence));
 }
 
+/* What a desktop's screen costs: 3840x2160, once over all of it a job as well as many times. Turnip renders straight to
+ * memory, as WindowServer's passes do, with TU_DEBUG=sysmem. */
+static void desktop(void) {
+    static const struct { VkFormat format; const char *name; } f[] = {
+        {VK_FORMAT_R16G16B16A16_SFLOAT, "half float"}, {VK_FORMAT_B8G8R8A8_UNORM, "8 bit"},
+        {VK_FORMAT_A2B10G10R10_UNORM_PACK32, "10 bit"}};
+    extent = (VkExtent2D){3840, 2160};
+    for (unsigned i = 0; i < 3; i++)
+        for (unsigned linear = 0; linear < 2; linear++) {
+            make_picture(f[i].format, linear ? VK_IMAGE_TILING_LINEAR : VK_IMAGE_TILING_OPTIMAL);
+            for (unsigned blends = 0; blends < 2; blends++) {
+                char what[64];
+                make_filling(f[i].format, blends);
+                snprintf(what, sizeof what, "4K, %s, %s, %s", f[i].name, linear ? "linear" : "tiled",
+                         blends ? "blended" : "opaque");
+                const double t = each(what, blend, 32);
+                printf("%8.2f ms\n", t * 1e3);
+            }
+        }
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return fprintf(stderr, "gpu_bench VULKAN_DRIVER_OR_LOADER\n"), 2;
     open_gpu(argv[1]);
     a = buffer(), b = buffer();
-    make_picture();
+    make_picture(VK_FORMAT_B8G8R8A8_UNORM, VK_IMAGE_TILING_OPTIMAL);
     make_compute();
-    make_filling();
+    make_filling(VK_FORMAT_B8G8R8A8_UNORM, VK_TRUE);
 
     double t = each("submit and wait, empty", NULL, 1);
     printf("%8.0f us\n", t * 1e6);
@@ -345,6 +366,7 @@ int main(int argc, char **argv) {
     printf("%8.2f ms\n", t * 1e3);
     t = each("blended fill", blend, 1024);
     printf("%8.0f Mpixel/s\n", (double)WIDTH * HEIGHT / t / 1e6);
+    desktop();
     cpu();
     return 0;
 }

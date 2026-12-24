@@ -68,6 +68,8 @@ uint32_t air_vk_bindings(const struct air_vk_layout *l, VkShaderStageFlags stage
                          VkDescriptorSetLayoutBinding *b);
 /* The NIR options of this device's compiler. NIR handed to a pipeline must have been built with them. */
 const struct nir_shader_compiler_options *air_vk_nir_options(VkDevice dev);
+/* How passes render from now on, to compare: 0 as the driver decides, 1 straight to memory, 2 in tiles. */
+void air_vk_render_mode(int mode);
 #ifdef __cplusplus
 }
 #endif

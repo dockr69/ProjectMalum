@@ -91,6 +91,8 @@ uint64_t g_table;
 uint32_t g_ibs;
 bool g_hung, g_lazy;
 uint64_t g_now;
+uint32_t g_job_us; /* each indirect buffer takes this long (0: at once) */
+uint64_t g_job_start;
 void run_cp() {
     uint32_t &rptr = g_memptrs[gpu_ring::kMemptrsRptr / 4];
     while (rptr != g_wptr) {
@@ -103,6 +105,11 @@ void run_cp() {
                 g_table = at(0) | uint64_t(at(1) & 0xffffu) << 32;
             } else if (op == gpu_ring::CP_INDIRECT_BUFFER) {
                 if (g_hung) return;
+                if (g_job_us) {
+                    if (!g_job_start) g_job_start = g_now;
+                    if (g_now - g_job_start < g_job_us) return; /* still running: the read pointer stays */
+                    g_job_start = 0;
+                }
                 ++g_ibs;
             } else if (op == gpu_ring::CP_EVENT_WRITE && n == 4) {
                 if ((at(1) | uint64_t(at(2)) << 32) == kFenceIova) g_memptrs[0] = at(3);
@@ -147,6 +154,8 @@ struct Fixture {
         g_wptr = g_ibs = 0;
         g_table = kEmpty;
         g_hung = g_lazy = false;
+        g_job_us = 0;
+        g_job_start = 0;
         g_now = 1000;
         q = std::make_unique<aq::Queue>(ring, g_memptrs, kFenceIova, kInfoIova, kEmpty,
                                         aq::Env{nullptr, kick, now_us, delay_us, nullptr});

@@ -114,6 +114,7 @@ int handoff_flush(void *ctx, int bank) noexcept;
 int handoff_set_ttbr0(void *ctx, uint64_t table) noexcept;
 void handoff_kick(void *ctx, uint32_t wptr) noexcept;
 void handoff_report(void *ctx) noexcept; /* gpu_spike_cp.cpp */
+int handoff_clock(void *ctx, bool low) noexcept; /* gpu_spike_gmu.cpp */
 /* The recovery's stop (gpu_spike_recover.cpp): everything before the re-run of steps 2-9. Logs what did not
  * settle and goes on, as upstream does; only GPU-window accesses need GX on and are skipped without it. */
 void force_off(State &s) noexcept;

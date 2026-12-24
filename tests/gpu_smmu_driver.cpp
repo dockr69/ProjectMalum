@@ -183,6 +183,8 @@ bool permissions() {
     CHECK(map(e, r, 1, false, 0x60000000ull, 0x4000, kPage, kPermRw) == kOk); /* GMU: always privileged */
     CHECK(lookup(e, r, 0x60000000ull) == (0x4000 | kDescPagePriv));
     CHECK(map(e, r, 0, true, kVaHalf | 0x5000, 0x5000, kPage, 1u << 5) == kInval);
+    CHECK(map(e, r, 0, false, 0x70000000ull, 0x6000, kPage, kPermCoherent) == kOk);
+    CHECK(lookup(e, r, 0x70000000ull) == (0x6000 | 0xf47)); /* write-back, inner shareable */
     return true;
 }
 

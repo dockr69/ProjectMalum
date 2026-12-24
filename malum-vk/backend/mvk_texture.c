@@ -153,6 +153,94 @@ static bool same_memory(const struct mfcs_texture *a, const struct mfcs_texture 
 bool mvk_same_texture(const struct mfcs_texture *a, const struct mfcs_texture *b) {
     return same_memory(a, b) && a->swizzle == b->swizzle;
 }
+static int direct_forced = -1;
+void mvk_direct_force(int on) {
+    direct_forced = on;
+}
+static void transition(VkCommandBuffer cb, VkImage image, VkImageAspectFlags aspect) {
+    const VkImageMemoryBarrier2 b = {
+        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+        .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
+        .image = image,
+        .subresourceRange = {aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
+    vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+                                                   .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+}
+static bool bind_rows(const struct mfcs_texture *t, const VkImageCreateInfo *ci, VkImageAspectFlags aspect,
+                      const struct mvk_bo *bo, uint64_t at, struct mvk_object *o) {
+    if (vk.CreateImage(gpu.dev, ci, NULL, &o->image) != VK_SUCCESS) {
+        o->image = VK_NULL_HANDLE;
+        return false;
+    }
+    VkSubresourceLayout l;
+    vk.GetImageSubresourceLayout(gpu.dev, o->image, &(VkImageSubresource){aspect, 0, 0}, &l);
+    VkMemoryRequirements r;
+    vk.GetImageMemoryRequirements(gpu.dev, o->image, &r);
+    /* the last page is the surface's to its end, and is mapped to it */
+    const uint64_t mapped = (bo->size + 4095) & ~4095ull;
+    const bool fits_here = l.rowPitch == t->pitch && !l.offset && !(at % r.alignment) && at + r.size <= mapped &&
+                           r.memoryTypeBits >> gpu.surface_type & 1;
+    if (fits_here && vk.BindImageMemory(gpu.dev, o->image, bo->memory, at) == VK_SUCCESS) return true;
+    if (mvk_passlog()) {
+        char line[200];
+        snprintf(line, sizeof line,
+                 "surface %ux%u: rows of %u bytes, the GPU's image has %llu, needs %llu of %llu at %llu", t->width,
+                 t->height, t->pitch, (unsigned long long)l.rowPitch, (unsigned long long)r.size,
+                 (unsigned long long)bo->size, (unsigned long long)at);
+        mvk_log(line);
+    }
+    vk.DestroyImage(gpu.dev, o->image, NULL);
+    o->image = VK_NULL_HANDLE;
+    return false;
+}
+/* A linear image on the surface's memory, when it can be one that has the texture's rows. false: copy. A linear image
+ * keeps its bytes through the change from UNDEFINED in Lavapipe and Turnip, the two drivers this runs on. */
+static bool direct(const struct mvk_images *list, const struct mfcs_texture *t, const struct mvk_format *f,
+                   VkImageUsageFlags usage, const struct mvk_bo *bo, uint64_t base, struct mvk_object *o) {
+    const VkImageUsageFlags target = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                            served = target | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    if (direct_forced == 0 || (direct_forced < 0 && mvk_switched("nodirect"))) return false;
+    if (!bo->surface || (usage & ~served) || t->kind != MFCS_TEX_2D || t->levels > 1 || t->layers > 1 ||
+        f->block != 1 || f->aspect != VK_IMAGE_ASPECT_COLOR_BIT)
+        return false;
+    const uint64_t at = base + t->offset, end = at + (uint64_t)t->pitch * t->height;
+    if (!(usage & target))
+        for (unsigned i = 0; i < list->ndrawn; i++)
+            if (list->drawn[i].buffer == bo->buffer && at < list->drawn[i].hi && list->drawn[i].lo < end)
+                return false;
+    VkFormatFeatureFlags2 needs = 0;
+    if (usage & VK_IMAGE_USAGE_SAMPLED_BIT)
+        needs |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if (usage & target) needs |= VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT;
+    if (f->type != MVK_FLOAT) needs &= ~VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    if (!mvk_format_linear(f->vk, needs)) return false;
+    const VkExternalMemoryImageCreateInfo from = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, NULL,
+                                                  mvk_surface_handle};
+    const VkImageCreateInfo ci = {
+        VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .pNext = &from,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = f->vk,
+        .extent = {t->width, t->height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_LINEAR,
+        .usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    /* the bytes of the surface's rows are not always those the driver would choose */
+    const VkSubresourceLayout rows = {.rowPitch = t->pitch};
+    const VkImageDrmFormatModifierExplicitCreateInfoEXT given = {
+        VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, &from, 0 /* linear */, 1, &rows};
+    VkImageCreateInfo longer = ci;
+    longer.pNext = &given;
+    longer.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    if (bind_rows(t, &ci, f->aspect, bo, at, o)) return true;
+    return mvk_surface_pitch && bind_rows(t, &longer, VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, bo, at, o);
+}
 struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCommandBuffer copy,
                                 const struct mfcs_texture *t, VkImageUsageFlags usage, bool fill, char *err,
                                 size_t err_size) {
@@ -184,10 +272,16 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     uint64_t lo = 0, hi = bo.size;
     mvk_image_range(t, &bo, &lo, &hi);
     if (sampled) mvk_use_range(u, bo.buffer, lo, hi, storage);
+    if (list->batched && storage) mvk_batch_overwritten(&bo, lo, hi);
     if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) {
         struct mvk_image *kept = mvk_batch_sampled(copy, t, &bo, lo, hi, usage);
         if (kept) {
             MVK_COUNT(kept_textures, (uint64_t)kept->t.pitch * kept->t.height);
+            return kept;
+        }
+        kept = mvk_lasting_find(t, &bo);
+        if (kept) {
+            MVK_COUNT(kept_textures, hi - lo);
             return kept;
         }
     }
@@ -198,6 +292,12 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     struct mvk_object *o = mvk_use_object(u);
     struct mvk_image *i = calloc(1, sizeof *i);
     if (!o || !i) goto memory;
+    if (!storage && !list->tiled && direct(list, t, f, usage, &bo, base, o)) {
+        *i = (struct mvk_image){list->first, *t, f, usage, o->image, bo.buffer, base, false, true};
+        list->first = i;
+        transition(copy, o->image, f->aspect);
+        return i;
+    }
     const VkImageCreateInfo ci = {
         VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
         .flags = (cube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) |
@@ -223,18 +323,7 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
         goto memory;
     *i = (struct mvk_image){list->first, *t, f, usage, o->image, bo.buffer, base, false};
     list->first = i;
-    const VkImageMemoryBarrier2 b = {
-        VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
-        .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
-        .dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-        .dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT,
-        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
-        .newLayout = VK_IMAGE_LAYOUT_GENERAL,
-        .image = o->image,
-        .subresourceRange = {f->aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS}};
-    vk.CmdPipelineBarrier2(copy,
-                           &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
-                                               .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
+    transition(copy, o->image, f->aspect);
     if (fill) {
         const uint64_t n = mvk_image_load(copy, i, NULL);
         if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
@@ -242,7 +331,15 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
         else
             MVK_COUNT(texture_in, n);
     }
-    if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) mvk_batch_keep_texture(i, &bo, lo, hi);
+    if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) {
+        if (hi - lo >= 1u << 20 && mvk_passlog()) {
+            char line[160];
+            snprintf(line, sizeof line, "texture %ux%u fmt %u read: %.1f MB of %s memory", t->width, t->height,
+                     t->pixel_format, (double)(hi - lo) / 1e6, bo.surface ? "a surface's" : bo.texture ? "its own" : "other");
+            mvk_log(line);
+        }
+        if (!mvk_lasting_keep(i, o, &bo, lo, hi)) mvk_batch_keep_texture(i, &bo, lo, hi);
+    }
     return i;
 memory:
     free(i);
@@ -252,6 +349,7 @@ memory:
 uint64_t mvk_image_load(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box) {
     VkBufferImageCopy c[2 * MFCS_MAX_LEVELS];
     uint64_t bytes;
+    if (i->direct) return 0;
     const uint32_t n = regions(i, c, box, &bytes);
     if (n) vk.CmdCopyBufferToImage(cb, i->buffer, i->image, VK_IMAGE_LAYOUT_GENERAL, n, c);
     return bytes;
@@ -259,6 +357,7 @@ uint64_t mvk_image_load(VkCommandBuffer cb, const struct mvk_image *i, const uin
 uint64_t mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box) {
     VkBufferImageCopy c[2 * MFCS_MAX_LEVELS];
     uint64_t bytes;
+    if (i->direct) return 0;
     const uint32_t n = regions(i, c, box, &bytes);
     if (n) vk.CmdCopyImageToBuffer(cb, i->image, VK_IMAGE_LAYOUT_GENERAL, i->buffer, n, c);
     return bytes;

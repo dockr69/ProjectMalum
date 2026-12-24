@@ -47,6 +47,7 @@ static bool open_locked(char *err, size_t err_size) {
     GetPhysicalDeviceProperties(pd, &p);
     gpu.uniform_align = p.limits.minUniformBufferOffsetAlignment;
     gpu.uniform_range = p.limits.maxUniformBufferRange;
+    gpu.tick_ns = p.limits.timestampPeriod;
     gpu.threads =
         p.limits.maxComputeWorkGroupInvocations < 1024 ? p.limits.maxComputeWorkGroupInvocations : 1024;
     gpu.shared_size = p.limits.maxComputeSharedMemorySize;
@@ -141,6 +142,13 @@ bool mvk_format_supported(VkFormat f, VkFormatFeatureFlags2 needs) {
     return (p3.optimalTilingFeatures & needs) == needs;
 }
 
+bool mvk_format_linear(VkFormat f, VkFormatFeatureFlags2 needs) {
+    VkFormatProperties3 p3 = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 p = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &p3};
+    format_properties(pd, f, &p);
+    return (p3.linearTilingFeatures & needs) == needs;
+}
+
 bool mvk_format_fetched(VkFormat f) {
     VkFormatProperties2 p = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
     format_properties(pd, f, &p);
@@ -180,15 +188,60 @@ static bool allocate(uint64_t size, struct mvk_bo *bo) {
     vk.FreeMemory(gpu.dev, bo->memory, NULL);
     return false;
 }
+static void destroy(struct mvk_shared *s) {
+    vk.DestroyBuffer(gpu.dev, s->bo.buffer, NULL);
+    vk.FreeMemory(gpu.dev, s->bo.memory, NULL);
+    if (s->bo.surface) mvk_surface_close(s->bo.surface);
+    free(s);
+}
+/* WindowServer makes a texture of a window's surface for every picture, and mapping one takes the kernel about as long
+ * as drawing with it. So its imports outlive their last user for a while. The reference to the surface keeps its id
+ * from being given to another. */
+enum { IMPORTS = 32 };
+static const uint64_t import_bytes = 256ull << 20, import_ns = 2000000000ull;
+static struct {
+    struct mvk_shared *s;
+    uint64_t since;
+} idle[IMPORTS]; /* gpu.lock; the oldest first */
+static uint32_t nidle;
+
+/* With gpu.lock: takes entry i out. */
+static struct mvk_shared *idle_take(uint32_t i) {
+    struct mvk_shared *s = idle[i].s;
+    memmove(&idle[i], &idle[i + 1], (--nidle - i) * sizeof *idle);
+    return s;
+}
+/* Keeps 's', if it is given, and lets go of what is too old or too much. */
+static void idle_keep(struct mvk_shared *s) {
+    struct mvk_shared *gone[IMPORTS + 1];
+    uint32_t n = 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    pthread_mutex_lock(&gpu.lock);
+    if (s) {
+        if (nidle == IMPORTS) gone[n++] = idle_take(0);
+        idle[nidle].s = s;
+        idle[nidle++].since = now;
+    }
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < nidle; i++)
+        bytes += idle[i].s->bo.size;
+    while (nidle && (bytes > import_bytes || now - idle[0].since > import_ns)) {
+        bytes -= idle[0].s->bo.size;
+        gone[n++] = idle_take(0);
+    }
+    pthread_mutex_unlock(&gpu.lock);
+    while (n)
+        destroy(gone[--n]);
+}
 static void unref(struct mvk_shared *s) {
     pthread_mutex_lock(&gpu.lock);
     const bool last = !--s->refs;
     pthread_mutex_unlock(&gpu.lock);
     if (!last) return;
-    vk.DestroyBuffer(gpu.dev, s->bo.buffer, NULL);
-    vk.FreeMemory(gpu.dev, s->bo.memory, NULL);
-    if (s->bo.surface) mvk_surface_close(s->bo.surface);
-    free(s);
+    if (s->bo.id && s->bo.map && mvk_batch_on())
+        idle_keep(s);
+    else
+        destroy(s);
 }
 /* A handle and an address for the buffer, which the table owns from here on; 0: none, and it is freed */
 static uint32_t enter(struct mvk_shared *s) {
@@ -225,9 +278,27 @@ uint32_t mvk_bo_create(uint64_t size) {
     memset(s->bo.map, 0, size); /* another process's data must not be seen, as from the V3D's kernel driver */
     return enter(s);
 }
+uint32_t mvk_bo_screen(uint64_t size) {
+    if (!size || !mvk_open(NULL, 0)) return 0;
+    struct mvk_shared *s = calloc(1, sizeof *s);
+    if (!s || !mvk_surface_screen(size, usage, &s->bo)) {
+        free(s);
+        return 0;
+    }
+    return enter(s);
+}
 uint32_t mvk_bo_import(uint32_t surface) {
     if (!surface || !mvk_open(NULL, 0)) return 0;
-    struct mvk_shared *s = calloc(1, sizeof *s);
+    struct mvk_shared *s = NULL;
+    idle_keep(NULL);
+    pthread_mutex_lock(&gpu.lock);
+    for (uint32_t i = nidle; !s && i-- > 0;)
+        if (idle[i].s->bo.id == surface) s = idle_take(i);
+    pthread_mutex_unlock(&gpu.lock);
+    if (s) return enter(s);
+    (void)mvk_coherent(); /* tried before there is a job that depends on it */
+    MVK_COUNT(imports, 1);
+    s = calloc(1, sizeof *s);
     if (!s || !mvk_surface_open(surface, usage, &s->bo)) {
         free(s);
         return 0;
@@ -239,7 +310,8 @@ uint32_t mvk_bo_import(uint32_t surface) {
     }
     return enter(s);
 }
-/* Not sys_dcache_flush: since macOS 27 it is only a barrier, as Apple's GPUs see the CPU's caches. The A690 does not. */
+/* Not sys_dcache_flush: since macOS 27 it is only a barrier, as Apple's GPUs see the CPU's caches. The A690
+ * does only where the kernel driver maps it so (mvk_coherent). */
 void mvk_flush(const void *memory, uint64_t size) {
 #ifdef __aarch64__
     enum { LINE = 64 }; /* the smallest line of the machines this runs on */
@@ -249,7 +321,7 @@ void mvk_flush(const void *memory, uint64_t size) {
 #endif
 }
 void mvk_bo_sync(const struct mvk_bo *bo) {
-    if (bo->surface) mvk_flush(bo->map, bo->size);
+    if (bo->surface && !mvk_coherent()) mvk_flush(bo->map, bo->size);
 }
 bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo) {
     pthread_mutex_lock(&gpu.lock);
@@ -257,6 +329,11 @@ bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo) {
     if (ok) *bo = table[handle - 1]->bo;
     pthread_mutex_unlock(&gpu.lock);
     return ok;
+}
+void mvk_bo_texture(uint32_t handle) {
+    pthread_mutex_lock(&gpu.lock);
+    if (handle && handle <= table_size && table[handle - 1]) table[handle - 1]->bo.texture = true;
+    pthread_mutex_unlock(&gpu.lock);
 }
 void mvk_bo_release(uint32_t handle) {
     struct mvk_shared *s = NULL;
@@ -278,8 +355,11 @@ bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size) {
     return true;
 }
 /* The oldest is freed first. */
-enum { SPARES = 64, SPARE_BLOCKS = 32, BLOCK = 65536 };
-static const uint64_t spare_bytes = 256ull << 20;
+enum { SPARES = 256, SPARE_BLOCKS = 256, /* a pass has one or more: 60 to 90 passes a picture */ BLOCK = 65536 };
+/* WindowServer's half-float pictures of a 4K screen are 66 MB each, and a window that is dragged takes several. */
+static uint64_t spare_bytes(void) {
+    return (mvk_batch_on() ? 768ull : 256ull) << 20;
+}
 static struct {
     pthread_mutex_t lock;
     struct spare {
@@ -311,18 +391,20 @@ VkDeviceMemory mvk_memory_get(uint64_t *size, uint32_t type) {
         if (kept.spare[i].size == *size && kept.spare[i].type == type) m = take(i).memory;
     pthread_mutex_unlock(&kept.lock);
     const VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, *size, type};
+    if (!m) MVK_COUNT(memories, 1);
     return m || vk.AllocateMemory(gpu.dev, &ai, NULL, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
 }
 void mvk_memory_put(VkDeviceMemory memory, uint64_t size, uint32_t type) {
     if (!memory) return;
-    if (size > spare_bytes / 4) {
+    const uint64_t most = spare_bytes();
+    if (size > most / 4) {
         vk.FreeMemory(gpu.dev, memory, NULL);
         return;
     }
     VkDeviceMemory old[SPARES];
     uint32_t n = 0;
     pthread_mutex_lock(&kept.lock);
-    while (kept.count == SPARES || kept.bytes + size > spare_bytes)
+    while (kept.count == SPARES || kept.bytes + size > most)
         old[n++] = take(0).memory;
     kept.spare[kept.count++] = (struct spare){memory, size, type};
     kept.bytes += size;
@@ -362,8 +444,12 @@ void mvk_use_end(struct mvk_use *u) {
     for (struct mvk_object *o = u->objects, *n; o; o = n) {
         n = o->next;
         vk.DestroyImageView(gpu.dev, o->view, NULL);
-        vk.DestroyImage(gpu.dev, o->image, NULL);
-        mvk_memory_put(o->memory, o->size, o->type);
+        const bool last = !o->shared || !__atomic_sub_fetch(o->shared, 1, __ATOMIC_ACQ_REL);
+        if (last) {
+            vk.DestroyImage(gpu.dev, o->image, NULL);
+            mvk_memory_put(o->memory, o->size, o->type);
+            free(o->shared);
+        }
         mvk_sets_put(o->pool);
         vk.DestroyQueryPool(gpu.dev, o->queries, NULL);
         free(o);
@@ -372,6 +458,7 @@ void mvk_use_end(struct mvk_use *u) {
         n = b->next;
         block_put(b);
     }
+    mvk_draw_times_free(u);
     mvk_commands_put(u->commands);
     mvk_pipelines_release(u);
     for (struct mvk_hold *h = u->holds, *n; h; h = n) {
@@ -385,6 +472,14 @@ void mvk_use_end(struct mvk_use *u) {
     }
     memset(u, 0, sizeof *u);
 }
+void mvk_use_copy_now(struct mvk_use *u) {
+    for (struct mvk_late *l = u->late, *n; l; l = n) {
+        n = l->next;
+        memcpy(l->to, l->from, l->size);
+        free(l);
+    }
+    u->late = NULL;
+}
 bool mvk_use_copy(struct mvk_use *u, void *to, const void *from, uint64_t size) {
     struct mvk_late *l = malloc(sizeof *l);
     if (!l) return false;
@@ -397,6 +492,32 @@ struct mvk_object *mvk_use_object(struct mvk_use *u) {
     if (!o) return NULL;
     o->next = u->objects;
     return u->objects = o;
+}
+bool mvk_use_share(struct mvk_use *u, struct mvk_object *o) {
+    if (!o->shared) {
+        o->shared = malloc(sizeof *o->shared);
+        if (!o->shared) return false;
+        *o->shared = 1;
+    }
+    struct mvk_object *mine = mvk_use_object(u);
+    if (!mine) return false;
+    mine->image = o->image, mine->memory = o->memory, mine->size = o->size, mine->type = o->type;
+    mine->shared = o->shared;
+    __atomic_add_fetch(o->shared, 1, __ATOMIC_ACQ_REL);
+    return true;
+}
+void mvk_use_merge(struct mvk_use *u, struct mvk_use *from) {
+    struct mvk_object **o = &from->objects;
+    while (*o)
+        o = &(*o)->next;
+    *o = u->objects;
+    u->objects = from->objects;
+    struct mvk_hold **h = &from->holds;
+    while (*h)
+        h = &(*h)->next;
+    *h = u->holds;
+    u->holds = from->holds;
+    from->objects = NULL, from->holds = NULL;
 }
 static void widen(uint64_t *lo, uint64_t *hi, uint64_t from, uint64_t to) {
     if (from >= to) return;
@@ -429,6 +550,18 @@ static bool hold(struct mvk_use *u, uint32_t handle, uint64_t address, struct mv
     free(h);
     return s != NULL;
 }
+bool mvk_use_holding(struct mvk_use *u, const struct mvk_use *from) {
+    for (const struct mvk_hold *f = from->holds; f; f = f->next) {
+        struct mvk_hold *h = calloc(1, sizeof *h);
+        if (!h) return false;
+        pthread_mutex_lock(&gpu.lock);
+        f->s->refs++;
+        pthread_mutex_unlock(&gpu.lock);
+        *h = (struct mvk_hold){u->holds, f->s, UINT64_MAX, 0, UINT64_MAX, 0};
+        u->holds = h;
+    }
+    return true;
+}
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
     return handle && hold(u, handle, 0, bo, true);
 }
@@ -436,6 +569,7 @@ bool mvk_use_memory(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
     return handle && hold(u, handle, 0, bo, false);
 }
 void mvk_use_range(struct mvk_use *u, VkBuffer buffer, uint64_t lo, uint64_t hi, bool written) {
+    if (written) mvk_lasting_written(buffer, lo, hi);
     for (struct mvk_hold *h = u->holds; h; h = h->next) {
         if (h->s->bo.buffer != buffer) continue;
         if (hi > h->s->bo.size) hi = h->s->bo.size;
@@ -452,8 +586,16 @@ bool mvk_use_holds(const struct mvk_use *u, uint32_t handle) {
         h = h->next;
     return s && h;
 }
+uint32_t mvk_use_buffers(const struct mvk_use *u, VkBuffer *to) {
+    uint32_t n = 0;
+    for (const struct mvk_hold *h = u->holds; h; h = h->next, n++)
+        if (to) to[n] = h->s->bo.buffer;
+    return n;
+}
 bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo) {
-    return hold(u, 0, address, bo, true);
+    if (!hold(u, 0, address, bo, true)) return false;
+    mvk_lasting_touched(bo); /* a texture's memory as a buffer */
+    return true;
 }
 VkCommandBuffer mvk_use_commands(struct mvk_use *u) {
     const VkCommandBuffer cb = mvk_commands_next(u->commands);
@@ -480,6 +622,7 @@ void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_
 /* The CPU's caches of the surfaces the job uses: before it, what it reads or writes is written back and dropped;
  * after it, what it wrote is dropped. A buffer that several uses hold is done once. */
 static void sync_held(struct mvk_use **u, uint32_t uses, bool after) {
+    if (mvk_coherent()) return;
     const uint64_t start = mvk_now();
     const bool whole = mvk_switched("flushwhole");
     for (uint32_t i = 0; i < uses; i++)
@@ -509,8 +652,7 @@ bool mvk_run_many(struct mvk_use **u, uint32_t uses, VkCommandBuffer *cb, uint32
     MVK_TRY(vk.CreateFence(gpu.dev, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &done),
             err, err_size);
     for (uint32_t i = 0; i < uses; i++)
-        for (const struct mvk_late *l = u[i]->late; l; l = l->next)
-            memcpy(l->to, l->from, l->size);
+        mvk_use_copy_now(u[i]);
     sync_held(u, uses, false);
     const uint64_t start = mvk_now();
     pthread_mutex_lock(&gpu.lock);

@@ -23,6 +23,9 @@ bool mvk_plugin_import(uint32_t surface, uint32_t *handle, uint64_t *address, ui
     *size = bo.size;
     return true;
 }
+void mvk_plugin_texture(uint32_t handle) {
+    mvk_bo_texture(handle);
+}
 void mvk_plugin_release(uint32_t handle) {
     mvk_bo_release(handle);
 }
@@ -34,7 +37,7 @@ void *mvk_plugin_map(uint32_t handle, uint64_t *size) {
 }
 void mvk_plugin_sync(uint32_t handle) {
     struct mvk_bo bo;
-    mvk_batch_wait(handle);
+    mvk_batch_wait_writes(handle, __builtin_return_address(0));
     if (mvk_bo_get(handle, &bo)) mvk_bo_sync(&bo);
 }
 
@@ -79,6 +82,15 @@ bool mvk_plugin_copy(const struct mvk_plugin_copy *c) {
     return ok;
 }
 
+bool mvk_plugin_hand_over(void) {
+    return mvk_batch_hand_over();
+}
+void mvk_plugin_run_picture(void) {
+    mvk_flight_run();
+}
+bool mvk_plugin_batching(void) {
+    return mvk_batch_on();
+}
 uint64_t mvk_plugin_clock(void) {
     return mvk_stats_on() ? mvk_now() : 0;
 }
