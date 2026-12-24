@@ -3,7 +3,10 @@
  * UEFI trained the PCIe link, assigned BAR0 and (in the loader) enabled memory decode and bus mastering, so
  * this binding touches no root-complex register and no config space. The SC8280XP PCIe nodes are
  * dma-coherent and the loader-era SMMUv3 is put in bypass by the EL2 stub, so bus address = CPU physical
- * address and no cache maintenance is needed. Completions are polled (no MSI through the ITS yet).
+ * address. The stub keeps the firmware's write-back, outer shareable override in the SMMU, which makes the
+ * drive's DMA snoop the CPU caches (q8b_smmuv3.h): no cache maintenance, rings and PRP list in cacheable memory,
+ * both directions checked before the disk is published. Boot-arg malum_nvme_uncached=1 puts them back into
+ * uncached memory. Completions are polled (no MSI through the ITS yet).
  */
 
 #include "nvme_q8b.hpp"
@@ -23,6 +26,11 @@ constexpr uint64_t kMaxMapBytes = 0x10000u;
 
 platform::dma_addr_t identity_dma(platform::phys_addr_t phys) noexcept {
     return phys;
+}
+
+bool coherent_dma_wanted() noexcept {
+    uint32_t uncached = 0u;
+    return !kpi_PE_parse_boot_argn("malum_nvme_uncached", &uncached, sizeof(uncached)) || uncached == 0u;
 }
 
 void log_lba1_signature() noexcept {
@@ -73,6 +81,7 @@ bool register_nvme() noexcept {
     }
     hw.to_dma = identity_dma;
     hw.cache_maintenance = false;
+    hw.coherent_dma = coherent_dma_wanted();
     hw.tag = "[Q8B-NVME]";
     klog("[Q8B-NVME] BAR0 0x%llx size 0x%llx from the loader\n", reg[0], reg[1]);
     if (!nvme_core::start(hw, nvme_core::Identity{})) return false;

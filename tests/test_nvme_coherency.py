@@ -35,6 +35,23 @@ class TestNvmeCoherency(unittest.TestCase):
             )
             subprocess.run([exe], check=True)
 
+    def test_boot_arg(self):
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            raise unittest.SkipTest("no host C++ compiler")
+        binding = (KEXT / "nvme_q8b.cpp").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "nvme_bootarg.inc").write_text(cut(binding, "bool coherent_dma_wanted("))
+            exe = Path(tmp) / "nvme_bootarg_driver"
+            subprocess.run(
+                [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", tmp,
+                 TESTS / "nvme_bootarg_driver.cpp", "-o", exe],
+                check=True,
+            )
+            subprocess.run([exe], check=True)
+            # the binding asks for it
+            self.assertIn("hw.coherent_dma = coherent_dma_wanted();", binding)
+
 
 if __name__ == "__main__":
     unittest.main()
