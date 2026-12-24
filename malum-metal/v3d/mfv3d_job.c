@@ -830,6 +830,9 @@ static bool job_begin_cfg(struct mf_device *dev, struct mf_job *job, struct mf_j
     *  prefix state data before the binning list proper starts." */
     mf_cl_emit(&job->bcl, START_TILE_BINNING, bin);
     job->draws_at = mf_cl_offset(&job->bcl);
+    /* V3D keeps the blend colour from one job to the next, and draws only set it when the application
+     * did: a pass starts with Metal's default, 0. It is part of the draws, for mf_job_append. */
+    mf_cl_emit(&job->bcl, BLEND_CONSTANT_COLOR, color);
     return !job->failed;
 }
 
@@ -1734,6 +1737,7 @@ bool mf_job_draw(struct mf_job *job, const struct mf_draw *draw) {
             if (y1 > job->bb_y1) job->bb_y1 = y1;
         }
     }
+    job->last_clip = (struct mf_rect){(int)x0, (int)y0, (int)x1, (int)y1};
     struct mf_job_clip *rec = job->draw_count < MF_MAX_WINDOW_DRAWS ? &job->clips[job->draw_count] : NULL;
     if (rec)
         *rec = (struct mf_job_clip){.clip_at = mf_cl_offset(bcl),
@@ -1970,6 +1974,19 @@ static bool zs_needs_tile_clear(const struct mf_job *job) {
 
 /* Generic tile list of a general pass: per target load / store; of layer 'layer' of a layered
  * pass (each target's memory layer_stride bytes per layer further on) */
+bool mf_job_copy_rt0(struct mf_job *job, const struct mf_surface *dst) {
+    const struct mf_rt_target *rt = &job->rt[0];
+    if (job->failed || !job->general || job->msaa || job->layers > 1 || job->nrt != 1 ||
+        job->render_bbox_only || !rt->surf.bo || !rt->store || rt->load == MF_LOAD_LOAD ||
+        dst->tiling == MF_TILING_RASTER || !dst->bo || dst->format != rt->surf.format ||
+        dst->width != rt->surf.width || dst->height != rt->surf.height || dst->width != job->width ||
+        dst->height != job->height || job->bo_count >= MF_MAX_JOB_BOS)
+        return false;
+    mf_job_add_bo(job, dst->bo);
+    job->rt0_copy = *dst;
+    return !job->failed;
+}
+
 static void emit_general_tile_list(struct mf_job *job, uint32_t layer) {
     struct mf_cl *cl = &job->indirect;
     mf_cl_align(cl, 32);
@@ -2031,6 +2048,20 @@ static void emit_general_tile_list(struct mf_job *job, uint32_t layer) {
             }
             has_store = true;
         }
+    }
+    if (job->rt0_copy.bo) {
+        const struct mf_surface *s = &job->rt0_copy;
+        mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
+            store.buffer_to_store = RENDER_TARGET_0;
+            store.address = mf_addr(s->bo, s->offset);
+            store.clear_buffer_being_stored = false;
+            store.output_image_format = rt_img_format(s->format);
+            store.r_b_swap = swap_rb(s->format);
+            store.memory_format = mem_format(s->tiling);
+            store.height_in_ub_or_stride = s->padded_height_ub;
+            store.decimate_mode = V3D_DECIMATE_MODE_SAMPLE_0;
+        }
+        has_store = true;
     }
     if (!has_store) {
         mf_cl_emit(cl, STORE_TILE_BUFFER_GENERAL, store) {
@@ -2180,6 +2211,10 @@ static bool rect_clip(const struct mf_job *job, const struct mf_rect *r, struct 
     return o->x0 < o->x1 && o->y0 < o->y1;
 }
 
+void mf_job_new_part(struct mf_job *job) {
+    mf_cl_emit(&job->bcl, BLEND_CONSTANT_COLOR, color);
+    if (job->base_used) mf_cl_emit(&job->bcl, BASE_VERTEX_BASE_INSTANCE, bv);
+}
 void mf_job_cover(struct mf_job *job, const struct mf_rect *touch, uint32_t ntouch,
                   const struct mf_rect *full, uint32_t nfull) {
     if (!job->tile_cover) return;
@@ -2872,10 +2907,22 @@ void mf_job_destroy(struct mf_job *job) {
 /* Compute shader dispatch (V3D 7.1 CSD)                                    */
 /* ------------------------------------------------------------------------ */
 
+/* The bytes two bindings of one BO use, or all of it as soon as one of them does not say. */
+static void csd_touch(struct mf_touch *t, const struct mf_bo *bo) {
+    if (!t->bytes || !bo->touch_bytes) {
+        t->bytes = 0;
+        return;
+    }
+    const uint64_t end = (uint64_t)t->va + t->bytes, other = (uint64_t)bo->touch_va + bo->touch_bytes;
+    if (bo->touch_va < t->va) t->va = bo->touch_va;
+    t->bytes = (uint32_t)((end > other ? end : other) - t->va);
+}
+
 static void csd_add_bo(struct mf_submit_csd *sub, struct mf_bo *bo, bool writable, struct mf_bo **bo_ptrs) {
     if (!bo) return;
     for (uint32_t i = 0; i < sub->bo_handle_count; i++) {
         if (sub->bo_handles[i] == bo->handle) {
+            csd_touch(&sub->bo_touch[i], bo);
             if (i < 64) {
                 if (!bo->no_sync) sub->bo_pre_nosync_mask &= ~(1ull << i);
                 if (writable && !bo->no_sync && !bo->no_post_sync) sub->bo_post_nosync_mask &= ~(1ull << i);
@@ -2889,6 +2936,7 @@ static void csd_add_bo(struct mf_submit_csd *sub, struct mf_bo *bo, bool writabl
     if (sub->bo_handle_count < MF_MAX_JOB_BOS) {
         const uint32_t idx = sub->bo_handle_count++;
         sub->bo_handles[idx] = bo->handle;
+        sub->bo_touch[idx] = (struct mf_touch){bo->touch_va, bo->touch_bytes};
         if (bo_ptrs) bo_ptrs[idx] = bo;
         if (idx < 64) {
             if (bo->no_sync) {

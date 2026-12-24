@@ -151,6 +151,37 @@ static void composite_texture(MalumBitmap target, MalumV3DTexture *texture, Malu
     malum_blit(target, texture_bitmap(texture), texture_coverage(texture), layer, bounds, blend);
 }
 
+#if MALUM_CPU_COMPOSITOR
+#include "present.h"
+/* The finished picture goes to the display without a GPU: spread over the cores, and only what changed (present.h).
+ * One present at a time (the WindowServer's main thread). */
+extern void dispatch_apply_f(size_t iterations, void *queue, void *context, void (*work)(void *, size_t));
+
+static void malum_apply(size_t count, void *context, void (*work)(void *, size_t)) {
+    dispatch_apply_f(count, NULL /* DISPATCH_APPLY_AUTO */, context, work);
+}
+
+static uint64_t gPresentPixels, gPresentTicks; /* the last present, for the log */
+
+/* Returns the pixels written. */
+static size_t present_texture(MalumBitmap target, MalumV3DTexture *texture, MalumLayer layer,
+                              MalumClip bounds, uint64_t generation) {
+    static MalumPresented shown;
+    static double last;
+    /* after a pause (display sleep, another owner of the screen) all of it */
+    const double now = rv_host_seconds();
+    const bool whole = now - last > 1.0;
+    last = now;
+    const MalumBitmap source = texture_bitmap(texture);
+    const MalumCoverage alpha = texture_coverage(texture);
+    const ptrdiff_t written =
+        malum_present(&shown, target, source, alpha, layer, bounds, generation, whole, malum_apply);
+    if (written >= 0) return (size_t)written;
+    malum_blit(target, source, alpha, layer, bounds, false);
+    return target.width * target.height;
+}
+#endif
+
 static void dump_texture_rgb(const char *path, MalumV3DTexture *texture, uint32_t width, uint32_t height) {
     if (!path || !texture || !width || !height) return;
     MalumBitmap source = texture_bitmap(texture);

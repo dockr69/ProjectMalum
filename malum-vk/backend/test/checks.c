@@ -1,0 +1,457 @@
+/* What cannot be compared with Metal: memory the caller must not reach, or not lose while it is in use */
+#include "../mvk.h"
+#include "scene.h"
+#include "mvk_plugin.h"
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+static unsigned failed;
+static void expect(bool ok, const char *what) {
+    if (ok) return;
+    failed++;
+    printf("  FAILED     %s\n", what);
+}
+static bool all(uint32_t handle, uint8_t value) {
+    struct mvk_bo bo;
+    if (!mvk_bo_get(handle, &bo)) return false;
+    for (uint64_t i = 0; i < bo.size; i++)
+        if (((uint8_t *)bo.map)[i] != value) return false;
+    return true;
+}
+static uint32_t filled(uint64_t size, uint8_t value) {
+    const uint32_t h = mvk_bo_create(size);
+    struct mvk_bo bo;
+    if (mvk_bo_get(h, &bo)) memset(bo.map, value, size);
+    return h;
+}
+static struct mfrp_attachment attachment(uint32_t handle, uint32_t format, uint32_t pitch, uint8_t load) {
+    return (struct mfrp_attachment){.pixel_format = format,
+                                    .handle = handle,
+                                    .width = 32,
+                                    .height = 32,
+                                    .pitch = pitch,
+                                    .load = load,
+                                    .store = 1,
+                                    .clear = {1, 1, 1, 1}};
+}
+static bool runs(const struct mfrp_pass_desc *d) {
+    char why[300];
+    struct mfrp_pass *p = mfrp_pass_begin(d, why, sizeof why);
+    return p && mfrp_pass_end(p, NULL, why, sizeof why);
+}
+/* The stencil plane begins after 32 whole rows of depth: with padding it ends later than the last row's pixels. */
+static void padded_stencil(void) {
+    const uint32_t pitch = 32 * 5 * 4, end = pitch / 5 * 4 * 32 + pitch / 5 * 31 + 32;
+    for (unsigned missing = 0; missing < 2; missing++) {
+        const uint32_t h = mvk_bo_create(end - missing);
+        const struct mfrp_pass_desc d = {.width = 32,
+                                         .height = 32,
+                                         .depth = attachment(h, 260, pitch, 1),
+                                         .stencil = attachment(h, 260, pitch, 1)};
+        expect(runs(&d) == !missing, missing ? "a stencil plane past its buffer is refused"
+                                             : "a stencil plane that just fits is accepted");
+        mvk_bo_release(h);
+    }
+}
+static void levels(void) {
+    struct mvk_use u;
+    struct mvk_images l = {NULL};
+    char why[300];
+    const uint32_t h = mvk_bo_create(65536);
+    struct mfcs_texture t = {.handle = h, .width = 4, .height = 4, .pitch = 256, .pixel_format = 80};
+    for (unsigned k = 1; k < MFCS_MAX_LEVELS; k++)
+        t.level_pitch[k] = 256;
+    for (t.levels = 3; t.levels < 5; t.levels++) {
+        expect(mvk_use_begin(&u, why, sizeof why), "a mvk_use");
+        const bool ok = mvk_image_get(&l, &u, mvk_use_commands(&u), &t, VK_IMAGE_USAGE_SAMPLED_BIT, true, why,
+                                      sizeof why) != NULL;
+        expect(ok == (t.levels == 3), "4 x 4 pixels have three levels");
+        mvk_images_drop(&l);
+        mvk_use_end(&u);
+    }
+    mvk_bo_release(h);
+}
+/* "Don't care" must not show what the GPU's memory held before. */
+static void dont_care(void) {
+    for (unsigned depth = 0; depth < 2; depth++) {
+        const uint32_t a = mvk_bo_create(32 * 160), b = filled(32 * 160, 0x5a);
+        struct mfrp_pass_desc d = {.width = 32, .height = 32};
+        struct mfrp_attachment *at = depth ? &d.depth : &d.color[0];
+        for (unsigned k = 0; k < 8; k++) {
+            *at = attachment(a, depth ? 260 : 80, 160, 2);
+            if (depth) d.stencil = d.depth;
+            expect(runs(&d), "a clear");
+            *at = attachment(b, depth ? 260 : 80, 160, 0);
+            if (depth) d.stencil = d.depth;
+            expect(runs(&d), "a pass that does not care");
+            struct mvk_bo bo;
+            bool zero = mvk_bo_get(b, &bo);
+            for (unsigned i = 0; i < 32 * (depth ? 160 : 128); i++)
+                zero &= !((uint8_t *)bo.map)[depth ? i : i / 128 * 160 + i % 128];
+            expect(zero, depth ? "depth nobody cares for is 0" : "colour nobody cares for is 0");
+        }
+        mvk_bo_release(a);
+        mvk_bo_release(b);
+    }
+}
+/* The application may release a buffer as soon as it is encoded; its handle then names something else. */
+static void released(void) {
+    enum { SIZE = 32 * 128 };
+    static const float corner[4][8] = {{-1, -1, 0, 1, 1, 1, 1, 1},
+                                       {1, -1, 0, 1, 1, 1, 1, 1},
+                                       {-1, 1, 0, 1, 1, 1, 1, 1},
+                                       {1, 1, 0, 1, 1, 1, 1, 1}};
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_plain", .fs_name = "f_color", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.has_vertex_desc = 1;
+    pd.attr[0] = (struct mfrp_vertex_attr){31, 1, 0};
+    pd.attr[1] = (struct mfrp_vertex_attr){31, 1, 16};
+    pd.layout[1] = (struct mfrp_vertex_layout){32, 1, 1};
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    const uint32_t target = filled(SIZE, 0), vertices = filled(sizeof corner, 0);
+    struct mvk_bo bo;
+    if (mvk_bo_get(vertices, &bo)) memcpy(bo.map, corner, sizeof corner);
+    const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, 2)};
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    struct mfrp_pass *p = pl ? mfrp_pass_begin(&d, why, sizeof why) : NULL;
+    struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+    st.vs.buffers[1].handle = vertices;
+    const struct mfrp_draw dr = {.primitive = 4, .vertex_count = 4, .instance_count = 1};
+    expect(p && mfrp_draw(p, &st, &dr, why, sizeof why), "a draw");
+    mvk_bo_release(vertices);
+    mvk_bo_release(target);
+    const uint32_t other[2] = {filled(SIZE, 0x33), filled(SIZE, 0x33)};
+    expect(other[0] == target || other[1] == target, "the handle is used again");
+    expect(p && mfrp_pass_end(p, NULL, why, sizeof why), "a pass whose buffers were released");
+    expect(all(other[0], 0x33) && all(other[1], 0x33), "a pass writes to the memory it was given only");
+    mvk_bo_release(other[0]);
+    mvk_bo_release(other[1]);
+    mfrp_pipeline_destroy(pl);
+    if (why[0]) printf("  %s\n", why);
+}
+/* The plug-in fills buffers after the draws that read them, until the pass ends. */
+static void filled_late(void) {
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_full", .fs_name = "f_uniform", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    for (unsigned offset = 0; offset <= 20; offset += 20) { /* 20 is not aligned for the GPU */
+        const uint32_t target = filled(32 * 128, 0), uniform = filled(256, 0);
+        const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, 2)};
+        struct mfrp_pass *p = pl ? mfrp_pass_begin(&d, why, sizeof why) : NULL;
+        struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+        st.fs.buffers[0].handle = uniform;
+        st.fs.buffers[0].offset = offset;
+        const struct mfrp_draw dr = {.primitive = 3, .vertex_count = 3, .instance_count = 1};
+        const bool drawn = p && mfrp_draw(p, &st, &dr, why, sizeof why);
+        struct mvk_bo bo;
+        static const float value[8] = {0, 0, 0, 0, 1, 1, 1, 1};
+        if (mvk_bo_get(uniform, &bo)) memcpy((char *)bo.map + offset, value, sizeof value);
+        expect(drawn && mfrp_pass_end(p, NULL, why, sizeof why) && all(target, 0xff),
+               offset ? "constants filled after the draw, unaligned" : "constants filled after the draw");
+        mvk_bo_release(uniform);
+        mvk_bo_release(target);
+    }
+    mfrp_pipeline_destroy(pl);
+    if (why[0]) printf("  %s\n", why);
+}
+/* Sizes whose products do not fit in 32 or 64 bits */
+static void huge_kernels(void) {
+    static const struct {
+        const char *what, *function;
+        uint32_t local[3], groups[3], block[2], length;
+    } k[] = {
+        {"a threadgroup of 2^66 threads", "k_atomic", {1u << 22, 1u << 22, 1u << 22}, {1, 1, 1}, {0}, 128},
+        {"a threadgroup of 2^64 threads", "k_atomic", {1u << 31, 1u << 31, 4}, {1, 1, 1}, {0}, 128},
+        {"4 GiB of threadgroup buffer", "k_atomic", {8, 1, 1}, {1, 1, 1}, {0}, UINT32_MAX - 7},
+        {"an imageblock of 2^32 pixels", "k_imageblock", {16, 16, 1}, {1, 1, 1}, {65536, 65536}, 0},
+        {"an imageblock of 16 MiB", "k_imageblock", {16, 16, 1}, {1, 1, 1}, {1024, 1024}, 0},
+        {"more threadgroups than the GPU counts", "k_atomic", {8, 1, 1}, {UINT32_MAX, 1, 1}, {0}, 128}};
+    for (unsigned i = 0; i < sizeof k / sizeof *k; i++) {
+        char why[300] = "";
+        size_t size;
+        const void *air = metal_bitcode(k[i].function, &size);
+        struct mfcs_pipeline *p = mfcs_pipeline_create(air, size, k[i].function, NULL, why, sizeof why);
+        struct mfcs_bindings b = {.imageblock_width = k[i].block[0], .imageblock_height = k[i].block[1]};
+        b.threadgroup_length[0] = k[i].length;
+        expect(p != NULL, k[i].function);
+        expect(p && !mfcs_dispatch(p, &b, k[i].groups, k[i].local, NULL, why, sizeof why) && why[0],
+               k[i].what);
+        mfcs_pipeline_destroy(p);
+    }
+}
+/* A buffer of a heap has the heap's handle, and only its address says where it is. */
+static void heaps(void) {
+    static const uint32_t p[4] = {0, 64, 0x77777777};
+    char why[300] = "";
+    size_t size;
+    const void *air = metal_bitcode("pectin_fill_buffer", &size);
+    struct mfcs_pipeline *k = mfcs_pipeline_create(air, size, "pectin_fill_buffer", NULL, why, sizeof why);
+    const uint32_t h = filled(65536, 0), t = filled(65536, 0);
+    struct mvk_bo bo, tb;
+    if (!k || !mvk_bo_get(h, &bo) || !mvk_bo_get(t, &tb)) return expect(false, "a kernel and a heap");
+    expect(bo.address >> 32 && tb.address >= bo.address + bo.size,
+           "addresses are above 4 GB and do not overlap");
+    struct mfcs_bindings b = {.buffers = {{.handle = h, .va = bo.address + 4096, .offset = 256},
+                                          {.bytes = p, .bytes_len = sizeof p}}};
+    expect(mfcs_dispatch(k, &b, (uint32_t[3]){1, 1, 1}, (uint32_t[3]){16, 1, 1}, NULL, why, sizeof why),
+           "a fill");
+    const uint8_t *m = bo.map;
+    expect(!m[256] && !m[4351] && m[4352] == 0x77 && m[4415] == 0x77 && !m[4416],
+           "it writes at the buffer's place");
+    b.buffers[0].va = bo.address + 65536;
+    expect(!mfcs_dispatch(k, &b, (uint32_t[3]){1, 1, 1}, (uint32_t[3]){16, 1, 1}, NULL, why, sizeof why),
+           "an address behind the memory is refused");
+    b.buffers[0].va = bo.address - 4;
+    expect(!mfcs_dispatch(k, &b, (uint32_t[3]){1, 1, 1}, (uint32_t[3]){16, 1, 1}, NULL, why, sizeof why),
+           "an address before the memory is refused");
+    struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(t, 80, 128, 2)};
+    d.color[0].va = tb.address + 8192;
+    expect(runs(&d), "a pass on a texture of a heap");
+    m = tb.map;
+    expect(!m[0] && !m[8191] && m[8192] == 255 && m[12287] == 255 && !m[12288],
+           "it draws at the texture's place");
+    d.color[0].va = tb.address + 65536 - 4;
+    expect(!runs(&d), "a texture that leaves the heap is refused");
+    mfcs_pipeline_destroy(k);
+    mvk_bo_release(h);
+    mvk_bo_release(t);
+}
+/* Buffers and textures a pipeline reaches through argument buffers: the caller reads those and binds what they name.
+ * The vertices come from the number the translator would give away first. */
+static void argument_buffers(void) {
+    static const float corner[4][8] = {{-1, -1, 0, 1}, {1, -1, 0, 1}, {-1, 1, 0, 1}, {1, 1, 0, 1}};
+    static const float scale[2][4] = {{1, 1, 1, 1}, {1, 0.5f, 1, 1}}, shift[4] = {0.2f, 0, 0, 0};
+    static const uint64_t table[3];
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_table", .fs_name = "f_table", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.has_vertex_desc = 1;
+    pd.attr[0] = (struct mfrp_vertex_attr){31, 30, 0};
+    pd.attr[1] = (struct mfrp_vertex_attr){31, 30, 16};
+    pd.layout[30] = (struct mfrp_vertex_layout){32, 1, 1};
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    const uint32_t target = filled(32 * 128, 0), image = filled(32 * 128, 0x66);
+    const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, 2)};
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    struct mfrp_pass *p = pl ? mfrp_pass_begin(&d, why, sizeof why) : NULL;
+    if (!p) return expect(false, why);
+    struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+    const struct mfrp_draw dr = {.primitive = 4, .vertex_count = 4, .instance_count = 1};
+    st.vs.buffers[30] = (struct mfcs_buffer){.bytes = corner, .bytes_len = sizeof corner};
+    st.vs.buffers[3] = st.fs.buffers[0] = (struct mfcs_buffer){.bytes = table, .bytes_len = sizeof table};
+    unsigned slot, buffer, id, found[2] = {0, 0}, images = 0;
+    for (unsigned s = 0; s < 2; s++) {
+        struct mfcs_buffer *b = s ? st.fs.buffers : st.vs.buffers;
+        for (unsigned i = 0; mfrp_pipeline_indirect(pl, s, i, &slot, &buffer, &id); i++, found[s]++) {
+            expect(buffer == (s ? 0 : 3) && !b[slot].bytes, "a buffer gets a number nothing else uses");
+            b[slot] = id ? (struct mfcs_buffer){.bytes = shift, .bytes_len = sizeof shift}
+                         : (struct mfcs_buffer){.bytes = scale, .bytes_len = sizeof scale};
+        }
+    }
+    for (; mfrp_pipeline_indirect_texture(pl, 1, images, &slot, &buffer, &id); images++) {
+        expect(!buffer && id == 1, "the texture's place in the argument buffer");
+        st.fs.textures[slot] = (struct mfcs_texture){
+            .handle = image, .width = 32, .height = 32, .pitch = 128, .pixel_format = 80};
+    }
+    expect(found[0] == 1 && found[1] == 2 && images == 1, "what the functions reach");
+    expect(!mfrp_pipeline_indirect_texture(pl, 0, 0, &slot, &buffer, &id),
+           "no texture in the vertex function");
+    expect(!mfrp_draw(p, &st, &dr, why, sizeof why),
+           "a draw without what the argument buffers name is refused");
+    mfrp_pass_abort(p);
+    p = mfrp_pass_begin(&d, why, sizeof why);
+    st.indirect_bound = 1;
+    why[0] = 0;
+    expect(p && mfrp_draw(p, &st, &dr, why, sizeof why) && mfrp_pass_end(p, NULL, why, sizeof why), "a draw");
+    struct mvk_bo bo;
+    bool same = mvk_bo_get(target, &bo);
+    for (unsigned i = 0; same && i < 32 * 32; i++) /* 0x66 is 0.4: b 0.4, g 0.2, r 0.4 + 0.2 */
+        same = ((uint32_t *)bo.map)[i] == 0x66993366;
+    expect(same, "what it draws");
+    if (why[0]) printf("  %s\n", why);
+    mfrp_pipeline_destroy(pl);
+    mvk_bo_release(target);
+    mvk_bo_release(image);
+}
+/* The plug-in's CPU copies of a stencil image */
+static void stencil_rows(void) {
+    uint8_t image[6 * 8], rows[2 * 5], back[2 * 5];
+    memset(image, 0, sizeof image);
+    memset(back, 0, sizeof back);
+    for (unsigned i = 0; i < sizeof rows; i++)
+        rows[i] = (uint8_t)(i + 1);
+    const uint32_t pitch = mfrp_s8_pitch(7, 6);
+    mfrp_s8_move(image, 7, 6, 2, 3, 4, 2, rows, 5, 0);
+    expect(pitch == 8 && !image[3 * 8 + 1] && !memcmp(image + 3 * 8 + 2, rows, 4) && !image[3 * 8 + 6] &&
+               !memcmp(image + 4 * 8 + 2, rows + 5, 4) && !image[5 * 8 + 2],
+           "stencil rows written");
+    mfrp_s8_move(image, 7, 6, 2, 3, 4, 2, back, 5, 1);
+    expect(!memcmp(back, rows, 4) && !memcmp(back + 5, rows + 5, 4) && !back[4], "stencil rows read");
+}
+/* What the plug-in's device layer is made of: buffers, copies by address, an IOSurface's own memory */
+static void device_layer(void) {
+    uint32_t a, b, c;
+    uint64_t at_a, at_b, at_c, size = 0;
+    expect(mvk_plugin_open() && mvk_plugin_create(64 * 16, &a, &at_a) &&
+               mvk_plugin_create(64 * 16, &b, &at_b),
+           "buffers");
+    uint32_t *pa = mvk_plugin_map(a, &size), *pb = mvk_plugin_map(b, &size);
+    expect(pa && pb && size == 64 * 16 && !mvk_plugin_map(0, &size) && !mvk_plugin_map(9999, &size),
+           "their memory");
+    for (uint32_t i = 0; i < 256; i++)
+        pa[i] = i + 1;
+    /* 3 x 2 pixels from (1, 1) of rows of 16 to (2, 3) of rows of 8 */
+    struct mvk_plugin_copy copy = {at_a + 4 * 17, at_b + 4 * 26, 16, 8, 3, 2};
+    expect(mvk_plugin_copy(&copy), "a copy");
+    unsigned wrong = 0;
+    for (uint32_t i = 0; i < 256; i++) {
+        const uint32_t x = i % 8, y = i / 8;
+        wrong += pb[i] != (x >= 2 && x < 5 && y >= 3 && y < 5 ? 18 + (x - 2) + 16 * (y - 3) : 0);
+    }
+    expect(!wrong, "what it copies");
+    copy = (struct mvk_plugin_copy){at_a, at_b, 16, 16, 16, 16};
+    expect(mvk_plugin_copy(&copy) && !memcmp(pa, pb, 1024), "a copy of everything");
+    copy.dst += 4;
+    expect(!mvk_plugin_copy(&copy), "a copy past the end is refused");
+    copy = (struct mvk_plugin_copy){at_a, at_b, 8, 16, 16, 1};
+    expect(!mvk_plugin_copy(&copy), "a row shorter than the copy is refused");
+
+    const uint32_t id = test_surface(16, 16);
+    expect(id && mvk_plugin_import(id, &c, &at_c, &size) && size >= 1024, "a surface");
+    uint32_t *seen = test_surface_memory(), *map = mvk_plugin_map(c, &size);
+    copy = (struct mvk_plugin_copy){at_a, at_c, 16, 16, 16, 16};
+    expect(map && mvk_plugin_copy(&copy) && !memcmp(seen, pa, 1024) && !memcmp(map, pa, 1024),
+           "a copy arrives in the surface");
+    seen[5] = 0x12345678;
+    mvk_plugin_sync(c);
+    copy = (struct mvk_plugin_copy){at_c, at_b, 16, 16, 16, 16};
+    expect(mvk_plugin_copy(&copy) && pb[5] == 0x12345678, "the CPU's writes to a surface arrive");
+    mvk_plugin_release(c);
+    expect(!mvk_plugin_import(0, &c, &at_c, &size) && !mvk_plugin_import(0x7ffffff0, &c, &at_c, &size),
+           "no such surface");
+    copy = (struct mvk_plugin_copy){at_a, at_c, 16, 16, 16, 16};
+    expect(!mvk_plugin_copy(&copy), "a released surface is gone");
+    mvk_plugin_release(a);
+    mvk_plugin_release(b);
+}
+/* WindowServer drops the measurements of a frame it does not log */
+static void measurements(void) {
+    struct mfcs_perf_frame frame;
+    memset(&frame, 0xff, sizeof frame);
+    mfcs_perf_take(&frame);
+    unsigned set = 0;
+    for (size_t i = 0; i < sizeof frame; i++)
+        set += ((const unsigned char *)&frame)[i] != 0;
+    expect(!set, "nothing is measured");
+    mfcs_perf_take(NULL);
+}
+/* The file of compiled pipelines: only what was written whole, by this program, and by its user comes back. */
+static void pipeline_file(void) {
+    char dir[] = "/tmp/mvk-cache-XXXXXX", path[64];
+    if (!mkdtemp(dir)) return expect(false, "a directory for the pipeline file");
+    snprintf(path, sizeof path, "%s/p", dir);
+    uint8_t in[5000];
+    for (unsigned i = 0; i < sizeof in; i++)
+        in[i] = (uint8_t)(i * 7);
+    size_t size = 0;
+    expect(!mvk_cache_read(path, &size), "no pipeline file, no pipelines");
+    expect(!mvk_cache_write(path, in, 0), "an empty pipeline file is not written");
+    expect(mvk_cache_write(path, in, 100) && mvk_cache_write(path, in, sizeof in), "pipeline file replaced");
+    uint8_t *out = mvk_cache_read(path, &size);
+    expect(out && size == sizeof in && !memcmp(in, out, size), "pipeline file read back");
+    free(out);
+    struct stat st;
+    expect(!stat(path, &st) && (st.st_mode & 0777) == 0600, "pipeline file is the user's alone");
+    chmod(path, 0622);
+    expect(!mvk_cache_read(path, &size), "pipeline file others can write is refused");
+    chmod(path, 0600);
+    const int fd = open(path, O_RDWR);
+    for (off_t at = 0; at < st.st_size; at += 37) { /* magic, build, digest, size and content */
+        uint8_t b, wrong;
+        pread(fd, &b, 1, at);
+        wrong = b ^ 0x10;
+        pwrite(fd, &wrong, 1, at);
+        void *bad = mvk_cache_read(path, &size);
+        pwrite(fd, &b, 1, at);
+        if (!bad) continue;
+        free(bad);
+        expect(false, "damaged pipeline file is refused");
+        break;
+    }
+    out = mvk_cache_read(path, &size);
+    expect(out != NULL, "repaired pipeline file is read");
+    free(out);
+    ftruncate(fd, st.st_size - 1);
+    expect(!mvk_cache_read(path, &size), "cut off pipeline file is refused");
+    close(fd);
+    unlink(path);
+    rmdir(dir);
+}
+/* Pipelines made in several threads at once: mfrp_draw_ready answers when it is, and one may be
+ * destroyed while it is still being compiled. */
+static struct mfrp_pipeline_desc thread_desc[4];
+static void *make_pipelines(void *number) {
+    const unsigned n = (unsigned)(uintptr_t)number;
+    char why[300] = "";
+    uintptr_t bad = 0;
+    for (unsigned i = 0; i < 8; i++) {
+        struct mfrp_pipeline_desc d = thread_desc[(n + i) % 4];
+        d.color[0].blend = 1; /* a pipeline of its own for each */
+        d.color[0].dst_rgb = (uint8_t)(1 + n);
+        d.color[0].dst_a = (uint8_t)(1 + i);
+        struct mfrp_pipeline *p = mfrp_pipeline_create(&d, why, sizeof why);
+        struct mfrp_draw_state st = {.pipeline = p};
+        bad += !p || (i % 3 && mfrp_draw_ready(&st, why, sizeof why) != 1);
+        mfrp_pipeline_destroy(p);
+    }
+    return (void *)bad;
+}
+static void pipelines_in_threads(void) {
+    static const char *const fs[4] = {"f_color", "f_uniform", "f_sample", "f_read"};
+    for (unsigned i = 0; i < 4; i++) {
+        struct mfrp_pipeline_desc *d = &thread_desc[i];
+        *d = (struct mfrp_pipeline_desc){.vs_name = "v_full", .fs_name = fs[i], .rasterization_enabled = 1};
+        d->vs_bitcode = metal_bitcode(d->vs_name, &d->vs_size);
+        d->fs_bitcode = metal_bitcode(d->fs_name, &d->fs_size);
+        d->color[0] = (struct mfrp_color_desc){.pixel_format = 80, .write_mask = 15, .src_rgb = 1, .src_a = 1};
+    }
+    pthread_t t[6];
+    uintptr_t bad = 0;
+    for (uintptr_t i = 0; i < 6; i++)
+        pthread_create(&t[i], NULL, make_pipelines, (void *)i);
+    for (unsigned i = 0; i < 6; i++) {
+        void *r;
+        pthread_join(t[i], &r);
+        bad += (uintptr_t)r;
+    }
+    expect(!bad, "pipelines made in several threads");
+}
+unsigned checks(void) {
+    filled_late();
+    pipelines_in_threads();
+    pipeline_file();
+    device_layer();
+    measurements();
+    argument_buffers();
+    stencil_rows();
+    heaps();
+    huge_kernels();
+    padded_stencil();
+    levels();
+    dont_care();
+    released();
+    return failed;
+}

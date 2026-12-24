@@ -76,7 +76,7 @@ class TestA690Vm(unittest.TestCase):
                             KEXT / "gpu_smmu.cpp", "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 10, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 13, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
@@ -155,7 +155,7 @@ class TestA690UserClient(unittest.TestCase):
                             *(KEXT / s for s in self.SOURCES), "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 5, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
 
     def test_no_fp_registers(self) -> None:
         """Kernel code must not touch FP/SIMD registers: every P3 module compiles with -mgeneral-regs-only."""
@@ -276,7 +276,7 @@ class TestGpuSpike(unittest.TestCase):
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertNotIn("FAIL", r.stdout)
-        self.assertEqual(r.stdout.count("PASS "), 32, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 33, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
@@ -412,7 +412,8 @@ class TestA690Probe(unittest.TestCase):
         src = TESTS.parent / "malum-xlate" / "q8b" / "a690_probe.c"
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([cc, "-arch", "arm64", "-O2", "-Wall", "-Wextra", "-Werror", "-o", Path(tmp) / "p", src,
-                            "-framework", "IOKit"], check=True)
+                            "-framework", "IOKit", "-framework", "IOSurface",
+                        "-framework", "CoreFoundation"], check=True)
         text = src.read_text()
         self.assertIn("offsetof(struct SubmitBlob, bos) + sizeof b.bos", text)
 
@@ -436,7 +437,7 @@ class TestMalumMsm(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 7, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 8, r.stdout)
 
     def test_iokit_backend_builds(self) -> None:
         cc = shutil.which("clang")
@@ -476,7 +477,7 @@ class TestLibdrmMalum(unittest.TestCase):
                             *(KEXT / s for s in TestA690UserClient.SOURCES), "-o", t / "x"], check=True)
             r = subprocess.run([t / "x"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 3, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 4, r.stdout)
 
     def test_turnip_smoke(self) -> None:
         out = TURNIP_WORK / "out-fake"
@@ -490,3 +491,14 @@ class TestLibdrmMalum(unittest.TestCase):
         self.assertIn("PASS fill_fence", r.stdout)
         m = re.search(r"malum fake CP: (\d+) IBs", r.stderr)
         self.assertTrue(m and int(m.group(1)) > 0, r.stderr)  # the fill's command buffer reached the ring
+
+    def test_turnip_surface(self) -> None:
+        """An IOSurface as VkDeviceMemory: import, refusals, pitch limits, a clear to its address, close order."""
+        out = TURNIP_WORK / "out-fake"
+        if not (out / "turnip_surface").exists():
+            self.skipTest("no fake Turnip build with surfaces: malum-vk/turnip/build_turnip_macos.sh --fake")
+        r = subprocess.run([out / "turnip_surface", out / "libvulkan_freedreno.dylib", "--no-gpu"],
+                           capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for step in ("pitch_alignment", "import_again", "clear_targets_surface", "nothing_left", "turnip_surface"):
+            self.assertIn(f"PASS {step}\n", r.stdout)

@@ -61,7 +61,7 @@ uint32_t Guard::start(const Bus &b, int crit_deci) noexcept {
     crit_ = crit_deci;
     watched_ = over_ = polls_ = bad_ = 0;
     hot_ = 0;
-    warned_ = gpu_hot_ = false;
+    warned_ = gpu_hot_ = complete_ = false;
     for (uint32_t i = 0; i < kNumBlocks; ++i) {
         const uint32_t ctrl = b.rd(b.ctx, Win::Srot, i, kSrotCtrl);
         mask_[i] = enabled_mask(ctrl, kBlocks[i].sensors);
@@ -80,7 +80,9 @@ uint32_t Guard::start(const Bus &b, int crit_deci) noexcept {
 }
 
 Action Guard::poll() noexcept {
+    complete_ = false;
     if (watched_ == 0u) return Action::None;
+    uint32_t good = 0;
     int hot = kPlausibleMin - 1, gpu = kPlausibleMin - 1;
     uint32_t hot_block = 0, hot_sensor = 0, gpu_block = 0, gpu_sensor = 0;
     for (uint32_t i = 0; i < kNumBlocks; ++i)
@@ -95,9 +97,13 @@ Action Guard::poll() noexcept {
                            i, s, whole(t), tenth(t));
                 continue;
             }
+            ++good;
             if (t > hot) hot = t, hot_block = i, hot_sensor = s;
             if ((i == 2 || i == 3) && s >= 1 && s <= 4 && t > gpu) gpu = t, gpu_block = i, gpu_sensor = s;
         }
+    complete_ = good == watched_;
+    for (uint32_t i = 0; i < kNumBlocks; ++i)
+        complete_ = complete_ && mask_[i] != 0u;
     if (gpu >= kPlausibleMin) {
         if (!gpu_hot_ && gpu >= kGpuHot) {
             gpu_hot_ = true;

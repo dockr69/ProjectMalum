@@ -236,8 +236,12 @@ static struct variant *get_variant(struct mfcs_pipeline *p, const struct variant
             return NULL;
         }
     }
-    if (s->info.shared_size > 0)
+    if (s->info.shared_size > 0) {
+        /* air2nir claims no more than an element's alignment; the offsets, all known now, may prove more */
+        NIR_PASS(_, s, nir_opt_constant_folding);
+        NIR_PASS(_, s, nir_opt_load_store_update_alignments);
         NIR_PASS(_, s, nir_shader_instructions_pass, pack_16bit_shared_io, nir_metadata_control_flow, NULL);
+    }
     s->info.num_textures = v->nunits;
     s->info.num_images = 0;
     s->info.workgroup_size_variable = false;
@@ -349,6 +353,7 @@ static int shadow_acquire_and_copy_locked(const struct mfcs_texture *bt, enum mf
                                           size_t err_size);
 static void shadow_ref_release_locked(struct cs_shadow_ref *ref);
 static void shadow_cache_invalidate_locked(uint32_t handle, uint32_t sid);
+static uint32_t rp_surface(const struct mfcs_texture *t);
 static void rp_sampler_state(struct mf_texture_binding *tb, const struct sampler_key *k);
 
 static struct mf_bo *wrap_bo_ex(struct mf_bo *bo, uint32_t handle, uint32_t va, uint32_t size, bool no_sync,
@@ -618,6 +623,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *bind, const uin
         decode_inline_sampler(p->info.inline_sampler_bits[i], &key.smp[MFCS_MAX_SAMPLERS + i]);
 
     pthread_mutex_lock(&g_lock);
+    rp_run_all_kept_locked(MFRP_RUN_COMPUTE);
     /* queued copies (bind->queue_behind): the job runs after them; until it has, the copies'
      * memory stays where it is (the last one's seqno) */
     const bool cs_queued = bind->queue_behind && rp_ordered();
@@ -632,12 +638,14 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *bind, const uin
         for (unsigned i = 0; i < MFCS_MAX_BUFFERS; ++i) {
             const struct mfcs_buffer *b = &bind->buffers[i];
             rp_wait_access_locked(b->handle, b->va,
-                                  b->owned_bo && (p->buf_used_mask & ~p->buf_write_mask & (1u << i)));
+                                  b->owned_bo && (p->buf_used_mask & ~p->buf_write_mask & (1u << i)),
+                                  b->alias);
         }
         for (unsigned i = 0; i < MFCS_MAX_TEXTURES; ++i) {
             const struct mfcs_texture *t = &bind->textures[i];
             rp_wait_access_locked(t->handle, t->va,
-                                  t->owned_bo && (p->tex_read_mask & ~p->tex_write_mask & (1u << i)));
+                                  t->owned_bo && (p->tex_read_mask & ~p->tex_write_mask & (1u << i)),
+                                  t->alias);
         }
     }
     struct variant *v = get_variant(p, &key, err, err_size);
@@ -718,6 +726,8 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *bind, const uin
             sc_off = (sc_off + bb->bytes_len + 255u) & ~255u;
         } else if (bb->handle) {
             bo = wrap_bo_ex(&bos[i], bb->handle, bb->va, bb->size, false, false);
+            bo->touch_va = bb->va + bb->offset;
+            bo->touch_bytes = bb->touch_bytes;
             off = bb->offset;
             sz = bb->size;
         } else if (!(p->buf_write_mask & (1u << i)) &&
@@ -744,7 +754,10 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *bind, const uin
         d.ssbo_bo[i] = bo;
         d.ssbo_offset[i] = off;
         d.ssbo_size[i] = sz;
-        if ((bo == scratch || later) && i < 64) d.ssbo_readonly_mask |= 1ull << i;
+        /* what the kernel does not write needs no cache maintenance after it (one BO with a written and a read
+         * binding counts as written, see csd_add_bo) */
+        const bool reads = mf_iokit_cleans_reads() && !p->writes_unknown && !(p->buf_write_mask & (1u << i));
+        if ((bo == scratch || later || reads) && i < 64) d.ssbo_readonly_mask |= 1ull << i;
     }
     for (unsigned t = 0; t < MFCS_MAX_TEXTURES && ok; t++) {
         if (!((p->tex_read_mask | p->tex_write_mask) & (1u << t))) continue;
@@ -755,7 +768,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *bind, const uin
                                                        bt->gpu_clean != 0, bt->no_post_sync != 0);
         d.ssbo_offset[MFCS_TEX_SSBO_BASE + t] = bt->offset;
         d.ssbo_size[MFCS_TEX_SSBO_BASE + t] = span;
-        if (!(p->tex_write_mask & (1u << t)) && (MFCS_TEX_SSBO_BASE + t) < 64)
+        if (!(p->tex_write_mask & (1u << t)) && !p->writes_unknown && (MFCS_TEX_SSBO_BASE + t) < 64)
             d.ssbo_readonly_mask |= 1ull << (MFCS_TEX_SSBO_BASE + t);
     }
     struct cs_shadow_ref cs_sh[MF_CS_MAX_TEXTURES];
@@ -859,7 +872,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *bind, const uin
     if (ok && p->tex_write_mask) {
         for (unsigned t = 0; t < MFCS_MAX_TEXTURES; t++)
             if ((p->tex_write_mask & (1u << t)) && bind->textures[t].handle)
-                shadow_cache_invalidate_locked(bind->textures[t].handle, bind->textures[t].surface_id);
+                shadow_cache_invalidate_locked(bind->textures[t].handle, rp_surface(&bind->textures[t]));
     }
     if (ok && g_log) {
         logf_("mfcs: %s dispatched %ux%ux%u x local %ux%ux%u (%llu us)%s", p->name, d.all_x, d.all_y, d.all_z,

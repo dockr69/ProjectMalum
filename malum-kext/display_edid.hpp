@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "edid_extension.hpp"
 
 // HDMI timing and firmware contracts from pectin b428f5c (platform/bcm2712/vc_mailbox.hpp).
 namespace malum::mbox {
@@ -8,10 +9,12 @@ inline constexpr uint32_t kClkPixelBvb = 14u; /* HDMI Pixel BVB clock */
 inline constexpr uint32_t kClkDisp = 16u;     /* HVS DISP clock */
 
 inline constexpr uint32_t kEdidMaxTimings = 32u;
+inline constexpr uint32_t kEdidMaxBytes = ::edid::max_blocks * ::edid::block_size;
 inline constexpr uint8_t kEdidFlagPreferred = 1u << 0;
 inline constexpr uint8_t kEdidFlagHasDtd = 1u << 1;
 inline constexpr uint8_t kEdidFlagHPos = 1u << 2;
 inline constexpr uint8_t kEdidFlagVPos = 1u << 3;
+inline constexpr uint8_t kEdidFeatureSrgb = 1u << 2; /* sRGB is the default colour space */
 
 struct EdidTiming {
     uint16_t width;
@@ -33,6 +36,9 @@ struct EdidMode {
     bool valid;
     char manufacturer[4];
     char monitor_name[14];
+    char serial_text[14];
+    uint8_t features;            /* byte 24: power states and default colour space */
+    uint16_t native_w, native_h; /* the panel from DisplayID, else 0; no mode may have that size */
     uint16_t product_id;
     uint32_t serial_number;
     uint8_t week_of_manufacture;
@@ -64,6 +70,46 @@ struct DisplaySettings {
 };
 bool query_display_count(uint32_t &count) noexcept;
 bool get_display_settings(uint32_t index, DisplaySettings &settings) noexcept;
+
+/* What macOS knows a display by. WindowServer hashes vendor, product, serial, year and week into the key under
+ * which it keeps the display's settings (underscan, resolution, arrangement). If one of them changes, macOS sees
+ * another display and its settings are gone, so they come from the EDID alone and never from the mode, the port or
+ * a boot argument. See docs/OVERSCAN.md. */
+struct ProductIdentity {
+    const char *maker;
+    uint32_t vendor; /* 0: not published */
+    uint32_t product, serial, week, year;
+};
+
+/* edid: the raw block 0 that m was read from, or null without a display's EDID. */
+inline ProductIdentity product_identity(const EdidMode *m, const uint8_t *edid) noexcept {
+    if (!m || !edid) return {"RPI", 0u, 0x2712u, 1u, 1u, 2025u};
+    return {m->manufacturer[0] ? m->manufacturer : "RPI",
+            (static_cast<uint32_t>(edid[8]) << 8) | edid[9],
+            m->product_id ? m->product_id : 0x2712u,
+            m->serial_number ? m->serial_number : 1u,
+            m->week_of_manufacture,
+            m->year_of_manufacture >= 1990u ? m->year_of_manufacture : 2025u};
+}
+
+/* The primaries and the white point are all there and can be right. */
+inline bool edid_colors_ok(const EdidMode &m) noexcept {
+    return m.red_x > m.green_x && m.green_y > m.blue_y && m.green_x && m.red_y && m.blue_x && m.blue_y &&
+           m.white_x && m.white_y;
+}
+
+/* What macOS is told about the colours: x and y (16.16) of red, green, blue and white. sRGB unless the display's
+ * own are wanted, and it reports some that can be right. */
+struct PublishedColors {
+    uint32_t xy[8];
+    bool srgb; /* the default colour space */
+};
+inline PublishedColors published_colors(const EdidMode *m, bool own) noexcept {
+    if (!own || !m || !edid_colors_ok(*m))
+        return {{41943u, 21627u, 19661u, 39322u, 9830u, 3932u, 20493u, 21561u}, true};
+    return {{m->red_x, m->red_y, m->green_x, m->green_y, m->blue_x, m->blue_y, m->white_x, m->white_y},
+            (m->features & kEdidFeatureSrgb) != 0u};
+}
 
 /* A 128-byte EDID block adds up to 0. */
 inline bool edid_sum_ok(const uint8_t *b) noexcept {

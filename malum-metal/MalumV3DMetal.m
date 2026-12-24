@@ -13,7 +13,14 @@
 #include "plugin/texture_table.inc"
 #include "plugin/raster_pixels.inc"
 #include "plugin/raster_effects.inc"
+#if MALUM_CPU_COMPOSITOR
+#include "plugin/raster_rows.inc"
+#endif
 #include "plugin/raster_triangle.inc"
+#if MALUM_CPU_COMPOSITOR
+#include "plugin/raster_bands.inc"
+#endif
+#include "plugin/reflection.inc"
 #include "plugin/pipeline_classify.inc"
 #include "plugin/buffers.inc"
 #include "plugin/textures.inc"

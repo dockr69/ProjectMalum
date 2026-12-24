@@ -47,7 +47,10 @@ void delay_us(uint32_t us) noexcept {
 /* Events are polled: no interrupt handler is registered for the controller's SPI. */
 void poll_thread(void *) noexcept {
     for (;;) {
-        if (dwc3::dev_poll()) klog("[Q8B-USB] no host answers: off the bus and on again\n");
+        const uint32_t dsts = core_rd(0xc70cu);
+        if (dwc3::dev_poll())
+            klog("[Q8B-USB] no host answers: controller restarted (DSTS 0x%x DCTL 0x%x PHYCFG 0x%x HS_PHY 0x%x)\n", dsts,
+                 core_rd(0xc704u), core_rd(0xc200u), qs_rd(0x10u));
         kpi_IOSleep(1u);
     }
 }
@@ -88,8 +91,8 @@ bool start_gadget() noexcept {
         klog("[Q8B-USB] gadget DMA memory could not be allocated\n");
         return false;
     }
-    klog("[Q8B-USB] GSNPSID 0x%x GCTL 0x%x DSTS 0x%x before init\n", core_rd(0xc120u), core_rd(0xc110u),
-         core_rd(0xc70cu));
+    klog("[Q8B-USB] GSNPSID 0x%x GCTL 0x%x DSTS 0x%x PHYCFG 0x%x HS_PHY 0x%x before init\n", core_rd(0xc120u),
+         core_rd(0xc110u), core_rd(0xc70cu), core_rd(0xc200u), qs_rd(0x10u));
     if (!dwc3::dev_init(env)) {
         klog("[Q8B-USB] DWC3 device-mode init failed (soft reset or endpoint 0 command)\n");
         return false;

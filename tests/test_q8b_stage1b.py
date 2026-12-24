@@ -210,7 +210,7 @@ class TestDeviceTree(unittest.TestCase):
         for profile, console in (("q8b", "relay"), ("qemu-aff1", "pl011")):
             dt = apply(*build(profile, console, cpus=8))
             regs = [struct.unpack("<I", dt.get(f"/device-tree/cpus/cpu{i}", "reg"))[0] for i in range(8)]
-            self.assertEqual(regs, [i << 8 for i in range(8)], profile)
+            self.assertEqual(regs, [core << 8 for core in (0, 4, 5, 6, 7, 1, 2, 3)], profile)  # the fast ones first
 
     def test_rejected_configurations(self) -> None:
         with self.assertRaises(ValueError):

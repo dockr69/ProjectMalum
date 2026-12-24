@@ -53,6 +53,7 @@ private:
     /* PMA, then XPCS out of reset, in the first of three ways after which the XPCS keeps what is written to it. */
     bool serdes_start() noexcept;
     bool xpcs_alive() const noexcept;
+    void xpcs_type() const noexcept;
     void trace(const char *step) const noexcept;
     void xpcs_dump() const noexcept;
     bool xpcs_and_mac_speed(uint32_t mbps, uint32_t mac_ss) noexcept;
@@ -67,7 +68,6 @@ private:
     Env e_{};
     uint32_t port_ = 0, base_ = 0, speed_ = 0;
     uint32_t tx_head_ = 0, tx_tail_ = 0, rx_head_ = 0, rx_dropped_ = 0, rx_taken_ = 0;
-    bool pma_with_xpcs_ = false; /* the vendor's order: both resets together */
     bool xpcs_2500_ = false, rx_skip_ = false, running_ = false;
 };
 

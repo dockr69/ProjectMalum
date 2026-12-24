@@ -7,6 +7,7 @@
 #include "gpu_a690_uc.hpp"
 #include "malum_platform.hpp"
 #include "q8b_thermal_kext.hpp"
+#include "request_memory.hpp"
 #include "vma2_kpi.hpp"
 
 namespace malum::gpu_a690_accel {
@@ -21,7 +22,11 @@ inline constexpr IOOptionBits kIOMapWriteCombineCache = 0x400u;
 struct UcState {
     uint32_t client;
     uint32_t open;
+    /* Whose surfaces it may import. Referenced while open: the connection's port can be sent to another process,
+     * and the client then outlives the process that opened it. */
+    task_t task;
 };
+static_assert(kUcStateOffset + sizeof(UcState) <= kUcInstanceSize);
 UcState &uc_state(void *self) noexcept {
     return *reinterpret_cast<UcState *>(static_cast<uint8_t *>(self) + kUcStateOffset);
 }
@@ -113,9 +118,13 @@ void barrier(void *) noexcept { platform::dsb_sy(); }
 /* ---- buffer backings: wired IOBufferMemoryDescriptors; the cookie is the descriptor ---- */
 IOMemoryDescriptor *md_of(uint64_t cookie) noexcept { return reinterpret_cast<IOMemoryDescriptor *>(cookie); }
 
-uint64_t mem_alloc(void *, uint64_t bytes) noexcept {
+uint64_t mem_alloc(void *, uint64_t bytes, bool cached) noexcept {
     if (bytes == 0 || bytes > a690vm::kMaxBoBytes) return 0;
-    auto *buf = kpi_IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut,
+    /* The cache mode belongs to the memory itself: IOKit takes a user mapping's mode from the caller's flags, not
+     * from clientMemoryForType's options, and the GPU does not see the CPU's caches (board, 2026-12-23: the CP
+     * found no valid command in a client's IB). */
+    auto *buf = kpi_IOBufferMemoryDescriptor_withOptions(kIOMemoryKernelUserShared | kIODirectionInOut |
+                                                             (cached ? 0u : kIOMapWriteCombineCache),
                                                          size_t(bytes), 4096u);
     if (!buf) return 0;
     auto *md = reinterpret_cast<IOMemoryDescriptor *>(buf);
@@ -141,6 +150,65 @@ uint64_t mem_phys(void *, uint64_t cookie, uint64_t off) noexcept {
     return kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(md_of(cookie), off, &len, 0u);
 }
 
+/* The task of the call being served (set and used under the lock); none if another process than the client's opener
+ * calls, which imports no surfaces in the opener's name. */
+task_t g_call_task;
+
+IOSurfaceRoot *surface_root() noexcept {
+    static IOSurfaceRoot *root = nullptr;
+    if (root) return root;
+    OSDictionary *match = kpi_IOService_serviceMatching("IOSurfaceRoot", nullptr);
+    if (!match) return nullptr;
+    root = reinterpret_cast<IOSurfaceRoot *>(kpi_IOService_copyMatchingService(match));
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(match));
+    return root;
+}
+
+/* Why a surface was refused: the client only sees "not found". The first few, since a desktop asks again per draw. */
+uint64_t surface_refused(uint32_t surface, const char *why) noexcept {
+    static uint32_t notes = 0;
+    if (notes < 8u) {
+        ++notes;
+        klog("[Q8B-GPU] surface %u not imported: %s\n", surface, why);
+    }
+    return 0;
+}
+
+/* The surface's memory descriptor, wired and retained, so mem_free gives it back like one of ours. The lookup checks
+ * that the task may use the surface. Dirty lines go out once; from then on the client orders the caches. */
+uint64_t open_surface(void *, uint32_t, uint32_t surface, uint64_t *size) noexcept {
+    if (!g_call_task) return surface_refused(surface, "the caller is not the client's opener");
+    IOSurfaceRoot *root = surface_root();
+    if (!root) return surface_refused(surface, "no IOSurfaceRoot");
+    IOSurface *s = kpi_IOSurfaceRoot_lookupSurface(root, surface, g_call_task);
+    if (!s) return surface_refused(surface, "unknown to the client's task");
+    IOMemoryDescriptor *md = kpi_IOSurface_getMemoryDescriptor(s);
+    /* wiring it and looking up its pages is only valid for this type: for any other the kernel panics */
+    const bool general = md && request_memory::is_general(md);
+    const uint64_t bytes = general ? kpi_IOMemoryDescriptor_getLength(md) : 0;
+    const char *why = !md ? "no memory" : !general ? "memory of another type" : nullptr;
+    uint64_t cookie = 0;
+    if (!why && (bytes == 0 || bytes > a690vm::kMaxBoBytes)) why = "size";
+    if (!why && kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess) why = "not wired";
+    if (!why) {
+        if (IOMemoryMap *map = kpi_IOMemoryDescriptor_map(md, 0u)) {
+            if (void *va = reinterpret_cast<void *>(kpi_IOMemoryMap_getVirtualAddress(map))) {
+                cpu_cache_clean_inv(va, size_t(bytes));
+                kpi_OSObject_retain(reinterpret_cast<const OSObject *>(md));
+                cookie = reinterpret_cast<uint64_t>(md);
+                *size = bytes;
+            }
+            kpi_OSObject_release(reinterpret_cast<const OSObject *>(map));
+        }
+        if (cookie == 0) {
+            kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
+            why = "not mapped";
+        }
+    }
+    kpi_OSObject_release(reinterpret_cast<const OSObject *>(s));
+    return why ? surface_refused(surface, why) : cookie;
+}
+
 void *obj_alloc(void *, size_t n) noexcept {
     void *p = kpi_IOMallocData(n);
     if (p) mem_zero(p, n);
@@ -154,6 +222,10 @@ void q_delay(void *, uint32_t us) noexcept { kpi_IODelay(us); }
 int q_set_ttbr0(void *, uint64_t table) noexcept { return g_h.set_ttbr0(g_h.ctx, table); }
 
 bool g_cp_switch;    /* the CP switches tables (the SCM aperture was granted) */
+/* boot-arg malum_gpu_recover=1. Off by default: on the board (2026-12-23) stopping a hung GPU reset the SoC into its
+ * crash-dump mode, so a hung GPU is reported and left alone, submissions stay stopped until a reboot. */
+bool g_reset_wanted;
+bool g_root_only; /* boot-arg malum_gpu_root=1: only root may open the GPU, for tests without WindowServer */
 bool g_reset_failed; /* a GPU reset did not bring the GPU back: it stays stopped until a reboot */
 bool scm_gpu_aperture() noexcept;
 
@@ -162,7 +234,7 @@ bool scm_gpu_aperture() noexcept;
  * holds the lock for its whole (bounded) run: every client call waits, which a stopped GPU makes them do anyway.
  * A reset that fails is final; one more within the revive window is refused (Service::may_reset). */
 void try_reset() noexcept {
-    if (g_reset_failed || !g_h.recover || !g_svc->may_reset()) return;
+    if (!g_reset_wanted || g_reset_failed || !g_h.recover || !g_svc->may_reset()) return;
     const uint32_t keep = g_svc->reset_begin();
     klog("[Q8B-GPU] GPU reset: work after fence %u is lost\n", g_queue->completed());
     int rc = g_h.recover(g_h.ctx, keep);
@@ -186,9 +258,12 @@ void tick() noexcept {
         for (const SlotOwner &o : g_owner)
             if (o.proc && o.client == g_svc->culprit() && !proc_banned(o.proc))
                 g_banned[g_nbanned++ % kBannedTasks] = o.proc;
-    if (!was_dead && g_queue->dead())
-        klog("[Q8B-GPU] no fence progress for %u ms with work queued: GPU declared hung, submissions stopped\n",
-             a690svc::kHangUs / 1000u);
+    if (!was_dead && g_queue->dead()) {
+        klog("[Q8B-GPU] no fence progress for %u ms with work queued (client 0x%x): GPU declared hung, submissions "
+             "stopped%s\n",
+             a690svc::kHangUs / 1000u, g_svc->culprit(), g_reset_wanted ? "" : " until a reboot");
+        if (g_h.report) g_h.report(g_h.ctx);
+    }
     if (was_dead && !g_queue->dead()) klog("[Q8B-GPU] the hung job finished after all: submissions resumed\n");
     if (g_queue->dead()) try_reset();
 }
@@ -210,7 +285,7 @@ uint32_t sleep_unlocked(void *ctx, uint32_t us) noexcept {
     return slept;
 }
 
-/* ---- MalumA690UserClient ---- */
+/* ---- IOAccelA690UserClient ---- */
 CustomMetaClass g_svc_meta{};
 CustomMetaClass g_uc_meta{};
 uint64_t *g_svc_vptr;
@@ -224,12 +299,16 @@ OSObject *no_alloc(const OSMetaClass *) noexcept { return nullptr; }
 void uc_close_client(void *self) noexcept {
     kpi_IOLockLock(g_lock);
     UcState &st = uc_state(self);
+    task_t task = nullptr;
     if (st.open) {
         const int rc = g_svc->close(st.client); /* the client is gone either way (a zombie until idle) */
         if (rc != a690svc::kOk) klog("[Q8B-GPU] client %u closed with %d (retired later)\n", st.client, rc);
         st.open = 0;
+        task = st.task;
+        st.task = nullptr;
     }
     kpi_IOLockUnlock(g_lock);
+    if (task) kpi_task_deallocate(task); /* may be the last one, which tears the task down: not under the lock */
 }
 
 void uc_dtor_d1(void *self) noexcept {
@@ -278,19 +357,27 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
     kpi_IOLockLock(g_lock);
     tick();
     const UcState &st = uc_state(self);
+    /* an import does not sleep, so no other call replaces it before its use */
+    const uint64_t proc = selector == a690uc::kGemImport && st.open ? caller_proc() : 0;
+    const SlotOwner &owner = owner_of(st.client);
+    g_call_task = proc && owner.client == st.client && owner.proc == proc ? st.task : nullptr;
     const int rc = st.open ? a690uc::dispatch(*g_svc, st.client, c) : a690svc::kNoEnt;
+    g_call_task = nullptr;
     kpi_IOLockUnlock(g_lock);
     args->scalarOutputCount = c.nout;
     return IOReturn(a690uc::to_ioreturn(rc));
 }
 
 /* ---- MalumA690Accelerator ---- */
+bool g_ready = false; /* clients can be opened */
 const OSMetaClass *svc_getMetaClass(const void *) noexcept { return g_svc_meta.as_meta(); }
 void dtor_noop(void *) noexcept {}
 
 IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t type, OSDictionary *props,
                             IOUserClient **handler) noexcept {
     if (!handler) return kIOReturnBadArgument;
+    const uint32_t uid = kpi_kauth_getuid();
+    if (g_root_only && uid != 0) return kIOReturnNotPrivileged;
     void *mem = kpi_IOMallocData(kUcInstanceSize);
     if (!mem) return kIOReturnNoMemory;
     mem_zero(mem, kUcInstanceSize);
@@ -306,10 +393,14 @@ IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t ty
         /* no new client on a GPU whose reset failed (it stays stopped until a reboot) */
         const int orc = proc_banned(proc) || g_reset_failed ? a690svc::kIo : g_svc->open(client);
         if (orc == a690svc::kOk) {
-            uc_state(mem) = UcState{client, 1u};
+            kpi_task_reference(task);
+            uc_state(mem) = UcState{client, 1u, task};
             owner_of(client) = SlotOwner{client, proc};
         }
         kpi_IOLockUnlock(g_lock);
+        char name[33] = {};
+        kpi_proc_selfname(name, sizeof(name));
+        klog("[Q8B-GPU] client 0x%x opened by %s (uid %u, rc %d)\n", client, name, uid, orc);
         rc = IOReturn(a690uc::to_ioreturn(orc));
     }
     if (rc == kIOReturnSuccess && kpi_IOService_attach(uc, static_cast<IOService *>(self)) &&
@@ -369,18 +460,29 @@ bool build_service(bool cp_switch) noexcept {
                                                          cp_switch ? nullptr : q_set_ttbr0});
     g_svc = new (smem) a690svc::Service(*g_queue,
                                         gpu_smmu::Env{nullptr, table_alloc, table_free, table_va, smmu_flush, barrier},
-                                        a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys},
+                                        a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys, open_surface},
                                         a690svc::ObjEnv{nullptr, obj_alloc, obj_free});
     return true;
 }
 
 } // namespace
 
+IOReturn open_client(IOService *provider, task_t task, void *security, OSDictionary *props,
+                     IOUserClient **handler) noexcept {
+    if (!__atomic_load_n(&g_ready, __ATOMIC_ACQUIRE)) return kIOReturnUnsupported;
+    return svc_newUserClient5(provider, task, security, 0u, props, handler);
+}
+
 bool start(const gpu_spike::Handoff &h) noexcept {
     if (g_svc || !h.ring || !h.fence || !h.flush || !h.set_ttbr0 || !h.kick) return false;
     g_h = h;
     int want_cp = 0;
     (void)kpi_PE_parse_boot_argn("malum_gpu_cp_switch", &want_cp, sizeof(want_cp));
+    int want_reset = 0, root_only = 0;
+    (void)kpi_PE_parse_boot_argn("malum_gpu_recover", &want_reset, sizeof(want_reset));
+    (void)kpi_PE_parse_boot_argn("malum_gpu_root", &root_only, sizeof(root_only));
+    g_reset_wanted = want_reset == 1;
+    g_root_only = root_only == 1;
     const bool cp_switch = want_cp == 1 && scm_gpu_aperture();
     g_cp_switch = cp_switch;
     klog("[Q8B-GPU] client table switches by the %s\n", cp_switch ? "CP on the ring" : "CPU with the GPU idle");
@@ -389,7 +491,8 @@ bool start(const gpu_spike::Handoff &h) noexcept {
         return false;
     }
     void *mod = mod_load_begin("com.apple.driver.FairPlayIOKit");
-    const bool metas = g_uc_meta.init("MalumA690UserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize,
+    /* Named as the Pi 5's (IOAccelV3DUserClient). Sandboxes go by the provider's class instead: open_client */
+    const bool metas = g_uc_meta.init("IOAccelA690UserClient", &kpi_gMetaClass_IOUserClient, kUcInstanceSize,
                                       no_alloc) &&
                        g_svc_meta.init("MalumA690Accelerator", &kpi_gMetaClass_IOService, kSvcInstanceSize,
                                        no_alloc);
@@ -422,7 +525,7 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     if (!kpi_IOService_init(svc, nullptr)) return false;
     kpi_IORegistryEntry_setName(svc, "MalumA690Accelerator", nullptr);
     kpi_IORegistryEntry_setPropStr(svc, "IOClass", "MalumA690Accelerator");
-    kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "MalumA690UserClient");
+    kpi_IORegistryEntry_setPropStr(svc, "IOUserClientClass", "IOAccelA690UserClient");
     kpi_IORegistryEntry_setPropStr(svc, "model", "Qualcomm Adreno 690");
     kpi_IORegistryEntry_setPropU64(svc, "malum-gpu-abi", 1ULL, 32u);
     kpi_IORegistryEntry_setPropU64(svc, "gpu-id", a690svc::kGpuId, 32u);
@@ -430,6 +533,7 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     IOService *resources = kpi_IOService_getResourceService();
     if (!resources || !kpi_IOService_attach(svc, resources)) return false;
     kpi_IOService_start(svc, resources);
+    __atomic_store_n(&g_ready, true, __ATOMIC_RELEASE);
     kpi_IOService_registerService(svc, 0u);
     klog("[Q8B-GPU] MalumA690Accelerator registered (P3 service, ABI 1)\n");
     return true;

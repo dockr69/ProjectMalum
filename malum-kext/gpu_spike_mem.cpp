@@ -226,7 +226,8 @@ void smmu_report(const State &s, uint32_t step) noexcept {
     for (uint32_t bank = 0; bank < 2; ++bank) {
         const uint32_t cb = s.cb_base + bank * s.page;
         const uint32_t fsr = e.rd(e.ctx, Win::Smmu, cb + kCbFsr);
-        e.log("[Q8B-GPU] step %u SMMU bank %u", step, bank);
+        if (step) e.log("[Q8B-GPU] step %u SMMU bank %u", step, bank);
+        else e.log("[Q8B-GPU] hang: SMMU bank %u", bank, 0);
         e.log(" FSR=0x%08x", fsr, 0);
         if (fsr == 0) {
             e.log(" (no fault)\n", 0, 0);

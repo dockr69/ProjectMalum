@@ -49,7 +49,7 @@ static int rv_ws_air_mode(void) {
     static uint64_t sNext = 0;
     if (sEnv < 0) {
         const char *e = getenv("MALUM_WS_AIR");
-        sEnv = !e ? 1 : e[0] == '0' ? 0 : rv_contains(e, "2m") ? 2 : 1;
+        sEnv = !e ? RV_GPU_WS_AIR : e[0] == '0' ? 0 : rv_contains(e, "2m") ? 2 : 1;
     }
     const uint64_t now = rv_uptime_ns();
     if (MALUM_GRAPHICS_DIAGNOSTICS && now >= sNext) {
@@ -629,6 +629,7 @@ static void rv_ws_air_compiling(MalumV3DRenderPipelineState *pso) {
  * (rv_buf_upload_range_ordered); only mirrors written to are synced. */
 static void rv_mirror_upload_ranged(struct rv_mirror_set *ms, int ranged, int ordered) {
     const NSUInteger from = ms->uploaded;
+    ms->exact = 0;
     if (from >= ms->n) return;
     MalumByteRange *done =
         ranged && ms->ranged && ms->rng ? calloc(ms->n, sizeof(*done) + sizeof(uint8_t)) : NULL;
@@ -706,7 +707,12 @@ static void rv_mirror_upload_ranged(struct rv_mirror_set *ms, int ranged, int or
         gRvAirStat.mirSkipped += b->_length - copied;
         if (!wrote[i]) continue;
         uint64_t sh = b->_mirHandle;
-        IOConnectCallScalarMethod(gDev.conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+        rv_gpu_bo_sync(gDev.conn, &sh);
+    }
+    if (ordered) {
+        memcpy(ms->rng + from, done + from, (ms->n - from) * sizeof(*done));
+        ms->exact = 1;
+        ms->exactFrom = from;
     }
     ms->uploaded = ms->n;
     free(done);
@@ -898,7 +904,7 @@ static void rv_ws_air_note_draw(MalumV3DRenderCommandEncoder *e, RvWsAir *w, con
     struct rv_ws_air_views v = {e, dst};
     rv_mirror_note_draw(ms, t, st, dr, mir->b, mir->n, e->_vbufs, e->_fbufs, 16, rv_ws_air_viewed, &v, ib);
 }
-static const void *rv_ws_air_uploaded(void *ctx, uint32_t handle, uint32_t va, size_t *size) {
+static const void *rv_ws_air_uploaded(void *ctx, uint32_t handle, mf_gpu_va va, size_t *size) {
     const struct rv_mirror_set *ms = ctx;
     for (NSUInteger i = 0; ms && i < ms->uploaded; ++i) {
         MalumV3DBuffer *b = ms->b[i];
@@ -1262,7 +1268,8 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
                 sb->buffers[i].bytes = malum_inline_bytes(slot);
                 sb->buffers[i].bytes_len = (uint32_t)slot->length;
             } else if (b) {
-                uint32_t bh = 0, bva = 0;
+                uint32_t bh = 0;
+                mf_gpu_va bva = 0;
                 const NSUInteger off = s ? e->_foffs[i] : e->_voffs[i];
                 if (!rv_buf_gpu(b, &bh, &bva)) {
                     bad = "buffer without GPU memory";
@@ -1275,6 +1282,8 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
                 if (b->_iosurface) sb->buffers[i].surface_id = IOSurfaceGetID(b->_iosurface);
                 sb->buffers[i].offset = (uint32_t)off;
                 sb->buffers[i].size = off < b->_length ? (uint32_t)(b->_length - off) : 0;
+                if (s && b->_contents && off < b->_length)
+                    sb->buffers[i].contents = (const uint8_t *)b->_contents + off;
             }
             MalumV3DTexture *t = s ? e->_textures.fragment[i] : e->_textures.vertex[i];
             if (t) {
@@ -1322,6 +1331,8 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
     }
     st.cull_mode = e->_cullBack ? 2 : 0; /* MTLCullModeBack, Metal's default (clockwise) winding */
     st.depth_compare = 7;                /* no depth attachment */
+    /* "values" in malum_off: large shaders read every value from their buffers again */
+    st.fs_values = !rv_off_word("values");
     struct mfrp_draw dr;
     memset(&dr, 0, sizeof(dr));
     dr.primitive = (uint8_t)pt;
@@ -1329,7 +1340,8 @@ static BOOL rv_ws_air_draw(MalumV3DRenderCommandEncoder *e, MalumV3DRenderPipeli
     dr.vertex_count = (uint32_t)cnt;
     dr.instance_count = 1;
     if (indexed) {
-        uint32_t bh = 0, bva = 0;
+        uint32_t bh = 0;
+        mf_gpu_va bva = 0;
         if (!malum_is_cls(ibObj, "MalumV3DBuffer") || !rv_buf_gpu((MalumV3DBuffer *)ibObj, &bh, &bva)) {
             rv_mirror_free(&mir);
             rv_ws_air_decline(pso, "index buffer without GPU memory");

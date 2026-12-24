@@ -15,7 +15,7 @@ PYTEST
 principal=$(plutil -extract NSPrincipalClass raw -o - "$(dirname "$B")/../Info.plist")
 mkdir -p "$ROOT/build/tests/metal/caps"
 cd "$ROOT/build/tests/metal"
-for t in bundle_host_test texture_bindings inline_data layer_caps_test ycc2p_ivars deferred_test ws_fn_test mip_host_test cs_honest_test fill_host_test copy_host_test tile_host_test ws_air_host_test swz_host_test tt_host_test caps_host_test surfuse_host_test ms_host_test lay_host_test stitch_refl_test blitall_host_test smp_host_test vis_host_test vst_host_test par_host_test bar_host_test p3_host_test p4_host_test sim_host_test surface_size_test lifetime_host_test; do
+for t in bundle_host_test texture_bindings inline_data layer_caps_test ycc2p_ivars deferred_test ws_fn_test mip_host_test cs_honest_test fill_host_test copy_host_test tile_host_test ws_air_host_test swz_host_test tt_host_test caps_host_test surfuse_host_test ms_host_test lay_host_test stitch_refl_test blitall_host_test smp_host_test vis_host_test vst_host_test par_host_test bar_host_test p3_host_test p4_host_test reflection_host_test sim_host_test surface_size_test lifetime_host_test; do
   xcrun clang "-DMALUM_DEVICE_CLASS=\"$principal\"" -I"$ROOT/malum-air2v3d/runtime" -I"$ROOT/malum-metal/v3d" -fobjc-arc -g -framework Foundation -framework Metal -framework IOSurface -framework CoreVideo -framework QuartzCore "$ROOT/tests/metal/$t.m" -o "$t"
 done
 mkdir -p surfuse; cp surfuse_host_test surfuse/WindowServer
@@ -24,6 +24,44 @@ webgl=(-I"$ROOT/malum-kext" -fobjc-arc -g -framework Foundation -framework Metal
 xcrun clang -DWEBGL_HOST_INTERPOSE -dynamiclib -install_name @executable_path/libwebglhost.dylib "${webgl[@]}" -o libwebglhost.dylib
 xcrun clang "-DMALUM_DEVICE_CLASS=\"$principal\"" "${webgl[@]}" libwebglhost.dylib -o webgl_host_test
 xcrun clang "-DMALUM_DEVICE_CLASS=\"$principal\"" -fobjc-arc -g -framework Foundation -framework Metal "$ROOT/tests/metal/minecraft_host_test.m" libwebglhost.dylib -o minecraft_host_test
+xcrun clang "-DMALUM_DEVICE_CLASS=\"$principal\"" -fobjc-arc -g -framework AppKit -framework Metal -framework SpriteKit "$ROOT/tests/metal/spritekit_host_test.m" libwebglhost.dylib -o spritekit_host_test
+xcrun clang "-DMALUM_DEVICE_CLASS=\"$principal\"" -fobjc-arc -g -framework Foundation -framework Metal "$ROOT/tests/metal/heap_alias_host_test.m" libwebglhost.dylib -o heap_alias_host_test
+xcrun clang "-DMALUM_DEVICE_CLASS=\"$principal\"" -fobjc-arc -g -framework Foundation -framework Metal -framework IOSurface "$ROOT/tests/metal/root_host_test.m" libwebglhost.dylib -o root_host_test
+# Cache maintenance, on a stand-in whose CPU cache the GPU does not see
+xcrun clang -DWEBGL_HOST_INTERPOSE -dynamiclib -install_name @executable_path/libcachetest.dylib -I"$ROOT/malum-kext" -fobjc-arc -g -O2 -framework Foundation -framework Metal -framework IOSurface -framework IOKit "$ROOT/tests/metal/cache_test.m" -o libcachetest.dylib
+xcrun clang "-DMALUM_DEVICE_CLASS=\"$principal\"" -fobjc-arc -g -O2 -framework Foundation -framework Metal "$ROOT/tests/metal/cache_test.m" libcachetest.dylib -o cache_test
+cache() { # as it is, with each part switched off (diagnostics builds), and with faults that it must find
+    local w m
+    for w in none cleanrange cleanonce cleanread "cleanrange cleanonce cleanread"; do
+        CACHE_OFF=$w ./cache_test "$B" 40 200 2>/dev/null > cache_words.txt || { echo "off: $w"; tail -5 cache_words.txt; return 1; }
+        echo "off: $w: $(tail -2 cache_words.txt | head -1)"
+    done
+    for m in 1 2 3 4; do
+        CACHE_MUTANT=$m ./cache_test "$B" 40 200 2>/dev/null > cache_mutant.txt && { echo "fault $m was not found"; return 1; }
+        grep -q '^FAIL seed' cache_mutant.txt || { echo "fault $m ended otherwise"; tail -3 cache_mutant.txt; return 1; }
+        echo "fault $m: $(grep '^FAIL seed' cache_mutant.txt)"
+    done
+    echo PASSED
+}
+# Merged render passes against separate ones, on a model of the hardware's loads, stores and copies
+G="$ROOT/build/graphics"
+model=(-I"$ROOT/malum-kext" -I"$ROOT/malum-metal" -I"$ROOT/malum-metal/freestanding" -I"$G/out/generated" -I"$G/mesa/src" -I"$G/mesa/include" -I"$G/out/mesa-build/src/broadcom/cle" -I"$G/out/mesa-build/src/broadcom" -I"$G/out/mesa-build/src")
+frameworks=(-fobjc-arc -g -O2 -framework Foundation -framework Metal -framework IOSurface -framework IOKit)
+xcrun clang -DWEBGL_HOST_INTERPOSE -dynamiclib -install_name @executable_path/libwebjobs.dylib -Wno-initializer-overrides "${model[@]}" "${frameworks[@]}" "$ROOT/tests/metal/web_jobs_test.m" -o libwebjobs.dylib
+xcrun clang "-DMALUM_DEVICE_CLASS=\"$principal\"" "${frameworks[@]}" "$ROOT/tests/metal/web_jobs_test.m" libwebjobs.dylib -o web_jobs_test
+# Depth and stencil textures filled, copied and read, against what a pass loads from them
+xcrun clang -DSTENCIL_ACCESS_STANDIN -DWEBGL_HOST_INTERPOSE -dynamiclib -install_name @executable_path/libstencil.dylib -Wno-initializer-overrides "${model[@]}" "${frameworks[@]}" "$ROOT/tests/metal/stencil_access_test.m" -o libstencil.dylib
+xcrun clang -DSTENCIL_ACCESS_HOST "-DMALUM_DEVICE_CLASS=\"$principal\"" "${frameworks[@]}" "$ROOT/tests/metal/stencil_access_test.m" libstencil.dylib -o stencil_access_test
+web_jobs() { # the words only switch anything off in a diagnostics build
+    local w
+    # the sibling textures alone, also where a surface's seed does not move and so gives nothing away
+    WEB_JOBS_OFF=seedbump ./web_jobs_test "$B" 0 0 2>/dev/null > web_jobs_seedbump.txt || { tail -5 web_jobs_seedbump.txt; return 1; }
+    for w in passmerge mergestore asyncpass none; do WEB_JOBS_OFF=$w ./web_jobs_test "$B" 60 150 2>/dev/null > "web_jobs_$w.txt" || { tail -3 "web_jobs_$w.txt"; return 1; }; tail -1 "web_jobs_$w.txt"; done
+    for w in mergestore asyncpass none; do cmp <(grep ^pixels web_jobs_passmerge.txt) <(grep ^pixels "web_jobs_$w.txt") || return 1; done
+    [ "$(grep -o '^total: [0-9]* jobs' web_jobs_passmerge.txt)" != "$(grep -o '^total: [0-9]* jobs' web_jobs_none.txt)" ] ||
+        echo "merging cannot be switched off in this build: only the model's checks counted, no pixels were compared"
+    echo PASSED
+}
 cp caps_host_test caps/WindowServer; cp caps_host_test caps/iconservicesagent
 mkdir -p surface; cp surface_size_test surface/WindowServer
 SIMHOST="caps/SimMetalHost (Malum Test: render-server)" # CoreSimulator's service name pattern
@@ -50,6 +88,18 @@ run caps_ws ./caps/WindowServer "$B"
 run caps_isa ./caps/iconservicesagent "$B"
 run sim_metal_host "./$SIMHOST" "$B"
 run webgl ./webgl_host_test "$B"
+run web_jobs web_jobs
+run cache cache
 run minecraft ./minecraft_host_test "$B"
-run stitch ./stitch_refl_test "$B" "$INPUTS/tests/fisheye_coreimage.ci.metal"
+run spritekit ./spritekit_host_test "$B"
+run heap_alias ./heap_alias_host_test "$B"
+run root ./root_host_test "$B"
+run reflection ./reflection_host_test "$B" "$ROOT"/malum-air2v3d/runtime/*.metal "$ROOT"/tests/graphics/*/*.metal "$ROOT"/tests/pi/*.metal
+run stencil_access ./stencil_access_test "$B"
+stitch_input="$INPUTS/tests/fisheye_coreimage.ci.metal"
+if [[ -f "$stitch_input" ]]; then
+    run stitch ./stitch_refl_test "$B" "$stitch_input"
+else
+    echo "SKIP stitch: no $stitch_input. It is a Core Image stitchable shader you provide (malum-metal/README.md)"
+fi
 exit "$failed"

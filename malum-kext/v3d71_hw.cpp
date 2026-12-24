@@ -300,7 +300,7 @@ struct State {
     BoFailure bo_failure;   /* lock */
     uint64_t bo_failures;   /* client CREATE/IMPORT requests that failed */
     IOSurfaceRoot *surface_root;
-    DisplayMapping scanouts[MALUM_DISPLAY_BUFFERS]; /* one per scanout buffer index */
+    DisplayMapping scanouts[2][MALUM_DISPLAY_BUFFERS]; /* display, scanout buffer index */
     /* Scanout telemetry: TFU jobs whose output is the HDMI framebuffer BO, i.e. the
      * WindowServer present path (Metal commit -> TFU -> FB). */
     uint64_t fb_presents;
@@ -322,6 +322,8 @@ struct State {
     uint64_t busy_cl_us;
     uint64_t busy_csd_us;
     uint64_t busy_tfu_us;
+    uint64_t bin_us, render_us, clean_us, clean_bytes;
+    CleanStats clean[kCleanCallers];
     uint64_t bo_alloc_bytes;
     bool bo_uncached;  /* malum_bo_cache=0 */
     ClearStats clears; /* new buffers; atomic */
@@ -972,7 +974,9 @@ IOSurfaceRoot *get_surface_root_locked() noexcept {
 // Consumes the caller's IOSurface reference, including on failure.
 BoEntry *map_iosurface_locked(IOSurface *surf) noexcept {
     IOMemoryDescriptor *md = kpi_IOSurface_getMemoryDescriptor(surf);
-    if (!md) {
+    /* The calls below are only valid for this type: for any other the kernel panics. */
+    const auto *object = reinterpret_cast<const OSObject *>(md);
+    if (!md || !kpi_OSMetaClassBase_metaCast(object, "IOGeneralMemoryDescriptor")) {
         kpi_OSObject_release(reinterpret_cast<const OSObject *>(surf));
         return bo_failed_locked(BoFailure::kDescriptor);
     }
@@ -1725,15 +1729,16 @@ bool import_iosurface(uint32_t surface_id, task_t task, uintptr_t owner, BoCreat
     return ok;
 }
 
-bool get_or_map_scanout_gpu_va(uint32_t index, uint64_t base, size_t bytes, BoCreateResult &out) noexcept {
-    if (!g.online || !base || !bytes || index >= MALUM_DISPLAY_BUFFERS) return false;
+bool get_or_map_scanout_gpu_va(uint32_t display, uint32_t index, uint64_t base, size_t bytes,
+                               BoCreateResult &out) noexcept {
+    if (!g.online || !base || !bytes || display > 1u || index >= MALUM_DISPLAY_BUFFERS) return false;
     // Never nest the framebuffer lock inside the GPU lock. The descriptor holds
     // this allocation alive even if hot-plug retires the plane in between.
     bool dram = false;
-    auto *md = display::retain_scanout_memory(index, dram, base, bytes);
+    auto *md = display::retain_scanout_memory(display, index, dram, base, bytes);
     if (!md) return false;
     kpi_IOLockLock(g.lock);
-    auto &slot = g.scanouts[index];
+    auto &slot = g.scanouts[display][index];
     auto *old = slot.buffer.handle ? find_bo_locked(slot.buffer.handle) : nullptr;
     const bool in_use = old && (old->pins || g.direct_owner || g.recovery.blocked());
     const bool ok = slot.resolve(
@@ -1998,33 +2003,49 @@ IOMemoryDescriptor *retain_bo_memory(uint32_t handle, uintptr_t owner) noexcept 
     return md;
 }
 
-bool cache_sync_bo(uint32_t handle, uintptr_t owner) noexcept {
+/* Cache maintenance on a whole buffer, counted: with large buffers it can cost more than the job. */
+void clean_buffer(void *kvaddr, size_t bytes, size_t buffer_bytes, CleanCaller caller) noexcept {
+    const uint64_t start = now_usec();
+    cpu_cache_clean_inv(kvaddr, bytes);
+    const uint64_t us = now_usec() - start;
+    __atomic_add_fetch(&g.clean_us, us, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&g.clean_bytes, bytes, __ATOMIC_RELAXED);
+    CleanStats &by = g.clean[caller];
+    __atomic_add_fetch(&by.us, us, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&by.calls, 1u, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&by.bytes[clean_size_class(buffer_bytes)], bytes, __ATOMIC_RELAXED);
+}
+
+bool cache_sync_bo(uint32_t handle, uintptr_t owner, uint64_t address, uint64_t bytes) noexcept {
     if (!g.online) return false;
     kpi_IOLockLock(g.lock);
     BoEntry *bo = find_bo_locked(handle);
-    const bool ok = (bo != nullptr && bo->owner == owner && bo->kvaddr != nullptr);
+    uint64_t first = 0u, count = bo ? bo->size_bytes : 0u;
+    const bool ok = (bo != nullptr && bo->owner == owner && bo->kvaddr != nullptr) &&
+                    (!bytes || malum_sync_range(bo->gpu_va, bo->size_bytes, address, bytes, &first, &count));
     if (!ok) {
         kpi_IOLockUnlock(g.lock);
         return false;
     }
     if (g.d4_opt_enabled && !bo->cpu_mapped) {
         g.d4_skipped_syncs++;
-        g.d4_skipped_bytes += bo->size_bytes;
+        g.d4_skipped_bytes += count;
         kpi_IOLockUnlock(g.lock);
         return true;
     }
-    void *const kvaddr = bo->kvaddr;
+    void *const kvaddr = static_cast<uint8_t *>(bo->kvaddr) + first;
     const size_t size_bytes = bo->size_bytes;
+    const CleanCaller caller = bytes ? kCleanRange : kCleanCall;
     if (bo->pins < 0xffu) {
         ++bo->pins;
         kpi_IOLockUnlock(g.lock);
-        cpu_cache_clean_inv(kvaddr, size_bytes);
+        clean_buffer(kvaddr, count, size_bytes, caller);
         kpi_IOLockLock(g.lock);
         BoEntry *bo2 = find_bo_locked(handle);
         if (bo2 && bo2->pins) --bo2->pins;
         kpi_IOLockUnlock(g.lock);
     } else {
-        cpu_cache_clean_inv(kvaddr, size_bytes);
+        clean_buffer(kvaddr, count, size_bytes, caller);
         kpi_IOLockUnlock(g.lock);
     }
     return true;
@@ -2034,14 +2055,16 @@ namespace {
 
 // Is the handle, or the GPU address, one of the scanout buffers' mappings? Under the V3D lock.
 bool scanout_mapping(uint32_t handle) noexcept {
-    for (const auto &m : g.scanouts)
-        if (m.owns(handle)) return true;
+    for (const auto &display : g.scanouts)
+        for (const auto &m : display)
+            if (m.owns(handle)) return true;
     return false;
 }
 
 bool scanout_target(uint32_t address) noexcept {
-    for (const auto &m : g.scanouts)
-        if (m.contains(address)) return true;
+    for (const auto &display : g.scanouts)
+        for (const auto &m : display)
+            if (m.contains(address)) return true;
     return false;
 }
 
@@ -2267,6 +2290,7 @@ struct QueuedJob {
         TfuJobReq tfu;
         CsdJobReq csd;
     };
+    uint64_t reads; /* bit n: the job cannot write bo_handles[n] (MALUM_JOB_READS) */
     uint32_t bo_handles[kV2MaxJobBos];
 };
 
@@ -2892,10 +2916,12 @@ void worker_thread(void *) noexcept {
                 for (uint32_t i = 0; i < job.bo_count; ++i) {
                     BoEntry *bo = find_bo_locked(job.bo_handles[i]);
                     if (!bo || !bo->kvaddr || !bo->size_bytes) continue;
+                    const bool written = !((job.reads >> i) & 1u);
                     bool dup = false;
                     for (uint32_t j = 0; j < nspans; ++j) {
                         if (spans[j].kvaddr == bo->kvaddr) {
                             dup = true;
+                            spans[j].post_sync |= written; /* one mention that may write is enough */
                             break;
                         }
                     }
@@ -2924,12 +2950,12 @@ void worker_thread(void *) noexcept {
                     }
                     spans[nspans].kvaddr = bo->kvaddr;
                     spans[nspans].size = bo->size_bytes;
-                    spans[nspans].post_sync = true;
+                    spans[nspans].post_sync = written;
                     ++nspans;
                 }
                 kpi_IOLockUnlock(g.lock);
                 for (uint32_t i = 0; i < nspans; ++i) {
-                    cpu_cache_clean_inv(spans[i].kvaddr, spans[i].size);
+                    clean_buffer(spans[i].kvaddr, spans[i].size, spans[i].size, kCleanBefore);
                 }
             }
         }
@@ -3196,6 +3222,8 @@ void worker_thread(void *) noexcept {
                 if (ok) {
                     g.cl_jobs++;
                     __atomic_add_fetch(&g.busy_cl_us, cur_bcl.busy_us + render_us, __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&g.bin_us, cur_bcl.busy_us, __ATOMIC_RELAXED);
+                    __atomic_add_fetch(&g.render_us, render_us, __ATOMIC_RELAXED);
                     if (stats_logs < 8u && (g.cl_jobs == 512ULL || (g.cl_jobs % 4096ULL) == 0ULL)) {
                         ++stats_logs;
                         klog("[malum:gpu] stats cl=%llu pipe=%llu fast=%llu waits=%llu core_irq=%llu "
@@ -3232,7 +3260,7 @@ void worker_thread(void *) noexcept {
 
         for (uint32_t i = 0; i < nspans; ++i) {
             if (spans[i].post_sync) {
-                cpu_cache_clean_inv(spans[i].kvaddr, spans[i].size);
+                clean_buffer(spans[i].kvaddr, spans[i].size, spans[i].size, kCleanAfter);
             }
         }
         kpi_IOLockLock(g.lock);
@@ -3292,7 +3320,8 @@ bool include_endpoint(QueuedJob &job, uint32_t address, uint32_t bytes, bool dis
 
 V2Result queue_job(QueuedJob &job, uint64_t *seqno) noexcept {
     if (!g.online) return V2Result::kOffline;
-    if (job.bo_count > kV2MaxJobBos || (job.flags & ~kV2FlagCacheSync)) return V2Result::kBadArgs;
+    const uint32_t known = kV2FlagCacheSync | (job.type == kJobCl ? kV2FlagMarksReads : 0u);
+    if (job.bo_count > kV2MaxJobBos || (job.flags & ~known)) return V2Result::kBadArgs;
     if (!ensure_queue()) return V2Result::kOffline;
 
     /* 1. validate addresses + BO list and pin, under the V3D lock */
@@ -3380,8 +3409,13 @@ V2Result submit_cl_v2(const ClJobReqV2 &req, uintptr_t owner, uint64_t *seqno) n
     job.bo_count = req.bo_count;
     job.owner = owner;
     mem_copy(&job.cl, &req.cl, sizeof(job.cl));
-    for (uint32_t i = 0; i < req.bo_count && i < kV2MaxJobBos; ++i)
+    for (uint32_t i = 0; i < req.bo_count && i < kV2MaxJobBos; ++i) {
         job.bo_handles[i] = req.bo_handles[i];
+        if ((req.flags & kV2FlagMarksReads) && (req.bo_handles[i] & MALUM_JOB_READS)) {
+            job.bo_handles[i] &= ~MALUM_JOB_READS;
+            job.reads |= 1ull << i;
+        }
+    }
     return queue_job(job, seqno);
 }
 
@@ -3522,6 +3556,17 @@ void query_perf_stats(PerfStats &out) noexcept {
     out.recoveries = __atomic_load_n(&g.recovery.completed, __ATOMIC_RELAXED);
     out.failed_resets = __atomic_load_n(&g.recovery.failed, __ATOMIC_RELAXED);
     out.cl_us = __atomic_load_n(&g.busy_cl_us, __ATOMIC_RELAXED);
+    out.bin_us = __atomic_load_n(&g.bin_us, __ATOMIC_RELAXED);
+    out.render_us = __atomic_load_n(&g.render_us, __ATOMIC_RELAXED);
+    out.render_jobs = g.cl_jobs;
+    out.clean_us = __atomic_load_n(&g.clean_us, __ATOMIC_RELAXED);
+    out.clean_bytes = __atomic_load_n(&g.clean_bytes, __ATOMIC_RELAXED);
+    for (uint32_t i = 0; i < kCleanCallers; ++i) {
+        out.clean[i].us = __atomic_load_n(&g.clean[i].us, __ATOMIC_RELAXED);
+        out.clean[i].calls = __atomic_load_n(&g.clean[i].calls, __ATOMIC_RELAXED);
+        for (uint32_t s = 0; s < kCleanSizes; ++s)
+            out.clean[i].bytes[s] = __atomic_load_n(&g.clean[i].bytes[s], __ATOMIC_RELAXED);
+    }
     out.csd_us = __atomic_load_n(&g.busy_csd_us, __ATOMIC_RELAXED);
     out.tfu_us = __atomic_load_n(&g.busy_tfu_us, __ATOMIC_RELAXED);
     out.alloc_bytes = __atomic_load_n(&g.bo_alloc_bytes, __ATOMIC_RELAXED);

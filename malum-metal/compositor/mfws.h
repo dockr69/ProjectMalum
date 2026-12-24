@@ -15,6 +15,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include "mf_gpu_va.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,6 +93,9 @@ enum {
     MFWS_IN_DFR,     /* texture-encoded SDF from RGB, params st[s][0..3] */
     MFWS_IN_DFA,     /* texture-encoded SDF from Alpha, params st[s][0..1] */
     MFWS_IN_SXR,     /* (t.gra, 1) */
+    MFWS_IN_SAR,     /* t.grab */
+    MFWS_IN_ARA,     /* t.abgr */
+    MFWS_IN_ARX,     /* (t.abg, 1) */
     MFWS_IN_COUNT
 };
 /* Surface formats, decoded like the stand-in's malum_read_px_bgra_a */
@@ -203,7 +207,7 @@ struct mfws_vertex {
 
 struct mfws_surface {
     uint32_t handle;    /* kernel BO handle on the shared connection (0 = CPU-only staging upload) */
-    uint32_t va;        /* GPU address of BO byte 0 */
+    mf_gpu_va va;       /* GPU address of BO byte 0 */
     uint32_t bo_offset; /* byte offset within the BO (e.g. buffer-backed texture) */
     uint32_t width, height, pitch, len;
     uint32_t bpp;               /* 1, 2, 4 or 8 (1 with fmt BGRA8 means R8: old callers) */
@@ -292,10 +296,10 @@ static inline int mfws_cprog_ok(uint32_t prog) {
 
 /* Would a stage input read texture s? */
 static inline int mfws_in_textured(int in) {
-    return in == MFWS_IN_TEX || in == MFWS_IN_XRG || in == MFWS_IN_SXR || in == MFWS_IN_AAAA ||
-           in == MFWS_IN_RRRR || in == MFWS_IN_RRRG || in == MFWS_IN_GGGG || in == MFWS_IN_BBBB ||
-           in == MFWS_IN_INV || in == MFWS_IN_AAA1 || in == MFWS_IN_RRR1 || in == MFWS_IN_DFR ||
-           in == MFWS_IN_DFA;
+    return in == MFWS_IN_TEX || in == MFWS_IN_XRG || in == MFWS_IN_SXR || in == MFWS_IN_SAR ||
+           in == MFWS_IN_ARA || in == MFWS_IN_ARX || in == MFWS_IN_AAAA || in == MFWS_IN_RRRR ||
+           in == MFWS_IN_RRRG || in == MFWS_IN_GGGG || in == MFWS_IN_BBBB || in == MFWS_IN_INV ||
+           in == MFWS_IN_AAA1 || in == MFWS_IN_RRR1 || in == MFWS_IN_DFR || in == MFWS_IN_DFA;
 }
 
 /* Is the GPU path on? (env MALUM_WS_GPU=0 turns it off; a GPU failure turns
@@ -347,10 +351,10 @@ void mfws_flush_for(const struct mfws_use *uses, unsigned n);
  * must keep its memory until mfws_fold_finish. Returns the job's number; 0: not possible, and
  * everything drawn so far is submitted, so the pass can follow it in the queue.
  * mfws_fold_finish: submit that job if it is still open and wait for it; 0 if it did not run. */
-struct mf_job;
+struct mf_gpu_pass; /* mfcs.h */
 enum { MFWS_AIR_FOLDS = 1, MFWS_AIR_QUEUED = 2 };
 void mfws_flush_air(const struct mfws_use *dst, const struct mfws_use *reads, unsigned n, int how);
-uint64_t mfws_fold(const struct mf_job *src, const struct mfws_use *reads, unsigned n);
+uint64_t mfws_fold(const struct mf_gpu_pass *src, const struct mfws_use *reads, unsigned n);
 int mfws_fold_finish(uint64_t id);
 
 /* Submit everything drawn so far, a held clear (clearfold) included, without waiting for it: for
@@ -367,8 +371,8 @@ void mfws_flush_before_pass(void);
  * the compositor jobs it must not follow without a wait (mf_render_needs_wait: it syncs caches
  * from user space, and a BO a queued job writes is one it syncs or still owes a post-job sync).
  * Takes no lock: callers may hold their own. */
-struct mf_submit_cl;
-void mfws_wait_queued(const struct mf_submit_cl *next);
+struct mf_gpu_submit; /* mfcs.h */
+void mfws_wait_queued(const struct mf_gpu_submit *next);
 
 /* Runs at the start of every mfws_flush and mfws_flush_for, outside mfws's lock. The stand-in
  * drains queued render passes there when hand-drawn work no longer does (adapted from Pectin's

@@ -28,7 +28,8 @@ enum : int { kOk = 0, kNoEnt = -2, kNoMem = -12, kBusy = -16, kInval = -22, kNoS
 /* The client half: [kVaBase, kVaBase + kVaSize). Above 0 so a null GPU pointer faults. */
 inline constexpr uint64_t kVaBase = 0x0000000100000000ull, kVaSize = 0x0000000100000000ull;
 inline constexpr uint64_t kMaxBoBytes = 256ull << 20;
-inline constexpr uint32_t kMaxBos = 256;
+/* A Metal client keeps thousands of buffers (the Pi 5 driver allows 8192 for all clients together). */
+inline constexpr uint32_t kMaxBos = 4096;
 
 /* Buffer flags. kBoGpuReadOnly: the GPU may not write it (shaders, indirect buffers, constants). kBoCpuCached /
  * kBoCpuWc: how the CPU mapping is made (at most one; neither: uncached), kept for the service's mapper. */
@@ -41,11 +42,16 @@ enum : uint32_t {
 
 struct MemEnv {
     void *ctx;
-    /* Zeroed backing of `bytes` (a page multiple); a nonzero cookie, or 0 when out of memory. */
-    uint64_t (*alloc)(void *ctx, uint64_t bytes);
+    /* Zeroed backing of `bytes` (a page multiple); a nonzero cookie, or 0 when out of memory. `cached`: every CPU
+     * mapping of it is write-back, and the client cleans what the GPU reads; otherwise write-combined. */
+    uint64_t (*alloc)(void *ctx, uint64_t bytes, bool cached);
     void (*free)(void *ctx, uint64_t cookie);
     /* Physical address of the page at `offset` (page-aligned, inside the backing). */
     uint64_t (*phys)(void *ctx, uint64_t cookie, uint64_t offset);
+    /* Optional: the memory of an IOSurface that `client` (the service's handle) may use, wired; a cookie for phys
+     * and free and its size in bytes, or 0. Each success is one reference (one free); the same memory has the same
+     * cookie as long as a reference is held. */
+    uint64_t (*open_surface)(void *ctx, uint32_t client, uint32_t surface, uint64_t *size) = nullptr;
 };
 
 struct BoInfo {
@@ -65,6 +71,11 @@ public:
      * for 0, above kMaxBoBytes or unknown flags, kNoSpc without a slot or address range, kNoMem without backing
      * or tables (nothing kept), kTimeout when a flush failed (the backing is quarantined). */
     int bo_new(uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept;
+    /* Like bo_new with an existing backing of `size` bytes, which now belongs to the address space: it is freed with
+     * the buffer, and at once when this fails. A cookie that an open buffer already has (same memory, one more
+     * reference) gives that buffer again and returns the reference: one close ends it. kInval also for
+     * a cookie of 0 or memory that is not on whole pages. */
+    int bo_adopt(uint64_t cookie, uint64_t size, uint32_t flags, uint32_t &handle, uint64_t &iova) noexcept;
     /* kNoEnt for an unknown or stale handle, kBusy while `completed` has not reached the buffer's last use,
      * kTimeout when the unmap flush failed (the buffer is then quarantined and its handle gone). */
     int bo_free(uint32_t handle, uint32_t completed) noexcept;
@@ -100,8 +111,10 @@ private:
     bool busy(const Slot &s, uint32_t completed) const noexcept;
     int release(Slot &s) noexcept;
     const Slot *find(uint32_t handle) const noexcept;
-    bool range_free(uint64_t iova, uint64_t span) const noexcept;
-    uint64_t place(uint64_t span) const noexcept;
+    int reserve(uint64_t size, uint32_t &idx, uint32_t &pos, uint64_t &at) const noexcept;
+    int install(uint32_t idx, uint32_t pos, uint64_t at, uint64_t cookie, uint64_t size, uint32_t flags,
+                uint32_t &handle, uint64_t &iova) noexcept;
+    void occupy(uint32_t idx, uint32_t pos, const Slot &s) noexcept;
 
     gpu_smmu::Env smmu_{};
     MemEnv mem_{};
@@ -109,6 +122,9 @@ private:
     int bank_ = 0;
     uint32_t last_submit_ = 0;
     bool submitted_ = false;
+    uint32_t closing_ = 0; /* slots waiting for reap() */
+    uint32_t norder_ = 0;
+    uint16_t order_[kMaxBos]{}; /* the slots that hold an address range, by address */
     Slot slots_[kMaxBos]{};
 };
 

@@ -743,8 +743,8 @@ static inline const uint8_t *rv_enc_vbuf(MalumV3DRenderCommandEncoder *e, NSUInt
     {
         /* Only unpack Uniform fields needed by this pipeline (saves ~44 half->float unpacks per draw on plain Timg/Tcim). */
         int isGen = (pso->_rvFs == RV_FS_GENERIC);
-        int needStArg =
-            isGen || (pso->_rvFs == RV_FS_QC && (pso->_rvQcIn0 >= RV_IN_DST || pso->_rvQcIn1 >= RV_IN_DST));
+        int needStArg = isGen || (pso->_rvFs == RV_FS_QC &&
+                                  (RV_IN_HAS_ARG(pso->_rvQcIn0) || RV_IN_HAS_ARG(pso->_rvQcIn1)));
         int needVcm = isGen || (pso->_rvQcOp == RV_OP_VCM || pso->_rvQcOp == RV_OP_BVC);
         int needBvcm = isGen || (pso->_rvBlendFn == RV_BF_VCM);
         int needTf = isGen || (pso->_rvTexFn != RV_TF_NONE);
@@ -969,78 +969,8 @@ static inline const uint8_t *rv_enc_vbuf(MalumV3DRenderCommandEncoder *e, NSUInt
             R.blendFn = R.plusD ? RV_BF_NONE : blend;
             int in0 = -1, in1 = -1;
             for (int k = 0; k < 2; ++k) {
-                int code = fc[k * 16], m = -1;
-                switch (code) {
-                case 0:
-                    m = RV_IN_SRC;
-                    break;
-                case 1:
-                    m = RV_IN_XRG;
-                    break;
-                case 3:
-                    m = RV_IN_SXR;
-                    break;
-                case 8:
-                    m = RV_IN_ALP;
-                    break;
-                case 9:
-                    m = RV_IN_SQR;
-                    break;
-                case 10:
-                    m = RV_IN_CIR;
-                    break;
-                case 14:
-                    m = RV_IN_RRG;
-                    break;
-                case 19:
-                    m = RV_IN_REF;
-                    break;
-                case 46:
-                    m = RV_IN_DFR;
-                    break;
-                case 47:
-                    m = RV_IN_DFA;
-                    break;
-                case 20:
-                    m = RV_IN_RSD;
-                    break;
-                case 23:
-                    m = RV_IN_ZERO;
-                    break;
-                case 24:
-                    m = RV_IN_RED;
-                    break;
-                case 25:
-                    m = RV_IN_AAAA;
-                    break;
-                case 32:
-                    m = RV_IN_INV;
-                    break;
-                case 33:
-                    m = RV_IN_AAA1;
-                    break;
-                case 34:
-                    m = RV_IN_RRR1;
-                    break;
-                case 35:
-                    m = RV_IN_RRRG;
-                    break;
-                case 37:
-                    m = RV_IN_WHT;
-                    break;
-                case 38:
-                    m = RV_IN_GRN;
-                    break;
-                case 39:
-                    m = RV_IN_BLU;
-                    break;
-                case 42:
-                    m = RV_IN_DST;
-                    break;
-                default:
-                    m = -1;
-                    break;
-                }
+                const int input = rv_input_for_function(fc[k * 16]);
+                const int m = input == RV_IN_NONE ? -1 : input;
                 if (k == 0)
                     in0 = m;
                 else
@@ -1648,7 +1578,19 @@ static inline const uint8_t *rv_enc_vbuf(MalumV3DRenderCommandEncoder *e, NSUInt
     rv_tex_sync_for_cpu(tex0);
     rv_tex_sync_for_cpu(tex1);
     uint32_t tris = 0;
-    if (R.clipX0 < R.clipX1 && R.clipY0 < R.clipY1) {
+#if MALUM_CPU_COMPOSITOR
+    const int banded = !rv_off_word("bands");
+    if (banded) {
+        /* shared surfaces can be mapped uncached; the other textures are ordinary memory */
+        const unsigned slow = (tex0 && rv_ws_surface_id(tex0) ? 1u : 0u) |
+                              (tex1 && rv_ws_surface_id(tex1) ? 2u : 0u) |
+                              (rv_ws_surface_id(_colorTex) ? 4u : 0u);
+        tris = rv_raster_draw(&R, verts, vok, cnt, pt == 3u, slow);
+    }
+#else
+    const int banded = 0;
+#endif
+    if (!banded && R.clipX0 < R.clipX1 && R.clipY0 < R.clipY1) {
         if (pt == 3u) {
             for (NSUInteger k = 0; k + 2 < cnt; k += 3) {
                 if (!vok[k] || !vok[k + 1] || !vok[k + 2]) continue;
@@ -1745,7 +1687,7 @@ RV_TILE_SETTERS
         }
         if (_cpuWrote && _colorTex->_boHandle) {
             uint64_t sh = _colorTex->_boHandle;
-            IOConnectCallScalarMethod(_cb->_conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+            rv_gpu_bo_sync(_cb->_conn, &sh);
         }
         MalumV3DTexture *rt0[1] = {_colorTex};
         rv_tex_damage_all(_colorTex);
@@ -1913,13 +1855,13 @@ static MalumMeshSource malum_mesh_source(MalumV3DRenderCommandEncoder *encoder) 
     if (!texture) return source;
 
     if (!getenv("MALUM_NO_TMU")) {
-        const uint32_t address = malum_tex_ensure_uif_va(texture);
+        const uint32_t address = V3D_VA(malum_tex_ensure_uif_va(texture));
         const MalumTexture layout = malum_texture(texture->_width, texture->_height, texture->_uifMaxLevel);
         if (address &&
             malum_sampler(&gDev.hwCtx, layout, address, true, true, false, &source.image, &source.sampler))
             return source;
     }
-    source.linear = malum_tex_ensure_gpu_va(texture);
+    source.linear = V3D_VA(malum_tex_ensure_gpu_va(texture));
     if (source.linear) {
         source.handle = texture->_boHandle;
         source.input.constants.texW = (uint32_t)texture->_width;
@@ -2126,8 +2068,8 @@ static int gMalumPresentSeq = 0;
         bool queued = false;
         if (batch.engine->initialized && !getenv("MALUM_WS_NO_HW") &&
             malum_desktop_input(&input, layer.source, texture_coverage(src), target, destination)) {
-            const uint32_t targetAddress = malum_tex_ensure_gpu_va(_colorTex);
-            const uint32_t sourceAddress = malum_tex_ensure_gpu_va(src);
+            const uint32_t targetAddress = V3D_VA(malum_tex_ensure_gpu_va(_colorTex));
+            const uint32_t sourceAddress = V3D_VA(malum_tex_ensure_gpu_va(src));
             queued = malum_desktop_draw(&batch, target, targetAddress, _colorTex->_boHandle, &input,
                                         sourceAddress, src->_boHandle, destination, clip);
         }
@@ -2191,7 +2133,7 @@ static int gMalumPresentSeq = 0;
                 malum_draw(&gDev.hwCtx, (MalumDraw){
                                             .pipe = MALUM_MESH_SAMPLER,
                                             .layout = &malum_mesh,
-                                            .vertex = _vbufs[0]->_gpuVa + (uint32_t)_voffs[0],
+                                            .vertex = V3D_VA(_vbufs[0]->_gpuVa) + (uint32_t)_voffs[0],
                                             .first = (uint32_t)vstart,
                                             .count = (uint32_t)vcount,
                                             .limit = (uint32_t)(vstart + vcount),
@@ -2203,7 +2145,7 @@ static int gMalumPresentSeq = 0;
                                         });
             } else {
                 malum_reference(&gDev.hwCtx, _vbufs[0]->_boHandle);
-                malum_draw_mesh(&gDev.hwCtx, _vbufs[0]->_gpuVa + (uint32_t)_voffs[0], (uint32_t)vstart,
+                malum_draw_mesh(&gDev.hwCtx, V3D_VA(_vbufs[0]->_gpuVa) + (uint32_t)_voffs[0], (uint32_t)vstart,
                                 (uint32_t)vcount, &mesh.input.constants, mesh.linear, mesh.handle,
                                 !!_cullBack);
             }
@@ -2305,9 +2247,9 @@ static int gMalumPresentSeq = 0;
                            (MalumDraw){
                                .pipe = pipeId,
                                .layout = &malum_mesh,
-                               .vertex = _vbufs[0]->_gpuVa + (uint32_t)_voffs[0],
+                               .vertex = V3D_VA(_vbufs[0]->_gpuVa) + (uint32_t)_voffs[0],
                                .limit = maxIdx,
-                               .index = idxBuf->_gpuVa + (uint32_t)ibo,
+                               .index = V3D_VA(idxBuf->_gpuVa) + (uint32_t)ibo,
                                .index_bytes = (uint32_t)(idxBuf->_length - ibo),
                                .index_width = it == 1 ? 4u : 2u,
                                .count = (uint32_t)ic,
@@ -2477,7 +2419,7 @@ static int gMalumPresentSeq = 0;
     }
     if (!mfwsPending && _cpuWrote && _colorTex && _cb && _colorTex->_boHandle) {
         uint64_t sh = _colorTex->_boHandle;
-        IOConnectCallScalarMethod(_cb->_conn, MALUM_SYNC_BUFFER, &sh, 1, NULL, NULL);
+        rv_gpu_bo_sync(_cb->_conn, &sh);
     }
 }
 @end

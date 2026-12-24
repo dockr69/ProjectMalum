@@ -29,7 +29,7 @@ class TestQuietMethods(unittest.TestCase):
 
     def test_every_frequent_request_asks_first(self):
         """A call with a plain number would be reported again."""
-        plugin = sorted((ROOT / "malum-metal/plugin").glob("*.inc"))
+        plugin = sorted((ROOT / "malum-metal/plugin").glob("*.[hi]*"))
         self.assertTrue(plugin)
         for name in (*plugin, ROOT / "malum-metal/v3d/mfv3d_iokit.c"):
             text = name.read_text()

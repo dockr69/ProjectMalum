@@ -1,0 +1,24 @@
+/* What the plug-in's device layer (malum-vk/plugin/gpu_device.h) asks of the back end. No Vulkan and no system header
+ * besides these two: the plug-in is compiled without them. */
+#ifndef MVK_PLUGIN_H
+#define MVK_PLUGIN_H
+#include <stdbool.h>
+#include <stdint.h>
+
+/* Is there a GPU? Asked once; the answer does not change while the process runs. */
+bool mvk_plugin_open(void);
+/* A buffer, or an IOSurface's memory as one. false: refused */
+bool mvk_plugin_create(uint64_t size, uint32_t *handle, uint64_t *address);
+bool mvk_plugin_import(uint32_t surface, uint32_t *handle, uint64_t *address, uint64_t *size);
+void mvk_plugin_release(uint32_t handle);
+/* Where the CPU sees it, for as long as the buffer lives; NULL: no such buffer */
+void *mvk_plugin_map(uint32_t handle, uint64_t *size);
+void mvk_plugin_sync(uint32_t handle);
+/* A rectangle of 32-bit pixels between two addresses. Rows, width and height are in pixels. It has been copied when
+ * this returns true; false: nothing has. */
+struct mvk_plugin_copy {
+    uint64_t src, dst;
+    uint32_t src_row, dst_row, width, height;
+};
+bool mvk_plugin_copy(const struct mvk_plugin_copy *copy);
+#endif

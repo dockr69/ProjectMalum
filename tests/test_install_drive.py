@@ -190,7 +190,8 @@ class TestPlan(unittest.TestCase):
             f.write(nx)
             f.seek(200 << 20)
             f.write(b"x" * 4096)
-        ranges = drv.plan(self.image)
+        with mock.patch.object(drv.apfs_space, "allocated", return_value=[]):  # no space manager here
+            ranges = drv.plan(self.image)
         covered = lambda a, b: any(s <= a and b <= e for s, e in ranges)  # noqa: E731
         self.assertEqual(ranges[0][0], 0)
         self.assertTrue(covered(0, 8 << 20), ranges)  # tables and the whole EFI partition
@@ -236,6 +237,34 @@ class TestPlan(unittest.TestCase):
                 drv._copy(src_f.fileno(), fd, ranges, "Verifying", True)
         finally:
             os.close(fd)
+
+    def test_a_failed_read_back_leaves_no_partition_table(self) -> None:
+        size = 64 << 20
+        gpt_image(self.image, size, [(drv.EFI_TYPE, 2048, 4095)])
+        target = Path(self.tmp.name) / "target"
+        target.write_bytes(bytes(size))
+        real = os.pread
+
+        def bad_read(fd: int, count: int, offset: int) -> bytes:
+            data = real(fd, count, offset)
+            return bytes([data[0] ^ 0xFF]) + data[1:] if fd == drive and offset == 0 else data
+
+        drive = os.open(target, os.O_RDWR)
+        try:
+            ranges = drv.plan(self.image)
+            with mock.patch("os.pread", bad_read), self.assertRaisesRegex(drv.DriveError, "read-back mismatch"):
+                drv.transfer(self.image, drive, ranges)
+        finally:
+            os.close(drive)
+        data = target.read_bytes()
+        self.assertEqual(data[:drv.HEAD], bytes(drv.HEAD))
+        self.assertEqual(data[-drv.TAIL:], bytes(drv.TAIL))
+
+    def test_a_failing_seek_is_not_taken_for_the_end_of_the_data(self) -> None:
+        gpt_image(self.image, 64 << 20, [])
+        with mock.patch("os.lseek", side_effect=OSError(5, "I/O error")), \
+                self.assertRaisesRegex(OSError, "I/O error"):
+            drv.data_extents(self.image)
 
     def test_transfer_requires_both_tables_in_the_plan(self) -> None:
         gpt_image(self.image, 64 << 20, [])

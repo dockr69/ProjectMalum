@@ -37,6 +37,8 @@ CACHE_SLOT = 0x400  # a76_cache.S, at the top of the shim region so --reinject n
 CACHE_VA = SHIM_VA + SHIM_REGION - CACHE_SLOT
 FLAGM_FAST_SLOT = 0x1000  # flagm_fast.S, right below the cache slot, for the same reason
 FLAGM_FAST_VA = CACHE_VA - FLAGM_FAST_SLOT
+IMAGE4_GATE_SLOT = 0x80  # image4_gate.S, right below the FlagM slot, for the same reason
+IMAGE4_GATE_VA = FLAGM_FAST_VA - IMAGE4_GATE_SLOT
 
 # arm_saved_state64 offsets (flavor/count header + x[29], fp, lr, sp, pc, cpsr, aspsr, far, esr)
 SS_FAR_OFF = 0x118
@@ -171,7 +173,8 @@ SECTIONS {{
         [
             "aarch64-linux-gnu-gcc", *SHIM_CFLAGS, "-static", "-no-pie",
             "-Wl,--build-id=none", "-Wl,--no-warn-rwx-segments", "-Wl,-T," + str(ld_script),
-            str(SRC / "malum_el1_shim.c"), "-o", str(elf),
+            str(SRC / "malum_el1_shim.c"), str(SRC / "fcma_fp.S"), str(SRC / "lse2_ops.S"),
+            "-o", str(elf),
         ],
         check=True,
     )
@@ -193,9 +196,9 @@ SECTIONS {{
     subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", str(elf), str(binf)], check=True)
     shim = binf.read_bytes()
     tramp_end = ((SHIM_VA + len(shim) + 63) & ~63) + TRAMP_COUNT * TRAMP_STRIDE
-    if not shim or tramp_end > FLAGM_FAST_VA:
+    if not shim or tramp_end > IMAGE4_GATE_VA:
         raise RuntimeError(
-            f"shim ({len(shim)} B) plus trampolines does not fit below the FlagM slot at {FLAGM_FAST_VA:#x}"
+            f"shim ({len(shim)} B) plus trampolines does not fit below the AppleImage4 gate at {IMAGE4_GATE_VA:#x}"
         )
     return shim, syms
 
@@ -449,6 +452,80 @@ def ensure_translated_impdef_inline(kc: bytearray, *, allow_already_patched: boo
     return n
 
 
+# Pointer authentication keys. When XNU signs a user pointer it asks the hypervisor for the process's key before the
+# PAC instruction and to take it away after it (HVC 0xc1000005, two functions). The pager does that for every signed
+# pointer of a shared cache page: 601 on average, so 1202 trips to EL2, which works without caches, for 16 KiB.
+# The A76 has no keys and its PACIA1716 is a NOP; malum_el2.c returns 0 for every call 0xc100xxxx and does nothing
+# else. MOV x0, #0 is the same. On a CPU that has pointer authentication this would sign with the wrong key.
+PAC_KEY_FN_VA = 0xFFFFFE0009ED5128
+PAC_KEY_FN = (
+    0xAA0003E2, 0xF2E00000, 0xF2C00000, 0xF2B82000, 0xF28000A0,  # mov x2, x0; mov x0, #0xc1000005 in four steps
+    0xD2800021, 0xD4000002, 0xB5000000,  # mov x1, #1; hvc #0; cbnz x0, .
+    0xD538D081, 0xF940CC21, 0xF9410420, 0xD65F03C0,  # return the key of the CPU's current thread
+    0xAA0103E2, 0xF2E00000, 0xF2C00000, 0xF2B82000, 0xF28000A0,
+    0xD2800001, 0xD4000002, 0xB5000000, 0xD65F03C0,  # mov x1, #0; hvc #0; cbnz x0, .; ret
+)
+HVC_0 = 0xD4000002
+MOV_X0_0 = 0xD2800000
+
+
+def ensure_pac_key_inline(kc: bytearray, *, allow_already_patched: bool = False) -> bool:
+    """Leave out the hypervisor calls that switch the PAC key; True if patched now."""
+    new = tuple(MOV_X0_0 if w == HVC_0 else w for w in PAC_KEY_FN)
+    got = struct.unpack_from(f"<{len(new)}I", kc, off(PAC_KEY_FN_VA))
+    if got == new and allow_already_patched:
+        return False
+    if got != PAC_KEY_FN:
+        raise RuntimeError(f"unexpected PAC key functions at {PAC_KEY_FN_VA:#x}: {[hex(w) for w in got]}")
+    struct.pack_into(f"<{len(new)}I", kc, off(PAC_KEY_FN_VA), *new)
+    return True
+
+
+# The same keys at a context switch: when the next thread has another key than this CPU had last, XNU tells the
+# hypervisor (0xc1000003 return addresses, 0xc1000004 pointers). Four copies of one block, 40 words each. The answer
+# must be 0 and is dropped: x0 to x3 come back from the stack. An HVC also synchronises the CPU like an ISB, but
+# nothing here can need that, because the block skips both calls when the keys are equal.
+PAC_SWITCH_BLOCKS = (  # address; registers of the next thread, the CPU data, the new key, the old key, the ISB flag
+    (0xFFFFFE0009ED44D0, 0, 3, 1, 2, 4),
+    (0xFFFFFE0009ED45B0, 4, 7, 5, 6, 20),
+    (0xFFFFFE0009ED47F0, 2, 5, 3, 4, 6),
+    (0xFFFFFE0009ED4B08, 0, 3, 1, 2, 4),
+)
+
+
+def pac_switch_block(thread: int, cpu: int, new: int, old: int, flag: int) -> tuple[int, ...]:
+    """XNU's words for one block."""
+    words = [0xF940CC00 | thread << 5 | cpu, 0x52800000 | flag]  # ldr cpu, [thread, #408]; mov flag, #0
+    for i in (0, 1):
+        words += [
+            0xF940D400 + (i << 10) | thread << 5 | new,  # ldr new, [thread, #424 or #432]
+            0xF9410000 + (i << 10) | cpu << 5 | old,  # ldr old, [cpu, #512 or #520]
+            0xEB00001F | old << 16 | new << 5, 0x540001C0,  # cmp new, old; b.eq behind this half
+            0xA9BF07E0, 0xA9BF0FE2,  # push x0 to x3
+            0xF2E00000, 0xF2C00000, 0xF2B82000, 0xF2800060 + (i << 5),  # x0 = 0xc1000003 or 0xc1000004
+            0xAA0003E1 | new << 16, HVC_0, 0xB5000000,  # mov x1, new; hvc #0; cbnz x0, .
+            0xA8C10FE2, 0xA8C107E0,  # pop
+            0xF9010000 + (i << 10) | cpu << 5 | new, 0x52800000 | flag,  # str new, [cpu, #512 or #520]; mov flag, #0
+        ]
+    # cbnz flag, isb; b over it; isb; strb wzr, [cpu, #107]
+    return (*words, 0x35000040 | flag, 0x14000002, 0xD5033FDF, 0x3901AC1F | cpu << 5)
+
+
+def ensure_pac_switch_inline(kc: bytearray, *, allow_already_patched: bool = False) -> bool:
+    """Leave out the hypervisor calls for PAC keys at a context switch; True if patched now."""
+    old = [pac_switch_block(*regs) for _, *regs in PAC_SWITCH_BLOCKS]
+    new = [tuple(MOV_X0_0 if w == HVC_0 else w for w in block) for block in old]
+    got = [struct.unpack_from("<40I", kc, off(va)) for va, *_ in PAC_SWITCH_BLOCKS]
+    if got == new and allow_already_patched:
+        return False
+    if got != old:
+        at = [hex(va) for (va, *_), g, o in zip(PAC_SWITCH_BLOCKS, got, old, strict=True) if g != o]
+        raise RuntimeError(f"unexpected PAC key switch at {', '.join(at)}")
+    for (va, *_), block in zip(PAC_SWITCH_BLOCKS, new, strict=True):
+        struct.pack_into("<40I", kc, off(va), *block)
+    return True
+
+
 # SECURITY: AMFI supplementalVnodeCheckSignature (the check behind F_ADDFILESUPPL, which Rosetta uses to
 # attach an AOT translation to the x86_64 file it came from). When the x86_64 file is in a trust cache, a
 # policy word (read by the function at AMFI_SUPPL_POLICY_FN, set on 26B131) requires the AOT file's CDHash to be
@@ -684,6 +761,115 @@ def ensure_flagm_fast(
     return fresh
 
 
+# FEAT_LSE2 (lse2_emulate.h, lse2_ops.S). Three places in 26B131:
+#   - handle_user_abort's call for alignment faults goes to malum_lse2_align_fault, which passes on what it leaves.
+#   - The table of code that may fault on user memory ({start, end, recovery}, relative to the table) is full. Two
+#     neighbours, the 4 and 8 byte copyout, have the same recovery and only stack frame code in between: one entry
+#     covers both, and the other becomes lse2_ops.S.
+#   - handle_kernel_abort uses that table for fault codes above 0x30 as well (malum_lse2_kernel_fault).
+LSE2_CALL_VA = 0xFFFFFE000A0A5688
+LSE2_ALIGN_FAULT_VA = 0xFFFFFE000A0A70B8
+LSE2_KFAULT_VA = 0xFFFFFE000A0A6008
+LSE2_KFAULT_ORIG = 0x7100C07F  # cmp w3, #0x30
+LSE2_TABLE_VA = 0xFFFFFE0007040E20
+LSE2_RECOVERY_VA = 0xFFFFFE0009ED52FC
+LSE2_COPYOUT_VA = 0xFFFFFE0009ED5548
+LSE2_ENTRIES_VA = LSE2_TABLE_VA + 8 * 24
+LSE2_CONTEXT: tuple[tuple[int, tuple[int, ...]], ...] = (
+    # str wzr, [sp, #0x20]; str xzr, [x22, #0x140]; str xzr, [x22, #0x128]; add x1, sp, #0x20; mov x0, x20
+    (LSE2_CALL_VA - 20, (0xB90023FF, 0xF900A2DF, 0xF90096DF, 0x910083E1, 0xAA1403E0)),
+    (LSE2_CALL_VA + 4, (0x35000540, 0x97FFFB71)),  # cbnz w0, signal; bl thread_exception_return
+    (LSE2_ALIGN_FAULT_VA, (0xD503237F, 0xD10483FF, 0xA90C6FFC, 0xA90D67FA)),
+    (0xFFFFFE000A0A52B8, (0xD503237F, 0xD10343FF, 0xA9076FFC, 0xA90867FA)),  # handle_user_abort
+    (0xFFFFFE000A09909C, (0xD503237F, 0xD10183FF, 0xA9025FF8, 0xA90357F6)),  # copyin
+    # b.hi panic; mov w8, w3; cmp x8, #0x21; b.ne; cbz x27, panic; str x23, [x22, #0x140]; str x21, [x22, #0x128];
+    # mov w8, #14
+    (LSE2_KFAULT_VA + 4, (0x540026C8, 0x2A0303E8, 0xF100851F, 0x540024A1, 0xB400275B, 0xF900A2D7, 0xF90096D5,
+                          0x528001C8)),
+    (LSE2_RECOVERY_VA, (0x910003BF, 0xA8C17BFD, 0xD65F03C0)),  # mov sp, x29; ldp x29, x30, [sp], #16; ret
+    # str w0, [x1]; mov x0, #0; epilogue; pacibsp; prologue; str x0, [x1]
+    (LSE2_COPYOUT_VA, (0xB9000020, 0xD2800000, 0x910003BF, 0xA8C17BFD, 0xD65F03C0, 0xD503237F, 0xA9BF7BFD,
+                       0x910003FD, 0xF9000020)),
+)
+
+
+def lse2_entries(ranges: tuple[tuple[int, int], tuple[int, int]]) -> tuple[int, ...]:
+    return tuple(va - LSE2_TABLE_VA for start, end in ranges for va in (start, end, LSE2_RECOVERY_VA))
+
+
+def ensure_lse2(kc: bytearray, syms: dict[str, int], *, allow_already_patched: bool = False) -> bool:
+    """Send unaligned atomics inside 16 bytes to the shim; return True if this call patched a fresh kernel.
+
+    Everything is checked before anything is written. With allow_already_patched (--reinject) a kernel that has the
+    patch is accepted and re-pointed at the current shim.
+    """
+    for va, words in LSE2_CONTEXT:
+        got = struct.unpack_from(f"<{len(words)}I", kc, off(va))
+        if got != words:
+            raise RuntimeError(f"unexpected code for unaligned atomics at {va:#x}: {[hex(w) for w in got]}")
+    call, kfault = rd32(kc, LSE2_CALL_VA), rd32(kc, LSE2_KFAULT_VA)
+    entries = struct.unpack_from("<6q", kc, off(LSE2_ENTRIES_VA))
+    w4, w8 = LSE2_COPYOUT_VA, LSE2_COPYOUT_VA + 0x20
+    fresh = (call == enc_bl(LSE2_CALL_VA, LSE2_ALIGN_FAULT_VA) and kfault == LSE2_KFAULT_ORIG
+             and entries == lse2_entries(((w4, w4 + 4), (w8, w8 + 4))))
+    if not fresh:
+        def in_shim(va: int | None) -> bool:
+            return va is not None and SHIM_VA <= va < FLAGM_FAST_VA
+
+        start, end = (LSE2_TABLE_VA + v for v in entries[3:5])
+        if not (allow_already_patched and call >> 26 == 0x25 and in_shim(branch_target(LSE2_CALL_VA, call))
+                and kfault >> 26 == 0x05 and in_shim(branch_target(LSE2_KFAULT_VA, kfault))
+                and in_shim(start) and in_shim(end) and entries == lse2_entries(((w4, w8 + 4), (start, end)))):
+            raise RuntimeError(f"unexpected alignment-fault call {call:#010x}, kernel fault check {kfault:#010x} "
+                               f"or fault table entries {[hex(v) for v in entries]}")
+    wr32(kc, LSE2_CALL_VA, enc_bl(LSE2_CALL_VA, syms["malum_lse2_align_fault"]))
+    wr32(kc, LSE2_KFAULT_VA, enc_b(LSE2_KFAULT_VA, syms["malum_lse2_kernel_fault"]))
+    struct.pack_into("<6q", kc, off(LSE2_ENTRIES_VA),
+                     *lse2_entries(((w4, w8 + 4), (syms["malum_lse2_start"], syms["malum_lse2_end"]))))
+    return fresh
+
+
+# AppleImage4::start -> kmod_expert_finalize waits forever for IOAESAccelerator. The driver then never finishes
+# starting, so IOKit never goes quiet, and InterfaceNamer (configd) times out after 240 s. The call goes to
+# image4_gate.S instead, which leaves the function out unless the boot-arg malum_image4_wait=1 asks for it.
+# Left out with it: Image4's boot UUID and nonces, which were never set behind the endless wait either.
+IMAGE4_FINALIZE_CALL_VA = 0xFFFFFE000844379C
+PE_PARSE_BOOT_ARGN_VA = 0xFFFFFE000A7F6874
+IMAGE4_GATE_CALLEES: dict[str, tuple[int, tuple[int, ...]]] = {  # symbol in image4_gate.S: (VA, first words)
+    "image4_finalize": (0xFFFFFE0008450BC0, (0xD503245F, 0xD503237F)),  # bti c; pacibsp
+    "image4_parse_boot_argn": (PE_PARSE_BOOT_ARGN_VA, (0xAA0203E3, 0xAA0103E2)),  # mov x3, x2; mov x2, x1
+}
+
+
+def link_image4_gate(work: Path) -> tuple[bytes, dict[str, int]]:
+    """Assemble and link image4_gate.S at IMAGE4_GATE_VA; return its code and its global symbols."""
+    return link_slot(work, "image4_gate", IMAGE4_GATE_VA, IMAGE4_GATE_SLOT,
+                     {name: va for name, (va, _) in IMAGE4_GATE_CALLEES.items()})
+
+
+def ensure_image4_gate(
+    kc: bytearray, code: bytes, syms: dict[str, int], *, allow_already_patched: bool = False
+) -> bool:
+    """Install image4_gate.S at IMAGE4_GATE_VA and point AppleImage4::start's call at it.
+
+    Returns True if the call was newly patched. With allow_already_patched (--reinject) a call into the slot is
+    re-pointed, and the NOP that older injections left there is replaced."""
+    va = IMAGE4_FINALIZE_CALL_VA
+    for name, (fn, words) in IMAGE4_GATE_CALLEES.items():
+        if struct.unpack_from(f"<{len(words)}I", kc, off(fn)) != words:
+            raise RuntimeError(f"{name} @ {fn:#x} is not the 26B131 function")
+    got = rd32(kc, va)
+    tgt = branch_target(va, got)
+    ours = tgt is not None and IMAGE4_GATE_VA <= tgt < FLAGM_FAST_VA and got >> 26 == 0x25
+    if got != enc_bl(va, IMAGE4_GATE_CALLEES["image4_finalize"][0]) and not (
+        allow_already_patched and (ours or got == NOP_INSN)
+    ):
+        raise RuntimeError(f"unexpected instruction at {va:#x}: {got:#010x}")
+    kc[off(IMAGE4_GATE_VA):off(FLAGM_FAST_VA)] = code + b"\0" * (IMAGE4_GATE_SLOT - len(code))
+    wr32(kc, va, enc_bl(va, syms["image4_gate"]))
+    return not ours
+
+
 def parse_csr_config(spec: str, *, allow_kernel_debugger: bool = False) -> int:
     """Parse a CSR value from a preset name, integer literal, or flag list."""
     raw = spec.strip()
@@ -817,9 +1003,6 @@ def one_time_patches(
     for va, expect in ((0xFFFFFE0008AAE410, 0x97FFFC78), (0xFFFFFE0008AAE428, 0x97FFFCD0),
                        (0xFFFFFE0008AAE4C8, 0x97FFFD7D)):
         patch(va, expect, (0xD503201F,))
-    # AppleImage4::start: skip kmod_expert_finalize, which waits forever for IOAESAccelerator under the expert
-    # lock, so AppleImage4 registers and IOKit can go quiet (InterfaceNamer otherwise times out after 240 s)
-    patch(0xFFFFFE000844379C, 0x94003509, (0xD503201F,))
     # SECURITY: AppleVPKeyStore _hw_crypt waits forever for IOAESAccelerator; replace it with software
     # AES keyed by a fixed UID baked into hw_crypt.S, so keybag protection is not device-unique
     patch(HW_CRYPT_VA, 0xD503245F, struct.unpack(f"<{len(hw_crypt) // 4}I", hw_crypt))
@@ -871,6 +1054,7 @@ def main(argv: list[str] | None = None) -> None:
     shim, syms = compile_shim(args.work_dir)
     cache_code, cache_syms = link_cache_support(args.work_dir)
     flagm_code, flagm_syms = link_flagm_fast(args.work_dir, syms)
+    gate_code, gate_syms = link_image4_gate(args.work_dir)
     kc = bytearray(args.kc_in.read_bytes())
     if args.reinject:
         old_end = check_injected(kc)
@@ -906,6 +1090,19 @@ def main(argv: list[str] | None = None) -> None:
     print(f"[EL1-SHIM] EL0 vector fast path (FlagM, FJCVTZS, FRINTTS): {len(flagm_code)} B @ {FLAGM_FAST_VA:#x}, "
           f"EL0 sync vector {'newly patched' if flagm_new else 'already patched'} "
           "(malum_flagm_patch=0 turns it off)")
+    pac_new = ensure_pac_key_inline(kc, allow_already_patched=args.reinject)
+    print(f"[EL1-SHIM] PAC key switches @ {PAC_KEY_FN_VA:#x}: {'newly patched' if pac_new else 'already patched'}")
+    switch_new = ensure_pac_switch_inline(kc, allow_already_patched=args.reinject)
+    print(f"[EL1-SHIM] PAC keys at a context switch, {len(PAC_SWITCH_BLOCKS)} places: "
+          f"{'newly patched' if switch_new else 'already patched'}")
+
+    lse2_new = ensure_lse2(kc, syms, allow_already_patched=args.reinject)
+    print(f"[EL1-SHIM] unaligned atomics inside 16 bytes: alignment faults @ {LSE2_CALL_VA:#x} "
+          f"{'newly patched' if lse2_new else 'already patched'}")
+    gate_new = ensure_image4_gate(kc, gate_code, gate_syms, allow_already_patched=args.reinject)
+    print(f"[EL1-SHIM] AppleImage4 start: {len(gate_code)} B @ {IMAGE4_GATE_VA:#x}, call "
+          f"{'newly patched' if gate_new else 'already patched'}, no wait for IOAESAccelerator "
+          "(malum_image4_wait=1 brings it back)")
 
     tmp = args.kc_out.with_name(args.kc_out.name + ".tmp")
     tmp.write_bytes(kc)

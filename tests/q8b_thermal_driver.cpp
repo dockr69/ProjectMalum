@@ -247,13 +247,43 @@ bool epss_report() {
     return true;
 }
 
+bool complete_only_with_every_sensor() {
+    g = Fake{};
+    for (uint32_t i = 0; i < kNumBlocks; ++i) {
+        g.ctrl[i] = 1u | (1u << 21) | (((1u << kBlocks[i].sensors) - 1u) << 3);
+        for (uint32_t k = 0; k < 16; ++k) g.status[i][k] = deg(400);
+    }
+    Guard guard;
+    CHECK(guard.start(kBus, kCritDefault) == 46);
+    CHECK(!guard.complete()); /* nothing polled yet */
+    guard.poll();
+    CHECK(guard.complete());
+    g.script_block = 1, g.script_sensor = 2, g.script_pos = 0;
+    g.script[0] = 1, g.script[1] = 2, g.script[2] = 3; /* never valid, never stable */
+    guard.poll();
+    CHECK(!guard.complete());
+    g.script_block = ~0u;
+    g.status[0][0] = deg(1600); /* implausible */
+    guard.poll();
+    CHECK(!guard.complete());
+    g.status[0][0] = deg(400);
+    guard.poll();
+    CHECK(guard.complete());
+    g.ctrl[3] = 0; /* a controller the firmware left off */
+    CHECK(guard.start(kBus, kCritDefault) == 41);
+    guard.poll();
+    CHECK(!guard.complete());
+    std::printf("PASS complete_only_with_every_sensor\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
     const bool ok = decoding() && linux_read_rules() && cool_board_runs_on() && critical_twice_powers_off() &&
                     lowered_limit_from_bootarg() && implausible_reads_never_shut_down() &&
                     warning_with_hysteresis() && firmware_left_sensors_off() && gpu_hot_flag() &&
-                    epss_report();
+                    epss_report() && complete_only_with_every_sensor();
     std::printf(ok ? "q8b_thermal PASS\n" : "q8b_thermal FAIL\n");
     return ok ? 0 : 1;
 }

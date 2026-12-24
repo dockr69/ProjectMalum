@@ -278,8 +278,8 @@ Alles `[host]`/QEMU, **kein Board-Lauf**. Details und Belege: Port-Spec (Gates G
    SMMU-Fault-Dump bei Fehlern ab Schritt 4) (`gpu_spike*.cpp` mit Fake-GMU/-CP,
    `gpu_a690_spike.cpp`); am Board schrittweise mit `malum_gpu_spike=N` (+ `malum_gpu_cooled=1` ab Schritt 2).
    Ohne Board offen: Bundle mit `--gpu-fw` (a660_sqe.fw, a660_gmu.bin aus linux-firmware) bauen.
-   **P3 (Kernel-Dienst) im Q8B-Kext `[host]`, am Board ungetestet:** `gpu_a690_vm/queue/service/uc` +
-   `gpu_a690_accel` (`MalumA690Accelerator`/`MalumA690UserClient`, msm-artige Methoden GET_PARAM, GEM_NEW/INFO/
+   **P3 (Kernel-Dienst) im Q8B-Kext `[board]` angemeldet; erster Client-Auftrag hängt, Reset reißt den SoC mit (Bring-up-Spec, „Board results“):** `gpu_a690_vm/queue/service/uc` +
+   `gpu_a690_accel` (`MalumA690Accelerator`/`IOAccelA690UserClient`, msm-artige Methoden GET_PARAM, GEM_NEW/INFO/
    CLOSE, SUBMIT, WAIT; Puffer per clientMemoryForType(Handle)); Übergabe nur aus einem Spike-Lauf, der bei
    Schritt 9 endet; Watchdog (5 s ohne Fence-Fortschritt → Hang, Queue gestoppt). Board-Test:
    `malum_gpu_spike=9 malum_gpu_cooled=1 malum_gpu_accel=1`, dann `malum-xlate/q8b/a690_probe` (Build-Zeile im

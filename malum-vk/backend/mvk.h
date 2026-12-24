@@ -1,0 +1,272 @@
+/* The Metal plug-in's Vulkan back end (Turnip on the A690): the functions of malum-air2v3d/runtime/mfcs.h that the
+ * plug-in draws and computes with, over Vulkan instead of the V3D. This header is the back end's own.
+ *
+ *   mvk_device.c    the Vulkan device, buffers, memory for a pass's uploads, command buffers
+ *   mvk_format.c    pixel formats, vertex formats
+ *   mvk_texture.c   textures and samplers
+ *   mvk_pipeline.c  render pipelines and their variants
+ *   mvk_bind.c      a stage's resources as a descriptor set
+ *   mvk_pass.c      render passes and draws
+ *   mvk_compute.c   kernels
+ *   mvk_order.c     the functions of mfcs.h that have nothing to do while passes are not queued
+ *   mvk_plugin.c    what the plug-in's device layer (malum-vk/plugin/gpu_device.h) is made of
+ *   mvk_surface.c   an IOSurface's memory as a buffer, through Turnip
+ *   mvk_ws.c        mfws.h, the V3D's own desktop compositor, as switched off
+ *
+ * Buffers are the memory everything lives in, as on the V3D: a texture is rows of pixels in a buffer (or in an
+ * IOSurface). The GPU's own images are copies of it, made for one pass: filled before the pass and, if the pass
+ * wrote them, copied back after it. A pass runs when it ends, and mfrp_pass_end returns when it has run. */
+#ifndef MVK_H
+#define MVK_H
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vulkan/vulkan.h>
+#include "mfcs.h"
+#include "air2nir.h"
+#include "air_vk.h"
+
+/* --- mvk_device.c -------------------------------------------------------- */
+/* clang-format off */
+#define MVK_FUNCTIONS(F)                                                                                    \
+    F(AllocateCommandBuffers) F(AllocateDescriptorSets) F(AllocateMemory) F(BeginCommandBuffer)             \
+    F(BindBufferMemory) F(BindImageMemory) F(CmdBeginQuery) F(CmdBeginRendering) F(CmdBindDescriptorSets)   \
+    F(CmdBindIndexBuffer) F(CmdBindPipeline) F(CmdBindVertexBuffers2) F(CmdCopyBuffer) F(CmdCopyBufferToImage) \
+    F(CmdCopyImageToBuffer) F(CmdDispatch) F(CmdDraw) F(CmdDrawIndexed) F(CmdEndQuery) F(CmdEndRendering)   \
+    F(CmdPipelineBarrier2) F(CmdPushConstants) F(CmdResetQueryPool) F(CmdSetBlendConstants)                 \
+    F(CmdSetCullMode) F(CmdSetDepthBias) F(CmdSetDepthBiasEnable) F(CmdSetDepthBounds)                      \
+    F(CmdSetDepthBoundsTestEnable) F(CmdSetDepthCompareOp) F(CmdSetDepthTestEnable)                         \
+    F(CmdSetDepthWriteEnable) F(CmdSetFrontFace) F(CmdSetPrimitiveRestartEnable)                            \
+    F(CmdSetPrimitiveTopology) F(CmdSetScissor) F(CmdSetStencilCompareMask) F(CmdSetStencilOp)              \
+    F(CmdSetStencilReference) F(CmdSetStencilTestEnable) F(CmdSetStencilWriteMask) F(CmdSetViewport)        \
+    F(CreateBuffer) F(CreateCommandPool) F(CreateComputePipelines) F(CreateDescriptorPool)                  \
+    F(CreateDescriptorSetLayout) F(CreateFence) F(CreateGraphicsPipelines) F(CreateImage)                   \
+    F(CreateImageView) F(CreatePipelineCache) F(CreatePipelineLayout) F(CreateQueryPool) F(CreateSampler) F(DestroyBuffer)         \
+    F(DestroyCommandPool) F(DestroyDescriptorPool) F(DestroyDescriptorSetLayout) F(DestroyFence)            \
+    F(DestroyImage) F(DestroyImageView) F(DestroyPipeline) F(DestroyPipelineLayout) F(DestroyQueryPool)     \
+    F(EndCommandBuffer) F(FreeMemory) F(GetBufferMemoryRequirements) F(GetDeviceQueue)                      \
+    F(GetImageMemoryRequirements) F(GetPipelineCacheData) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit)                        \
+    F(UpdateDescriptorSets) F(WaitForFences)
+/* clang-format on */
+struct mvk_functions {
+#define F(n) PFN_vk##n n;
+    MVK_FUNCTIONS(F)
+#undef F
+};
+extern struct mvk_functions vk;
+struct mvk_gpu {
+    VkDevice dev;
+    VkQueue queue;
+    uint32_t uniform_align, uniform_range;
+    uint32_t threads, shared_size; /* of a threadgroup */
+    uint32_t group[3], groups[3];  /* the largest threadgroup and dispatch, per dimension */
+    uint32_t memory_type;          /* seen by the CPU, coherent */
+    uint32_t surface_type;         /* seen by the CPU and cached, for memory that is not ours */
+    pthread_mutex_t lock;          /* the queue, the buffer table, the samplers, pipelines' variants */
+};
+extern struct mvk_gpu gpu;
+bool mvk_open(char *err, size_t err_size);
+bool mvk_format_supported(VkFormat f, VkFormatFeatureFlags2 needs);
+bool mvk_format_fetched(VkFormat f); /* as a vertex attribute */
+/* 0 and a message in err */
+int mvk_fail(char *err, size_t err_size, const char *format, ...) __attribute__((format(printf, 3, 4)));
+#define MVK_TRY(call, err, size)                                                                             \
+    do {                                                                                                     \
+        const VkResult r_ = (call);                                                                          \
+        if (r_ != VK_SUCCESS) return mvk_fail(err, size, "%s: VkResult %d", #call, r_);                      \
+    } while (0)
+
+/* Buffers. The plug-in names one by its handle; 0 is none. */
+struct mvk_bo {
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    uint64_t size;
+    uint64_t address; /* the plug-in's name for byte 0: unique, above 4 GB, not the GPU's own address */
+    void *map;
+    void *
+        surface; /* the IOSurface it is the memory of; its CPU caches are cleaned around every job (mvk_run) */
+};
+uint32_t mvk_bo_create(uint64_t size);
+void mvk_bo_release(uint32_t handle); /* the memory stays until the passes that use it have run */
+bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo); /* false: no such buffer */
+uint32_t mvk_bo_import(uint32_t surface); /* the IOSurface with this id; released like any buffer */
+/* The CPU's writes reach memory, and it reads from there next */
+void mvk_bo_sync(const struct mvk_bo *bo);
+void mvk_flush(const void *memory, uint64_t size); /* writes the CPU's caches back and empties them */
+
+/* What a pass or a dispatch uses until it has run: command buffers, images, views, descriptor pools, uploads. */
+struct mvk_use {
+    VkCommandPool pool;
+    struct mvk_block {
+        struct mvk_block *next;
+        struct mvk_bo bo;
+        uint64_t used;
+    } *upload;
+    struct mvk_object {
+        struct mvk_object *next;
+        VkImage image;
+        VkImageView view;
+        VkDeviceMemory memory; /* from mvk_memory_get */
+        uint64_t size;
+        uint32_t type;
+        VkDescriptorPool pool;
+        VkQueryPool queries;
+    } *objects;
+    VkDescriptorPool sets;  /* the newest pool */
+    struct mvk_hold *holds; /* the buffers, whatever their handles name by now */
+    struct mvk_late {
+        struct mvk_late *next;
+        const void *from;
+        void *to;
+        uint64_t size;
+    } *late; /* copies by the CPU when the job starts: the plug-in fills buffers until then */
+};
+bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size);
+void mvk_use_end(struct mvk_use *u);
+bool mvk_use_copy(struct mvk_use *u, void *to, const void *from, uint64_t size); /* in mvk_run */
+/* Memory for an image that lives as long as its pass; what is there from before is undefined. The driver takes long
+ * to map and unmap memory for the GPU, so some is kept for the next pass. *size: rounded up. */
+VkDeviceMemory mvk_memory_get(uint64_t *size, uint32_t type);
+void mvk_memory_put(VkDeviceMemory memory, uint64_t size, uint32_t type); /* the GPU is done with it */
+struct mvk_object *mvk_use_object(struct mvk_use *u);
+/* A buffer for commands: every one they name must come from here. false: no such buffer, or no memory */
+bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
+/* The same for the buffer that has the byte at 'address' */
+bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo);
+/* Where in the buffer 'va' is: what is in a heap has the heap's handle and an address of its own. 0: at byte 0.
+ * false: not in this buffer */
+static inline bool mvk_bo_at(const struct mvk_bo *bo, uint64_t va, uint64_t *at) {
+    *at = va ? va - bo->address : 0;
+    return *at < bo->size;
+}
+VkCommandBuffer mvk_use_commands(struct mvk_use *u); /* begun; VK_NULL_HANDLE on failure */
+/* 'size' bytes for the GPU to read, NULL: none left */
+void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_t *offset);
+/* Ends the command buffers, which use what 'u' holds, runs them in order, and waits. */
+bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size);
+/* Everything before is done and seen by everything after. */
+void mvk_barrier(VkCommandBuffer cb);
+
+/* --- mvk_surface.c (test/surface_host.c in the host's test) --------------- */
+extern const char *const mvk_surface_extensions[];
+extern const unsigned mvk_surface_extension_count;
+/* Fills in buffer, memory, size and surface, which it retains. false: not possible, and nothing is left behind */
+bool mvk_surface_open(uint32_t id, VkBufferUsageFlags usage, struct mvk_bo *bo);
+void mvk_surface_close(void *surface);
+
+/* --- mvk_format.c -------------------------------------------------------- */
+struct mvk_format {
+    uint32_t mtl;
+    VkFormat vk;
+    uint8_t bytes, block; /* bytes per pixel, or per block of 'block' x 'block' */
+    uint8_t type;         /* MVK_FLOAT ... */
+    VkImageAspectFlags aspect;
+};
+enum { MVK_FLOAT, MVK_UINT, MVK_SINT };
+enum { MVK_COPIED = 4096 }; /* bytes: a constant buffer at an odd offset is copied up to here */
+enum { MVK_XR = 554 }; /* MTLPixelFormatBGR10_XR: air_vk_encode_xr */
+const struct mvk_format *mvk_format(uint32_t mtl); /* NULL: not supported */
+VkFormat mvk_linear(VkFormat f);                   /* the format of the same bits that is not sRGB */
+/* 'wants': the shader input is a float, an unsigned or a signed integer */
+VkFormat mvk_vertex_format(uint32_t mtl, unsigned wants);
+
+/* --- mvk_texture.c ------------------------------------------------------- */
+/* The images a pass has made so far, by the memory they copy */
+struct mvk_image {
+    struct mvk_image *next;
+    struct mfcs_texture t;
+    const struct mvk_format *f;
+    VkImageUsageFlags usage;
+    VkImage image;
+    VkBuffer buffer; /* its memory, which the mvk_use holds */
+    uint64_t base;   /* what the offsets in 't' count from */
+    bool written;    /* copied back at the end */
+};
+struct mvk_images {
+    struct mvk_image *first;
+};
+/* The image of 't', copied from its memory in 'copy' unless 'fill' is off. */
+struct mvk_image *mvk_image_get(struct mvk_images *l, struct mvk_use *u, VkCommandBuffer copy,
+                                const struct mfcs_texture *t, VkImageUsageFlags usage, bool fill, char *err,
+                                size_t err_size);
+/* dim: MF_AIR_TEX_*, the type the function declares. level: one level (to write), or -1 for all. */
+VkImageView mvk_image_view(struct mvk_use *u, const struct mvk_image *i, unsigned dim, int level);
+void mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i);
+void mvk_images_drop(struct mvk_images *l); /* forgets them; the objects are the mvk_use's */
+VkSampler mvk_sampler(const struct mfcs_sampler *s, bool compare); /* compare: for sample_compare */
+struct mfcs_sampler mvk_inline_sampler(uint64_t bits);             /* AIR's packed constexpr sampler */
+
+/* --- mvk_cache.c --------------------------------------------------------- */
+VkPipelineCache mvk_cache(void);     /* every pipeline is made with it */
+void mvk_cache_changed(void);        /* after a pipeline was made: the file follows in a few seconds */
+void mvk_cache_use(const char *dir); /* before the first pipeline, in place of the user's cache directory; NULL: no file */
+/* The file: NULL unless this build of the plug-in wrote it and it is whole. The caller frees. */
+void *mvk_cache_read(const char *path, size_t *size);
+bool mvk_cache_write(const char *path, void *data, size_t size);
+
+/* --- mvk_bind.c ---------------------------------------------------------- */
+/* The translator and Mesa's NIR passes are used by one thread at a time (mvk_pipeline.c). */
+struct mvk_stage {
+    struct nir_shader *nir;
+    struct mf_air_info info;
+    uint32_t written; /* textures */
+    uint32_t indexed; /* constant buffers read at offsets only known at run time: always storage buffers */
+    uint16_t extent[MFCS_MAX_BUFFERS]; /* the others: how far they are read; 0: further than is worth a copy */
+};
+/* The constant buffer slots to read as storage buffers, for air_vk_lower: Vulkan cannot bind these offsets. Short
+ * ones are copied instead, or CoreAnimation's offsets would make a new variant every few draws; not where the GPU
+ * may still write them ('pending'): what is not in this pass has run. */
+uint32_t mvk_storage_mask(const struct mvk_stage *s, const struct mfcs_buffer *b, bool pending);
+/* Of the textures the stage writes, those whose format is sRGB, for air_vk_encode_srgb */
+uint32_t mvk_srgb_mask(const struct mvk_stage *s, const struct mfcs_texture *t);
+void mvk_stage_scan(struct mvk_stage *s); /* fills in 'written' */
+struct mvk_set {
+    struct air_vk_layout layout;
+    VkDescriptorSetLayout dsl;
+};
+/* Of the textures the stage uses, those in Metal's XR format */
+uint32_t mvk_xr_mask(const struct mvk_stage *s, const struct mfcs_texture *t);
+struct mvk_bindings {
+    const struct mfcs_buffer *buffers;
+    const struct mfcs_texture *textures;
+    const struct mfcs_sampler *samplers;
+    const VkImageView *color; /* attachments, for [[color(n)]] inputs */
+};
+bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy, const struct mvk_set *set,
+              const struct mvk_stage *stage, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
+              size_t err_size);
+
+/* --- mvk_pipeline.c ------------------------------------------------------ */
+struct mvk_variant_key {
+    uint32_t storage[2], srgb[2], xr[2];
+    uint8_t topology; /* 0 points, 1 lines, 2 triangles */
+    uint8_t lines, depth_clamp;
+};
+struct mvk_variant {
+    struct mvk_variant *next;
+    struct mfrp_pipeline *owner;
+    enum { MVK_QUEUED, MVK_BUILDING, MVK_READY, MVK_FAILED } state;
+    bool sent; /* to a worker */
+    char *why; /* it failed */
+    struct mvk_variant_key key;
+    struct mvk_set set[2];
+    VkPipelineLayout layout;
+    VkPipeline pipeline;
+};
+struct mfrp_pipeline {
+    struct mvk_stage stage[2];   /* vertex, fragment (nir NULL: none) */
+    struct mfrp_pipeline_desc d; /* without the pointers */
+    uint32_t vertex_buffers;     /* slots [[stage_in]] reads */
+    struct air_vk_xr xr;         /* the render targets */
+    struct mvk_variant *variants;
+    unsigned building; /* compiles that still use it */
+    uint64_t functions; /* a hash: the functions and their constants, without the state around them */
+    char name[160];
+};
+/* waits for the compiler; NULL: failed */
+const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct mvk_variant_key *key,
+                                          char *err, size_t err_size);
+#endif

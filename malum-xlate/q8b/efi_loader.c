@@ -10,6 +10,7 @@
  * enters the EL2 stub with the MMU off (mq8b_enter_stub, efi_jump.S).
  */
 #include "efi.h"
+#include "efi_cpu.h"
 #include "efi_out.h"
 #include "efi_gop.h"
 #include "efi_pci.h"
@@ -35,29 +36,6 @@ static const efi_guid kDtbTableGuid = {
 #define MAX_RESERVED 128U
 
 static struct mq8b_region g_regions[MAX_REGIONS];
-
-struct cpu_ids {
-    uint64_t current_el, midr, mpidr, mmfr0, isar0, isar1, isar2, pfr0, pfr1, cntfrq;
-};
-
-static void read_cpu_ids(struct cpu_ids *c) {
-    __asm__ volatile("mrs %0, CurrentEL" : "=r"(c->current_el));
-    __asm__ volatile("mrs %0, midr_el1" : "=r"(c->midr));
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(c->mpidr));
-    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(c->mmfr0));
-    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(c->isar0));
-    __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(c->isar1));
-    __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(c->pfr0));
-    __asm__ volatile("mrs %0, id_aa64pfr1_el1" : "=r"(c->pfr1));
-    __asm__ volatile("mrs %0, S3_0_C0_C6_2" : "=r"(c->isar2)); /* ID_AA64ISAR2_EL1 */
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(c->cntfrq));
-    c->current_el = (c->current_el >> 2) & 3;
-}
-
-static int tgran16_supported(const struct cpu_ids *c) {
-    uint64_t t = (c->mmfr0 >> 20) & 0xf; /* 0: absent, 1: 16 KiB, 2: 16 KiB with 52-bit addresses */
-    return t == 1 || t == 2;
-}
 
 /* Gates G1-G4 for the boot CPU only; the other cluster is checked when SMP comes up (Stage 2). */
 static void report_cpu_gates(const struct cpu_ids *c) {

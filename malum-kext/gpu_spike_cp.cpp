@@ -13,7 +13,9 @@ namespace {
 /* a6xx.xml (Mesa 8deb2050a62), A6XX-A7XX words */
 constexpr uint32_t CP_RB_BASE = 0x0800, CP_RB_CNTL = 0x0802, CP_RB_RPTR_ADDR = 0x0804, CP_RB_RPTR = 0x0806,
                    CP_RB_WPTR = 0x0807, CP_SQE_CNTL = 0x0808, CP_HW_FAULT = 0x0821, CP_INTERRUPT_STATUS = 0x0823,
-                   CP_SQE_INSTR_BASE = 0x0830, RBBM_INT_0_STATUS = 0x0201, RBBM_STATUS = 0x0210;
+                   CP_SQE_INSTR_BASE = 0x0830, RBBM_INT_0_STATUS = 0x0201, RBBM_STATUS = 0x0210,
+                   RBBM_STATUS3 = 0x0213, CP_PROTECT_STATUS = 0x0824, CP_STATUS_1 = 0x0825, CP_IB1_BASE = 0x0928,
+                   CP_IB1_REM_SIZE = 0x092a, CP_IB2_BASE = 0x092b, CP_IB2_REM_SIZE = 0x092d;
 
 void wr64(const Env &e, uint32_t word, uint64_t v) {
     e.wr(e.ctx, Win::Gpu, word * 4, uint32_t(v));
@@ -31,6 +33,43 @@ void cp_report(const State &s, uint32_t step) noexcept {
     e.log("[Q8B-GPU] step %u CP_HW_FAULT=0x%08x\n", step, rd(e, CP_HW_FAULT));
     e.log("[Q8B-GPU] step %u CP_INTERRUPT_STATUS=0x%08x\n", step, rd(e, CP_INTERRUPT_STATUS));
     e.log("[Q8B-GPU] step %u RBBM_INT_0_STATUS=0x%08x\n", step, rd(e, RBBM_INT_0_STATUS));
+}
+
+void handoff_report(void *ctx) noexcept {
+    const State &s = *static_cast<State *>(ctx);
+    const Env &e = s.e;
+    constexpr uint32_t kGxGdscr = 0x100c, kPwrOn = 1u << 31;
+    e.log("[Q8B-GPU] hang: fence %u done, ring wptr %u\n", s.memptrs[0], s.ring.wptr());
+    e.log("[Q8B-GPU] hang: ring rptr %u (memory)\n", s.memptrs[gpu_ring::kMemptrsRptr / 4], 0);
+    if (s.smmu_down) return;
+    const uint32_t gx = e.rd(e.ctx, Win::Gpucc, kGxGdscr);
+    if (!(gx & kPwrOn)) {
+        e.log("[Q8B-GPU] hang: GX is off (GDSCR=0x%08x), no GPU registers read\n", gx, 0);
+    } else {
+        struct Reg {
+            uint32_t word;
+            const char *text;
+        };
+        static constexpr Reg kRegs[] = {
+            {CP_RB_RPTR, "[Q8B-GPU] hang: CP_RB_RPTR=0x%08x\n"},
+            {CP_RB_WPTR, "[Q8B-GPU] hang: CP_RB_WPTR=0x%08x\n"},
+            {RBBM_STATUS, "[Q8B-GPU] hang: RBBM_STATUS=0x%08x\n"},
+            {RBBM_STATUS3, "[Q8B-GPU] hang: RBBM_STATUS3=0x%08x\n"},
+            {RBBM_INT_0_STATUS, "[Q8B-GPU] hang: RBBM_INT_0_STATUS=0x%08x\n"},
+            {CP_INTERRUPT_STATUS, "[Q8B-GPU] hang: CP_INTERRUPT_STATUS=0x%08x\n"},
+            {CP_HW_FAULT, "[Q8B-GPU] hang: CP_HW_FAULT=0x%08x\n"},
+            {CP_PROTECT_STATUS, "[Q8B-GPU] hang: CP_PROTECT_STATUS=0x%08x\n"},
+            {CP_STATUS_1, "[Q8B-GPU] hang: CP_STATUS_1=0x%08x\n"},
+            {CP_IB1_BASE + 1, "[Q8B-GPU] hang: CP_IB1_BASE=0x%08x"},
+            {CP_IB1_BASE, "_%08x"},
+            {CP_IB1_REM_SIZE, " rem 0x%x\n"},
+            {CP_IB2_BASE + 1, "[Q8B-GPU] hang: CP_IB2_BASE=0x%08x"},
+            {CP_IB2_BASE, "_%08x"},
+            {CP_IB2_REM_SIZE, " rem 0x%x\n"},
+        };
+        for (const Reg &r : kRegs) e.log(r.text, rd(e, r.word), 0);
+    }
+    smmu_report(s, 0);
 }
 
 /* The write pointer to the CP, then a bounded wait until its read pointer (memptrs) catches up. */
