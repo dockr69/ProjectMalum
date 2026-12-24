@@ -75,6 +75,10 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe, uint64_t) {
     if (g_hw.command_times_out) d.needs_reset = true;
     return !g_hw.command_times_out && !g_hw.command_fails;
 }
+int g_reports_after_reset;
+void report_after_reset(NvmeDriver &) {
+    ++g_reports_after_reset;
+}
 void cleanup_driver(NvmeDriver *) {
     ++g_hw.freed;
 }
@@ -114,6 +118,7 @@ int main() {
     command("timeout, does not stop", {.stuck = true, .command_times_out = true}, false, true, false);
     discard("failed start", {}, 1);
     discard("failed start, controller does not stop", {.stuck = true}, 0);
+    CHECK(g_reports_after_reset > 0);
     if (g_failures) return 1;
     std::puts("nvme core stop: OK");
     return 0;

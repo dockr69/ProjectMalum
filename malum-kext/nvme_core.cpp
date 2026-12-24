@@ -5,6 +5,7 @@
  */
 
 #include "nvme_core.hpp"
+#include "nvme_diag.hpp"
 #include "quiesce_policy.hpp"
 #include "request_memory.hpp"
 #include "vma2_kpi.hpp"
@@ -99,6 +100,7 @@ struct NvmeDriver {
     bool needs_reset; /* a command timed out or completed out of order: queues are out of sync */
     bool may_write;   /* CSTS.RDY did not clear: the controller may still access what it was given */
     bool buffer_held; /* the last I/O command failed and may_write: its buffer must stay as it is */
+    QueuePair *late_q; /* a command timed out on it: look for its completion again after the reset */
     IOLock *lock;
     MmioRegion bar0;
     platform::dma_addr_t (*to_dma)(platform::phys_addr_t) noexcept;
@@ -209,6 +211,28 @@ void cleanup_driver(NvmeDriver *drv) noexcept {
     kpi_IOFreeData(drv, sizeof(NvmeDriver));
 }
 
+/* For nvme_diag.hpp, which describes a command that was not answered as it should be. */
+constexpr auto kLog = [](const char *fmt, auto... args) noexcept { klog(fmt, args...); };
+constexpr auto kCached = [](const platform::UncachedDmaRegion &r) noexcept -> const void * {
+    return kpi_IOBufferMemoryDescriptor_getBytesNoCopy(r.desc);
+};
+
+void report_timeout(NvmeDriver &d, QueuePair &q, const NvmeSqe &cmd, uint64_t since_us) noexcept {
+    const uint32_t waited_ms = static_cast<uint32_t>((now_usec() - since_us) / 1000ULL);
+    nvme_diag::timeout<NvmeCqe>(d, q, cmd, waited_ms, d.bar0.rd32(kRegCsts), kCached, kLog,
+                                [](uint32_t us) noexcept { kpi_IODelay(us); });
+    d.late_q = &q;
+}
+
+void report_answer(NvmeDriver &d, QueuePair &q, const NvmeSqe &cmd, uint16_t cid, uint16_t status) noexcept {
+    nvme_diag::answer(d, q, cmd, cid, status, d.bar0.rd32(kRegCsts), kCached, kLog);
+}
+
+void report_after_reset(NvmeDriver &d) noexcept {
+    if (d.late_q) nvme_diag::after_reset<NvmeCqe>(d, *d.late_q, kCached, kLog);
+    d.late_q = nullptr;
+}
+
 bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_us,
                      uint32_t *dw0_out = nullptr) noexcept {
     auto *sq = q.sq_dma.as<volatile NvmeSqe>();
@@ -222,6 +246,7 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
     platform::dsb_st();
 
     q.sq_tail = static_cast<uint16_t>((q.sq_tail + 1u) % q.depth);
+    const uint64_t since_us = now_usec();
     ring_sq_doorbell(d, q);
 
     const bool got_cqe = platform::wait_us_until(timeout_us, 1u, [&]() noexcept {
@@ -233,6 +258,7 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
          * leaving every later completion off by one. Only a controller reset resynchronizes. */
         ++d.io_errors;
         d.needs_reset = true;
+        report_timeout(d, q, cmd, since_us);
         if (&q == &d.admin_q) {
             /* The admin queues and their completions travel by DMA: a blocked SMMU looks exactly like this */
             klog("%s admin command 0x%02x timed out after %u ms (DMA blocked?)\n", d.tag, cmd.opc,
@@ -258,6 +284,7 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
     if (cqe_cid != cid) d.needs_reset = true;
     if (cqe_cid != cid || status_code != 0u) {
         ++d.io_errors;
+        report_answer(d, q, cmd, cqe_cid, status_code);
         return false;
     }
     return true;
@@ -277,6 +304,7 @@ bool stop_controller(NvmeDriver &d) noexcept {
     d.bar0.wr32(kRegCc, 0u);
     d.may_write = !wait_csts_ready(d, false);
     if (d.may_write) klog("%s CSTS.RDY still set %u ms after CC.EN=0\n", d.tag, d.timeout_ms);
+    report_after_reset(d); /* before the rings are cleared */
     return !d.may_write;
 }
 

@@ -28,6 +28,7 @@ class TestNvmeSync(unittest.TestCase):
                 exe = Path(tmp) / "nvme_sync_driver"
                 subprocess.run(
                     [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", tmp,
+                     f"-DkReports={int(name == 'nvme_core.cpp')}",
                      TESTS / "nvme_sync_driver.cpp", "-o", exe],
                     check=True,
                 )
