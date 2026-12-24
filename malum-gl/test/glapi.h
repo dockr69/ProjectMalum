@@ -16,7 +16,7 @@
     X(glGetShaderiv) X(glGetString) X(glGetUniformBlockIndex) X(glGetUniformLocation) X(glLinkProgram) \
     X(glMapBufferRange) X(glReadPixels) X(glRenderbufferStorage) X(glShaderSource) X(glTexImage2D) \
     X(glTexParameteri) X(glUniform1i) X(glUniformBlockBinding) X(glUnmapBuffer) X(glUseProgram) \
-    X(glVertexAttribPointer) X(glViewport) X(glUniform4f)
+    X(glVertexAttribPointer) X(glViewport) X(glUniform4f) X(glScissor)
 
 #define GLAPI_DECLARE(f) extern __typeof__(&f) p_##f;
 GLAPI_FUNCTIONS(GLAPI_DECLARE)
@@ -73,6 +73,7 @@ void glapi_surface_size(int *width, int *height);
 #define glLinkProgram p_glLinkProgram
 #define glMapBufferRange p_glMapBufferRange
 #define glReadPixels p_glReadPixels
+#define glScissor p_glScissor
 #define glRenderbufferStorage p_glRenderbufferStorage
 #define glShaderSource p_glShaderSource
 #define glTexImage2D p_glTexImage2D

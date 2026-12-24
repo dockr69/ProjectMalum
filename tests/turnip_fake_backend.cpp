@@ -7,6 +7,7 @@
 #include "libdrm_malum.h"
 #include "malum_msm.h"
 
+#include <IOSurface/IOSurface.h>
 #include <cstdio>
 #include <cerrno>
 #include <cstdlib>
@@ -33,6 +34,15 @@ uint32_t sleep_cb(void *, uint32_t us) {
 uint32_t call(void *ctx, uint32_t sel, const uint64_t *in, uint32_t nin, uint64_t *out, uint32_t *nout,
               const void *sin, size_t sin_size) {
     Conn &c = *static_cast<Conn *>(ctx);
+    /* MALUM_FAKE_IOSURFACE=1: real surfaces (a window's swapchain), each its own memory */
+    if (sel == malum::a690uc::kGemImport && std::getenv("MALUM_FAKE_IOSURFACE")) {
+        if (IOSurfaceRef s = IOSurfaceLookup(IOSurfaceID(in[0]))) {
+            g_surface_id = uint32_t(in[0]);
+            g_surface_bytes = int64_t(IOSurfaceGetAllocSize(s));
+            g_surface_memory = kSurfaceBase + in[0] * 0x4000000ull;
+            CFRelease(s);
+        }
+    }
     malum::a690uc::Call k{sel, in, nin, out, nout ? *nout : 0, sin, sin_size, nullptr, sleep_cb};
     const int rc = malum::a690uc::dispatch(*g_fx->svc, c.client, k);
     if (nout) *nout = k.nout;

@@ -29,8 +29,8 @@ MESA="$WORK/mesa"
 if [ ! -d "$MESA" ]; then
     mkdir "$MESA"
     git -C "$MESA_PIN" archive "$MESA_COMMIT" | tar -x -C "$MESA"
-    for p in "$VK"/turnip/0001-*.patch "$VK"/turnip/0003-*.patch "$VK"/turnip/0004-*.patch \
-        "$HERE"/0001-zink-egl-windows-on-macos.patch; do
+    for p in "$VK"/turnip/0001-*.patch "$VK"/turnip/0003-*.patch "$VK"/turnip/0004-*.patch "$VK"/turnip/0005-*.patch \
+        "$HERE"/0001-zink-egl-windows-on-macos.patch "$HERE"/0002-wsi-metal-iosurface-swapchain.patch; do
         patch -s -d "$MESA" -p1 < "$p"
     done
 fi
@@ -86,7 +86,7 @@ done
 T="$HERE/test"
 clang "${CFLAGS[@]}" "$T/glprobe.c" "$T/glapi.c" -framework OpenGL -o "$OUT/glprobe"
 clang "${CFLAGS[@]}" -fobjc-arc "$T/glwindow.m" "$T/glapi.c" -framework OpenGL -framework Cocoa \
-    -framework QuartzCore -o "$OUT/glwindow"
+    -framework QuartzCore -framework IOSurface -o "$OUT/glwindow"
 echo "built: $OUT"
 
 [ $HOST_TEST = 1 ] || exit 0
@@ -102,4 +102,6 @@ export MALUM_GL_ICD="$WORK/lvp-build/src/gallium/targets/lavapipe/libvulkan_lvp.
 export LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink
 "$OUT/glprobe" cgl
 "$OUT/glprobe" egl "$OUT/libEGL.dylib"
-"$OUT/glwindow" "$OUT/libEGL.dylib" --size 1280x720 --frames 240 --resize
+"$OUT/glwindow" "$OUT/libEGL.dylib" --size 1280x720 --frames 240 --resize --expect-surfaces
+MALUM_WSI_COPY=1 "$OUT/glwindow" "$OUT/libEGL.dylib" --size 1280x720 --frames 120
+"$OUT/glwindow" "$OUT/libEGL.dylib" --size 643x361 --frames 120 --interval 0 --expect-surfaces

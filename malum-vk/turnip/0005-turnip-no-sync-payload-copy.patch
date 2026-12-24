@@ -1,0 +1,12 @@
+--- a/src/freedreno/vulkan/tu_knl_drm_msm.cc
++++ b/src/freedreno/vulkan/tu_knl_drm_msm.cc
+@@ -113,7 +113,9 @@
+                                "Failed to get initial fault count: %d", ret);
+    }
+ 
++#ifndef __APPLE__ /* Malum: no sync files to copy payloads with, a submission without commands takes the queue */
+    dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++#endif
+    dev->fd = fd;
+ 
+    return VK_SUCCESS;

@@ -8,11 +8,26 @@ Build: `build_gl_macos.sh` (add `--host-test` to run it on this Mac over Lavapip
 - `vk_shim.c`: the `libvulkan.1.dylib` Zink opens; forwards to the driver next to it, or `MALUM_GL_ICD`.
 - `0001-zink-egl-windows-on-macos.patch`: EGL without DRM devices, window surfaces from a CAMetalLayer,
   Zink's Metal surface, and Mesa's Metal WSI for Turnip.
+- `0002-wsi-metal-iosurface-swapchain.patch`: zero-copy presentation, below.
 - `test/glprobe`: fixed pictures checked by read-back, through OpenGL.framework (`cgl`) or EGL.
-- `test/glwindow`: moving picture in a window, frame times, pixel check, `--resize`.
+- `test/glwindow`: moving picture in a window, frame times, pixel check, `--resize`, `--expect-surfaces`.
 
-Presentation copies each frame: Turnip renders to an image, copies it to host memory, and a Metal blit
-(through the system's Metal driver) puts it into the drawable. Zero-copy IOSurface images are not done.
+## Presentation
+
+With `0002-wsi-metal-iosurface-swapchain.patch` the swapchain images of a window are IOSurfaces that
+Turnip renders into (linear, imported through `drmMalumSurfaceFD`), and a layer over the CAMetalLayer
+shows them as its contents: no copy, for OpenGL and Vulkan windows. This also needs
+`../malum-vk/turnip/0005`.
+
+- The CAMetalLayer's own drawables cannot be the images: with three drawables a fourth surface appears
+  after some hundred frames (seen on macOS 27.2), and a VkImage cannot move to other memory.
+- A frame is shown after its fence. With swap interval 1 at most one per refresh (`CVDisplayLink`).
+- `MALUM_WSI_COPY=1` keeps the old path (copy to host memory, Metal blit into the drawable); it is also
+  taken for formats other than BGRA8, and if the surfaces cannot be made. `MALUM_WSI_LOG=1` says which
+  path a swapchain took.
+- On this Mac the path is tested over Lavapipe (host pointer import), where `glwindow --expect-surfaces`
+  reads the picture back from the shown surface. Not yet seen on a screen with Turnip.
+- A CPU reader of a shown surface (screenshots without the GPU) must invalidate its caches.
 
 ## Why not Apple's OpenGL renderer
 

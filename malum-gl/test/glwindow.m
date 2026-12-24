@@ -1,11 +1,14 @@
 // A window with a moving picture, drawn with OpenGL 3.2 through Mesa's EGL, and its frame times.
 //
-//   glwindow <libEGL.dylib> [--size WxH] [--frames N] [--interval 0|1] [--load L] [--resize]
+//   glwindow <libEGL.dylib> [--size WxH] [--frames N] [--interval 0|1] [--load L] [--resize] [--expect-surfaces]
 //
 // --load repeats the full-window draw L times (fill cost), --resize changes the window size half way.
-// Every frame reads one pixel of the back buffer and checks it; exit status 1 if one was wrong.
+// Every frame reads one pixel of the back buffer and checks it; exit status 1 if one was wrong. With a swapchain
+// that shows IOSurfaces (Malum's Mesa), the last frame is also read from the surface on screen: the bar, and a green
+// square in the top left corner. --expect-surfaces fails a run that copies instead.
 #define GL_SILENCE_DEPRECATION
 #import <Cocoa/Cocoa.h>
+#import <IOSurface/IOSurface.h>
 #import <QuartzCore/QuartzCore.h>
 #include <mach/mach_time.h>
 
@@ -41,6 +44,32 @@ static GLuint program(void) {
     return p;
 }
 
+/* The surface the swapchain shows (the contents of its layer under the window's), or NULL. */
+static IOSurfaceRef shown_surface(CALayer *layer) {
+    for (CALayer *sub in layer.sublayers) {
+        CFTypeRef c = (__bridge CFTypeRef)sub.contents;
+        if ([sub.name isEqualToString:@"malum-wsi"] && c && CFGetTypeID(c) == IOSurfaceGetTypeID())
+            return (IOSurfaceRef)c;
+    }
+    return NULL;
+}
+
+/* 0xAARRGGBB at (x, y), y from the top. The GPU does not snoop the CPU's caches: drop the line first. */
+static uint32_t surface_pixel(IOSurfaceRef s, int x, int y) {
+    IOSurfaceLock(s, kIOSurfaceLockReadOnly, NULL);
+    const uint8_t *p = (const uint8_t *)IOSurfaceGetBaseAddress(s) + (size_t)y * IOSurfaceGetBytesPerRow(s) + 4 * x;
+#if defined(__aarch64__)
+    __asm__ volatile("dc civac, %0\n dsb sy" : : "r"(p) : "memory");
+#endif
+    const uint32_t v = *(const volatile uint32_t *)p;
+    IOSurfaceUnlock(s, kIOSurfaceLockReadOnly, NULL);
+    return v;
+}
+
+static int near_colour(uint32_t v, int r, int g, int b) {
+    return abs((int)(v >> 16 & 255) - r) <= 2 && abs((int)(v >> 8 & 255) - g) <= 2 && abs((int)(v & 255) - b) <= 2;
+}
+
 static void events(void) {
     for (NSEvent *e; (e = [NSApp nextEventMatchingMask:NSEventMaskAny
                                               untilDate:nil
@@ -51,17 +80,18 @@ static void events(void) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
-    int width = 1280, height = 720, frames = 600, interval = 1, load = 1, resize = 0;
+    int width = 1280, height = 720, frames = 600, interval = 1, load = 1, resize = 0, expect = 0;
     for (int i = 2; i < argc; i++) {
         if (!strcmp(argv[i], "--size") && i + 1 < argc) sscanf(argv[++i], "%dx%d", &width, &height);
         else if (!strcmp(argv[i], "--frames") && i + 1 < argc) frames = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--interval") && i + 1 < argc) interval = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--load") && i + 1 < argc) load = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--resize")) resize = 1;
+        else if (!strcmp(argv[i], "--expect-surfaces")) expect = 1;
         else argc = 1;
     }
     if (argc < 2 || frames < 2 || width < 16 || height < 16) {
-        fprintf(stderr, "usage: glwindow <libEGL.dylib> [--size WxH] [--frames N] [--interval 0|1] [--load L] [--resize]\n");
+        fprintf(stderr, "usage: glwindow <libEGL.dylib> [--size WxH] [--frames N] [--interval 0|1] [--load L] [--resize] [--expect-surfaces]\n");
         return 2;
     }
     @autoreleasepool {
@@ -113,6 +143,11 @@ int main(int argc, char **argv) {
                 glUniform4f(tint, 1, .5f, 0, 1);
                 glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
             }
+            glEnable(GL_SCISSOR_TEST); // green in the top left corner: tells the screen's top from its bottom
+            glScissor(0, h - h / 8, w / 8, h / 8);
+            glClearColor(0, 1, 0, 1);
+            glClear(GL_COLOR_BUFFER_BIT);
+            glDisable(GL_SCISSOR_TEST);
             unsigned char px[4] = {0};
             const int bar = (int)((x + .25f + 1) / 2 * w);
             if (bar < w) {
@@ -128,6 +163,25 @@ int main(int argc, char **argv) {
             last = t;
         }
         const GLenum error = glGetError();
+        // the presents may run on a thread of their own: give the last one time, then look at the screen's surface
+        for (int i = 0; i < 20; i++) {
+            events();
+            usleep(10000);
+        }
+        int screen_ok = !expect;
+        IOSurfaceRef shown = shown_surface(layer);
+        if (shown) {
+            const int sw = (int)IOSurfaceGetWidth(shown), sh = (int)IOSurfaceGetHeight(shown);
+            const float x = ((frames - 1) % 120) / 60.0f - 1.0f;
+            const int bar = (int)((x + .25f + 1) / 2 * sw);
+            const uint32_t corner = surface_pixel(shown, sw / 16, sh / 16),
+                           middle = surface_pixel(shown, bar < sw ? bar : 0, sh / 2);
+            screen_ok = near_colour(corner, 0, 255, 0) && (bar >= sw || near_colour(middle, 255, 128, 0));
+            printf("screen: IOSurface %dx%d, corner %08x, bar %08x: %s\n", sw, sh, corner, middle,
+                   screen_ok ? "right" : "WRONG");
+        } else {
+            printf("screen: no IOSurface shown (copying swapchain)\n");
+        }
         glapi_surface_size(&w, &h);
         double sum = 0;
         for (int i = 1; i < frames; i++) sum += times[i];
@@ -142,6 +196,6 @@ int main(int argc, char **argv) {
         const double period = 1000.0 / (window.screen ?: NSScreen.mainScreen).maximumFramesPerSecond;
         const int paced = !interval || times[frames / 2] > 0.8 * period;
         printf("display refresh %.2f ms%s\n", period, paced ? "" : ": frames are NOT paced by the display");
-        return wrong || error || !size_ok || !paced;
+        return wrong || error || !size_ok || !paced || !screen_ok;
     }
 }
