@@ -21,8 +21,8 @@ static IOSurfaceRef surface(int32_t cache_mode) {
     CFNumberRef numbers[5];
     for (int i = 0; i < 5; i++)
         numbers[i] = CFNumberCreate(NULL, kCFNumberSInt32Type, &values[i]);
-    CFDictionaryRef d = CFDictionaryCreate(NULL, keys, (const void **)numbers, 5, &kCFTypeDictionaryKeyCallBacks,
-                                           &kCFTypeDictionaryValueCallBacks);
+    CFDictionaryRef d = CFDictionaryCreate(NULL, keys, (const void **)numbers, 5,
+                                           &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     IOSurfaceRef s = IOSurfaceCreate(d);
     CFRelease(d);
     for (int i = 0; i < 5; i++)
