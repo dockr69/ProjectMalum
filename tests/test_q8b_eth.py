@@ -72,6 +72,9 @@ class TestTc956x(unittest.TestCase):
     def test_rx_poll_budget(self) -> None:
         self.scenario("rx_poll_budget")
 
+    def test_rx_ring_holds_a_late_poll(self) -> None:
+        self.scenario("rx_ring_holds_a_late_poll")
+
     def test_frame_across_descriptors_is_dropped(self) -> None:
         self.scenario("frame_across_descriptors_is_dropped")
 

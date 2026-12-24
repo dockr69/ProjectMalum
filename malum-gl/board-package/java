@@ -1,0 +1,6 @@
+#!/bin/sh
+# The Java to give a Minecraft launcher: the package's arm64 Java, with the game's Vulkan pointed at Malum's
+# libraries. The launcher's arguments, the account's token among them, are passed on as they are and written nowhere.
+HERE="$(cd "$(dirname "$0")/.." && pwd)"
+export SDL_VULKAN_LIBRARY="$HERE/lib/libvulkan.1.dylib"
+exec "$HERE/jre/Contents/Home/bin/java" -Dorg.lwjgl.vulkan.libname="$HERE/lib/libvulkan.1.dylib" "$@"

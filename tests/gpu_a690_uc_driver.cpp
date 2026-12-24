@@ -190,8 +190,41 @@ bool imports_surfaces() {
 
 } // namespace
 
+/* Which answers the kernel logs, and how often: a refused submission or a failed wait, not a poll that is early. */
+bool refusals_are_logged_in_limits() {
+    CHECK(worth_logging(kSubmit, kAgain, 0) && worth_logging(kSubmit, kIo, 0) && worth_logging(kSubmit, kInval, 0));
+    CHECK(worth_logging(kWait, kIo, 0) && worth_logging(kWait, kInval, 0) && worth_logging(kWait, kNoEnt, 0));
+    CHECK(worth_logging(kWait, kTimeout, 1000000) && !worth_logging(kWait, kTimeout, 0) &&
+          !worth_logging(kWait, kTimeout, 999999));
+    CHECK(!worth_logging(kSubmit, kOk, 0) && !worth_logging(kGemNew, kNoMem, 0));
+    LogLimit l;
+    uint32_t dropped = 9, n = 0;
+    for (int i = 0; i < 100; ++i) n += l.allow(5000000, dropped);
+    CHECK(n == LogLimit::kBurst);
+    CHECK(l.allow(5000000 + LogLimit::kWindowUs, dropped) && dropped == 100 - LogLimit::kBurst);
+    CHECK(l.allow(5000000 + LogLimit::kWindowUs, dropped) && dropped == 0);
+    Fixture f; /* what the line says about the ring */
+    f.cpu_mode();
+    uint32_t c = 0, h = 0, fence = 0;
+    uint64_t iova = 0;
+    CHECK(f.svc->open(c) == kOk && f.svc->gem_new(c, kPage, 0, h, iova) == kOk);
+    g_lazy = true;
+    const malum::a690queue::IbRef r{h, 4, 0};
+    CHECK(f.svc->submit(c, malum::a690queue::SubmitReq{&r, 1, nullptr, 0}, fence) == kOk);
+    const malum::a690svc::State st = f.svc->state(c);
+    CHECK(st.issued == fence && st.completed == fence - 1 && !st.dead && st.outstanding == 1 && st.waiting == 0 &&
+          st.space < malum::gpu_ring::kRingDwords - 1);
+    g_lazy = false;
+    run_cp();
+    f.svc->shutdown();
+    std::printf("PASS refusals_are_logged_in_limits\n");
+    return true;
+}
+
 int main() {
-    if (!(imports_surfaces() && round_trip() && waits_sleep_unlocked() && ioreturn_codes() && malformed_calls())) return 1;
+    if (!(imports_surfaces() && round_trip() && waits_sleep_unlocked() && ioreturn_codes() && malformed_calls() &&
+          refusals_are_logged_in_limits()))
+        return 1;
     std::printf("PASS gpu_a690_uc\n");
     return 0;
 }

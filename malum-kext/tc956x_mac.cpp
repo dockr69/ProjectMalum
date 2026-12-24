@@ -41,7 +41,7 @@ constexpr uint32_t kRstMac = 7, kRstPma = 30, kRstXpcs = 31;
 constexpr uint32_t kSpSelMask = 0xfu, kPhyInfMask = 3u << 4, kPhyInfPcs = 1u << 4, kInvSgmSigDet = 1u << 6,
                    kLpiHwClkEn = 1u << 8, kInitDone = 1u << 21;
 
-constexpr uint32_t kTxRing = 0, kRxRing = kRingDescs * 16, kTxBufs = 4096, kRxBufs = kTxBufs + kRingDescs * kBufBytes;
+constexpr uint32_t kTxRing = 0, kRxRing = kRingDescs * 16, kTxBufs = kRingBytes, kRxBufs = kTxBufs + kRingDescs * kBufBytes;
 
 struct SpeedSel {
     uint32_t mbps, sp_sel, mac_ss;

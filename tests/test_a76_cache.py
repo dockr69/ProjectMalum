@@ -96,6 +96,34 @@ class TestCacheSlot(unittest.TestCase):
             self.assertEqual(bytes(kc), before)
 
 
+class TestShimAge(unittest.TestCase):
+    """make_bundle refuses a kernel whose EL1 shim predates the emulation userland needs."""
+
+    def setUp(self) -> None:
+        self.kc = bytearray(max(m.off(m.EL0_SYNC_VECTOR_VA), m.off(m.LSE2_CALL_VA)) + 4)
+        m.wr32(self.kc, m.EL0_SYNC_VECTOR_VA, m.enc_b(m.EL0_SYNC_VECTOR_VA, m.XNU_EL0_SYNC_STUB_VA))
+        m.wr32(self.kc, m.LSE2_CALL_VA, m.enc_bl(m.LSE2_CALL_VA, m.LSE2_ALIGN_FAULT_VA))
+
+    def test_old_shim_is_refused(self) -> None:
+        with self.assertRaisesRegex(ValueError, "FRINTTS.*unaligned atomics.*--reinject"):
+            q8b_kernel.require_current_shim(self.kc)
+
+    def test_one_missing_part_is_enough(self) -> None:
+        m.wr32(self.kc, m.EL0_SYNC_VECTOR_VA, m.enc_b(m.EL0_SYNC_VECTOR_VA, m.CACHE_VA))
+        with self.assertRaisesRegex(ValueError, "lacks unaligned atomics:"):
+            q8b_kernel.require_current_shim(self.kc)
+
+    def test_current_shim_passes(self) -> None:
+        m.wr32(self.kc, m.EL0_SYNC_VECTOR_VA, m.enc_b(m.EL0_SYNC_VECTOR_VA, m.CACHE_VA))
+        m.wr32(self.kc, m.LSE2_CALL_VA, m.enc_bl(m.LSE2_CALL_VA, m.CACHE_VA))
+        q8b_kernel.require_current_shim(self.kc)
+
+    def test_make_bundle_checks_first(self) -> None:
+        source = (REPO_ROOT / "malum-xlate" / "q8b" / "make_bundle.py").read_text()
+        self.assertLess(source.index("q8b_kernel.require_current_shim(img)"),
+                        source.index("q8b_kernel.patch_cache_maintenance(img)"))
+
+
 def assembles() -> bool:
     try:
         m.binutils()

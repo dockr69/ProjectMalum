@@ -228,6 +228,21 @@ def patch_cache_maintenance(img: bytearray) -> int:
     return shim.ensure_cache_support(img, code, syms, allow_already_patched=True)
 
 
+def require_current_shim(img: bytes | bytearray) -> None:
+    """Refuse a kernel whose EL1 shim was injected before the shim covered what userland needs. Without FRINT32Z every
+    page with JavaScript killed its WebKit process on the Q8B; nothing at build time had said that the image was old."""
+    import inject_el1_shim as shim
+
+    old = [what for what, va, stock in (
+        ("FJCVTZS, FRINTTS and FlagM", shim.EL0_SYNC_VECTOR_VA,
+         shim.enc_b(shim.EL0_SYNC_VECTOR_VA, shim.XNU_EL0_SYNC_STUB_VA)),
+        ("unaligned atomics", shim.LSE2_CALL_VA, shim.enc_bl(shim.LSE2_CALL_VA, shim.LSE2_ALIGN_FAULT_VA)),
+    ) if shim.rd32(img, va) == stock]
+    if old:
+        raise ValueError(f"the kernel's EL1 shim is too old, it lacks {' and '.join(old)}: run inject_el1_shim.py "
+                         "--reinject --kc-in OLD --kc-out NEW and use NEW")
+
+
 def patch_reset_mpidr(img: bytearray, text_exec: tuple[int, int] = TEXT_EXEC) -> int:
     """XNU's reset path finds a starting CPU's cpu_data by MPIDR_EL1 & 0xff (the vma2 build has no
     HAS_CLUSTER), while the topology and GICv3 code match MPIDR & 0xffff and GICR_TYPER[47:32] against

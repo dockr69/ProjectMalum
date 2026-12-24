@@ -12,10 +12,43 @@ uint32_t mvk_storage_mask(const struct mvk_stage *s, const struct mfcs_buffer *b
             mask |= 1u << i;
     return mask;
 }
+/* Writes memory other than a texture named by its slot: such a kernel is waited for (mvk_compute.c) */
+static bool writes_memory(const nir_intrinsic_instr *i) {
+    switch (i->intrinsic) {
+    case nir_intrinsic_store_ssbo:
+    case nir_intrinsic_ssbo_atomic:
+    case nir_intrinsic_ssbo_atomic_swap:
+    case nir_intrinsic_store_global:
+    case nir_intrinsic_store_global_2x32:
+    case nir_intrinsic_global_atomic:
+    case nir_intrinsic_global_atomic_swap:
+    case nir_intrinsic_global_atomic_2x32:
+    case nir_intrinsic_global_atomic_swap_2x32:
+    case nir_intrinsic_image_atomic:
+    case nir_intrinsic_image_atomic_swap:
+    case nir_intrinsic_image_deref_store:
+    case nir_intrinsic_image_deref_atomic:
+    case nir_intrinsic_image_deref_atomic_swap:
+    case nir_intrinsic_bindless_image_store:
+    case nir_intrinsic_bindless_image_atomic:
+    case nir_intrinsic_bindless_image_atomic_swap:
+        return true;
+    case nir_intrinsic_image_store:
+        return !nir_src_is_const(i->src[0]); /* which one is not known */
+    case nir_intrinsic_store_deref:
+    case nir_intrinsic_copy_deref:
+    case nir_intrinsic_deref_atomic:
+    case nir_intrinsic_deref_atomic_swap:
+        return nir_deref_mode_may_be(nir_src_as_deref(i->src[0]), nir_var_mem_ssbo | nir_var_mem_global);
+    default:
+        return false;
+    }
+}
 static bool scan(struct nir_builder *b, nir_intrinsic_instr *i, void *stage) {
     (void)b;
     struct mvk_stage *s = stage;
     const bool load = i->intrinsic == nir_intrinsic_load_ubo;
+    s->stores |= writes_memory(i);
     if ((i->intrinsic != nir_intrinsic_image_store && !load) || !nir_src_is_const(i->src[0])) return false;
     const uint64_t slot = nir_src_as_uint(i->src[0]);
     if (!load) {

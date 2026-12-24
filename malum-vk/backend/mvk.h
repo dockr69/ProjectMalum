@@ -278,7 +278,15 @@ extern void (*mvk_batch_test_point)(
     void);                            /* tests: between a pass's last commands and its joining the batch */
 void mvk_batch_force(int on);         /* for the tests; -1: as the switch says */
 bool mvk_batch_flush(unsigned cause); /* runs what is pending */
-void mvk_batch_wait(uint32_t handle); /* runs it if it uses this buffer, or a surface is meant; 0: always */
+/* A kernel joins the batch like a pass, between mvk_batch_begin and mvk_batch_end, with mvk_batch_hold around all of
+ * it. Then, for each texture it wrote: */
+void mvk_batch_wrote(const struct mvk_bo *bo, uint64_t lo, uint64_t hi);
+/* memory [lo, hi) of 'bo' is about to be written other than by drawing: kept images of it go; what is newer than
+ * memory is there first */
+void mvk_batch_overwritten(const struct mvk_bo *bo, uint64_t lo, uint64_t hi);
+/* 'asker': named in the pass log. 0 as a handle: always runs what is pending */
+void mvk_batch_wait(uint32_t handle, void *asker);        /* if it uses this buffer, or a surface is meant */
+void mvk_batch_wait_writes(uint32_t handle, void *asker); /* if it writes it */
 /* One pass at a time is encoded into the batch: false, another one is. True: end with _end or _abort */
 bool mvk_batch_begin(struct mvk_use *u);
 void mvk_batch_abort(void);
@@ -313,6 +321,7 @@ struct mvk_stage {
     struct nir_shader *nir;
     struct mf_air_info info;
     uint32_t written; /* textures */
+    bool stores;      /* writes buffers */
     uint32_t indexed; /* constant buffers read at offsets only known at run time: always storage buffers */
     uint16_t extent[MFCS_MAX_BUFFERS]; /* the others: how far they are read; 0: further than is worth a copy */
 };

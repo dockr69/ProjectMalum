@@ -13,7 +13,7 @@
 #include "mvk.h"
 #include <dlfcn.h>
 
-enum { PENDING = 16, IMAGES = 64, DONE = 4 * PENDING };
+enum { PENDING = 64, IMAGES = 192, DONE = 4 * PENDING, WRITTEN = 4 };
 
 /* x0, y0, x1, y1; empty: x0 >= x1 */
 struct mvk_kept {
@@ -21,6 +21,7 @@ struct mvk_kept {
     uint64_t lo, hi, size; /* the bytes of the buffer the image copies; the buffer's */
     void *surface;
     bool live, target;
+    bool open;              /* a target of the pass being encoded */
     uint32_t valid[4];      /* the image has what memory has, or newer */
     uint32_t dirty[4];      /* newer than memory, from passes that have ended */
     uint32_t open_dirty[4]; /* from earlier segments of the pass being encoded */
@@ -31,6 +32,13 @@ struct pending {
     uint32_t count;
     struct mfrp_ticket *ticket;
     struct mfrp_output output; /* reported as drawn once the job has run */
+    /* what a kernel writes; what passes write is in the kept images */
+    struct {
+        VkBuffer buffer;
+        void *surface;
+        uint64_t size, lo, hi;
+    } wrote[WRITTEN];
+    uint32_t nwrote;
 };
 static struct {
     pthread_mutex_t lock; /* per call, not for a whole pass: WindowServer's stays open over many */
@@ -120,7 +128,7 @@ static void write_back(VkCommandBuffer cb, const struct mvk_kept *k) {
 
 /* --- submitting ---------------------------------------------------------- */
 static struct mfrp_ticket *finishing; /* the ticket mfrp_finish asks about */
-static void *asked_from;              /* the barrier's caller, for the pass log */
+static void *asked_from;              /* who asked for the submission, for the pass log */
 
 static void drop_images(void) {
     for (unsigned i = 0; i < IMAGES; i++)
@@ -137,8 +145,7 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
             static const char *const why_ended[] = {"a barrier", "a buffer wait", "a pass not queued",
                                                     "other"};
             Dl_info from = {0};
-            const bool named =
-                cause == MVK_END_BARRIER && asked_from && dladdr(asked_from, &from) && from.dli_sname;
+            const bool named = asked_from && dladdr(asked_from, &from) && from.dli_sname;
             char line[240];
             snprintf(line, sizeof line, "submit of %u passes: %s%s%s", batch.count, why_ended[cause],
                      named ? " from " : "", named ? from.dli_sname : "");
@@ -192,6 +199,7 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
         batch.count = 0;
         if (have) mvk_use_end(&tail);
     }
+    asked_from = NULL;
     if (!batch.open) {
         for (uint32_t i = 0; i < batch.ndone; i++)
             mvk_use_end(&batch.done[i]);
@@ -212,14 +220,43 @@ bool mvk_batch_flush(unsigned cause) {
     unlock();
     return ok;
 }
-/* The CPU is about to use the buffer: submits only if something pending does. 0: whatever it is */
-void mvk_batch_wait(uint32_t handle) {
+/* Something pending writes the buffer: a target of a pass, which memory has not got yet. Buffers that only are read,
+ * vertices and constants, are not. With the lock. */
+static bool written(const struct mvk_bo *bo) {
+    for (unsigned i = 0; i < IMAGES; i++) {
+        const struct mvk_kept *k = &batch.image[i];
+        if (k->live && k->target && (!empty(k->dirty) || !empty(k->open_dirty)) &&
+            overlaps(k, bo->buffer, bo->surface, bo->size, 0, bo->size))
+            return true;
+    }
+    for (uint32_t i = 0; i < batch.count; i++)
+        for (uint32_t w = 0; w < batch.pending[i].nwrote; w++)
+            if (batch.pending[i].wrote[w].buffer == bo->buffer ||
+                (bo->surface && batch.pending[i].wrote[w].surface &&
+                 batch.pending[i].wrote[w].size == bo->size))
+                return true;
+    return false;
+}
+/* The CPU reads the buffer, or has written it and cleans its caches: what only reads it may run later, its copies
+ * are made then. 0: whatever it is */
+void mvk_batch_wait_writes(uint32_t handle, void *asker) {
     lock();
+    struct mvk_bo bo;
+    asked_from = asker;
+    if (!handle || (mvk_bo_get(handle, &bo) && written(&bo))) submit(MVK_END_WAIT, NULL, NULL);
+    asked_from = NULL;
+    unlock();
+}
+/* The CPU is about to write the buffer: submits only if something pending uses it. 0: whatever it is */
+void mvk_batch_wait(uint32_t handle, void *asker) {
+    lock();
+    asked_from = asker;
     struct mvk_bo bo;
     bool used = !handle || (mvk_bo_get(handle, &bo) && bo.surface);
     for (uint32_t i = 0; !used && i < batch.count; i++)
         used = mvk_use_holds(&batch.pending[i].use, handle);
     if (used) submit(MVK_END_WAIT, NULL, NULL);
+    asked_from = NULL;
     unlock();
 }
 
@@ -276,11 +313,15 @@ static struct mvk_kept *target_locked(struct mvk_images *list, struct mvk_use *u
         if (k->live) write_back(copy, k); /* what the open pass itself drew */
         k->live = false;
     }
-    if (found) return found;
+    if (found) {
+        found->open = true;
+        return found;
+    }
     struct mvk_image *img = mvk_image_get(list, u, copy, t, usage, false, err, err_size);
     if (!img) return NULL;
     struct mvk_kept *k = keep(img, lo, hi, &bo, true);
-    if (!k) mvk_fail(err, err_size, "too many images in one batch");
+    if (!k) return mvk_fail(err, err_size, "too many images in one batch"), NULL;
+    k->open = true;
     return k;
 }
 struct mvk_kept *mvk_batch_target(struct mvk_images *list, struct mvk_use *u, VkCommandBuffer copy,
@@ -310,38 +351,52 @@ void mvk_batch_drawn(struct mvk_kept *k, const uint32_t *box) {
     outdate(k);
     unlock();
 }
+/* The image gets what it lacks of 'box' from memory, and with it the box around that and what it has: the pixels
+ * it has stay. Returns the bytes copied. */
+static uint64_t load(VkCommandBuffer copy, struct mvk_kept *k, const uint32_t *box) {
+    uint32_t want[4] = {0, 0, 0, 0}, *v = k->valid;
+    join(want, v);
+    join(want, box);
+    uint64_t bytes = 0;
+    if (empty(v))
+        bytes = mvk_image_load(copy, &k->img, want);
+    else {
+        const uint32_t strip[4][4] = {{want[0], want[1], want[2], v[1]},
+                                      {want[0], v[3], want[2], want[3]},
+                                      {want[0], v[1], v[0], v[3]},
+                                      {v[2], v[1], want[2], v[3]}};
+        for (unsigned i = 0; i < 4; i++)
+            if (!empty(strip[i])) bytes += mvk_image_load(copy, &k->img, strip[i]);
+    }
+    if (bytes && batch.current) mvk_use_rows(batch.current, &k->img, want, false); /* what the CPU wrote */
+    MVK_COUNT(target_in, bytes);
+    memcpy(v, want, 16);
+    return bytes;
+}
 void mvk_batch_ended(struct mvk_kept *k, VkCommandBuffer copy, const uint32_t *box) {
     const uint32_t all[4] = {0, 0, k->img.t.width, k->img.t.height};
     const uint32_t *drawn = box ? box : all;
     lock();
-    if (box && !empty(box)) { /* loaded: what the image lacks of it and of what it has */
-        uint32_t want[4] = {0, 0, 0, 0}, *v = k->valid;
-        join(want, v);
-        join(want, box);
-        uint64_t bytes = 0;
-        if (empty(v))
-            bytes = mvk_image_load(copy, &k->img, want);
-        else {
-            const uint32_t strip[4][4] = {{want[0], want[1], want[2], v[1]},
-                                          {want[0], v[3], want[2], want[3]},
-                                          {want[0], v[1], v[0], v[3]},
-                                          {v[2], v[1], want[2], v[3]}};
-            for (unsigned i = 0; i < 4; i++)
-                if (!empty(strip[i])) bytes += mvk_image_load(copy, &k->img, strip[i]);
-        }
-        if (bytes && batch.current)
-            mvk_use_rows(batch.current, &k->img, want, false); /* what the CPU wrote */
-        MVK_COUNT(target_in, bytes);
-        memcpy(v, want, 16);
-        MVK_COUNT(kept_in, (int64_t)mvk_box_bytes(&k->img, box) - (int64_t)bytes);
-    } else if (!box)
+    if (box && !empty(box)) /* loaded: what the image lacks of it and of what it has */
+        MVK_COUNT(kept_in, (int64_t)mvk_box_bytes(&k->img, box) - (int64_t)load(copy, k, box));
+    else if (!box)
         memcpy(k->valid, all, 16);
     join(k->dirty, k->open_dirty);
     join(k->dirty, drawn);
     memset(k->open_dirty, 0, sizeof k->open_dirty);
+    k->open = false;
     MVK_COUNT(kept_out, mvk_box_bytes(&k->img, drawn)); /* what a pass of its own would have written back */
     outdate(k);
     unlock();
+}
+/* Whether a texture reads the target's pixels as they are: then its image serves, and memory need not have them.
+ * Not while the pass draws into it. */
+static bool reads_target(const struct mvk_kept *k, const struct mfcs_texture *t, const struct mvk_bo *bo) {
+    const struct mfcs_texture *d = &k->img.t;
+    return !k->open && k->img.buffer == bo->buffer && t->handle == d->handle && t->va == d->va &&
+           t->offset == d->offset && t->width == d->width && t->height == d->height && t->pitch == d->pitch &&
+           t->pixel_format == d->pixel_format && t->kind == MFCS_TEX_2D && d->kind == MFCS_TEX_2D &&
+           t->levels <= 1 && t->layers <= 1 && (!t->swizzle || t->swizzle == MFCS_SWIZZLE_IDENTITY);
 }
 struct mvk_image *mvk_batch_sampled(VkCommandBuffer copy, const struct mfcs_texture *t,
                                     const struct mvk_bo *bo, uint64_t lo, uint64_t hi,
@@ -351,7 +406,13 @@ struct mvk_image *mvk_batch_sampled(VkCommandBuffer copy, const struct mfcs_text
     for (unsigned i = 0; i < IMAGES; i++) {
         struct mvk_kept *k = &batch.image[i];
         if (!k->live || !overlaps(k, bo->buffer, bo->surface, bo->size, lo, hi)) continue;
-        if (k->target)
+        if (k->target && reads_target(k, t, bo)) {
+            const uint32_t all[4] = {0, 0, k->img.t.width, k->img.t.height};
+            mvk_barrier(copy);
+            load(copy, k, all);
+            mvk_barrier(copy);
+            found = k;
+        } else if (k->target)
             write_back(copy, k);
         else if (k->img.buffer == bo->buffer && mvk_same_texture(&k->img.t, t) && k->img.usage == usage)
             found = k;
@@ -389,6 +450,7 @@ bool mvk_batch_end(struct mvk_use *u, const VkCommandBuffer *cb, uint32_t count,
     p->count = count;
     p->ticket = ticket;
     p->output = *output;
+    p->nwrote = 0;
     MVK_COUNT(batched, 1);
     batch.open = 0;
     batch.current = NULL;
@@ -400,13 +462,43 @@ bool mvk_batch_end(struct mvk_use *u, const VkCommandBuffer *cb, uint32_t count,
     unlock();
     return ok;
 }
+void mvk_batch_wrote(const struct mvk_bo *bo, uint64_t lo, uint64_t hi) {
+    lock();
+    for (unsigned i = 0; i < IMAGES; i++) {
+        struct mvk_kept *k = &batch.image[i];
+        if (k->live && !k->target && overlaps(k, bo->buffer, bo->surface, bo->size, lo, hi)) k->live = false;
+    }
+    struct pending *p = batch.count ? &batch.pending[batch.count - 1] : NULL;
+    if (p && p->nwrote < WRITTEN) {
+        p->wrote[p->nwrote].buffer = bo->buffer;
+        p->wrote[p->nwrote].surface = bo->surface;
+        p->wrote[p->nwrote].size = bo->size;
+        p->wrote[p->nwrote].lo = lo;
+        p->wrote[p->nwrote].hi = hi;
+        p->nwrote++;
+    }
+    unlock();
+}
+void mvk_batch_overwritten(const struct mvk_bo *bo, uint64_t lo, uint64_t hi) {
+    lock();
+    for (unsigned i = 0; i < IMAGES; i++) {
+        struct mvk_kept *k = &batch.image[i];
+        if (!k->live || !overlaps(k, bo->buffer, bo->surface, bo->size, lo, hi)) continue;
+        /* rare: kernels write their own textures, not targets */
+        if (k->target && !empty(k->dirty)) submit(MVK_END_OTHER, NULL, NULL);
+        k->live = false;
+    }
+    unlock();
+}
 /* The pass failed: what was before it runs, and its images go before its objects do. */
 void mvk_batch_abort(void) {
     lock();
     batch.open = 0;
     batch.current = NULL;
-    for (unsigned i = 0; i < IMAGES; i++)
+    for (unsigned i = 0; i < IMAGES; i++) {
         memset(batch.image[i].open_dirty, 0, sizeof batch.image[i].open_dirty);
+        batch.image[i].open = false;
+    }
     submit(MVK_END_OTHER, NULL, NULL);
     unlock();
 }
@@ -424,30 +516,33 @@ int mfrp_finish(struct mfrp_ticket *ticket) {
     return ok;
 }
 void mfrp_wait_resource(uint32_t handle) {
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
 }
 void mfrp_wait_cpu(uint32_t handle, int reads_stay) {
-    (void)reads_stay;
-    mvk_batch_wait(handle);
+    if (reads_stay)
+        mvk_batch_wait_writes(handle, __builtin_return_address(0));
+    else
+        mvk_batch_wait(handle, __builtin_return_address(0));
 }
 void mfrp_wait_range(uint32_t handle, uint64_t lo, uint64_t hi) {
     (void)lo, (void)hi;
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
 }
 void mfrp_wait_draw(uint32_t handle) {
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
 }
+/* Before a kernel is queued behind the passes, so that its CPU cache maintenance does not race theirs: here the
+ * back end does that, around the submission, and a kernel runs after what is pending (mvk_compute.c). */
 void mfrp_wait_queued_access(uint32_t handle, uint32_t sid, int presync) {
     (void)handle, (void)sid, (void)presync;
-    mvk_batch_flush(MVK_END_BARRIER);
 }
 int mfrp_resource_busy(uint32_t handle) {
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
     return 0;
 }
 int mfrp_range_busy(uint32_t handle, uint64_t lo, uint64_t hi) {
     (void)lo, (void)hi;
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
     return 0;
 }
 void mfrp_draw_barrier(void) {

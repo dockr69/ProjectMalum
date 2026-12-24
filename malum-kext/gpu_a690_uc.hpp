@@ -13,7 +13,7 @@
  *   4 SUBMIT     structure SubmitHeader + IbRef[nib] + uint32_t bos[nbo] -> fence
  *   5 WAIT       fence, timeout_us (<= kMaxWaitUs) -> -
  *   6 GEM_IMPORT IOSurface id              -> handle, iova, size
- * WAIT never sleeps with the caller's lock held: between polls it calls Call::sleep_unlocked, which drops the
+ * SUBMIT and WAIT never sleep with the caller's lock held: between polls it calls Call::sleep_unlocked, which drops the
  * user client's lock, sleeps and takes it again (without that callback a pending fence is kTimeout at once). */
 
 #include <stddef.h>
@@ -26,6 +26,8 @@ namespace malum::a690uc {
 enum : uint32_t { kGetParam = 0, kGemNew = 1, kGemInfo = 2, kGemClose = 3, kSubmit = 4, kWait = 5, kGemImport = 6,
                   kSelectors = 7 };
 inline constexpr uint32_t kMaxWaitUs = 10u * 1000u * 1000u, kWaitPollUs = 50;
+/* SUBMIT waits for its turn this long before it returns kAgain (the caller then calls again). */
+inline constexpr uint32_t kMaxSubmitWaitUs = 2u * 1000u * 1000u;
 
 struct SubmitHeader {
     uint32_t nib, nbo;
@@ -61,6 +63,19 @@ constexpr uint32_t to_ioreturn(int rc) noexcept {
     default: return 0xe00002bcu;                /* kIOReturnError */
     }
 }
+
+/* Whether an answer goes to the kernel log: every refused SUBMIT and failed WAIT (without one nobody learns why a
+ * program lost its device). A wait that merely timed out counts from one second on, shorter ones are polls. */
+bool worth_logging(uint32_t selector, int rc, uint64_t timeout_us) noexcept;
+
+/* At most kBurst lines per kWindowUs; `dropped` gets the number suppressed since the last allowed one. */
+struct LogLimit {
+    static constexpr uint32_t kBurst = 8;
+    static constexpr uint64_t kWindowUs = 5u * 1000u * 1000u;
+    uint64_t start = 0;
+    uint32_t used = 0, lost = 0;
+    bool allow(uint64_t now_us, uint32_t &dropped) noexcept;
+};
 
 /* a690svc error codes; kInval for an unknown selector or a malformed call. */
 int dispatch(a690svc::Service &svc, uint32_t client, Call &call) noexcept;

@@ -452,6 +452,17 @@ bool rx_poll_budget() {
     return true;
 }
 
+// 1 ms between polls, 2 ms when one comes late: at 2.5 Gb/s that is 407 full frames, which the ring must hold
+bool rx_ring_holds_a_late_poll() {
+    Mac m;
+    CHECK(up(m, 0));
+    const std::vector<uint8_t> f(1514, 7);
+    for (uint32_t i = 0; i < 407; ++i) CHECK(dma_receive(0, f.data(), 1514));
+    Got g{};
+    CHECK(m.rx_poll(deliver, &g, 1000) == 407 && g.n == 407 && m.rx_dropped() == 0);
+    return true;
+}
+
 bool frame_across_descriptors_is_dropped() {
     Mac m;
     CHECK(up(m, 0));
@@ -799,6 +810,7 @@ const Scenario kScenarios[] = {
     {"ring_len_and_erratum", ring_len_and_erratum},
     {"tx_full_returns_minus_one_then_recovers", tx_full_returns_minus_one_then_recovers},
     {"rx_poll_budget", rx_poll_budget},
+    {"rx_ring_holds_a_late_poll", rx_ring_holds_a_late_poll},
     {"frame_across_descriptors_is_dropped", frame_across_descriptors_is_dropped},
     {"speed_change_reinits_pma", speed_change_reinits_pma},
     {"pma_timeout_fails_init", pma_timeout_fails_init},

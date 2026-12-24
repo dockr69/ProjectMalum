@@ -184,6 +184,7 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     uint64_t lo = 0, hi = bo.size;
     mvk_image_range(t, &bo, &lo, &hi);
     if (sampled) mvk_use_range(u, bo.buffer, lo, hi, storage);
+    if (list->batched && storage) mvk_batch_overwritten(&bo, lo, hi);
     if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) {
         struct mvk_image *kept = mvk_batch_sampled(copy, t, &bo, lo, hi, usage);
         if (kept) {
