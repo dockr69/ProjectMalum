@@ -357,6 +357,31 @@ static void tracked_output(void) {
 }
 /* The CPU's cache maintenance, and its reads, wait for what writes the memory: not for what only reads it, as the
  * passes before the next one read the buffers it fills. */
+/* A surface that is let go and wanted again, as WindowServer does for every picture, is not mapped again. */
+static void keeps_imports(void) {
+    const uint32_t id = test_surface(32, 32), other = test_surface(32, 32);
+    const uint64_t before = mvk_stats.imports;
+    mvk_batch_force(1);
+    uint32_t h = mvk_bo_import(id);
+    struct mvk_bo first, again;
+    expect(h && mvk_bo_get(h, &first) && mvk_stats.imports == before + 1, "an import");
+    const uint32_t second = mvk_bo_import(id);
+    expect(second && mvk_stats.imports == before + 2, "one that is in use is not handed out twice");
+    mvk_bo_release(h);
+    expect(!mvk_bo_get(h, &again) || again.buffer != first.buffer, "its handle is gone");
+    h = mvk_bo_import(id);
+    expect(h && mvk_bo_get(h, &again) && again.buffer == first.buffer && again.address != first.address &&
+               mvk_stats.imports == before + 2,
+           "the same mapping, a new address");
+    const uint32_t o = mvk_bo_import(other);
+    expect(o && mvk_stats.imports == before + 3, "another surface is mapped");
+    mvk_batch_force(0);
+    mvk_bo_release(h), mvk_bo_release(second), mvk_bo_release(o);
+    h = mvk_bo_import(id);
+    expect(h && mvk_stats.imports == before + 4, "without batching nothing is kept");
+    mvk_bo_release(h);
+    mvk_batch_force(-1);
+}
 static void waits_for_writers(void) {
     struct mfrp_pipeline *quad = plain_pipeline("v_plain", "f_color");
     const uint32_t red = colour(1, 0, 0), a = filled(32 * 128, 0), all32[4] = {0, 0, 32, 32};
@@ -484,6 +509,7 @@ static void buffer_writes_seen(void) {
 void checks_batch(void) {
     buffer_writes_seen();
     kernel_destroyed_while_pending();
+    keeps_imports();
     waits_for_writers();
     batched();
     batched_reads();

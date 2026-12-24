@@ -93,6 +93,7 @@ struct mvk_stats {
     /* the plug-in's (mvk_plugin_count) */
     uint64_t clears, clear_ns, cleared, presents, present_ns, read_ns, write_ns, written;
     uint64_t pools; /* command and descriptor pools made: each is GPU memory of its own */
+    uint64_t imports; /* IOSurfaces mapped for the GPU */
     /* mvk_batch.c: passes that joined a batch, why batches were submitted, and the copies that keeping images saved */
     uint64_t batched, ended[4], kept_in, kept_out, kept_textures;
     uint64_t destroyed; /* pipelines */

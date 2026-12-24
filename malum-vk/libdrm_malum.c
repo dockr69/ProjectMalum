@@ -131,9 +131,16 @@ static const struct malum_drm_backend *backend(void) {
 }
 
 static int is_node(int fd) {
+    /* every call into the driver asks: the node's number is looked up once, it does not change */
+    static dev_t node;
+    static int known;
     struct stat a, b;
-    return fd >= 0 && fstat(fd, &a) == 0 && stat(MALUM_NODE, &b) == 0 && S_ISCHR(a.st_mode) &&
-           a.st_rdev == b.st_rdev;
+    if (!__atomic_load_n(&known, __ATOMIC_ACQUIRE)) {
+        if (stat(MALUM_NODE, &b) != 0) return 0;
+        node = b.st_rdev;
+        __atomic_store_n(&known, 1, __ATOMIC_RELEASE);
+    }
+    return fd >= 0 && fstat(fd, &a) == 0 && S_ISCHR(a.st_mode) && a.st_rdev == node;
 }
 
 /* The IOSurface id a descriptor of drmMalumSurfaceFD carries; 0 for any other. */

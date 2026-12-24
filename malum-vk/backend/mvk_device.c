@@ -187,15 +187,60 @@ static bool allocate(uint64_t size, struct mvk_bo *bo) {
     vk.FreeMemory(gpu.dev, bo->memory, NULL);
     return false;
 }
+static void destroy(struct mvk_shared *s) {
+    vk.DestroyBuffer(gpu.dev, s->bo.buffer, NULL);
+    vk.FreeMemory(gpu.dev, s->bo.memory, NULL);
+    if (s->bo.surface) mvk_surface_close(s->bo.surface);
+    free(s);
+}
+/* WindowServer makes a texture of a window's surface for every picture, and mapping one takes the kernel about as long
+ * as drawing with it. So its imports outlive their last user for a while. The reference to the surface keeps its id
+ * from being given to another. */
+enum { IMPORTS = 32 };
+static const uint64_t import_bytes = 256ull << 20, import_ns = 2000000000ull;
+static struct {
+    struct mvk_shared *s;
+    uint64_t since;
+} idle[IMPORTS]; /* gpu.lock; the oldest first */
+static uint32_t nidle;
+
+/* With gpu.lock: takes entry i out. */
+static struct mvk_shared *idle_take(uint32_t i) {
+    struct mvk_shared *s = idle[i].s;
+    memmove(&idle[i], &idle[i + 1], (--nidle - i) * sizeof *idle);
+    return s;
+}
+/* Keeps 's', if it is given, and lets go of what is too old or too much. */
+static void idle_keep(struct mvk_shared *s) {
+    struct mvk_shared *gone[IMPORTS + 1];
+    uint32_t n = 0;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    pthread_mutex_lock(&gpu.lock);
+    if (s) {
+        if (nidle == IMPORTS) gone[n++] = idle_take(0);
+        idle[nidle].s = s;
+        idle[nidle++].since = now;
+    }
+    uint64_t bytes = 0;
+    for (uint32_t i = 0; i < nidle; i++)
+        bytes += idle[i].s->bo.size;
+    while (nidle && (bytes > import_bytes || now - idle[0].since > import_ns)) {
+        bytes -= idle[0].s->bo.size;
+        gone[n++] = idle_take(0);
+    }
+    pthread_mutex_unlock(&gpu.lock);
+    while (n)
+        destroy(gone[--n]);
+}
 static void unref(struct mvk_shared *s) {
     pthread_mutex_lock(&gpu.lock);
     const bool last = !--s->refs;
     pthread_mutex_unlock(&gpu.lock);
     if (!last) return;
-    vk.DestroyBuffer(gpu.dev, s->bo.buffer, NULL);
-    vk.FreeMemory(gpu.dev, s->bo.memory, NULL);
-    if (s->bo.surface) mvk_surface_close(s->bo.surface);
-    free(s);
+    if (s->bo.id && s->bo.map && mvk_batch_on())
+        idle_keep(s);
+    else
+        destroy(s);
 }
 /* A handle and an address for the buffer, which the table owns from here on; 0: none, and it is freed */
 static uint32_t enter(struct mvk_shared *s) {
@@ -243,7 +288,15 @@ uint32_t mvk_bo_screen(uint64_t size) {
 }
 uint32_t mvk_bo_import(uint32_t surface) {
     if (!surface || !mvk_open(NULL, 0)) return 0;
-    struct mvk_shared *s = calloc(1, sizeof *s);
+    struct mvk_shared *s = NULL;
+    idle_keep(NULL);
+    pthread_mutex_lock(&gpu.lock);
+    for (uint32_t i = nidle; !s && i-- > 0;)
+        if (idle[i].s->bo.id == surface) s = idle_take(i);
+    pthread_mutex_unlock(&gpu.lock);
+    if (s) return enter(s);
+    MVK_COUNT(imports, 1);
+    s = calloc(1, sizeof *s);
     if (!s || !mvk_surface_open(surface, usage, &s->bo)) {
         free(s);
         return 0;

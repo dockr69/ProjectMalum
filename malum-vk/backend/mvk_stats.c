@@ -110,13 +110,13 @@ void mvk_stats_report(void) {
         os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s", line);
         snprintf(line, sizeof line,
                  "%s: stages: %.0f ms encoding passes, %llu CPU clears %.0f ms %.0f MB, %llu presents %.0f ms "
-                 "(%.0f reading, %.0f scaling and writing) %.1f MB to the screen, %llu pools made",
+                 "(%.0f reading, %.0f scaling and writing) %.1f MB to the screen, %llu pools and %llu imports made",
                  getprogname(), (double)(s.encode_ns - l->encode_ns) / 1e6,
                  (unsigned long long)(s.clears - l->clears), (double)(s.clear_ns - l->clear_ns) / 1e6,
                  (double)(s.cleared - l->cleared) / 1e6, (unsigned long long)(s.presents - l->presents),
                  (double)(s.present_ns - l->present_ns) / 1e6, (double)(s.read_ns - l->read_ns) / 1e6,
                  (double)(s.write_ns - l->write_ns) / 1e6, (double)(s.written - l->written) / 1e6,
-                 (unsigned long long)(s.pools - l->pools));
+                 (unsigned long long)(s.pools - l->pools), (unsigned long long)(s.imports - l->imports));
         os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s", line);
         const unsigned long long presents = s.presents - l->presents, jobs = s.jobs - l->jobs;
         uint64_t ended[4];
