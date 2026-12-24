@@ -1,6 +1,8 @@
 /* Passes and jobs that share a submission (mvk_batch.c) */
 #include "checks.h"
 #include "mvk_plugin.h"
+#include "compiler/nir/nir.h"
+#include "compiler/nir/nir_builder.h"
 #include <fcntl.h>
 #include <pthread.h>
 #include <sys/stat.h>
@@ -418,7 +420,67 @@ static void kernel_destroyed_while_pending(void) {
     mvk_bo_release(from), mvk_bo_release(to);
     if (why[0]) printf("  %s\n", why);
 }
+/* A kernel joins a batch only if it writes no buffers: every way of writing one must be seen. */
+enum buffer_write {
+    PLAIN,
+    ATOMIC,
+    SWAP,
+    GLOBAL,
+    GLOBAL_ATOMIC,
+    GLOBAL_SWAP,
+    IMAGE_ATOMIC,
+    BINDLESS,
+    WRITES,
+    NONE
+};
+static bool stores(enum buffer_write how) {
+    nir_builder b = nir_builder_init_simple_shader(MESA_SHADER_COMPUTE, NULL, "writes");
+    nir_def *zero = nir_imm_int(&b, 0), *address = nir_imm_int64(&b, 0), *at = nir_imm_ivec4(&b, 0, 0, 0, 0);
+    switch (how) {
+    case PLAIN:
+        nir_store_ssbo(&b, zero, zero, zero, .write_mask = 1, .align_mul = 4);
+        break;
+    case ATOMIC:
+        nir_ssbo_atomic(&b, 32, zero, zero, zero, .atomic_op = nir_atomic_op_iadd);
+        break;
+    case SWAP:
+        nir_ssbo_atomic_swap(&b, 32, zero, zero, zero, zero, .atomic_op = nir_atomic_op_cmpxchg);
+        break;
+    case GLOBAL:
+        nir_store_global(&b, zero, address, .write_mask = 1, .align_mul = 4);
+        break;
+    case GLOBAL_ATOMIC:
+        nir_global_atomic(&b, 32, address, zero, .atomic_op = nir_atomic_op_iadd);
+        break;
+    case GLOBAL_SWAP:
+        nir_global_atomic_swap(&b, 32, address, zero, zero, .atomic_op = nir_atomic_op_cmpxchg);
+        break;
+    case IMAGE_ATOMIC:
+        nir_image_atomic(&b, 32, zero, at, zero, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+                         .format = PIPE_FORMAT_R32_UINT, .atomic_op = nir_atomic_op_iadd);
+        break;
+    case BINDLESS:
+        nir_bindless_image_store(&b, zero, at, zero, nir_imm_ivec4(&b, 0, 0, 0, 0), zero,
+                                 .image_dim = GLSL_SAMPLER_DIM_2D);
+        break;
+    default:
+        nir_load_ssbo(&b, 1, 32, zero, zero, .align_mul = 4);
+        break;
+    }
+    struct mvk_stage stage = {.nir = b.shader};
+    mvk_stage_scan(&stage);
+    ralloc_free(b.shader);
+    return stage.stores;
+}
+static void buffer_writes_seen(void) {
+    for (unsigned how = PLAIN; how < WRITES; how++) {
+        if (!stores(how)) printf("  write %u is not seen\n", how);
+        expect(stores(how), "a kernel that writes a buffer");
+    }
+    expect(!stores(NONE), "one that only reads");
+}
 void checks_batch(void) {
+    buffer_writes_seen();
     kernel_destroyed_while_pending();
     waits_for_writers();
     batched();
