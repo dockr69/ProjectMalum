@@ -3,6 +3,7 @@
  * controller (nvme_core.cpp), the block device (nvme_block.cpp) and the boot check (nvme_coherency.cpp). */
 
 #include "nvme_core.hpp"
+#include "nvme_dma.hpp"
 #include "vma2_kpi.hpp"
 
 namespace malum::nvme_core {
@@ -78,8 +79,8 @@ struct NvmeDsmRange {
 static_assert(sizeof(NvmeDsmRange) == 16u, "NVMe DSM range must be 16 bytes");
 
 struct QueuePair {
-    platform::UncachedDmaRegion sq_dma;
-    platform::UncachedDmaRegion cq_dma;
+    DmaRegion sq_dma;
+    DmaRegion cq_dma;
     uint32_t depth;
     uint16_t qid;
     uint16_t sq_tail;
@@ -98,14 +99,15 @@ struct NvmeDriver {
     MmioRegion bar0;
     platform::dma_addr_t (*to_dma)(platform::phys_addr_t) noexcept;
     bool cache_maintenance;
+    bool coherent_dma; /* rings, PRP list and scratch page are cacheable (nvme_dma.hpp) */
     const char *tag;
     void (*activity)() noexcept;
     uint32_t db_stride_bytes;
     uint32_t timeout_ms;
     QueuePair admin_q;
     QueuePair io_q;
-    platform::UncachedDmaRegion scratch_dma;
-    platform::UncachedDmaRegion prp_list_dma;
+    DmaRegion scratch_dma;
+    DmaRegion prp_list_dma;
     ControllerInfo info;
     uint64_t read_ops;
     uint64_t write_ops;

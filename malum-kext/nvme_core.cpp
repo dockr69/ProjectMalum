@@ -55,8 +55,8 @@ inline void ring_cq_doorbell(NvmeDriver &d, const QueuePair &q) noexcept {
 }
 
 void reset_queue_indices(QueuePair &q) noexcept {
-    if (q.sq_dma.valid()) mem_zero(reinterpret_cast<void *>(q.sq_dma.uncached_va), q.sq_dma.size_bytes);
-    if (q.cq_dma.valid()) mem_zero(reinterpret_cast<void *>(q.cq_dma.uncached_va), q.cq_dma.size_bytes);
+    if (q.sq_dma.valid()) mem_zero(q.sq_dma.as<void>(), q.sq_dma.size_bytes);
+    if (q.cq_dma.valid()) mem_zero(q.cq_dma.as<void>(), q.cq_dma.size_bytes);
     q.sq_tail = 0u;
     q.cq_head = 0u;
     q.next_cid = 1u;
@@ -64,9 +64,9 @@ void reset_queue_indices(QueuePair &q) noexcept {
     platform::dsb_sy();
 }
 
-bool init_queue_pair(QueuePair &q, uint16_t qid, uint32_t depth) noexcept {
-    if (!q.sq_dma.alloc(depth * sizeof(NvmeSqe), 4096u)) return false;
-    if (!q.cq_dma.alloc(depth * sizeof(NvmeCqe), 4096u)) {
+bool init_queue_pair(QueuePair &q, uint16_t qid, uint32_t depth, bool coherent) noexcept {
+    if (!q.sq_dma.alloc(depth * sizeof(NvmeSqe), 4096u, coherent)) return false;
+    if (!q.cq_dma.alloc(depth * sizeof(NvmeCqe), 4096u, coherent)) {
         q.sq_dma.release();
         return false;
     }
@@ -76,18 +76,30 @@ bool init_queue_pair(QueuePair &q, uint16_t qid, uint32_t depth) noexcept {
     return true;
 }
 
+/* Everything the drive is pointed at. */
+bool alloc_memory(NvmeDriver &d) noexcept {
+    return d.scratch_dma.alloc(4096u, 4096u, d.coherent_dma) &&
+           d.prp_list_dma.alloc(kMaxPrpListEntries * sizeof(uint64_t), 4096u, d.coherent_dma) &&
+           init_queue_pair(d.admin_q, 0u, kAdminQDepth, d.coherent_dma) &&
+           init_queue_pair(d.io_q, 1u, kIoQDepth, d.coherent_dma);
+}
+
 void release_queue_pair(QueuePair &q) noexcept {
     q.sq_dma.release();
     q.cq_dma.release();
     q.depth = 0u;
 }
 
+void release_memory(NvmeDriver &d) noexcept {
+    release_queue_pair(d.io_q);
+    release_queue_pair(d.admin_q);
+    d.prp_list_dma.release();
+    d.scratch_dma.release();
+}
+
 void cleanup_driver(NvmeDriver *drv) noexcept {
     if (!drv) return;
-    release_queue_pair(drv->io_q);
-    release_queue_pair(drv->admin_q);
-    drv->prp_list_dma.release();
-    drv->scratch_dma.release();
+    release_memory(*drv);
     if (drv->lock) {
         kpi_IOLockFree(drv->lock);
         drv->lock = nullptr;
@@ -163,6 +175,7 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
         q.cq_head = 0u;
         q.cq_phase ^= 1u;
     }
+    platform::dsb_ld(); /* the entry is read before the drive may write its slot again */
     ring_cq_doorbell(d, q);
 
     if (dw0_out) *dw0_out = dw0;
@@ -425,6 +438,7 @@ bool start(const Hw &hw, const Identity &id) noexcept {
     drv->bar0 = hw.bar0;
     drv->to_dma = hw.to_dma;
     drv->cache_maintenance = hw.cache_maintenance;
+    drv->coherent_dma = hw.coherent_dma;
     drv->tag = hw.tag;
     drv->activity = hw.activity;
     drv->info.pcie_gen = id.pcie_gen;
@@ -432,9 +446,7 @@ bool start(const Hw &hw, const Identity &id) noexcept {
     drv->info.vendor_id = id.vendor_id;
     drv->info.device_id = id.device_id;
 
-    if (!drv->lock || !drv->bar0.valid() || !drv->scratch_dma.alloc(4096u, 4096u) ||
-        !drv->prp_list_dma.alloc(kMaxPrpListEntries * sizeof(uint64_t), 4096u) ||
-        !init_queue_pair(drv->admin_q, 0u, kAdminQDepth) || !init_queue_pair(drv->io_q, 1u, kIoQDepth)) {
+    if (!drv->lock || !drv->bar0.valid() || !alloc_memory(*drv)) {
         klog("%s Failed to allocate the DMA rings (or BAR0 is not mapped)\n", hw.tag);
         cleanup_driver(drv);
         return false;

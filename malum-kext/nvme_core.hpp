@@ -46,6 +46,7 @@ struct Hw {
     MmioRegion bar0; /* mapped by the binding, at least the registers and the first two doorbell pairs */
     platform::dma_addr_t (*to_dma)(platform::phys_addr_t phys) noexcept; /* CPU physical -> bus address */
     bool cache_maintenance;      /* clean+invalidate block buffers around DMA: the device does not snoop */
+    bool coherent_dma;           /* the drive snoops the CPU caches: rings and scratch page cacheable */
     const char *tag;             /* log prefix, e.g. "[PI5-NVME]" */
     void (*activity)() noexcept; /* per-request activity hook (an LED), or nullptr */
 };
