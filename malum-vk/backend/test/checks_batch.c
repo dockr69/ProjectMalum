@@ -380,7 +380,46 @@ static void waits_for_writers(void) {
     mvk_bo_release(a), mvk_bo_release(red);
     mfrp_pipeline_destroy(quad);
 }
+static void *destroy_kernel(void *pipeline) {
+    mfcs_pipeline_destroy(pipeline);
+    return NULL;
+}
+/* A kernel destroyed by another thread while the batch still has to run its dispatch: it has run when the destruction
+ * returns. */
+static void kernel_destroyed_while_pending(void) {
+    size_t length;
+    const void *code = metal_bitcode("pectin_generate_mip", &length);
+    char why[300] = "";
+    struct mfcs_pipeline *half =
+        mfcs_pipeline_create(code, length, "pectin_generate_mip", NULL, why, sizeof why);
+    const uint32_t from = filled(32 * 128, 0x33), to = filled(16 * 64, 0);
+    mvk_batch_force(1);
+    struct mfrp_ticket t = {0};
+    static struct mfcs_bindings b;
+    b.textures[0] =
+        (struct mfcs_texture){.handle = from, .width = 32, .height = 32, .pitch = 128, .pixel_format = 80};
+    b.textures[1] =
+        (struct mfcs_texture){.handle = to, .width = 16, .height = 16, .pitch = 64, .pixel_format = 80};
+    b.samplers[0] = (struct mfcs_sampler){.valid = 1, .min_linear = 1, .mag_linear = 1, .normalized = 1};
+    b.queue_behind = 1;
+    b.ticket = &t;
+    const uint32_t groups[3] = {2, 2, 1}, local[3] = {8, 8, 1};
+    const uint64_t jobs = mvk_stats.jobs;
+    expect(half && mfcs_dispatch(half, &b, groups, local, NULL, why, sizeof why) && b.queued &&
+               mvk_stats.jobs == jobs,
+           "a queued dispatch");
+    pthread_t other;
+    expect(!pthread_create(&other, NULL, destroy_kernel, half) && !pthread_join(other, NULL), "destroyed");
+    struct mvk_bo bo;
+    expect(mvk_stats.jobs == jobs + 1 && mvk_bo_get(to, &bo) && *(uint8_t *)bo.map == 0x33,
+           "its dispatch ran while it lived");
+    expect(mfrp_finish(&t), "nothing failed");
+    mvk_batch_force(-1);
+    mvk_bo_release(from), mvk_bo_release(to);
+    if (why[0]) printf("  %s\n", why);
+}
 void checks_batch(void) {
+    kernel_destroyed_while_pending();
     waits_for_writers();
     batched();
     batched_reads();

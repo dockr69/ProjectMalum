@@ -19,6 +19,7 @@ struct mfcs_pipeline {
     struct mvk_stage stage;
     pthread_mutex_t lock; /* the variants; held while one is compiled */
     struct kernel_variant *variants;
+    bool batched; /* a dispatch of it has joined a batch, which may not have run yet */
     char name[128];
 };
 int mfcs_init(uint32_t conn) {
@@ -81,6 +82,7 @@ static void drop(struct kernel_variant *v) {
 }
 void mfcs_pipeline_destroy(struct mfcs_pipeline *p) {
     if (!p) return;
+    if (p->batched) mvk_batch_flush(MVK_END_OTHER); /* what may still run it */
     for (struct kernel_variant *v = p->variants, *n; v; v = n) {
         n = v->next;
         drop(v);
@@ -202,6 +204,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
         if (!batched) mvk_batch_hold(false);
     }
     images.batched = batched;
+    p->batched |= batched;
     if (mvk_passlog()) {
         char line[160];
         snprintf(line, sizeof line, "compute %s, %s", p->name, batched ? "batched" : "a job of its own");
