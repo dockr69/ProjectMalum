@@ -241,6 +241,8 @@ void mvk_surface_close(void *surface);
 /* The screen's memory as a buffer of this size, not mapped: the CPU has its own mapping of it. */
 bool mvk_surface_screen(uint64_t size, VkBufferUsageFlags usage, struct mvk_bo *bo);
 uint32_t mvk_bo_screen(uint64_t size); /* mvk_device.c */
+struct mvk_screen_picture;
+unsigned mvk_screen_around(const struct mvk_screen_picture *p, uint32_t out[4][4]);
 void mvk_screen_close(void);           /* mvk_screen.c: gives the buffer back */
 
 /* --- mvk_format.c -------------------------------------------------------- */
