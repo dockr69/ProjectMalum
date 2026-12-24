@@ -4,6 +4,7 @@
  *   whole   loaded targets are copied whole again, not only where the scissors reach (to compare)
  *   batch   in WindowServer, queued passes share a submission and keep their images for it (mvk_batch.c)
  *   noappgpu   applications that start get no Metal device, as when the GPU refuses them: they draw on the CPU
+ *   sysmem, gmem   passes render straight to memory, or in tiles, whatever the driver would choose (to compare)
  *   passlog  the next 600 passes and batch submissions, one line each; set it anew for more
  *   flushwhole  the CPU's caches of all of a surface are flushed around each job, not only the bytes it uses */
 #include "mvk.h"
@@ -20,6 +21,7 @@ static struct {
     pthread_mutex_t lock;
     uint64_t looked, logged; /* ns */
     bool stats, passlog;
+    int mode; /* air_vk_render_mode */
     unsigned left; /* lines of the pass log */
     char text[MALUM_SWITCH_BYTES];
     struct mvk_stats last;
@@ -56,6 +58,8 @@ static void look(uint64_t now) {
     const bool passlog = malum_switch_word(text, "passlog");
     if (passlog && !state.passlog) state.left = PASSLOG_LINES;
     state.passlog = passlog;
+    const int mode = malum_switch_word(text, "sysmem") ? 1 : malum_switch_word(text, "gmem") ? 2 : 0;
+    if (mode != state.mode) air_vk_render_mode(state.mode = mode);
     memcpy(state.text, text, sizeof state.text);
     pthread_mutex_unlock(&state.lock);
 }
