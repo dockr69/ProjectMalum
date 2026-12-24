@@ -76,6 +76,8 @@ bool init_queue_pair(QueuePair &q, uint16_t qid, uint32_t depth, bool coherent) 
     return true;
 }
 
+} // namespace
+
 /* Everything the drive is pointed at. */
 bool alloc_memory(NvmeDriver &d) noexcept {
     return d.scratch_dma.alloc(4096u, 4096u, d.coherent_dma) &&
@@ -84,11 +86,15 @@ bool alloc_memory(NvmeDriver &d) noexcept {
            init_queue_pair(d.io_q, 1u, kIoQDepth, d.coherent_dma);
 }
 
+namespace {
+
 void release_queue_pair(QueuePair &q) noexcept {
     q.sq_dma.release();
     q.cq_dma.release();
     q.depth = 0u;
 }
+
+} // namespace
 
 void release_memory(NvmeDriver &d) noexcept {
     release_queue_pair(d.io_q);
@@ -96,6 +102,8 @@ void release_memory(NvmeDriver &d) noexcept {
     d.prp_list_dma.release();
     d.scratch_dma.release();
 }
+
+namespace {
 
 void cleanup_driver(NvmeDriver *drv) noexcept {
     if (!drv) return;
@@ -302,6 +310,19 @@ bool submit_io_cmd_locked(NvmeDriver &d, const NvmeSqe &cmd, uint64_t timeout_us
     return ok;
 }
 
+/* The way back from cacheable memory: a controller reset, then uncached rings, PRP list and scratch page, and
+ * cache maintenance on the request buffers. False: the controller did not stop (it keeps the old memory) or did
+ * not come back. */
+bool fall_back_to_uncached(NvmeDriver &d) noexcept {
+    klog("%s coherent DMA not usable: falling back to uncached rings and cache maintenance\n", d.tag);
+    if (!stop_controller(d)) return false;
+    release_memory(d);
+    d.coherent_dma = false;
+    d.cache_maintenance = true;
+    d.needs_reset = false;
+    return alloc_memory(d) && enable_controller_and_create_ioq(d);
+}
+
 namespace {
 
 bool nvme_identify_and_smart(NvmeDriver &d) noexcept {
@@ -462,7 +483,11 @@ bool start(const Hw &hw, const Identity &id) noexcept {
     /* Firmware that booted from the SSD (edk2 NvmExpressDxe, Pi 5 EEPROM) leaves it enabled with its own
      * queues; enable_controller_and_create_ioq clears CC.EN and waits for CSTS.RDY = 0 within CAP.TO. */
     if (drv->bar0.rd32(kRegCc) & 1u) klog("%s controller was enabled by firmware; reset\n", hw.tag);
-    if (!enable_controller_and_create_ioq(*drv) || !nvme_identify_and_smart(*drv)) {
+    klog("%s rings, PRP list and scratch page: %s\n", hw.tag,
+         drv->coherent_dma ? "cacheable (coherent DMA)" : "uncached");
+    bool up = enable_controller_and_create_ioq(*drv) && nvme_identify_and_smart(*drv);
+    if (!up && drv->coherent_dma) up = fall_back_to_uncached(*drv) && nvme_identify_and_smart(*drv);
+    if (!up) {
         klog("%s NVMe controller init/Identify failed\n", hw.tag);
         discard_driver(drv);
         return false;

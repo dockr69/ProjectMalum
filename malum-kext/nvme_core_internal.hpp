@@ -123,6 +123,9 @@ extern NvmeDriver *g_nvme; /* the one controller, set once it is online */
 bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_us,
                      uint32_t *dw0_out = nullptr) noexcept;
 bool stop_controller(NvmeDriver &d) noexcept;
+bool alloc_memory(NvmeDriver &d) noexcept; /* everything the drive is pointed at */
+void release_memory(NvmeDriver &d) noexcept;
+bool fall_back_to_uncached(NvmeDriver &d) noexcept;
 bool enable_controller_and_create_ioq(NvmeDriver &d) noexcept;
 bool ready_for_io_locked(NvmeDriver &d) noexcept;
 bool submit_io_cmd_locked(NvmeDriver &d, const NvmeSqe &cmd, uint64_t timeout_us) noexcept;
