@@ -75,3 +75,42 @@ parts in user space. B is worth a second look only once A moves traffic, and is 
 
 Effort for A, from research R6: 9 to 16 person-weeks for client mode with user space, 14 to 26 with
 regulatory work and the access point. These are estimates, not measurements.
+
+## The driver (boot-arg `malum_q8b_wifi=1`)
+
+Off by default. Without it the kext maps nothing of the card, and a bundle built
+without it (and without `malum_wifi_probe`) carries no hand-over, so the loader
+does not touch the card either.
+
+Decisions:
+
+- Handshake in a root helper (`tools/malum-wifid.cpp`), not in the kext: the
+  password, key derivation and EAPOL parsing stay in user space, with
+  CommonCrypto instead of own primitives. The kext installs the keys and checks
+  packet numbers.
+- WPA2-PSK with CCMP only. WPA3-SAE needs authentication frames through the user
+  client, its own key derivation and management frame protection; a network
+  that requires protection is refused.
+- Legacy association (no HT, VHT, HE): no aggregation and no block-ack sessions
+  to manage. So no 6 GHz join and modest throughput. Raising this is a later step.
+- Passive scans only: nothing is transmitted before a join.
+- Polling, 1 ms busy and 10 ms idle: no interrupt of pcie4 is set up.
+- `IOEthernetController`; no checksum offload. The helper moves the service to
+  the end of the service order so that Ethernet keeps the default route.
+
+What only the board can show, and where to change it:
+
+| Assumption | Where |
+| --- | --- |
+| Probe levels 1 to 8 hold (path, ownership, reset, DMA, download) | everything |
+| Scan results and management frames arrive on the data or MCU ring | `mt7925_radio.cpp` `drain_data`, `mt7925_link.cpp` `drain` |
+| Efuse answer layout, hardware type, CLC environment value | `mt7925_radio.cpp` |
+| Station and BSS records for a legacy station; the channel grant event | `mt7925_sta.cpp` |
+| Every decrypted frame carries its packet number (else it is dropped, `no_pn`) | `kRequirePn` |
+| Beacons reach the host while associated | `kLostMs` |
+| Translated unicast frames carry the access point's station index | `mt7925_link.cpp` `take` |
+| Transmit descriptor; "frame done" notices (else an age limit frees buffers) | `mt7925_sta.cpp` |
+| macOS creates a network service for the second controller | `malum-wifid.cpp` |
+
+On the board: put `ssid=` and `password=` (or `psk=`) lines into
+`/var/root/malum-wifi.conf` (root, mode 0600) and run `malum-wifid` as root.
