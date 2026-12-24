@@ -31,6 +31,7 @@ extern "C" {
 enum { kMalumGetParam = 0, kMalumGemNew = 1, kMalumGemInfo = 2, kMalumGemClose = 3, kMalumSubmit = 4,
        kMalumWait = 5, kMalumGemImport = 6 };
 enum { kMalumMaxIbs = 16, kMalumMaxWaitUs = 10000000 };
+#define kMalumSubmitGiveUpNs 60000000000ull /* a submit refused for this long fails (the GPU is stuck) */
 
 /* How the shim reaches the kernel: the IOKit connection on the board, a fake in host tests. */
 struct malum_conn_ops {

@@ -50,6 +50,8 @@ extern "C" int malum_fake_surface_refs(void);
 extern "C" uint32_t malum_fake_opens(void);
 extern "C" void malum_fake_stall(void);
 extern "C" void malum_fake_hang(void);
+extern "C" void malum_fake_heal(void);
+extern "C" uint32_t malum_fake_open_now(void);
 extern "C" void malum_fake_refuse(int err);
 
 struct drm_gem_close {
@@ -206,6 +208,39 @@ bool lost_connection() {
     return true;
 }
 
+/* A program that makes a new device after each loss (as the desktop has to): every one gets a connection that
+ * works, and the lost ones are given back, also when the closed descriptors' numbers are not used again. */
+bool recovers_again_and_again() {
+    malum_fake_heal(); /* from the hang above */
+    for (int round = 0; round < 12; ++round) {
+        const int low = open("/dev/null", O_RDWR), fd = fcntl(low, F_DUPFD, 300 + round);
+        close(low);
+        drm_msm_submitqueue q{};
+        CHECK(drmCommandWriteRead(fd, DRM_MSM_SUBMITQUEUE_NEW, &q, sizeof q) == 0);
+        drm_msm_gem_submit_bo bo{MSM_SUBMIT_BO_READ, new_bo(fd), 0};
+        drm_msm_gem_submit_cmd cmd{};
+        cmd.type = MSM_SUBMIT_CMD_BUF;
+        cmd.size = 8;
+        drm_msm_gem_submit s{};
+        s.flags = MSM_PIPE_3D0;
+        s.queueid = q.id;
+        s.nr_bos = 1;
+        s.bos = reinterpret_cast<uintptr_t>(&bo);
+        s.nr_cmds = 1;
+        s.cmds = reinterpret_cast<uintptr_t>(&cmd);
+        CHECK(drmCommandWriteRead(fd, DRM_MSM_GEM_SUBMIT, &s, sizeof s) == 0);
+        malum_fake_stall();
+        CHECK(drmCommandWriteRead(fd, DRM_MSM_GEM_SUBMIT, &s, sizeof s) == 0);
+        malum_fake_hang();
+        CHECK(drmCommandWriteRead(fd, DRM_MSM_GEM_SUBMIT, &s, sizeof s) == -EIO);
+        close(fd);
+        malum_fake_heal();
+        CHECK(malum_fake_open_now() <= 2);
+    }
+    std::printf("PASS recovers_again_and_again\n");
+    return true;
+}
+
 /* why the kernel refused reaches the caller */
 bool refused() {
     malum_drm_set_backend(nullptr); /* drops the connection */
@@ -226,7 +261,7 @@ bool refused() {
 } // namespace
 
 int main() {
-    if (!(descriptors() && conventions() && surfaces() && lost_connection() && refused())) return 1;
+    if (!(descriptors() && conventions() && surfaces() && lost_connection() && recovers_again_and_again() && refused())) return 1;
     std::printf("PASS libdrm_malum\n");
     return 0;
 }

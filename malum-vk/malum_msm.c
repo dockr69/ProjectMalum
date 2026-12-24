@@ -248,7 +248,8 @@ struct kib {
     uint64_t offset;
 };
 
-/* one kernel submission of up to kMalumMaxIbs IBs; retries while the kernel's table switch waits for idle */
+/* one kernel submission of up to kMalumMaxIbs IBs. The kernel waits for room and for this program's turn; after
+ * two seconds of it it says so, and it is asked again. A busy GPU is no error: only kMalumSubmitGiveUpNs is. */
 static int kernel_submit(struct malum_msm *d, const struct kib *ibs, uint32_t n, uint32_t *fence) {
     struct {
         uint32_t nib, nbo;
@@ -257,14 +258,13 @@ static int kernel_submit(struct malum_msm *d, const struct kib *ibs, uint32_t n,
     blob.nib = n;
     blob.nbo = 0; /* the kernel keeps every buffer of the address space busy until its last submission */
     memcpy(blob.ib, ibs, n * sizeof *ibs);
-    for (int tries = 0;; ++tries) {
+    const uint64_t start = d->ops.now_ns(d->ctx);
+    for (;;) {
         uint64_t out = 0;
         const int rc = kcall(d, kMalumSubmit, NULL, 0, &out, 1, &blob, 8 + n * sizeof *ibs);
         if (rc == 0) *fence = (uint32_t)out;
-        if (rc != -EAGAIN || tries == 100) return rc;
-        /* another client's work must drain first: wait for the newest fence we know of, then try again */
-        if (d->any_done) (void)fence_wait_us(d, d->done + 1, 10000);
-        else d->ops.sleep_us(d->ctx, 1000);
+        if (rc != -EAGAIN || d->ops.now_ns(d->ctx) - start >= kMalumSubmitGiveUpNs) return rc;
+        d->ops.sleep_us(d->ctx, 200);
     }
 }
 

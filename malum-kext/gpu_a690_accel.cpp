@@ -343,6 +343,21 @@ IOReturn uc_clientMemoryForType(void *self, uint32_t type, IOOptionBits *options
     return IOReturn(a690uc::to_ioreturn(rc));
 }
 
+a690uc::LogLimit g_log_limit;
+
+/* One line, rate-limited, for a refused submission or a failed wait. With the lock held. */
+void log_refusal(uint32_t selector, uint32_t client, int rc, uint64_t timeout_us) noexcept {
+    uint32_t dropped = 0;
+    if (!a690uc::worth_logging(selector, rc, timeout_us) || !g_log_limit.allow(now_usec(), dropped)) return;
+    char name[32] = {};
+    kpi_proc_selfname(name, static_cast<int>(sizeof(name)));
+    const a690svc::State st = g_svc->state(client);
+    klog("[Q8B-GPU] %s refused: client 0x%x (%s) rc %d; fence done %u of %u, ring %u words free, client has %u "
+         "out, %u in line%s (%u lines dropped)\n",
+         selector == a690uc::kSubmit ? "submit" : "wait", client, name, rc, st.completed, st.issued, st.space,
+         st.outstanding, st.waiting, st.dead ? ", queue stopped" : "", dropped);
+}
+
 inline constexpr uint32_t kThermalDelayMs = 8;
 
 IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArguments *args,
@@ -363,6 +378,8 @@ IOReturn uc_externalMethod(void *self, uint32_t selector, IOExternalMethodArgume
     g_call_task = proc && owner.client == st.client && owner.proc == proc ? st.task : nullptr;
     const int rc = st.open ? a690uc::dispatch(*g_svc, st.client, c) : a690svc::kNoEnt;
     g_call_task = nullptr;
+    const bool timed = selector == a690uc::kWait && c.nin == 2 && c.in;
+    log_refusal(selector, st.client, rc, timed ? c.in[1] : 0);
     kpi_IOLockUnlock(g_lock);
     args->scalarOutputCount = c.nout;
     return IOReturn(a690uc::to_ioreturn(rc));

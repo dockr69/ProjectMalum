@@ -15,7 +15,9 @@
  * switch found the GPU busy) every later call retries it. After hang() every submission fails with kIo; zombies
  * then wait for the GPU reset, which the glue runs between reset_begin() and reset_done() (the hardware side is
  * gpu_spike's recover). Policy as Linux's recover_worker minus the replay: the reset kills all outstanding work,
- * its fences report kIo for good, and the fault counter (MSM_PARAM_FAULTS) tells Turnip its device is lost. */
+ * its fences report kIo for good, and the fault counter (MSM_PARAM_FAULTS) tells Turnip its device is lost. The
+ * counter is each client's own: it moves for the culprit and for those whose work the reset dropped, so another
+ * program's hang does not take away the desktop's device. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -59,6 +61,10 @@ inline constexpr uint32_t kMaxRevives = 3;
 inline constexpr uint64_t kReviveWindowUs = 60ull * 1000u * 1000u;
 /* Fence ranges lost to resets that poll/wait keep reporting as kIo (merged when there are more). */
 inline constexpr uint32_t kLostRanges = 8;
+/* Outstanding submissions a client may have: what another program's turn has to wait for at most. */
+inline constexpr uint32_t kMaxInFlight = 8;
+/* A refused submitter that has not tried again for this long no longer holds the others back. */
+inline constexpr uint64_t kWaiterStaleUs = 100u * 1000u;
 /* Owners of outstanding submissions by seqno: more than the ring can hold (8192 words, >= 15 a submission). */
 inline constexpr uint32_t kOwnerSlots = 1024;
 
@@ -67,6 +73,12 @@ struct ObjEnv {
     /* Zeroed storage for one a690vm::Vm, or nullptr. */
     void *(*alloc)(void *ctx, size_t bytes);
     void (*free)(void *ctx, void *p, size_t bytes);
+};
+
+/* The ring as a log line tells it. */
+struct State {
+    uint32_t completed, issued, space, outstanding, waiting; /* outstanding: the client's; waiting: clients in line */
+    bool dead;
 };
 
 class Service {
@@ -91,6 +103,9 @@ public:
     int gem_import(uint32_t client, uint32_t surface, uint32_t &handle, uint64_t &iova, uint64_t &size) noexcept;
     int gem_info(uint32_t client, uint32_t handle, a690vm::BoInfo &out) noexcept;
     int gem_close(uint32_t client, uint32_t handle) noexcept;
+    /* kAgain (try again shortly; the user client does) when the ring is full, the client has kMaxInFlight
+     * submissions outstanding, the CPU's table switch needs an idle GPU, or another client has been waiting
+     * longer: refused submitters take turns in the order they came, so that no program starves another. */
     int submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &fence) noexcept;
     /* Non-blocking: kOk once `fence` passed, kAgain before, kIo when it never will (the queue was stopped),
      * kInval for a fence not issued. */
@@ -119,6 +134,7 @@ public:
     /* Frees closed buffers and zombie clients whose fences passed. */
     void reap() noexcept;
 
+    State state(uint32_t client) noexcept;
     /* True for a live client a declared hang shut out (unknown handles: false). */
     bool banned(uint32_t client) const noexcept;
     /* The client handle whose submission was at the head of the queue at the last declared hang (0: none). It
@@ -137,7 +153,12 @@ private:
         uint16_t gen;
         bool live, zombie, retiring; /* retiring: the switch off its table is on the ring */
         uint64_t owner;
+        uint64_t ticket, seen_us;    /* refused and waiting: its place in line (0: not waiting), last try */
+        uint32_t sent[kMaxInFlight]; /* the newest fences, sent[nsent % kMaxInFlight] the oldest */
+        uint32_t nsent;
+        uint32_t faults; /* hangs it caused or lost work to: MSM_PARAM_FAULTS */
     };
+    bool behind(const Client &c, uint64_t now) const noexcept; /* another one is ahead in line */
     Client *find(uint32_t client) noexcept;
     bool may_revive() const noexcept;
     bool lost(uint32_t fence) const noexcept; /* issued before the last reset and not completed by then */
@@ -149,10 +170,10 @@ private:
     a690vm::MemEnv mem_;
     ObjEnv obj_;
     Client clients_[kMaxClients]{};
-    uint32_t faults_ = 0;
     uint32_t culprit_ = 0;
     uint32_t owner_[kOwnerSlots]{}; /* client handle by seqno % kOwnerSlots, 0 for the service's own */
     uint64_t now_us_ = 0;           /* the watchdog's last time */
+    uint64_t tickets_ = 0;
     uint64_t hang_us_[kMaxRevives + 1]{};
     uint32_t nhangs_ = 0;
     uint32_t seen_fence_ = 0; /* the watchdog's last observed fence and when it moved (or work began) */

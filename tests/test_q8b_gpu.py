@@ -129,7 +129,7 @@ class TestA690Service(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 12, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 15, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
@@ -155,7 +155,7 @@ class TestA690UserClient(unittest.TestCase):
                             *(KEXT / s for s in self.SOURCES), "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 7, r.stdout)
 
     def test_no_fp_registers(self) -> None:
         """Kernel code must not touch FP/SIMD registers: every P3 module compiles with -mgeneral-regs-only."""
@@ -254,6 +254,30 @@ class TestGpucc(unittest.TestCase):
         subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
                         "-Werror", "-fsyntax-only", KEXT / "gpu_gpucc.cpp"], check=True)
 
+
+
+class TestDdrVote(unittest.TestCase):
+    """q8b_ddr_vote: nothing by default, reading only at level 1, the RPMh request at level 2."""
+
+    def test_scenarios(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_ddr"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, TESTS / "gpu_ddr_driver.cpp", KEXT / "q8b_ddr_vote.cpp", "-o", exe],
+                           check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
+
+    def test_freestanding(self) -> None:
+        cxx = shutil.which("clang++")
+        if not cxx:
+            self.skipTest("no clang++")
+        subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
+                        "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "q8b_ddr_vote.cpp"], check=True)
 
 
 class TestGpuSpike(unittest.TestCase):
@@ -437,7 +461,7 @@ class TestMalumMsm(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 8, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 9, r.stdout)
 
     def test_iokit_backend_builds(self) -> None:
         cc = shutil.which("clang")
@@ -478,7 +502,7 @@ class TestLibdrmMalum(unittest.TestCase):
                             *(KEXT / s for s in TestA690UserClient.SOURCES), "-o", t / "x"], check=True)
             r = subprocess.run([t / "x"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 7, r.stdout)
 
     def test_turnip_smoke(self) -> None:
         out = TURNIP_WORK / "out-fake"

@@ -30,12 +30,40 @@ int submit(a690svc::Service &svc, uint32_t client, const Call &c) noexcept {
     __builtin_memcpy(ibs, p, h.nib * sizeof(a690queue::IbRef));
     if (h.nbo) __builtin_memcpy(bos, p + h.nib * sizeof(a690queue::IbRef), h.nbo * sizeof(uint32_t));
     uint32_t fence = 0;
-    const int rc = svc.submit(client, a690queue::SubmitReq{ibs, h.nib, h.nbo ? bos : nullptr, h.nbo}, fence);
+    const a690queue::SubmitReq req{ibs, h.nib, h.nbo ? bos : nullptr, h.nbo};
+    /* a full ring or a busy GPU makes the submitter wait here, the lock dropped; a GPU that stops making progress
+     * is the watchdog's to find (kIo) */
+    int rc = svc.submit(client, req, fence);
+    for (uint32_t slept = 0; rc == a690svc::kAgain && c.sleep_unlocked && slept < kMaxSubmitWaitUs;) {
+        const uint32_t us = c.sleep_unlocked(c.sleep_ctx, kWaitPollUs);
+        slept += us ? us : 1;
+        rc = svc.submit(client, req, fence);
+    }
     if (rc == a690svc::kOk) c.out[0] = fence;
     return rc;
 }
 
 } // namespace
+
+bool worth_logging(uint32_t selector, int rc, uint64_t timeout_us) noexcept {
+    if (rc == a690svc::kOk || (selector != kSubmit && selector != kWait)) return false;
+    return selector == kSubmit || rc != a690svc::kTimeout || timeout_us >= 1000000u;
+}
+
+bool LogLimit::allow(uint64_t now_us, uint32_t &dropped) noexcept {
+    if (!used || now_us - start >= kWindowUs) {
+        start = now_us;
+        used = 0;
+    }
+    if (used == kBurst) {
+        ++lost;
+        return false;
+    }
+    ++used;
+    dropped = lost;
+    lost = 0;
+    return true;
+}
 
 int dispatch(a690svc::Service &svc, uint32_t client, Call &c) noexcept {
     if (c.selector >= kSelectors) return a690svc::kInval;

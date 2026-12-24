@@ -117,6 +117,14 @@ extern "C" uint32_t malum_fake_opens(void) { return g_opens; }
 extern "C" void malum_fake_refuse(int err) { g_refuse = err; } /* connections fail with this errno */
 extern "C" void malum_fake_stall(void) { g_hung = true; }        /* the CP stops */
 extern "C" void malum_fake_hang(void) { g_fx->svc->hang(); }     /* and the hang is declared */
+/* the CP goes on again, long enough after for the queue to take work again */
+extern "C" void malum_fake_heal(void) {
+    g_hung = false;
+    g_now += 2 * kReviveWindowUs;
+    run_cp();
+    g_fx->svc->watchdog(g_now);
+}
+extern "C" uint32_t malum_fake_open_now(void) { return uint32_t(g_conns.size()); }
 extern "C" void malum_fake_surface_id(uint32_t id) { g_surface_id = id; } /* in place of 7 */
 extern "C" int malum_fake_surface_refs(void) { return g_surface_refs; }
 extern "C" uint64_t malum_fake_surface_iova(void) { return g_surface_iova; }

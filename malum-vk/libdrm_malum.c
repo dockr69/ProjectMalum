@@ -169,6 +169,9 @@ static struct slot *attach(int fd) {
         return NULL;
     }
     if (!g_conn) {
+        /* closed descriptors' leftovers go first: they would keep a lost connection, and its kernel client, alive */
+        for (int i = 0; i < MAX_FDS; ++i)
+            if (g_fds[i].c && !marked(g_fds[i].fd)) drop(&g_fds[i]);
         struct conn *c = calloc(1, sizeof *c);
         errno = 0;
         if (c && !(c->dev = backend()->open(backend()->ctx))) {
@@ -192,7 +195,7 @@ static int command(struct slot *s, uint32_t index, void *data, unsigned long siz
     const int new_bo = index == DRM_MSM_GEM_NEW && data && size == sizeof(struct drm_msm_gem_new);
     if (new_bo && reserve(s)) return -ENOMEM;
     const int rc = malum_msm_command(s->c->dev, index, data, size);
-    if (rc == -EIO && index == DRM_MSM_GEM_SUBMIT) lose(s->c);
+    if (rc == -EIO && (index == DRM_MSM_GEM_SUBMIT || index == DRM_MSM_WAIT_FENCE)) lose(s->c);
     if (rc) return rc;
     if (new_bo) record(s, ((struct drm_msm_gem_new *)data)->handle);
     if (index == DRM_MSM_SUBMITQUEUE_NEW) s->queues |= 1ull << (((struct drm_msm_submitqueue *)data)->id & 63);
