@@ -2,7 +2,9 @@
  * The service and the hv_vmm_present hook follow the Pi 5 driver (bluetooth_cyw43455.cpp). */
 #include "bt_port_q8b.hpp"
 
+#include "bt_phy.hpp"
 #include "bt_port_core.hpp"
+#include "bt_trace.hpp"
 #include "vma2_kpi.hpp"
 
 namespace malum::bt::q8b {
@@ -122,8 +124,68 @@ IOReturn dequeue_data(void *self, uint8_t *buffer, uint32_t size, uint32_t *coun
 
 /* ---- controller reports ---- */
 
+bool g_trace = false; /* malum_bt_trace=1 */
+Controller g_controller{};
+
+void trace(char way, Packet type, const uint8_t *data, size_t len) noexcept {
+    const uint32_t n = g_trace ? trace_length(type, data, len) : 0u;
+    if (!n) return;
+    char hex[kTraceBytes * 2u + 1u];
+    for (uint32_t i = 0; i < n; ++i) {
+        hex[i * 2u] = "0123456789abcdef"[data[i] >> 4];
+        hex[i * 2u + 1u] = "0123456789abcdef"[data[i] & 15u];
+    }
+    hex[n * 2u] = 0;
+    klog("[Q8B-BT] %c %u at %u ms len=%u %s\n", way, static_cast<uint32_t>(type),
+         static_cast<uint32_t>(now_usec() / 1000u), static_cast<uint32_t>(len), hex);
+}
+
+PhyStarter g_phy{};
+IOLock *g_phy_lock = nullptr;
+
+struct PhyLock {
+    PhyLock() noexcept { kpi_IOLockLock(g_phy_lock); }
+    ~PhyLock() { kpi_IOLockUnlock(g_phy_lock); }
+    PhyLock(const PhyLock &) = delete;
+    PhyLock &operator=(const PhyLock &) = delete;
+};
+
+bool send(Packet type, const uint8_t *data, size_t len) noexcept {
+    const bool taken = g_controller.send(g_controller.ctx, type, data, len);
+    if (taken) trace('>', type, data, len);
+    return taken;
+}
+bool send_from_host(void *, Packet type, const uint8_t *data, size_t len) {
+    const bool command = type == Packet::kCommand && len >= 3u;
+    if (command) {
+        PhyLock hold;
+        if (!g_phy.host_command(static_cast<uint16_t>(data[0] | (data[1] << 8)))) return false;
+    }
+    const bool taken = send(type, data, len);
+    if (command && !taken) {
+        PhyLock hold;
+        g_phy.host_not_sent();
+    }
+    return taken;
+}
+
 void host_received(void *ctx, Packet type, const uint8_t *data, size_t len) {
-    static_cast<Port<KpiOs> *>(ctx)->received(type, data, len);
+    trace('<', type, data, len);
+    auto &port = *static_cast<Port<KpiOs> *>(ctx);
+    if (type != Packet::kEvent) return (void)port.received(type, data, len);
+    uint8_t done[PhyStarter::kDone], command[PhyStarter::kCommand];
+    bool fake = false, pass = true, start = false;
+    {
+        PhyLock hold;
+        pass = g_phy.event(data, len, done, fake);
+        start = g_phy.next(command);
+    }
+    if (pass) port.received(type, data, len);
+    if (fake) port.received(type, done, sizeof(done));
+    if (start && !send(Packet::kCommand, command, sizeof(command))) {
+        PhyLock hold;
+        g_phy.not_sent();
+    }
 }
 void host_ready(void *ctx, bool up) {
     klog("[Q8B-BT] controller %s\n", up ? "ready" : "gone or failed");
@@ -131,6 +193,10 @@ void host_ready(void *ctx, bool up) {
         g_hide_vmm = true;
     else if (!g_published)
         g_hide_vmm = false; /* bluetoothd then sees what it sees in a virtual machine */
+    {
+        PhyLock hold;
+        g_phy.reset();
+    }
     static_cast<Port<KpiOs> *>(ctx)->ready(up);
 }
 
@@ -230,11 +296,15 @@ const Host *connect(const Controller &controller) noexcept {
     auto *s = static_cast<Service *>(kpi_IOMallocData(sizeof(Service)));
     auto *port = static_cast<Port<KpiOs> *>(kpi_IOMallocData(sizeof(Port<KpiOs>)));
     IOLock *lock = kpi_IOLockAlloc();
-    if (!s || !port || !lock) return nullptr; /* a boot-time allocation that fails is not recovered */
+    g_phy_lock = kpi_IOLockAlloc();
+    if (!s || !port || !lock || !g_phy_lock) return nullptr; /* a boot-time allocation that fails is not recovered */
     mem_zero(s, sizeof(Service));
     mem_zero(port, sizeof(Port<KpiOs>));
     port->os().mutex = lock;
-    port->connect(controller);
+    int on = 0;
+    g_trace = kpi_PE_parse_boot_argn("malum_bt_trace", &on, sizeof(on)) && on == 1;
+    g_controller = controller;
+    port->connect(Controller{nullptr, send_from_host});
     int manufacturer = 0; /* malum_bt_mfr=15: present the controller as Broadcom's */
     if (kpi_PE_parse_boot_argn("malum_bt_mfr", &manufacturer, sizeof(manufacturer)))
         port->set_manufacturer(static_cast<uint16_t>(manufacturer));

@@ -34,6 +34,20 @@ class TestQ8BBluetoothPort(unittest.TestCase):
                 subprocess.run([self.exe, case], check=True)
 
 
+class TestPhyAndTrace(unittest.TestCase):
+    def test_rules(self):
+        """2M PHY request on a new connection (bt_phy.hpp), what malum_bt_trace=1 logs (bt_trace.hpp)."""
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "t"
+            subprocess.run([cxx, "-std=c++20", "-g", "-fsanitize=address,undefined", "-fno-sanitize-recover=all", "-Wall",
+                            "-Wextra", "-Werror", "-I", KEXT, TESTS / "bt_phy_trace_driver.cpp", "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 class TestQ8BBluetoothBuild(unittest.TestCase):
     def test_sources_and_hook(self):
         sys.path.insert(0, str(KEXT))
