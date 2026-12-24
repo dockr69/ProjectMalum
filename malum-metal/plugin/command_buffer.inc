@@ -363,12 +363,14 @@ static int gMalumCommitLog = 0;
                     MALUM_SHELL_LOG("renderEnc clear %lux%lu(p%lu,io=%p) bgra=0x%08x",
                                     (unsigned long)tex->_width, (unsigned long)tex->_height,
                                     (unsigned long)tex->_pixelFormat, tex->_iosurface, bgra);
-                    BOOL cleared = gIsWindowServer && rv_gpu_clear(tex, (float)cc.red, (float)cc.green,
-                                                                   (float)cc.blue, (float)cc.alpha);
 #ifdef MALUM_GPU_VULKAN
-                    if (!cleared) cleared = rv_vk_clear(self, tex, cc);
+                    if ((gIsWindowServer && rv_gpu_clear(tex, (float)cc.red, (float)cc.green, (float)cc.blue,
+                                                         (float)cc.alpha)) ||
+                        rv_vk_clear(self, tex, cc)) {
+#else
+                    if (gIsWindowServer &&
+                        rv_gpu_clear(tex, (float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha)) {
 #endif
-                    if (cleared) {
                         rv_cs_mark(tex->_contents, 0);
                     } else {
                         if (queuedClear) mfrp_desktop_barrier();
