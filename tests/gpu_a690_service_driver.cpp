@@ -466,13 +466,35 @@ bool faults_are_per_client() {
     return true;
 }
 
+/* The screen is imported like a surface, but it is never mapped with the CPU's caches on: the display's memory has
+ * one write-combined mapping already. */
+bool screen_is_write_combined() {
+    Fixture f;
+    uint32_t c = 0, h = 0, again = 0;
+    uint64_t iova = 0, iova2 = 0, size = 0;
+    CHECK(f.svc->open(c) == kOk);
+    g_surface_owner = c;
+    g_surface_id = kScreenSurface;
+    CHECK(f.svc->gem_import(c, kScreenSurface, h, iova, size) == kOk && size == 3 * kPage);
+    vm::BoInfo bi{};
+    CHECK(f.svc->gem_info(c, h, bi) == kOk && bi.flags == vm::kBoCpuWc);
+    CHECK(f.svc->gem_import(c, kScreenSurface, again, iova2, size) == kOk && again == h && iova2 == iova);
+    CHECK(g_surface_refs == 1);
+    CHECK(f.svc->gem_close(c, h) == kOk && g_surface_refs == 0);
+    f.svc->shutdown();
+    CHECK(g_mem_live == 0);
+    std::printf("PASS screen_is_write_combined\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
     const bool ok = params() && buffer_flags() && submit_wait_and_isolation() && close_is_deferred() &&
                     client_close_retires() && hang_stops_and_counts() && runs_out_cleanly() &&
                     retire_retried_until_idle() && watchdog_declares_hang() && reset_after_hang() &&
-                    one_process_cannot_take_all_slots() && clients_share_the_queue() && a_waiter_that_leaves() && faults_are_per_client();
+                    one_process_cannot_take_all_slots() && clients_share_the_queue() && a_waiter_that_leaves() && faults_are_per_client() &&
+                    screen_is_write_combined();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_service\n");
     return 0;

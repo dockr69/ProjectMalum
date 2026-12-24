@@ -38,7 +38,7 @@
 #define MVK_FUNCTIONS(F)                                                                                    \
     F(AllocateCommandBuffers) F(AllocateDescriptorSets) F(AllocateMemory) F(BeginCommandBuffer)             \
     F(BindBufferMemory) F(BindImageMemory) F(CmdBeginQuery) F(CmdBeginRendering) F(CmdBindDescriptorSets)   \
-    F(CmdBindIndexBuffer) F(CmdBindPipeline) F(CmdBindVertexBuffers2) F(CmdCopyBuffer) F(CmdCopyBufferToImage) \
+    F(CmdBindIndexBuffer) F(CmdBindPipeline) F(CmdBlitImage) F(CmdFillBuffer) F(CmdBindVertexBuffers2) F(CmdCopyBuffer) F(CmdCopyBufferToImage) \
     F(CmdCopyImageToBuffer) F(CmdDispatch) F(CmdDraw) F(CmdDrawIndexed) F(CmdEndQuery) F(CmdEndRendering)   \
     F(CmdPipelineBarrier2) F(CmdPushConstants) F(CmdResetQueryPool) F(CmdSetBlendConstants)                 \
     F(CmdSetCullMode) F(CmdSetDepthBias) F(CmdSetDepthBiasEnable) F(CmdSetDepthBounds)                      \
@@ -52,7 +52,7 @@
     F(DestroyCommandPool) F(DestroyDescriptorPool) F(DestroyDescriptorSetLayout) F(DestroyFence)            \
     F(DestroyImage) F(DestroyImageView) F(DestroyPipeline) F(DestroyPipelineLayout) F(DestroyQueryPool)     \
     F(EndCommandBuffer) F(FreeMemory) F(GetBufferMemoryRequirements) F(GetDeviceQueue)                      \
-    F(GetImageMemoryRequirements) F(GetPipelineCacheData) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit) F(ResetCommandPool) F(ResetDescriptorPool)                        \
+    F(GetImageMemoryRequirements) F(GetImageSubresourceLayout) F(GetPipelineCacheData) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit) F(ResetCommandPool) F(ResetDescriptorPool)                        \
     F(UpdateDescriptorSets) F(WaitForFences)
 /* clang-format on */
 struct mvk_functions {
@@ -74,6 +74,7 @@ struct mvk_gpu {
 extern struct mvk_gpu gpu;
 bool mvk_open(char *err, size_t err_size);
 bool mvk_format_supported(VkFormat f, VkFormatFeatureFlags2 needs);
+bool mvk_format_linear(VkFormat f, VkFormatFeatureFlags2 needs); /* the same for linear images */
 bool mvk_format_fetched(VkFormat f); /* as a vertex attribute */
 /* 0 and a message in err */
 int mvk_fail(char *err, size_t err_size, const char *format, ...) __attribute__((format(printf, 3, 4)));
@@ -124,6 +125,7 @@ struct mvk_bo {
     void *map;
     void *
         surface; /* the IOSurface it is the memory of; its CPU caches are cleaned around every job (mvk_run) */
+    uint32_t id; /* the surface's: two imports of one surface are two buffers with one memory */
 };
 uint32_t mvk_bo_create(uint64_t size);
 void mvk_bo_release(uint32_t handle); /* the memory stays until the passes that use it have run */
@@ -211,9 +213,15 @@ void mvk_barrier(VkCommandBuffer cb);
 /* --- mvk_surface.c (test/surface_host.c in the host's test) --------------- */
 extern const char *const mvk_surface_extensions[];
 extern const unsigned mvk_surface_extension_count;
+extern const VkExternalMemoryHandleTypeFlagBits mvk_surface_handle; /* what the surface's memory was imported as */
 /* Fills in buffer, memory, size and surface, which it retains. false: not possible, and nothing is left behind */
 bool mvk_surface_open(uint32_t id, VkBufferUsageFlags usage, struct mvk_bo *bo);
 void mvk_surface_close(void *surface);
+
+/* The screen's memory as a buffer of this size, not mapped: the CPU has its own mapping of it. */
+bool mvk_surface_screen(uint64_t size, VkBufferUsageFlags usage, struct mvk_bo *bo);
+uint32_t mvk_bo_screen(uint64_t size); /* mvk_device.c */
+void mvk_screen_close(void);           /* mvk_screen.c: gives the buffer back */
 
 /* --- mvk_format.c -------------------------------------------------------- */
 struct mvk_format {
@@ -242,10 +250,17 @@ struct mvk_image {
     VkBuffer buffer; /* its memory, which the mvk_use holds */
     uint64_t base;   /* what the offsets in 't' count from */
     bool written;    /* copied back at the end */
+    bool direct;     /* it is the memory itself: nothing to copy */
 };
 struct mvk_images {
     struct mvk_image *first;
     bool batched; /* sampled images may be the batch's, and stay for it */
+    /* memory the open pass draws into: a texture of it must not be the memory itself */
+    struct mvk_drawn {
+        VkBuffer buffer;
+        uint64_t lo, hi;
+    } drawn[MFRP_MAX_RTS];
+    unsigned ndrawn;
 };
 /* The image of 't', copied from its memory in 'copy' unless 'fill' is off. */
 struct mvk_image *mvk_image_get(struct mvk_images *l, struct mvk_use *u, VkCommandBuffer copy,
@@ -266,6 +281,10 @@ void mvk_use_rows(struct mvk_use *u, const struct mvk_image *i, const uint32_t *
 void mvk_images_drop(struct mvk_images *l); /* forgets them; the objects are the mvk_use's */
 VkSampler mvk_sampler(const struct mfcs_sampler *s, bool compare); /* compare: for sample_compare */
 struct mfcs_sampler mvk_inline_sampler(uint64_t bits);             /* AIR's packed constexpr sampler */
+
+/* A surface whose rows the GPU can use as they are is not copied: the image is a linear one on the surface's own
+ * memory (the switch 'direct'). */
+void mvk_direct_force(int on); /* for the tests; -1: as the switch says */
 
 /* --- mvk_batch.c ---------------------------------------------------------- */
 enum { MVK_MAX_SEGMENTS = 32, MVK_PASS_CBS = 2 * MVK_MAX_SEGMENTS };

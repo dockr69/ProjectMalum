@@ -18,8 +18,8 @@ enum { PENDING = 64, IMAGES = 192, DONE = 4 * PENDING, WRITTEN = 4 };
 /* x0, y0, x1, y1; empty: x0 >= x1 */
 struct mvk_kept {
     struct mvk_image img;
-    uint64_t lo, hi, size; /* the bytes of the buffer the image copies; the buffer's */
-    void *surface;
+    uint64_t lo, hi;  /* the bytes of the buffer the image copies */
+    uint32_t surface; /* the buffer's surface id, or 0 */
     bool live, target;
     bool open;              /* a target of the pass being encoded */
     uint32_t valid[4];      /* the image has what memory has, or newer */
@@ -35,8 +35,8 @@ struct pending {
     /* what a kernel writes; what passes write is in the kept images */
     struct {
         VkBuffer buffer;
-        void *surface;
-        uint64_t size, lo, hi;
+        uint32_t surface;
+        uint64_t lo, hi;
     } wrote[WRITTEN];
     uint32_t nwrote;
 };
@@ -95,11 +95,10 @@ static void join(uint32_t *to, const uint32_t *b) {
 }
 
 /* --- writing back -------------------------------------------------------- */
-/* Two imports of one surface are two buffers: surfaces of one size count as the same memory, all of it. */
-static bool overlaps(const struct mvk_kept *k, VkBuffer buffer, void *surface, uint64_t size, uint64_t lo,
-                     uint64_t hi) {
+/* Two imports of one surface are two buffers: with the same surface they count as the same memory, all of it. */
+static bool overlaps(const struct mvk_kept *k, VkBuffer buffer, uint32_t surface, uint64_t lo, uint64_t hi) {
     if (k->img.buffer == buffer) return lo < k->hi && k->lo < hi;
-    return surface && k->surface && k->size == size;
+    return surface && k->surface == surface;
 }
 /* The rows of a box that is written back, noted on whichever use holds the buffer: the flushes around the job see
  * all. */
@@ -226,14 +225,13 @@ static bool written(const struct mvk_bo *bo) {
     for (unsigned i = 0; i < IMAGES; i++) {
         const struct mvk_kept *k = &batch.image[i];
         if (k->live && k->target && (!empty(k->dirty) || !empty(k->open_dirty)) &&
-            overlaps(k, bo->buffer, bo->surface, bo->size, 0, bo->size))
+            overlaps(k, bo->buffer, bo->id, 0, bo->size))
             return true;
     }
     for (uint32_t i = 0; i < batch.count; i++)
         for (uint32_t w = 0; w < batch.pending[i].nwrote; w++)
             if (batch.pending[i].wrote[w].buffer == bo->buffer ||
-                (bo->surface && batch.pending[i].wrote[w].surface &&
-                 batch.pending[i].wrote[w].size == bo->size))
+                (bo->id && batch.pending[i].wrote[w].surface == bo->id))
                 return true;
     return false;
 }
@@ -283,8 +281,7 @@ static struct mvk_kept *keep(const struct mvk_image *img, uint64_t lo, uint64_t 
         *k = (struct mvk_kept){.img = *img,
                                .lo = lo,
                                .hi = hi,
-                               .size = bo->size,
-                               .surface = bo->surface,
+                               .surface = bo->id,
                                .live = true,
                                .target = target};
         k->img.next = NULL;
@@ -302,7 +299,7 @@ static struct mvk_kept *target_locked(struct mvk_images *list, struct mvk_use *u
     struct mvk_kept *found = NULL;
     for (unsigned i = 0; i < IMAGES; i++) {
         struct mvk_kept *k = &batch.image[i];
-        if (!k->live || !overlaps(k, bo.buffer, bo.surface, bo.size, lo, hi)) continue;
+        if (!k->live || !overlaps(k, bo.buffer, bo.id, lo, hi)) continue;
         if (k->target && k->img.buffer == bo.buffer && mvk_same_texture(&k->img.t, t) &&
             k->img.usage == usage) {
             found = k;
@@ -340,7 +337,7 @@ static void outdate(const struct mvk_kept *target) {
     for (unsigned i = 0; i < IMAGES; i++) {
         struct mvk_kept *k = &batch.image[i];
         if (k->live && !k->target &&
-            overlaps(k, target->img.buffer, target->surface, target->size, target->lo, target->hi))
+            overlaps(k, target->img.buffer, target->surface, target->lo, target->hi))
             k->live = false;
     }
 }
@@ -368,7 +365,8 @@ static uint64_t load(VkCommandBuffer copy, struct mvk_kept *k, const uint32_t *b
         for (unsigned i = 0; i < 4; i++)
             if (!empty(strip[i])) bytes += mvk_image_load(copy, &k->img, strip[i]);
     }
-    if (bytes && batch.current) mvk_use_rows(batch.current, &k->img, want, false); /* what the CPU wrote */
+    /* what the CPU wrote: copied into the image, or read where it is */
+    if ((bytes || k->img.direct) && batch.current) mvk_use_rows(batch.current, &k->img, want, false);
     MVK_COUNT(target_in, bytes);
     memcpy(v, want, 16);
     return bytes;
@@ -405,7 +403,7 @@ struct mvk_image *mvk_batch_sampled(VkCommandBuffer copy, const struct mfcs_text
     lock();
     for (unsigned i = 0; i < IMAGES; i++) {
         struct mvk_kept *k = &batch.image[i];
-        if (!k->live || !overlaps(k, bo->buffer, bo->surface, bo->size, lo, hi)) continue;
+        if (!k->live || !overlaps(k, bo->buffer, bo->id, lo, hi)) continue;
         if (k->target && reads_target(k, t, bo)) {
             const uint32_t all[4] = {0, 0, k->img.t.width, k->img.t.height};
             mvk_barrier(copy);
@@ -432,7 +430,7 @@ void mvk_batch_buffer_read(const struct mvk_bo *bo) {
     for (unsigned i = 0; i < IMAGES; i++) {
         const struct mvk_kept *k = &batch.image[i];
         if (k->live && k->target && !empty(k->dirty) &&
-            overlaps(k, bo->buffer, bo->surface, bo->size, 0, bo->size)) {
+            overlaps(k, bo->buffer, bo->id, 0, bo->size)) {
             submit(MVK_END_OTHER, NULL, NULL);
             break;
         }
@@ -466,13 +464,12 @@ void mvk_batch_wrote(const struct mvk_bo *bo, uint64_t lo, uint64_t hi) {
     lock();
     for (unsigned i = 0; i < IMAGES; i++) {
         struct mvk_kept *k = &batch.image[i];
-        if (k->live && !k->target && overlaps(k, bo->buffer, bo->surface, bo->size, lo, hi)) k->live = false;
+        if (k->live && !k->target && overlaps(k, bo->buffer, bo->id, lo, hi)) k->live = false;
     }
     struct pending *p = batch.count ? &batch.pending[batch.count - 1] : NULL;
     if (p && p->nwrote < WRITTEN) {
         p->wrote[p->nwrote].buffer = bo->buffer;
-        p->wrote[p->nwrote].surface = bo->surface;
-        p->wrote[p->nwrote].size = bo->size;
+        p->wrote[p->nwrote].surface = bo->id;
         p->wrote[p->nwrote].lo = lo;
         p->wrote[p->nwrote].hi = hi;
         p->nwrote++;
@@ -483,7 +480,7 @@ void mvk_batch_overwritten(const struct mvk_bo *bo, uint64_t lo, uint64_t hi) {
     lock();
     for (unsigned i = 0; i < IMAGES; i++) {
         struct mvk_kept *k = &batch.image[i];
-        if (!k->live || !overlaps(k, bo->buffer, bo->surface, bo->size, lo, hi)) continue;
+        if (!k->live || !overlaps(k, bo->buffer, bo->id, lo, hi)) continue;
         /* rare: kernels write their own textures, not targets */
         if (k->target && !empty(k->dirty)) submit(MVK_END_OTHER, NULL, NULL);
         k->live = false;

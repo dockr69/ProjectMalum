@@ -4,9 +4,11 @@
 #include "placement_new.hpp"
 
 #include "gpu_a690_queue.hpp"
+#include "gpu_a690_screen.hpp"
 #include "gpu_a690_service.hpp"
 #include "gpu_a690_uc.hpp"
 #include "malum_platform.hpp"
+#include "q8b_devtree.hpp"
 #include "q8b_thermal_kext.hpp"
 #include "request_memory.hpp"
 #include "vma2_kpi.hpp"
@@ -175,10 +177,46 @@ uint64_t surface_refused(uint32_t surface, const char *why) noexcept {
     return 0;
 }
 
+bool g_screen_wanted; /* boot-arg malum_gpu_screen=1: WindowServer may draw on the screen with the GPU */
+
+/* The firmware's framebuffer (/chosen/malum-fb) as one memory descriptor, made once; each open takes a reference and
+ * a wiring, which mem_free gives back. The CPU's caches need nothing: it is mapped write-combined everywhere. */
+uint64_t open_screen(uint64_t *size) noexcept {
+    char name[32]{};
+    kpi_proc_selfname(name, sizeof(name));
+    if (!a690screen::may_import(g_screen_wanted, kpi_kauth_getuid(), name))
+        return surface_refused(a690svc::kScreenSurface, "not for this process (boot-arg malum_gpu_screen)");
+    static IOMemoryDescriptor *md = nullptr;
+    static uint64_t md_bytes = 0;
+    if (!md) {
+        uint64_t reg[2] = {};
+        uint32_t stride = 0, width = 0, height = 0, depth = 0;
+        const char *node = "/chosen/malum-fb";
+        if (!q8b_devtree::read_property(node, "reg", reg, sizeof(reg)) ||
+            !q8b_devtree::read_property(node, "stride", &stride, 4u) ||
+            !q8b_devtree::read_property(node, "width", &width, 4u) ||
+            !q8b_devtree::read_property(node, "height", &height, 4u) ||
+            !q8b_devtree::read_property(node, "depth", &depth, 4u))
+            return surface_refused(a690svc::kScreenSurface, "no /chosen/malum-fb");
+        md_bytes = a690screen::bytes(reg[0], reg[1], width, height, stride, depth);
+        if (!md_bytes || md_bytes > a690vm::kMaxBoBytes)
+            return surface_refused(a690svc::kScreenSurface, "framebuffer layout");
+        md = kpi_IOMemoryDescriptor_withPhysicalAddress(reg[0], md_bytes, kIODirectionInOut);
+        if (!md) return surface_refused(a690svc::kScreenSurface, "no descriptor");
+        klog("[Q8B-GPU] screen %ux%u, stride %u: given to %s\n", width, height, stride, name);
+    }
+    if (kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess)
+        return surface_refused(a690svc::kScreenSurface, "not wired");
+    kpi_OSObject_retain(reinterpret_cast<const OSObject *>(md));
+    *size = md_bytes;
+    return reinterpret_cast<uint64_t>(md);
+}
+
 /* The surface's memory descriptor, wired and retained, so mem_free gives it back like one of ours. The lookup checks
  * that the task may use the surface. Dirty lines go out once; from then on the client orders the caches. */
 uint64_t open_surface(void *, uint32_t, uint32_t surface, uint64_t *size) noexcept {
     if (!g_call_task) return surface_refused(surface, "the caller is not the client's opener");
+    if (surface == a690svc::kScreenSurface) return open_screen(size);
     IOSurfaceRoot *root = surface_root();
     if (!root) return surface_refused(surface, "no IOSurfaceRoot");
     IOSurface *s = kpi_IOSurfaceRoot_lookupSurface(root, surface, g_call_task);
@@ -522,6 +560,9 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     int want_reset = 0, root_only = 0;
     (void)kpi_PE_parse_boot_argn("malum_gpu_recover", &want_reset, sizeof(want_reset));
     (void)kpi_PE_parse_boot_argn("malum_gpu_root", &root_only, sizeof(root_only));
+    int screen = 0;
+    (void)kpi_PE_parse_boot_argn("malum_gpu_screen", &screen, sizeof(screen));
+    g_screen_wanted = screen == 1;
     g_reset_wanted = want_reset == 1;
     g_root_only = root_only == 1;
     const bool cp_switch = want_cp == 1 && scm_gpu_aperture();

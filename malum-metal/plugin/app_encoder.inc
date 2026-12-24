@@ -102,6 +102,15 @@ static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mi
     }
 }
 
+#if defined(MALUM_GPU_VULKAN) && MALUM_CPU_COMPOSITOR
+static bool malum_screen_source(MalumV3DTexture *texture, struct mfcs_texture *mt) {
+    struct rv_mirror_set mir = {0};
+    rv_app_tex(mt, texture, &mir);
+    rv_mirror_free(&mir);
+    return mt->handle != 0;
+}
+#endif
+
 /* Attachment setup needs the full image pitch for locating stencil. */
 static void rv_app_shader_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mir) {
     rv_app_tex(mt, obj, mir);

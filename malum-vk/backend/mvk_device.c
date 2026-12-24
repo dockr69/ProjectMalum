@@ -141,6 +141,13 @@ bool mvk_format_supported(VkFormat f, VkFormatFeatureFlags2 needs) {
     return (p3.optimalTilingFeatures & needs) == needs;
 }
 
+bool mvk_format_linear(VkFormat f, VkFormatFeatureFlags2 needs) {
+    VkFormatProperties3 p3 = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 p = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &p3};
+    format_properties(pd, f, &p);
+    return (p3.linearTilingFeatures & needs) == needs;
+}
+
 bool mvk_format_fetched(VkFormat f) {
     VkFormatProperties2 p = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
     format_properties(pd, f, &p);
@@ -223,6 +230,15 @@ uint32_t mvk_bo_create(uint64_t size) {
         return 0;
     }
     memset(s->bo.map, 0, size); /* another process's data must not be seen, as from the V3D's kernel driver */
+    return enter(s);
+}
+uint32_t mvk_bo_screen(uint64_t size) {
+    if (!size || !mvk_open(NULL, 0)) return 0;
+    struct mvk_shared *s = calloc(1, sizeof *s);
+    if (!s || !mvk_surface_screen(size, usage, &s->bo)) {
+        free(s);
+        return 0;
+    }
     return enter(s);
 }
 uint32_t mvk_bo_import(uint32_t surface) {

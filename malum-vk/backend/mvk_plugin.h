@@ -26,6 +26,26 @@ struct mvk_plugin_copy {
 };
 bool mvk_plugin_copy(const struct mvk_plugin_copy *copy);
 
+/* The screen (the switch 'gpuscreen'): the finished picture is put there by the GPU, which needs the display's memory
+ * from the kernel (boot-arg malum_gpu_screen). */
+struct mvk_screen_picture {
+    uint32_t width, height, pitch; /* the screen's, BGRX */
+    uint32_t handle;               /* the picture's buffer */
+    uint64_t source;               /* the address of its first pixel */
+    uint32_t source_width, source_height, source_pitch;
+    uint32_t format;  /* MTLPixelFormatBGRA8Unorm or its sRGB twin, whose bytes are shown as they are */
+    uint32_t rect[4]; /* x, y, width, height on the screen: scaled when it is not the picture's size */
+    /* pixels put over that, w * h of them: the pointer, composed by the caller. w 0: none */
+    struct {
+        int32_t x, y;
+        uint32_t w, h;
+        const uint32_t *pixels;
+    } patch;
+};
+bool mvk_plugin_screen_on(void);
+/* false: nothing was written; the caller shows the picture itself */
+bool mvk_plugin_screen_present(const struct mvk_screen_picture *picture);
+
 /* What the plug-in does on the CPU, counted with the back end's work (mvk_stats.c). The time in ns, or 0 while the
  * counters are off: then there is nothing to measure. */
 uint64_t mvk_plugin_clock(void);
