@@ -28,6 +28,8 @@ int glapi_egl(const char *libEGL);
 /* the same with a CAMetalLayer as the window; interval 1 waits for the display, 0 does not */
 int glapi_egl_window(const char *libEGL, void *caMetalLayer, int interval);
 int glapi_swap(void);
+/* destroys the window surface and the display: the swapchain goes with them */
+void glapi_close(void);
 void glapi_surface_size(int *width, int *height);
 
 #ifndef GLAPI_IMPLEMENTATION

@@ -54,6 +54,18 @@ static void *egl_display, *egl_surface;
 static unsigned (*egl_swap)(void *, void *);
 static unsigned (*egl_query)(void *, void *, int, int *);
 
+static unsigned (*egl_current)(void *, void *, void *, void *);
+static unsigned (*egl_destroy)(void *, void *);
+static unsigned (*egl_terminate)(void *);
+
+void glapi_close(void) {
+    if (!egl_display) return;
+    egl_current(egl_display, 0, 0, 0);
+    if (egl_surface) egl_destroy(egl_display, egl_surface);
+    egl_terminate(egl_display);
+    egl_display = egl_surface = 0;
+}
+
 int glapi_swap(void) { return egl_surface && egl_swap(egl_display, egl_surface); }
 
 void glapi_surface_size(int *width, int *height) {
@@ -86,6 +98,8 @@ int glapi_egl_window(const char *path, void *layer, int interval) {
     EGL_SYM(unsigned, eglSwapInterval, (EGLDisplay, EGLint))
     EGL_SYM(unsigned, eglSwapBuffers, (void *, void *))
     EGL_SYM(unsigned, eglQuerySurface, (void *, void *, int, int *))
+    EGL_SYM(unsigned, eglDestroySurface, (void *, void *))
+    EGL_SYM(unsigned, eglTerminate, (void *))
     EGLDisplay (*get_display)(unsigned, void *, const intptr_t *) =
         (EGLDisplay(*)(unsigned, void *, const intptr_t *))eglGetProcAddress("eglGetPlatformDisplay");
     EGLDisplay display = get_display ? get_display(EGL_PLATFORM_SURFACELESS_MESA, 0, 0) : 0;
@@ -110,6 +124,9 @@ int glapi_egl_window(const char *path, void *layer, int interval) {
     egl_display = display;
     egl_swap = eglSwapBuffers;
     egl_query = eglQuerySurface;
+    egl_current = (unsigned (*)(void *, void *, void *, void *))eglMakeCurrent;
+    egl_destroy = eglDestroySurface;
+    egl_terminate = eglTerminate;
     if (layer) eglSwapInterval(display, interval);
     return load((get_proc)eglGetProcAddress);
 }

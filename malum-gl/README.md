@@ -10,7 +10,8 @@ Build: `build_gl_macos.sh` (add `--host-test` to run it on this Mac over Lavapip
   Zink's Metal surface, and Mesa's Metal WSI for Turnip.
 - `0002-wsi-metal-iosurface-swapchain.patch`: zero-copy presentation, below.
 - `test/glprobe`: fixed pictures checked by read-back, through OpenGL.framework (`cgl`) or EGL.
-- `test/glwindow`: moving picture in a window, frame times, pixel check, `--resize`, `--expect-surfaces`.
+- `test/glwindow`: moving picture in a window, frame times, pixel check, `--resize`, `--expect-surfaces`,
+  time per stage, at most 19 s a run (`--seconds`, `--no-check`).
 
 ## Presentation
 

@@ -105,3 +105,4 @@ export LIBGL_ALWAYS_SOFTWARE=1 MESA_LOADER_DRIVER_OVERRIDE=zink
 "$OUT/glwindow" "$OUT/libEGL.dylib" --size 1280x720 --frames 240 --resize --expect-surfaces
 MALUM_WSI_COPY=1 "$OUT/glwindow" "$OUT/libEGL.dylib" --size 1280x720 --frames 120
 "$OUT/glwindow" "$OUT/libEGL.dylib" --size 643x361 --frames 120 --interval 0 --expect-surfaces
+"$OUT/glwindow" "$OUT/libEGL.dylib" --size 640x360 --frames 100000 --seconds 4 --interval 0 --no-check
