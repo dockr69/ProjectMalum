@@ -147,7 +147,7 @@ SOURCES_Q8B = ["kext_runtime.cpp", "osmetaclass_lock.cpp", "nvme_core.cpp", "nvm
                "q8b_usb_host.cpp", "usb_host_q8b.cpp", "xhci_rp1.cpp", "usb_storage_rp1.cpp",
                "mt7925_bt_fw.cpp", "mt7925_bt.cpp", "mt7925_bt_usb.cpp", "boot_device_q8b.cpp", "shutdown_q8b.cpp",
                "bt_port_q8b.cpp",
-               "mt7925_core.cpp", "q8b_wifi_probe.cpp", "malum_q8b_entry.cpp"]
+               "mt7925_core.cpp", "mt7925_dma.cpp", "mt7925_mcu.cpp", "q8b_wifi_probe.cpp", "malum_q8b_entry.cpp"]
 TARGET_SOURCES = {"pi5": SOURCES, "q8b": SOURCES_Q8B}
 ENTRY_SYMBOL = {"pi5": "malum_pi5_before_find_bsd_root", "q8b": "malum_q8b_before_find_bsd_root"}
 

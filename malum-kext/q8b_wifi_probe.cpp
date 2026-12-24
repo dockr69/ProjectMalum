@@ -2,7 +2,7 @@
  * access, and each one checks what the next relies on. */
 #include "q8b_wifi_probe.hpp"
 
-#include "mt7925_core.hpp"
+#include "mt7925_mcu.hpp"
 #include "q8b_pcie.hpp"
 #include "vma2_kpi.hpp"
 
@@ -17,7 +17,11 @@ constexpr uint32_t kMemoryDecode = 1u << 1;
 constexpr uint32_t kBarMax = 0x400000u;
 constexpr uint32_t kLogDrainMs = 20; /* lets the serial line go out before an access that may never return */
 
-MmioRegion g_gcc, g_root, g_config, g_bar;
+MmioRegion g_gcc, g_root, g_config, g_bar, g_pool;
+
+constexpr uint32_t kIntxDisable = 1u << 10;
+constexpr size_t kFirmwareMax = 4u << 20;
+constexpr int kLastLevel = 8;
 
 void step(const char *what) noexcept {
     klog("[Q8B-WIFI] next: %s\n", what);
@@ -105,6 +109,128 @@ bool path_ready(uint64_t bar0) noexcept {
     return true;
 }
 
+bool stage(const char *what, mt::Err e) noexcept {
+    klog("[Q8B-WIFI] %s: %s\n", what, mt::err_name(e));
+    return e == mt::Err::kOk;
+}
+
+/* What the engine and the chip show after a stage that did not work. */
+void dump(const mt::Dev &dev) noexcept {
+    klog("[Q8B-WIFI] GLO_CFG 0x%08x HOST_INT_STA 0x%08x CONN_ON_MISC 0x%08x\n", g_bar.rd32(mt::kGloCfg),
+         g_bar.rd32(0xd4200u), g_bar.rd32(0xe00f0u));
+    const mt::Ring *const rings[] = {&dev.wm, &dev.fwdl, &dev.rx_mcu};
+    const char *const names[] = {"command", "download", "event"};
+    for (int i = 0; i < 3; ++i)
+        klog("[Q8B-WIFI] %s ring: base 0x%08x cpu %u dma %u, mine %u\n", names[i], g_bar.rd32(rings[i]->regs),
+             g_bar.rd32(rings[i]->regs + 8), g_bar.rd32(rings[i]->regs + 12), rings[i]->index);
+}
+
+/* The loader's DMA memory, mapped uncached. Lines UEFI left dirty are written back before the card sees it. */
+bool pool_ready(mt::Pool &pool) noexcept {
+    uint64_t at = 0;
+    if (!q8b_devtree::read_property("/chosen/malum-wifi", "dma", &at, sizeof(at)) || !at ||
+        at + mt::kPoolBytes > (1ull << 32)) {
+        klog("[Q8B-WIFI] no DMA memory below 4 GiB from the loader (/chosen/malum-wifi dma 0x%llx)\n", at);
+        return false;
+    }
+    klog("[Q8B-WIFI] next: map %u KiB of DMA memory at 0x%llx\n", mt::kPoolBytes >> 10, at);
+    kpi_IOSleep(kLogDrainMs);
+    if (!g_pool.map(at, mt::kPoolBytes)) return false;
+    cpu_cache_clean_inv(const_cast<uint8_t *>(g_pool.raw()), mt::kPoolBytes);
+    pool = {reinterpret_cast<volatile uint32_t *>(g_pool.raw()), at, mt::kPoolBytes};
+    return true;
+}
+
+struct Firmware {
+    const uint8_t *patch, *ram;
+    size_t patch_size, ram_size;
+};
+bool firmware(Firmware &fw) noexcept {
+    uint64_t reg[4] = {};
+    if (!q8b_devtree::read_property("/chosen/malum-wifi-fw", "reg", reg, sizeof(reg))) {
+        klog("[Q8B-WIFI] no /chosen/malum-wifi-fw (bundle built without --wifi-fw?)\n");
+        return false;
+    }
+    fw = {reinterpret_cast<const uint8_t *>(kpi_ml_static_ptovirt(reg[0])),
+          reinterpret_cast<const uint8_t *>(kpi_ml_static_ptovirt(reg[2])), static_cast<size_t>(reg[1]),
+          static_cast<size_t>(reg[3])};
+    if (!fw.patch || !fw.ram || !fw.patch_size || !fw.ram_size || fw.patch_size > kFirmwareMax ||
+        fw.ram_size > kFirmwareMax) {
+        klog("[Q8B-WIFI] /chosen/malum-wifi-fw: bad range\n");
+        return false;
+    }
+    klog("[Q8B-WIFI] firmware: patch %lu bytes, RAM code %lu bytes\n", static_cast<unsigned long>(fw.patch_size),
+         static_cast<unsigned long>(fw.ram_size));
+    return true;
+}
+
+/* Levels 4 and up, with bus mastering on. */
+void dma_levels(int mode, mt::Dev &dev) noexcept {
+    step("set up the DMA rings and start WFDMA");
+    if (!stage("WFDMA", mt::dma_start(dev))) return dump(dev);
+    klog("[Q8B-WIFI] GLO_CFG 0x%08x, rings at 0x%llx\n", g_bar.rd32(mt::kGloCfg), dev.pool.pa);
+    if (mode < 5) return;
+
+    step("first MCU command: patch semaphore");
+    uint8_t status = 0;
+    mt::Err e = mt::patch_semaphore(dev, mt::kSemGet, status);
+    klog("[Q8B-WIFI] patch semaphore get: %s, answer %u\n", mt::err_name(e), status);
+    if (e != mt::Err::kOk) return dump(dev);
+    if (status == mt::kSemGranted) {
+        e = mt::patch_semaphore(dev, mt::kSemRelease, status);
+        klog("[Q8B-WIFI] patch semaphore release: %s, answer %u\n", mt::err_name(e), status);
+        if (e != mt::Err::kOk) return dump(dev);
+    }
+    if (mode < 6) return;
+
+    Firmware fw;
+    if (!firmware(fw)) return;
+    step("download the ROM patch");
+    if (!stage("patch", mt::load_patch(dev, fw.patch, fw.patch_size))) return dump(dev);
+    if (mode < 7) return;
+
+    step("download the RAM code and start it");
+    if (!stage("firmware", mt::load_ram(dev, fw.ram, fw.ram_size))) return dump(dev);
+    klog("[Q8B-WIFI] CONN_ON_MISC 0x%08x\n", g_bar.rd32(0xe00f0u));
+    if (mode < 8) return;
+
+    step("ask the firmware for the capabilities");
+    mt::Capability cap;
+    if (!stage("capabilities", mt::read_capability(dev, cap))) return dump(dev);
+    klog("[Q8B-WIFI] MAC %02x:%02x:%02x:%02x:%02x:%02x (%s)\n", cap.mac[0], cap.mac[1], cap.mac[2], cap.mac[3],
+         cap.mac[4], cap.mac[5], cap.has_mac ? "from the firmware" : "not reported");
+    klog("[Q8B-WIFI] %u spatial streams, 5 GHz %u, 6 GHz %u, max width code %u, HE %u, EHT %u, chip cap 0x%llx\n",
+         cap.nss, cap.has_5ghz, cap.has_6ghz, cap.max_bw, cap.he, cap.eht, cap.chip_cap);
+}
+
+/* Levels 3 and up: subsystem reset, then DMA between bus mastering on and off again. */
+void bring_up(int mode, mt::Io io) noexcept {
+    io.note = nullptr; /* BAR0 is proven; a line before each stage is enough */
+    step("WFSYS reset");
+    if (!stage("WFSYS reset", mt::wfsys_reset(io))) return;
+    step("ownership handshake again");
+    if (!stage("firmware own", mt::firmware_own(io)) || !stage("driver own", mt::driver_own(io))) return;
+    if (mode < 4) return;
+
+    mt::Dev dev{};
+    dev.io = io;
+    if (!pool_ready(dev.pool)) return;
+    const uint32_t root = g_root.rd32(pcie::kCommand) & 0xffffu, card = g_config.rd32(pcie::kCommand) & 0xffffu;
+    step("let the root port and the card master the bus");
+    g_root.wr32(pcie::kCommand, root | pcie::kBusMaster);
+    g_config.wr32(pcie::kCommand, card | pcie::kBusMaster | kIntxDisable);
+    klog("[Q8B-WIFI] command: root port 0x%04x -> 0x%04x, card 0x%04x -> 0x%04x\n", root,
+         g_root.rd32(pcie::kCommand) & 0xffffu, card, g_config.rd32(pcie::kCommand) & 0xffffu);
+
+    dma_levels(mode, dev);
+
+    /* nothing polls after the probe, and a later system must not find this memory written to */
+    step("stop WFDMA and bus mastering");
+    (void)stage("WFDMA stop", mt::dma_stop(io));
+    g_config.wr32(pcie::kCommand, (card | kIntxDisable) & ~pcie::kBusMaster);
+    g_root.wr32(pcie::kCommand, root);
+}
+
 void probe(int mode) noexcept {
     uint64_t reg[2] = {};
     if (!q8b_devtree::read_property("/chosen/malum-wifi", "reg", reg, sizeof(reg)) || !reg[0]) {
@@ -131,7 +257,7 @@ void probe(int mode) noexcept {
          lpctl & mt::kOwnSync ? "firmware" : "host", misc, mt::err_name(e));
     if (e != mt::Err::kOk) return;
 
-    if (mode == 2) {
+    if (mode >= 2) {
         e = mt::firmware_own(io);
         klog("[Q8B-WIFI] firmware own: %s\n", mt::err_name(e));
         if (e != mt::Err::kOk) return;
@@ -143,13 +269,14 @@ void probe(int mode) noexcept {
     mt::Chip chip;
     e = mt::read_chip(io, chip);
     klog("[Q8B-WIFI] chip ID 0x%08x revision 0x%08x: %s\n", chip.id, chip.rev, mt::err_name(e));
+    if (e == mt::Err::kOk && mode >= 3) bring_up(mode, io);
 }
 
 } // namespace
 
 void run_if_requested() noexcept {
     int mode = 0;
-    if (!kpi_PE_parse_boot_argn("malum_wifi_probe", &mode, sizeof(mode)) || (mode != 1 && mode != 2)) return;
+    if (!kpi_PE_parse_boot_argn("malum_wifi_probe", &mode, sizeof(mode)) || mode < 1 || mode > kLastLevel) return;
     if (!pcie::on_board()) {
         klog("[Q8B-WIFI] not an SC8280XP: probe skipped\n");
         return;
