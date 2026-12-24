@@ -38,7 +38,7 @@
 #define MVK_FUNCTIONS(F)                                                                                    \
     F(AllocateCommandBuffers) F(AllocateDescriptorSets) F(AllocateMemory) F(BeginCommandBuffer)             \
     F(BindBufferMemory) F(BindImageMemory) F(CmdBeginQuery) F(CmdBeginRendering) F(CmdBindDescriptorSets)   \
-    F(CmdBindIndexBuffer) F(CmdBindPipeline) F(CmdBindVertexBuffers2) F(CmdCopyBuffer) F(CmdCopyBufferToImage) \
+    F(CmdBindIndexBuffer) F(CmdBindPipeline) F(CmdBlitImage) F(CmdFillBuffer) F(CmdBindVertexBuffers2) F(CmdCopyBuffer) F(CmdCopyBufferToImage) \
     F(CmdCopyImageToBuffer) F(CmdDispatch) F(CmdDraw) F(CmdDrawIndexed) F(CmdEndQuery) F(CmdEndRendering)   \
     F(CmdPipelineBarrier2) F(CmdPushConstants) F(CmdResetQueryPool) F(CmdSetBlendConstants)                 \
     F(CmdSetCullMode) F(CmdSetDepthBias) F(CmdSetDepthBiasEnable) F(CmdSetDepthBounds)                      \
@@ -217,6 +217,11 @@ extern const VkExternalMemoryHandleTypeFlagBits mvk_surface_handle; /* what the 
 /* Fills in buffer, memory, size and surface, which it retains. false: not possible, and nothing is left behind */
 bool mvk_surface_open(uint32_t id, VkBufferUsageFlags usage, struct mvk_bo *bo);
 void mvk_surface_close(void *surface);
+
+/* The screen's memory as a buffer of this size, not mapped: the CPU has its own mapping of it. */
+bool mvk_surface_screen(uint64_t size, VkBufferUsageFlags usage, struct mvk_bo *bo);
+uint32_t mvk_bo_screen(uint64_t size); /* mvk_device.c */
+void mvk_screen_close(void);           /* mvk_screen.c: gives the buffer back */
 
 /* --- mvk_format.c -------------------------------------------------------- */
 struct mvk_format {

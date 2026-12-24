@@ -34,6 +34,19 @@ bool mvk_surface_open(uint32_t id, VkBufferUsageFlags usage, struct mvk_bo *bo) 
 }
 
 static IOSurfaceRef made;
+static const uint32_t *screen;
+const uint32_t *test_screen_memory(void) {
+    return screen;
+}
+/* The screen of the host's test: a surface of this many bytes, which the checks read. */
+bool mvk_surface_screen(uint64_t size, VkBufferUsageFlags usage, struct mvk_bo *bo) {
+    extern uint32_t test_surface(uint32_t width, uint32_t height);
+    const uint32_t id = test_surface((uint32_t)(size / 4), 1);
+    if (!id || !mvk_surface_open(id, usage, bo)) return false;
+    screen = bo->map = IOSurfaceGetBaseAddress(bo->surface);
+    bo->size = size;
+    return true;
+}
 uint32_t test_surface(uint32_t width, uint32_t height) {
     int32_t v[] = {(int32_t)width, (int32_t)height, 4, (int32_t)width * 4};
     const void *keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,
