@@ -13,21 +13,27 @@ default virt_base maps the kernel to its link address 0xfffffe0007004000). Each 
   next              boot_args (4 KiB)
   next              ramdisk (optional)
   next              GPU firmware: SQE, then GMU (optional; /chosen/malum-gpu-fw)
+  next              Bluetooth firmware (optional; /chosen/malum-bt-fw)
   next              DeviceTree (optional; q8b_dt.py)
   top_of_kernel     end + 64 KiB, rounded up to 4 MiB
 """
 from __future__ import annotations
 
 import argparse
+import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
 # DeviceTree factory (q8b_dt.build_dt bound to a stock DT and profile): (tc_offset, tc_size, rd_offset, rd_size,
-# gpu_fw) -> (blob, [(kind, width, offset, addend)]); gpu_fw is (sqe_offset, sqe_size, gmu_offset, gmu_size) or None
+# gpu_fw) -> (blob, [(kind, width, offset, addend)]); gpu_fw is (sqe_offset, sqe_size, gmu_offset, gmu_size) or None.
+# With Bluetooth firmware it also gets bt_fw=(offset, size, file name).
 GpuFwPlace = tuple[int, int, int, int]
-DtFactory = Callable[[int, int, int, int, GpuFwPlace | None], tuple[bytes, list[tuple[int, int, int, int]]]]
+BtFwPlace = tuple[int, int, str]
+DtFactory = Callable[..., tuple[bytes, list[tuple[int, int, int, int]]]]
+BT_FW_NAME = re.compile(r"BT_RAM_CODE_MT7925_1_[0-9a-f]{1,2}_hdr\.bin")
+BT_FW_MAX = 4 << 20  # mt7925_bt.hpp kMaxFirmwareSize
 
 ABI_VERSION = 10
 BUNDLE_MAGIC = 0x4238514D
@@ -257,6 +263,22 @@ def check_gpu_fw(sqe: bytes, gmu: bytes) -> None:
         raise ValueError(f"GMU firmware is {len(gmu)} bytes; it has to hold at least one 16-byte block header")
 
 
+def check_bt_fw(name: str, image: bytes) -> None:
+    """The kext asks for the image by its linux-firmware name; header, section maps and payloads must be whole."""
+    if not BT_FW_NAME.fullmatch(name):
+        raise ValueError(f"Bluetooth firmware is named {name}; expected linux-firmware's {BT_FW_NAME.pattern}")
+    if not 96 <= len(image) <= BT_FW_MAX:
+        raise ValueError(f"Bluetooth firmware is {len(image)} bytes; expected 96 to {BT_FW_MAX}")
+    sections = struct.unpack_from("<I", image, 44)[0]
+    if not sections or 96 + 64 * sections > len(image):
+        raise ValueError(f"Bluetooth firmware names {sections} sections, which do not fit")
+    for i in range(sections):
+        offset = struct.unpack_from("<I", image, 96 + 64 * i + 4)[0]
+        size = struct.unpack_from("<I", image, 96 + 64 * i + 16)[0]
+        if offset > len(image) or size > len(image) - offset:
+            raise ValueError(f"Bluetooth firmware section {i} reaches past the end of the file")
+
+
 def rtc_page() -> bytes:
     """The console page with a PL031's registers at RTC_PAGE_OFFSET, in plain RAM: the loader writes the time to its
     data register, and XNU reads it once at boot. Enabled, and with the PrimeCell identification."""
@@ -272,7 +294,8 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
           trustcache: bytes = b"", ramdisk: bytes = b"", devicetree: DtFactory | None = None,
           console_page: bool = False, watchdog: str = "none", cpu_aff_shift: int = 0,
           gic_relay: str = "off", pcie_smmu: str = "none", usb_gadget: UsbGadget | None = None,
-          gpu_fw: tuple[bytes, bytes] | None = None, rtc_time: int | None = None) -> bytes:
+          gpu_fw: tuple[bytes, bytes] | None = None, rtc_time: int | None = None,
+          bt_fw: tuple[str, bytes] | None = None) -> bytes:
     """rtc_time: put a PL031 stand-in into the console page; this time counts if the firmware's clock is earlier."""
     file_bytes, mem_bytes = elf_load_extent(el2_elf)
     psmmu_mode, psmmu_base = parse_pcie_smmu(pcie_smmu)
@@ -298,12 +321,18 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
         gmu_offset = align_up(fw_end + len(sqe), page)
         fw_place = (fw_end, len(sqe), gmu_offset, len(gmu))
         fw_end = align_up(gmu_offset + len(gmu), page)
+    bt_place: BtFwPlace | None = None
+    if bt_fw is not None:
+        check_bt_fw(*bt_fw)
+        bt_place = (fw_end, len(bt_fw[1]), bt_fw[0])
+        fw_end = align_up(fw_end + len(bt_fw[1]), page)
     dt_offset = fw_end
-    dt_blob, dt_fixups = (devicetree(0, len(trustcache), rd_offset, len(ramdisk), fw_place) if devicetree
+    extra = {"bt_fw": bt_place} if bt_place else {}
+    dt_blob, dt_fixups = (devicetree(0, len(trustcache), rd_offset, len(ramdisk), fw_place, **extra) if devicetree
                           else (b"", []))
     top = align_up(dt_offset + len(dt_blob) + 0x10000, 0x400000)
     if top > mem_size:
-        raise ValueError("kernel, boot_args, ramdisk, GPU firmware and DeviceTree do not fit in mem_size")
+        raise ValueError("kernel, boot_args, ramdisk, firmware and DeviceTree do not fit in mem_size")
     ba, ba_fixups = boot_args(virt_base=virt_base, mem_size=mem_size, top_of_kernel_offset=top,
                               dt_va=virt_base + dt_offset if dt_blob else 0, dt_size=len(dt_blob),
                               cmdline=cmdline, segment=2)
@@ -322,6 +351,8 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
     if gpu_fw is not None and fw_place is not None:
         segments.append(Segment(SEG_MANAGED, gpu_fw[0], align_up(len(gpu_fw[0]), page), fw_place[0]))
         segments.append(Segment(SEG_MANAGED, gpu_fw[1], align_up(len(gpu_fw[1]), page), fw_place[2]))
+    if bt_fw is not None and bt_place is not None:
+        segments.append(Segment(SEG_MANAGED, bt_fw[1], align_up(len(bt_fw[1]), page), bt_place[0]))
     if dt_blob:
         segments.append(Segment(SEG_MANAGED, dt_blob, align_up(len(dt_blob), page), dt_offset))
         fixups += [Fixup(kind, len(segments) - 1, width, off, addend) for kind, width, off, addend in dt_fixups]

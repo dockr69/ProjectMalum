@@ -140,7 +140,8 @@ ROOT_MATCH_SYSTEM = (b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</
 def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offset: int, tc_size: int,
              cpus: int = 1, rd_offset: int = 0, rd_size: int = 0, random_seed: bytes | None = None,
              usb_gadget: qb.UsbGadget | None = None, root_matching: bool = False,
-             gpu_fw: qb.GpuFwPlace | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
+             gpu_fw: qb.GpuFwPlace | None = None,
+             bt_fw: qb.BtFwPlace | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
     """Returns the serialized DT and its fixups as (kind, width, offset_in_blob, addend). root_matching: boot
     from the APFS System-role volume (ROOT_MATCH_SYSTEM)."""
     p = PROFILES[profile]
@@ -207,6 +208,13 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
         fw = _add_node(dt, "/device-tree/chosen", "malum-gpu-fw")
         dt.set(fw, "reg", struct.pack("<4Q", fx.u64(qb.FIX_PHYS, sqe_offset), sqe_size,
                                       fx.u64(qb.FIX_PHYS, gmu_offset), gmu_size))
+
+    # MT7925 Bluetooth firmware, placed as the GPU's: <phys size> and the file's name. Absent: none.
+    if bt_fw is not None:
+        offset, size, name = bt_fw
+        bt = _add_node(dt, "/device-tree/chosen", "malum-bt-fw")
+        dt.set(bt, "reg", struct.pack("<2Q", fx.u64(qb.FIX_PHYS, offset), size))
+        dt.set(bt, "file", name.encode().ljust(64, b"\0"))
 
     # USB gadget (ABI 6): the controller the kext runs under IOUSBDeviceFamily, and whether its stream reaches
     # memory untranslated after the EL2 stub (the loader's apps_smmu check, fixup 12). Absent: no gadget.

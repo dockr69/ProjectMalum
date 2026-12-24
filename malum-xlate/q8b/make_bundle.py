@@ -72,7 +72,8 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
                 random_seed: bytes | None = None, pauth_off: bool = True, watchdog: str | None = None,
                 cpus: int = 1, gic_relay: str | None = None, pcie_smmu: str | None = None,
                 kext: Callable[[bytes], bytes] | None = None, usb_gadget: str = "none", root_dev: str = "",
-                extra_args: str = "", gpu_fw: tuple[bytes, bytes] | None = None) -> bytes:
+                extra_args: str = "", gpu_fw: tuple[bytes, bytes] | None = None,
+                bt_fw: tuple[str, bytes] | None = None) -> bytes:
     """console: "relay" (XNU serial_putc -> HVC -> stub console) or "pl011" (XNU drives QEMU's PL011).
     pauth_off: clear SCTLR_EL1.EnI*/EnD* (needed on PAuth cores such as the Q8B's; RES0 on Cortex-A76).
     cpus: CPUs in the DT and in boot-args cpus=; above 1 the stub relays PSCI CPU_ON (Stage 2).
@@ -84,7 +85,8 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
     and the loader's apps_smmu check of its stream).
     root_dev: "" (XNU waits for a root device), "system" (the APFS System-role volume, /chosen/root-matching) or
     a BSD name such as disk0s3 (rd=). extra_args: more boot-args, e.g. -s for the first single-user boot.
-    gpu_fw: (a660_sqe.fw, a660_gmu.bin) contents for /chosen/malum-gpu-fw (read_gpu_fw); never committed."""
+    gpu_fw: (a660_sqe.fw, a660_gmu.bin) contents for /chosen/malum-gpu-fw (read_gpu_fw); never committed.
+    bt_fw: (file name, contents) of the MT7925 Bluetooth patch for /chosen/malum-bt-fw (read_bt_fw)."""
     gadget = qb.parse_usb_gadget(usb_gadget)
     relay = GIC_RELAY[profile] if gic_relay is None else gic_relay
     if relay != "off":
@@ -106,11 +108,12 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
     if console == "relay":
         q8b_kernel.patch_console_relay(img)
 
-    def dt(tc_offset: int, tc_size: int, rd_offset: int, rd_size: int, fw: qb.GpuFwPlace | None = None):
+    def dt(tc_offset: int, tc_size: int, rd_offset: int, rd_size: int, fw: qb.GpuFwPlace | None = None,
+           bt_fw: qb.BtFwPlace | None = None):
         return q8b_dt.build_dt(stock_dt, profile, console=console, mem_size=mem_size, tc_offset=tc_offset,
                                tc_size=tc_size, cpus=cpus, rd_offset=rd_offset, rd_size=rd_size,
                                random_seed=random_seed, usb_gadget=gadget, root_matching=root_dev == "system",
-                               gpu_fw=fw)
+                               gpu_fw=fw, bt_fw=bt_fw)
 
     return qb.build(el2_elf=el2_elf, el2_bin=el2_bin, kernel=bytes(img), entry_offset=ENTRY_OFFSET,
                     console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=f"{cmdline} cpus={cpus}",
@@ -118,7 +121,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
                     devicetree=dt, console_page=console == "relay",
                     watchdog=STUB_WATCHDOG[profile] if watchdog is None else watchdog, gic_relay=relay,
                     pcie_smmu=STUB_PCIE_SMMU[profile] if pcie_smmu is None else pcie_smmu, usb_gadget=gadget,
-                    gpu_fw=gpu_fw, rtc_time=int(time.time()) if q8b_dt.PROFILES[profile].rtc_pa is None else None)
+                    gpu_fw=gpu_fw, bt_fw=bt_fw, rtc_time=int(time.time()) if q8b_dt.PROFILES[profile].rtc_pa is None else None)
 
 
 GPU_FW_FILES = ("a660_sqe.fw", "a660_gmu.bin")  # upstream's A690 entry (a6xx_catalog.c); linux-firmware qcom/
@@ -131,6 +134,14 @@ def read_gpu_fw(directory: Path) -> tuple[bytes, bytes]:
         raise SystemExit(f"--gpu-fw {directory}: missing {', '.join(missing)}")
     sqe, gmu = ((directory / n).read_bytes() for n in GPU_FW_FILES)
     return sqe, gmu
+
+
+def read_bt_fw(path: Path) -> tuple[str, bytes]:
+    """The user's copy of linux-firmware's mediatek/mt7925/BT_RAM_CODE_MT7925_1_<n>_hdr.bin (MediaTek licence:
+    never in the repository)."""
+    if not path.is_file():
+        raise SystemExit(f"--bt-fw {path}: no such file")
+    return path.name, path.read_bytes()
 
 
 def main() -> None:
@@ -170,6 +181,8 @@ def main() -> None:
     ap.add_argument("--kc-ref", type=Path, help="kernel for the kext's KPI addresses (default: --kernel)")
     ap.add_argument("--gpu-fw", type=Path, metavar="DIR",
                     help="directory with a660_sqe.fw and a660_gmu.bin for /chosen/malum-gpu-fw (not committed)")
+    ap.add_argument("--bt-fw", type=Path, metavar="FILE",
+                    help="BT_RAM_CODE_MT7925_1_1_hdr.bin for /chosen/malum-bt-fw (not committed)")
     ap.add_argument("-o", "--output", type=Path, required=True)
     args = ap.parse_args()
     blob = make_bundle(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
@@ -183,7 +196,8 @@ def main() -> None:
                        kext=(lambda k: inject_q8b_kext(k, args.kc_ref or args.kernel)) if args.kext else None,
                        watchdog=None if args.watchdog is None else
                        "none" if args.watchdog == "none" else f"{args.watchdog}:{APSS_WDT:#x}",
-                       gpu_fw=read_gpu_fw(args.gpu_fw) if args.gpu_fw else None)
+                       gpu_fw=read_gpu_fw(args.gpu_fw) if args.gpu_fw else None,
+                       bt_fw=read_bt_fw(args.bt_fw) if args.bt_fw else None)
     tmp = args.output.with_name(args.output.name + ".tmp")
     tmp.write_bytes(blob)
     tmp.replace(args.output)
