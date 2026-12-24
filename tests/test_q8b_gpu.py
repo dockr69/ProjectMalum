@@ -256,6 +256,30 @@ class TestGpucc(unittest.TestCase):
 
 
 
+class TestDdrVote(unittest.TestCase):
+    """q8b_ddr_vote: nothing by default, reading only at level 1, the RPMh request at level 2."""
+
+    def test_scenarios(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_ddr"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, TESTS / "gpu_ddr_driver.cpp", KEXT / "q8b_ddr_vote.cpp", "-o", exe],
+                           check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
+
+    def test_freestanding(self) -> None:
+        cxx = shutil.which("clang++")
+        if not cxx:
+            self.skipTest("no clang++")
+        subprocess.run([cxx, "-std=c++20", "-ffreestanding", "-fno-exceptions", "-fno-rtti", "-Wall", "-Wextra",
+                        "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "q8b_ddr_vote.cpp"], check=True)
+
+
 class TestGpuSpike(unittest.TestCase):
     """P2 spike orchestration (gpu_spike): gates, firmware checks, step order, bounded failures."""
 
