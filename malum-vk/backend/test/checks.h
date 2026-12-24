@@ -13,3 +13,4 @@ bool step(struct mfrp_pipeline *pl, uint32_t target, uint32_t vertices, uint32_t
           struct mfrp_ticket *ticket);
 uint32_t colour(float r, float g, float b); /* the four vertices of v_plain */
 void checks_batch(void);
+void checks_frame(void); /* checks_frame.c */

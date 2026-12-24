@@ -13,7 +13,7 @@
 #include "mvk.h"
 #include <dlfcn.h>
 
-enum { PENDING = 16, IMAGES = 64, DONE = 4 * PENDING, WRITTEN = 4 };
+enum { PENDING = 64, IMAGES = 192, DONE = 4 * PENDING, WRITTEN = 4 };
 
 /* x0, y0, x1, y1; empty: x0 >= x1 */
 struct mvk_kept {
@@ -21,6 +21,7 @@ struct mvk_kept {
     uint64_t lo, hi, size; /* the bytes of the buffer the image copies; the buffer's */
     void *surface;
     bool live, target;
+    bool open;              /* a target of the pass being encoded */
     uint32_t valid[4];      /* the image has what memory has, or newer */
     uint32_t dirty[4];      /* newer than memory, from passes that have ended */
     uint32_t open_dirty[4]; /* from earlier segments of the pass being encoded */
@@ -312,11 +313,15 @@ static struct mvk_kept *target_locked(struct mvk_images *list, struct mvk_use *u
         if (k->live) write_back(copy, k); /* what the open pass itself drew */
         k->live = false;
     }
-    if (found) return found;
+    if (found) {
+        found->open = true;
+        return found;
+    }
     struct mvk_image *img = mvk_image_get(list, u, copy, t, usage, false, err, err_size);
     if (!img) return NULL;
     struct mvk_kept *k = keep(img, lo, hi, &bo, true);
-    if (!k) mvk_fail(err, err_size, "too many images in one batch");
+    if (!k) return mvk_fail(err, err_size, "too many images in one batch"), NULL;
+    k->open = true;
     return k;
 }
 struct mvk_kept *mvk_batch_target(struct mvk_images *list, struct mvk_use *u, VkCommandBuffer copy,
@@ -346,38 +351,52 @@ void mvk_batch_drawn(struct mvk_kept *k, const uint32_t *box) {
     outdate(k);
     unlock();
 }
+/* The image gets what it lacks of 'box' from memory, and with it the box around that and what it has: the pixels
+ * it has stay. Returns the bytes copied. */
+static uint64_t load(VkCommandBuffer copy, struct mvk_kept *k, const uint32_t *box) {
+    uint32_t want[4] = {0, 0, 0, 0}, *v = k->valid;
+    join(want, v);
+    join(want, box);
+    uint64_t bytes = 0;
+    if (empty(v))
+        bytes = mvk_image_load(copy, &k->img, want);
+    else {
+        const uint32_t strip[4][4] = {{want[0], want[1], want[2], v[1]},
+                                      {want[0], v[3], want[2], want[3]},
+                                      {want[0], v[1], v[0], v[3]},
+                                      {v[2], v[1], want[2], v[3]}};
+        for (unsigned i = 0; i < 4; i++)
+            if (!empty(strip[i])) bytes += mvk_image_load(copy, &k->img, strip[i]);
+    }
+    if (bytes && batch.current) mvk_use_rows(batch.current, &k->img, want, false); /* what the CPU wrote */
+    MVK_COUNT(target_in, bytes);
+    memcpy(v, want, 16);
+    return bytes;
+}
 void mvk_batch_ended(struct mvk_kept *k, VkCommandBuffer copy, const uint32_t *box) {
     const uint32_t all[4] = {0, 0, k->img.t.width, k->img.t.height};
     const uint32_t *drawn = box ? box : all;
     lock();
-    if (box && !empty(box)) { /* loaded: what the image lacks of it and of what it has */
-        uint32_t want[4] = {0, 0, 0, 0}, *v = k->valid;
-        join(want, v);
-        join(want, box);
-        uint64_t bytes = 0;
-        if (empty(v))
-            bytes = mvk_image_load(copy, &k->img, want);
-        else {
-            const uint32_t strip[4][4] = {{want[0], want[1], want[2], v[1]},
-                                          {want[0], v[3], want[2], want[3]},
-                                          {want[0], v[1], v[0], v[3]},
-                                          {v[2], v[1], want[2], v[3]}};
-            for (unsigned i = 0; i < 4; i++)
-                if (!empty(strip[i])) bytes += mvk_image_load(copy, &k->img, strip[i]);
-        }
-        if (bytes && batch.current)
-            mvk_use_rows(batch.current, &k->img, want, false); /* what the CPU wrote */
-        MVK_COUNT(target_in, bytes);
-        memcpy(v, want, 16);
-        MVK_COUNT(kept_in, (int64_t)mvk_box_bytes(&k->img, box) - (int64_t)bytes);
-    } else if (!box)
+    if (box && !empty(box)) /* loaded: what the image lacks of it and of what it has */
+        MVK_COUNT(kept_in, (int64_t)mvk_box_bytes(&k->img, box) - (int64_t)load(copy, k, box));
+    else if (!box)
         memcpy(k->valid, all, 16);
     join(k->dirty, k->open_dirty);
     join(k->dirty, drawn);
     memset(k->open_dirty, 0, sizeof k->open_dirty);
+    k->open = false;
     MVK_COUNT(kept_out, mvk_box_bytes(&k->img, drawn)); /* what a pass of its own would have written back */
     outdate(k);
     unlock();
+}
+/* Whether a texture reads the target's pixels as they are: then its image serves, and memory need not have them.
+ * Not while the pass draws into it. */
+static bool reads_target(const struct mvk_kept *k, const struct mfcs_texture *t, const struct mvk_bo *bo) {
+    const struct mfcs_texture *d = &k->img.t;
+    return !k->open && k->img.buffer == bo->buffer && t->handle == d->handle && t->va == d->va &&
+           t->offset == d->offset && t->width == d->width && t->height == d->height && t->pitch == d->pitch &&
+           t->pixel_format == d->pixel_format && t->kind == MFCS_TEX_2D && d->kind == MFCS_TEX_2D &&
+           t->levels <= 1 && t->layers <= 1 && (!t->swizzle || t->swizzle == MFCS_SWIZZLE_IDENTITY);
 }
 struct mvk_image *mvk_batch_sampled(VkCommandBuffer copy, const struct mfcs_texture *t,
                                     const struct mvk_bo *bo, uint64_t lo, uint64_t hi,
@@ -387,7 +406,13 @@ struct mvk_image *mvk_batch_sampled(VkCommandBuffer copy, const struct mfcs_text
     for (unsigned i = 0; i < IMAGES; i++) {
         struct mvk_kept *k = &batch.image[i];
         if (!k->live || !overlaps(k, bo->buffer, bo->surface, bo->size, lo, hi)) continue;
-        if (k->target)
+        if (k->target && reads_target(k, t, bo)) {
+            const uint32_t all[4] = {0, 0, k->img.t.width, k->img.t.height};
+            mvk_barrier(copy);
+            load(copy, k, all);
+            mvk_barrier(copy);
+            found = k;
+        } else if (k->target)
             write_back(copy, k);
         else if (k->img.buffer == bo->buffer && mvk_same_texture(&k->img.t, t) && k->img.usage == usage)
             found = k;
@@ -470,8 +495,10 @@ void mvk_batch_abort(void) {
     lock();
     batch.open = 0;
     batch.current = NULL;
-    for (unsigned i = 0; i < IMAGES; i++)
+    for (unsigned i = 0; i < IMAGES; i++) {
         memset(batch.image[i].open_dirty, 0, sizeof batch.image[i].open_dirty);
+        batch.image[i].open = false;
+    }
     submit(MVK_END_OTHER, NULL, NULL);
     unlock();
 }

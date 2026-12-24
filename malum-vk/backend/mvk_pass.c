@@ -168,9 +168,12 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
             const bool whole = a->width <= p->width && a->height <= p->height;
             p->boxed_color[i] = a->load == 1 && whole && (p->batched || !mvk_copies_whole());
             if (p->batched) {
-                p->kept[i] = mvk_batch_target(
-                    &p->targets, &p->use, copy, &t,
-                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, err, err_size);
+                /* later passes of the batch may sample the image itself */
+                p->kept[i] =
+                    mvk_batch_target(&p->targets, &p->use, copy, &t,
+                                     VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                         VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+                                     err, err_size);
                 if (!p->kept[i]) return false;
                 p->color[i] = mvk_kept_image(p->kept[i]);
             } else
