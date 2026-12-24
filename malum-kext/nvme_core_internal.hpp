@@ -4,6 +4,7 @@
 
 #include "nvme_core.hpp"
 #include "nvme_dma.hpp"
+#include "nvme_parallel.hpp"
 #include "vma2_kpi.hpp"
 
 namespace malum::nvme_core {
@@ -108,6 +109,9 @@ struct NvmeDriver {
     QueuePair io_q;
     DmaRegion scratch_dma;
     DmaRegion prp_list_dma;
+    bool parallel; /* the I/O queue is nvme_core_parallel.cpp's: nothing else may use it */
+    DmaRegion slot_pages; /* a page for each command in flight */
+    nvme::parallel::State<NvmeSqe> io;
     ControllerInfo info;
     uint64_t read_ops;
     uint64_t write_ops;
@@ -128,9 +132,25 @@ void release_memory(NvmeDriver &d) noexcept;
 bool fall_back_to_uncached(NvmeDriver &d) noexcept;
 bool enable_controller_and_create_ioq(NvmeDriver &d) noexcept;
 bool ready_for_io_locked(NvmeDriver &d) noexcept;
+bool nvme_recover_controller_locked(NvmeDriver &d) noexcept;
+/* A command into q's ring, and its doorbell. */
+void put_command(NvmeDriver &d, QueuePair &q, const NvmeSqe &cmd) noexcept;
+void ring_cq_doorbell(NvmeDriver &d, const QueuePair &q) noexcept;
 bool submit_io_cmd_locked(NvmeDriver &d, const NvmeSqe &cmd, uint64_t timeout_us) noexcept;
 /* The block path below the request-memory check (nvme_block.cpp). moved: what is done by the end. */
 IOReturn direct_rw(NvmeDriver &d, IOMemoryDescriptor *buffer, uint64_t block, uint64_t nblks, bool is_write,
                    uint64_t &moved) noexcept;
+/* A read or write command with its PRPs; `list` is a page for them, which the drive knows as list_dma. False if the
+ * range or the memory cannot be described. */
+bool build_rw(const NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_offset, uint64_t lba, uint32_t nblocks,
+              bool is_write, volatile uint64_t *list, uint64_t list_dma, NvmeSqe &io) noexcept;
+
+/* nvme_core_parallel.cpp. start_parallel: before the block device is published; sets d.parallel if it can be. */
+void start_parallel(NvmeDriver &d) noexcept;
+IOReturn parallel_rw(NvmeDriver &d, IOMemoryDescriptor *buffer, uint64_t block, uint64_t nblks, bool is_write,
+                     uint64_t &moved) noexcept;
+/* A command without data (bytes 0), or with up to a page to or from the drive. */
+bool parallel_command(NvmeDriver &d, NvmeSqe cmd, const void *out, void *in, uint32_t bytes) noexcept;
+bool parallel_drain(NvmeDriver &d, uint64_t timeout_us) noexcept;
 
 } // namespace malum::nvme_core

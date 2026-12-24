@@ -48,12 +48,6 @@ inline void ring_sq_doorbell(NvmeDriver &d, const QueuePair &q) noexcept {
     platform::dsb_st();
 }
 
-inline void ring_cq_doorbell(NvmeDriver &d, const QueuePair &q) noexcept {
-    const uint32_t off = kRegDoorbellBase + static_cast<uint32_t>(2u * q.qid + 1u) * d.db_stride_bytes;
-    d.bar0.wr32(off, q.cq_head);
-    platform::dsb_st();
-}
-
 void reset_queue_indices(QueuePair &q) noexcept {
     if (q.sq_dma.valid()) mem_zero(q.sq_dma.as<void>(), q.sq_dma.size_bytes);
     if (q.cq_dma.valid()) mem_zero(q.cq_dma.as<void>(), q.cq_dma.size_bytes);
@@ -77,6 +71,19 @@ bool init_queue_pair(QueuePair &q, uint16_t qid, uint32_t depth, bool coherent) 
 }
 
 } // namespace
+
+void ring_cq_doorbell(NvmeDriver &d, const QueuePair &q) noexcept {
+    const uint32_t off = kRegDoorbellBase + static_cast<uint32_t>(2u * q.qid + 1u) * d.db_stride_bytes;
+    d.bar0.wr32(off, q.cq_head);
+    platform::dsb_st();
+}
+
+void put_command(NvmeDriver &d, QueuePair &q, const NvmeSqe &cmd) noexcept {
+    mem_copy(const_cast<NvmeSqe *>(&q.sq_dma.as<volatile NvmeSqe>()[q.sq_tail]), &cmd, sizeof(NvmeSqe));
+    platform::dsb_st();
+    q.sq_tail = static_cast<uint16_t>((q.sq_tail + 1u) % q.depth);
+    ring_sq_doorbell(d, q);
+}
 
 /* Everything the drive is pointed at. */
 bool alloc_memory(NvmeDriver &d) noexcept {
@@ -274,8 +281,6 @@ bool enable_controller_and_create_ioq(NvmeDriver &d) noexcept {
     return true;
 }
 
-namespace {
-
 bool nvme_recover_controller_locked(NvmeDriver &d) noexcept {
     ++d.resets;
     klog("%s Controller timeout/CFS detected; executing reset recovery #%u\n", d.tag, d.resets);
@@ -287,8 +292,6 @@ bool nvme_recover_controller_locked(NvmeDriver &d) noexcept {
     }
     return ok;
 }
-
-} // namespace
 
 /* Before anything the drive reads is rewritten (SQ, PRP list, scratch page): does a reset that is due, and is
  * false if the drive is offline or was not stopped, so that an earlier command may still own them. */
@@ -395,10 +398,16 @@ bool is_online() noexcept {
 bool shutdown_notify(uint32_t max_ms) noexcept {
     if (!g_nvme) return false;
     NvmeDriver &d = *g_nvme;
+    {
+        platform::ScopedIoLock guard(d.lock);
+        if (!d.online) return false;
+        d.online = false; /* no new commands; those in flight end first */
+        d.info.online = false;
+    }
+    const uint32_t drain_ms = max_ms != 0u && max_ms < 2000u ? max_ms : 2000u;
+    if (d.parallel && !parallel_drain(d, drain_ms * 1000ULL))
+        klog("%s shutdown: commands still in flight after %u ms\n", d.tag, drain_ms);
     platform::ScopedIoLock guard(d.lock);
-    if (!d.online) return false;
-    d.online = false;
-    d.info.online = false;
     const uint32_t csts = d.bar0.rd32(kRegCsts);
     if (csts == 0xFFFFFFFFu || (csts & 1u) == 0u) {
         klog("%s shutdown: controller not ready (CSTS=0x%08x), no notification\n", d.tag, csts);
@@ -430,6 +439,16 @@ bool trim_range(uint64_t start_lba, uint32_t block_count) noexcept {
     if (!g_nvme || !g_nvme->online || !g_nvme->info.supports_trim || block_count == 0u) return false;
     if (start_lba >= g_nvme->info.total_blocks || block_count > (g_nvme->info.total_blocks - start_lba)) {
         return false;
+    }
+    if (g_nvme->parallel) {
+        const NvmeDsmRange range{0u, block_count, start_lba};
+        NvmeSqe cmd{};
+        cmd.opc = kIoDsm;
+        cmd.nsid = 1u;
+        cmd.cdw11 = 1u << 2;
+        const bool done = parallel_command(*g_nvme, cmd, &range, nullptr, sizeof(range));
+        if (done) __atomic_add_fetch(&g_nvme->trim_ops, 1ULL, __ATOMIC_RELAXED);
+        return done;
     }
     platform::ScopedIoLock guard(g_nvme->lock);
     if (!ready_for_io_locked(*g_nvme)) return false;
@@ -516,13 +535,21 @@ bool read_block(uint64_t lba, uint8_t *out, uint32_t out_bytes) noexcept {
         lba >= g_nvme->info.total_blocks) {
         return false;
     }
-    platform::ScopedIoLock guard(g_nvme->lock);
     NvmeSqe rd{};
     rd.opc = kIoRead;
     rd.nsid = 1u;
-    rd.prp1 = g_nvme->to_dma(g_nvme->scratch_dma.phys);
     rd.cdw10 = static_cast<uint32_t>(lba & 0xFFFFFFFFULL);
     rd.cdw11 = static_cast<uint32_t>(lba >> 32);
+    if (g_nvme->parallel) {
+        /* the slot's page takes the whole block, the caller only what it asked for */
+        uint8_t *whole = static_cast<uint8_t *>(kpi_IOMallocData(g_nvme->info.sector_bytes));
+        const bool ok = whole && parallel_command(*g_nvme, rd, nullptr, whole, g_nvme->info.sector_bytes);
+        if (ok) mem_copy(out, whole, out_bytes < g_nvme->info.sector_bytes ? out_bytes : g_nvme->info.sector_bytes);
+        if (whole) kpi_IOFreeData(whole, g_nvme->info.sector_bytes);
+        return ok;
+    }
+    platform::ScopedIoLock guard(g_nvme->lock);
+    rd.prp1 = g_nvme->to_dma(g_nvme->scratch_dma.phys);
     if (!submit_io_cmd_locked(*g_nvme, rd, 5000000ULL)) return false;
     ++g_nvme->read_ops;
     mem_copy(out, g_nvme->scratch_dma.as<const uint8_t>(),

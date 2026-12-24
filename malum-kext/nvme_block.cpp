@@ -34,6 +34,68 @@ bool cache_sync_md_slice(const NvmeDriver &d, IOMemoryDescriptor *md, uint64_t o
     return va != 0u;
 }
 
+} // namespace
+
+bool build_rw(const NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_offset, uint64_t lba, uint32_t nblocks,
+              bool is_write, volatile uint64_t *list, uint64_t list_dma, NvmeSqe &io) noexcept {
+    if (nblocks == 0u || lba >= d.info.total_blocks || nblocks > (d.info.total_blocks - lba)) return false;
+    const uint64_t total_bytes = static_cast<uint64_t>(nblocks) * d.info.sector_bytes;
+    if (total_bytes > d.info.max_transfer_bytes) return false;
+    uint64_t prp1 = 0ULL;
+    uint64_t prp2 = 0ULL;
+    uint32_t list_count = 0u;
+    uint64_t done = 0ULL;
+
+    while (done < total_bytes) {
+        uint64_t seg_len = 0ULL;
+        const uint64_t pa = request_memory::segment(md, md_offset + done, &seg_len);
+        if (pa == 0ULL || seg_len == 0ULL) return false;
+
+        uint64_t rem_seg = seg_len;
+        uint64_t cur_pa = pa;
+        while (rem_seg > 0ULL && done < total_bytes) {
+            const uint64_t page_off = cur_pa & (kPrpPageSize - 1u);
+            uint64_t chunk = kPrpPageSize - page_off;
+            if (chunk > rem_seg) chunk = rem_seg;
+            if (chunk > (total_bytes - done)) chunk = total_bytes - done;
+            /* PRP entries describe whole pages: every chunk but the last must end on a page
+             * boundary, or the controller would read/write past it into the wrong memory. */
+            if (done + chunk < total_bytes && ((cur_pa + chunk) & (kPrpPageSize - 1u)) != 0ULL) return false;
+
+            const uint64_t dma_addr = d.to_dma(cur_pa);
+            if (done == 0ULL) {
+                prp1 = dma_addr;
+            } else {
+                if (page_off != 0ULL) return false;
+                if (list_count >= kMaxPrpListEntries) return false;
+                list[list_count++] = dma_addr;
+            }
+            cur_pa += chunk;
+            rem_seg -= chunk;
+            done += chunk;
+        }
+    }
+
+    if (list_count == 1u) {
+        prp2 = list[0];
+    } else if (list_count > 1u) {
+        platform::dsb_st();
+        prp2 = list_dma;
+    }
+
+    io = NvmeSqe{};
+    io.opc = is_write ? kIoWrite : kIoRead;
+    io.nsid = 1u;
+    io.prp1 = prp1;
+    io.prp2 = prp2;
+    io.cdw10 = static_cast<uint32_t>(lba & 0xFFFFFFFFULL);
+    io.cdw11 = static_cast<uint32_t>(lba >> 32);
+    io.cdw12 = nblocks - 1u;
+    return true;
+}
+
+namespace {
+
 /* kIOReturnNoMemory: the CPU's caches cannot be kept right for this memory; it has to go through a buffer. */
 IOReturn nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md_offset, uint64_t lba,
                           uint32_t nblocks, bool is_write) noexcept {
@@ -45,57 +107,10 @@ IOReturn nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md
     /* Flush dirty CPU lines before DMA WRITE (or evict stale lines before DMA READ) */
     if (!cache_sync_md_slice(d, md, md_offset, total_bytes)) return kIOReturnNoMemory;
 
-    auto *prp_list = d.prp_list_dma.as<volatile uint64_t>();
-    uint64_t prp1 = 0ULL;
-    uint64_t prp2 = 0ULL;
-    uint32_t list_count = 0u;
-    uint64_t done = 0ULL;
-
-    while (done < total_bytes) {
-        uint64_t seg_len = 0ULL;
-        const uint64_t pa = request_memory::segment(md, md_offset + done, &seg_len);
-        if (pa == 0ULL || seg_len == 0ULL) return kIOReturnIOError;
-
-        uint64_t rem_seg = seg_len;
-        uint64_t cur_pa = pa;
-        while (rem_seg > 0ULL && done < total_bytes) {
-            const uint64_t page_off = cur_pa & (kPrpPageSize - 1u);
-            uint64_t chunk = kPrpPageSize - page_off;
-            if (chunk > rem_seg) chunk = rem_seg;
-            if (chunk > (total_bytes - done)) chunk = total_bytes - done;
-            /* PRP entries describe whole pages: every chunk but the last must end on a page
-             * boundary, or the controller would read/write past it into the wrong memory. */
-            if (done + chunk < total_bytes && ((cur_pa + chunk) & (kPrpPageSize - 1u)) != 0ULL) return kIOReturnIOError;
-
-            const uint64_t dma_addr = d.to_dma(cur_pa);
-            if (done == 0ULL) {
-                prp1 = dma_addr;
-            } else {
-                if (page_off != 0ULL) return kIOReturnIOError;
-                if (list_count >= kMaxPrpListEntries) return kIOReturnIOError;
-                prp_list[list_count++] = dma_addr;
-            }
-            cur_pa += chunk;
-            rem_seg -= chunk;
-            done += chunk;
-        }
-    }
-
-    if (list_count == 1u) {
-        prp2 = prp_list[0];
-    } else if (list_count > 1u) {
-        platform::dsb_st();
-        prp2 = d.to_dma(d.prp_list_dma.phys);
-    }
-
     NvmeSqe io{};
-    io.opc = is_write ? kIoWrite : kIoRead;
-    io.nsid = 1u;
-    io.prp1 = prp1;
-    io.prp2 = prp2;
-    io.cdw10 = static_cast<uint32_t>(lba & 0xFFFFFFFFULL);
-    io.cdw11 = static_cast<uint32_t>(lba >> 32);
-    io.cdw12 = nblocks - 1u;
+    if (!build_rw(d, md, md_offset, lba, nblocks, is_write, d.prp_list_dma.as<volatile uint64_t>(),
+                  d.to_dma(d.prp_list_dma.phys), io))
+        return kIOReturnIOError;
 
     bool ok = submit_io_cmd_locked(d, io, 5000000ULL);
     if (!ok && !is_write && d.online) {
@@ -147,10 +162,12 @@ IOReturn blk_doLockUnlockMedia(void *, bool) noexcept {
 }
 IOReturn blk_doSynchronizeCache(void *) noexcept {
     if (!g_nvme || !g_nvme->online) return kIOReturnNotReady;
-    platform::ScopedIoLock guard(g_nvme->lock);
     NvmeSqe fl{};
     fl.opc = kIoFlush;
     fl.nsid = 1u;
+    if (g_nvme->parallel)
+        return parallel_command(*g_nvme, fl, nullptr, nullptr, 0u) ? kIOReturnSuccess : kIOReturnIOError;
+    platform::ScopedIoLock guard(g_nvme->lock);
     return submit_io_cmd_locked(*g_nvme, fl, 5000000ULL) ? kIOReturnSuccess : kIOReturnIOError;
 }
 const char *blk_getVendor(void *) noexcept {
@@ -217,6 +234,7 @@ IOReturn blk_doSynchronize(void *self, uint64_t, uint64_t, uint32_t) noexcept {
 /* Reads or writes the request from byte 'moved' on, straight from or into buffer. moved: what is done by the end. */
 IOReturn direct_rw(NvmeDriver &d, IOMemoryDescriptor *buffer, uint64_t block, uint64_t nblks, bool is_write,
                    uint64_t &moved) noexcept {
+    if (d.parallel) return parallel_rw(d, buffer, block, nblks, is_write, moved);
     const uint64_t sb = d.info.sector_bytes;
     const uint32_t max_blks_per_cmd = d.info.max_transfer_bytes / d.info.sector_bytes;
     platform::ScopedIoLock guard(d.lock);
@@ -312,6 +330,7 @@ bool register_block_device(const BlockNames &names) noexcept {
     if (!g_nvme || !g_nvme->online || !register_block_classes(names)) return false;
     NvmeDriver *drv = g_nvme;
     g_names = names;
+    start_parallel(*drv);
 
     g_prov_vptr = clone_vtable(kpi_vtable_IOService, kpi::kVtableSlotsIOService);
     g_blk_vptr = clone_vtable(kpi_vtable_IOBlockStorageDevice, kpi::kVtableSlotsIOBlockStorageDevice);
