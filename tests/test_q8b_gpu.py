@@ -129,7 +129,7 @@ class TestA690Service(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 12, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 14, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
@@ -461,7 +461,7 @@ class TestMalumMsm(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 8, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 9, r.stdout)
 
     def test_iokit_backend_builds(self) -> None:
         cc = shutil.which("clang")

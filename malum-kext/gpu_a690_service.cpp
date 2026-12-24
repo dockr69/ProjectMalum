@@ -76,7 +76,7 @@ int Service::open(uint32_t &client, uint64_t owner) noexcept {
     }
     Client &c = clients_[idx];
     const uint16_t gen = static_cast<uint16_t>(c.gen + 1 == 0x10000 ? 1 : c.gen + 1);
-    c = Client{vm, 0, 0, false, false, gen, true, false, false, owner};
+    c = Client{vm, 0, 0, false, false, gen, true, false, false, owner, 0, 0, {}, 0};
     client = make_id(idx, gen);
     return kOk;
 }
@@ -159,13 +159,39 @@ int Service::submit(uint32_t client, const a690queue::SubmitReq &req, uint32_t &
     if (!c) return kNoEnt;
     if (c->banned) return kIo;
     reap();
-    const int rc = queue_err(q_.submit(*c->vm, client, req, fence));
+    if (q_.dead()) {
+        c->ticket = 0;
+        return kIo;
+    }
+    /* at its own limit: not in line, it holds nobody back */
+    if (c->nsent >= kMaxInFlight && !gpu_ring::fence_passed(q_.completed(), c->sent[c->nsent % kMaxInFlight])) {
+        c->ticket = 0;
+        return kAgain;
+    }
+    const uint64_t now = q_.now_us();
+    const int rc = behind(*c, now) ? kAgain : queue_err(q_.submit(*c->vm, client, req, fence));
+    if (rc == kAgain) {
+        if (!c->ticket) c->ticket = ++tickets_;
+        c->seen_us = now;
+    } else {
+        c->ticket = 0;
+    }
     if (rc == kOk) {
+        c->sent[c->nsent % kMaxInFlight] = fence;
+        c->nsent = c->nsent + 1 == 2 * kMaxInFlight ? kMaxInFlight : c->nsent + 1;
         c->last_seqno = fence;
         c->submitted = true;
         owner_[fence % kOwnerSlots] = client;
     }
     return rc;
+}
+
+bool Service::behind(const Client &c, uint64_t now) const noexcept {
+    for (const Client &o : clients_)
+        if (&o != &c && o.live && !o.banned && o.ticket && now - o.seen_us < kWaiterStaleUs &&
+            (!c.ticket || o.ticket < c.ticket))
+            return true;
+    return false;
 }
 
 int Service::poll(uint32_t client, uint32_t fence) noexcept {
@@ -209,6 +235,7 @@ uint32_t Service::reset_begin() noexcept {
 void Service::reset_done() noexcept {
     q_.restart();
     watching_ = false;
+    for (Client &c : clients_) c.nsent = 0; /* nothing is outstanding */
     for (Client &c : clients_)
         if (c.zombie && c.retiring) c.retire_seqno = q_.last(); /* the reset took the GPU off every table */
     reap();

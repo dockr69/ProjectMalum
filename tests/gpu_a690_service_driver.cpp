@@ -355,13 +355,100 @@ bool one_process_cannot_take_all_slots() {
     return true;
 }
 
+/* Several programs that each submit as much as they are let: nobody is ever refused for good, everybody gets the
+ * same share and waits a bounded time, whether the ring fills (the CP switches tables) or every switch needs an
+ * idle GPU (the CPU does). */
+bool share(bool cpu, uint32_t n, uint32_t nib, uint32_t &fullest) {
+    Fixture f;
+    if (cpu) f.cpu_mode();
+    std::vector<uint32_t> c(n), h(n), got(n, 0);
+    std::vector<uint64_t> last(n);
+    uint64_t iova = 0, gap = 0;
+    for (uint32_t i = 0; i < n; ++i)
+        CHECK(f.svc->open(c[i]) == kOk && f.svc->gem_new(c[i], kPage, 0, h[i], iova) == kOk);
+    g_job_us = 100; /* per indirect buffer */
+    g_lazy = true;
+    for (uint64_t &t : last) t = g_now;
+    fullest = gpu_ring::kRingDwords;
+    const uint64_t round = uint64_t(n) * nib * g_job_us, end = g_now + 40 * round;
+    while (g_now < end) {
+        for (uint32_t i = 0; i < n; ++i) {
+            std::vector<aq::IbRef> ibs(nib, aq::IbRef{h[i], 4, 0});
+            uint32_t fence = 0;
+            const int rc = f.svc->submit(c[i], aq::SubmitReq{ibs.data(), nib, nullptr, 0}, fence);
+            CHECK(rc == kOk || rc == kAgain);
+            if (rc != kOk) continue;
+            ++got[i];
+            if (g_now - last[i] > gap) gap = g_now - last[i];
+            last[i] = g_now;
+        }
+        if (f.ring.space() < fullest) fullest = f.ring.space();
+        delay_us(nullptr, 50);
+    }
+    uint32_t lo = got[0], hi = got[0];
+    for (uint32_t i = 0; i < n; ++i) {
+        lo = got[i] < lo ? got[i] : lo;
+        hi = got[i] > hi ? got[i] : hi;
+        if (g_now - last[i] > gap) gap = g_now - last[i];
+    }
+    CHECK(lo >= 10 && hi - lo <= kMaxInFlight + 1);
+    CHECK(gap <= kMaxInFlight * round);
+    g_job_us = 0;
+    g_lazy = false;
+    run_cp();
+    f.svc->shutdown();
+    return true;
+}
+
+bool clients_share_the_queue() {
+    uint32_t fullest = 0;
+    CHECK(share(false, 40, 16, fullest) && fullest < 100); /* the ring was full */
+    CHECK(share(false, 2, 1, fullest));
+    CHECK(share(true, 4, 4, fullest));
+    std::printf("PASS clients_share_the_queue\n");
+    return true;
+}
+
+/* A client that was refused and then does not come back holds nobody back for long, and one that asks for more
+ * than its share is not in anybody's way. */
+bool a_waiter_that_leaves() {
+    Fixture f;
+    f.cpu_mode();
+    uint32_t a = 0, b = 0, ha = 0, hb = 0, fence = 0;
+    uint64_t iova = 0;
+    CHECK(f.svc->open(a) == kOk && f.svc->gem_new(a, kPage, 0, ha, iova) == kOk);
+    CHECK(f.svc->open(b) == kOk && f.svc->gem_new(b, kPage, 0, hb, iova) == kOk);
+    const aq::IbRef ra{ha, 4, 0}, rb{hb, 4, 0};
+    const aq::SubmitReq qa{&ra, 1, nullptr, 0}, qb{&rb, 1, nullptr, 0};
+    g_lazy = true;
+    for (uint32_t i = 0; i < kMaxInFlight; ++i) CHECK(f.svc->submit(a, qa, fence) == kOk);
+    CHECK(f.svc->submit(a, qa, fence) == kAgain); /* its own limit */
+    run_cp();
+    CHECK(f.svc->submit(a, qa, fence) == kOk);
+    CHECK(f.svc->submit(b, qb, fence) == kAgain); /* a switch: in line */
+    run_cp();
+    CHECK(f.svc->submit(a, qa, fence) == kAgain); /* b's turn first */
+    g_now += kWaiterStaleUs;
+    CHECK(f.svc->submit(a, qa, fence) == kOk); /* b never came back */
+    CHECK(f.svc->submit(b, qb, fence) == kAgain);
+    run_cp();
+    CHECK(f.svc->submit(a, qa, fence) == kAgain);
+    CHECK(f.svc->close(b) == kOk); /* a waiter that closes leaves the line */
+    CHECK(f.svc->submit(a, qa, fence) == kOk);
+    g_lazy = false;
+    run_cp();
+    f.svc->shutdown();
+    std::printf("PASS a_waiter_that_leaves\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
     const bool ok = params() && buffer_flags() && submit_wait_and_isolation() && close_is_deferred() &&
                     client_close_retires() && hang_stops_and_counts() && runs_out_cleanly() &&
                     retire_retried_until_idle() && watchdog_declares_hang() && reset_after_hang() &&
-                    one_process_cannot_take_all_slots();
+                    one_process_cannot_take_all_slots() && clients_share_the_queue() && a_waiter_that_leaves();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_service\n");
     return 0;
