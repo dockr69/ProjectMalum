@@ -206,6 +206,20 @@ int main(int argc, char **argv) {
             poll(l, 1000);
         }
         CHECK(l.state == LinkState::kAssociated);
+        /* with keys in, the card marks what is not encrypted as "not of this cipher": beacons still count */
+        CHECK(install_key(l, true, 0, kTk, nullptr) == Err::kOk);
+        Bytes marked = rx_buffer(mgmt(0x80, Bytes(14, 0)), 36, -50);
+        marked[6] |= 0x80; /* bit 23 of the second word */
+        for (int i = 0; i < 20; ++i) {
+            CHECK(w.f.receive(kRxqMcu, marked));
+            poll(l, 1000);
+        }
+        CHECK(l.state == LinkState::kAssociated && l.bad == 0);
+        Bytes data = rx_buffer(mgmt(0x08, Bytes(40, 0)), 36, -50); /* data so marked never goes up */
+        data[6] |= 0x80;
+        CHECK(w.f.receive(kRxqData, data));
+        poll(l, 1);
+        CHECK(l.bad == 1 && l.first_bad[1] >> 23 == 1 && w.data.empty());
         poll(l, kLostMs);
         CHECK(l.state == LinkState::kDown && l.fail == LinkFail::kLost);
         join_net(l);
@@ -215,8 +229,11 @@ int main(int argc, char **argv) {
         join_net(l);
         Bytes e(kEventHeader + 4, 0);
         e[kEventEid] = kEventBeaconLoss;
+        /* the firmware's word counts for nothing without its beacon filter: silence decides */
         CHECK(w.f.receive(kRxqMcu, e));
         poll(l, 1);
+        CHECK(l.state == LinkState::kAssociated);
+        poll(l, kLostMs);
         CHECK(l.state == LinkState::kDown && l.fail == LinkFail::kLost);
     } else if (s == "control") {
         static Control c{};

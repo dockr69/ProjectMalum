@@ -52,6 +52,8 @@ struct Link {
     uint64_t pairwise_pn, group_pn[4];
     /* what was dropped */
     uint32_t replayed, no_pn, bad, unprotected;
+    uint32_t first_bad[4]; /* the first bad frame's descriptor: flags, no address */
+    uint32_t delivered, beacon_loss; /* beacon_loss: the firmware said so */
 };
 
 /* Scans and joins; returns with the link associated (state kAssociated) or down with `fail` set. */

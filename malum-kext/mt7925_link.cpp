@@ -77,6 +77,7 @@ void deliver(Link &l, const RxFrame &rx, const uint8_t *eth, uint32_t len) noexc
     if (eapol) {
         if (l.host.eapol) l.host.eapol(l.host.ctx, eth, len);
     } else if (l.state == LinkState::kUp && l.host.data) {
+        ++l.delivered;
         l.host.data(l.host.ctx, eth, len);
     }
 }
@@ -86,7 +87,11 @@ void take(Link &l, const uint8_t *buf, uint32_t len, wlan::MgmtInfo *mgmt) noexc
     if (tx_done(l.tx, buf, len)) return;
     RxFrame rx;
     if (!parse_rx(buf, len, rx) || l.state == LinkState::kDown) return;
-    if (rx.fcs_error || rx.icv_error || rx.mic_error || rx.cipher_mismatch) {
+    /* A mismatch only says that the card did not decrypt it: with keys in, it says so of every beacon. */
+    const bool management = !rx.header_translated && !(rx.data[0] & 0x0cu);
+    if (rx.fcs_error || rx.icv_error || rx.mic_error || (rx.cipher_mismatch && !management)) {
+        for (uint32_t i = 0; !l.bad && i < 16; ++i)
+            l.first_bad[i / 4] = l.first_bad[i / 4] >> 8 | uint32_t(buf[i]) << 24;
         ++l.bad;
         return;
     }
@@ -127,7 +132,9 @@ bool drain(Link &l, wlan::MgmtInfo *mgmt, bool *roc_granted) noexcept {
             RxFrame probe;
             if (ring == &l.dev->rx_mcu && len >= kEventHeader && !parse_rx(buf, len, probe) && !(buf[3] >> 3 == 6)) {
                 if (buf[37] != 0) continue; /* a late answer to a command */
-                if (buf[kEventEid] == kEventBeaconLoss && l.state != LinkState::kDown) down(l, LinkFail::kLost);
+                /* Not the end of the link: Linux heeds this only with the firmware's beacon filter on, which we do
+                 * not use. On the board it came while traffic flowed. Silence decides (kLostMs). */
+                if (buf[kEventEid] == kEventBeaconLoss) ++l.beacon_loss;
                 /* the grant: a tag, a length, BSS, token, status 0 */
                 if (buf[kEventEid] == kEventRoc && roc_granted && len >= kEventHeader + 11 &&
                     buf[kEventHeader + 9] == kRocToken && buf[kEventHeader + 10] == 0)

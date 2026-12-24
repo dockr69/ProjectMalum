@@ -19,6 +19,7 @@ constexpr IOReturn kIOReturnNoResources = static_cast<IOReturn>(0xe00002beU);
 constexpr uint32_t kInputOptionQueuePacket = 0x1u, kMbufDontWait = 1u;
 constexpr uint32_t kIfmEtherAuto = 0x20u, kLinkValid = 0x1u, kLinkActive = 0x2u;
 constexpr uint32_t kBusyMs = 1u, kIdleMs = 10u, kBusyTurns = 100u;
+constexpr uint32_t kReportMs = 5000u, kReports = 6u;
 
 CustomMetaClass g_meta{}, g_client_meta{};
 uint64_t *g_vptr = nullptr, *g_client_vptr = nullptr;
@@ -312,6 +313,7 @@ bool start(mt::Link &link, wlan::ScanTable &table) noexcept {
 
 void run() noexcept {
     bool up = false;
+    uint32_t up_ms = 0u, reports = 0u; /* the counters again while the link is up, a few times */
     uint32_t busy = 0, waited = kIdleMs;
     mt::LinkState last = mt::LinkState::kDown;
     for (;;) {
@@ -329,7 +331,9 @@ void run() noexcept {
         const uint16_t reason = l.reason;
         const bool input = g_input, wake = g_stalled && l.tx.busy != held;
         if (wake) g_stalled = false;
-        const uint32_t replayed = l.replayed, no_pn = l.no_pn, bad = l.bad, unprotected = l.unprotected;
+        const uint32_t replayed = l.replayed, no_pn = l.no_pn, bad = l.bad, unprotected = l.unprotected,
+                       delivered = l.delivered, lost = l.beacon_loss, sent = l.tx.sent, reclaimed = l.tx.reclaimed, first1 = l.first_bad[1],
+                       first2 = l.first_bad[2], first3 = l.first_bad[3];
         kpi_IOLockUnlock(g_lock);
 
         if (input) kpi_IONetworkInterface_flushInputQueue(g_iface);
@@ -338,11 +342,16 @@ void run() noexcept {
             up = !up;
             report_link(up);
         }
-        if (state != last) {
+        up_ms = up ? up_ms + waited : 0u;
+        const bool report = up_ms >= kReportMs * (reports + 1u) && reports < kReports;
+        if (report) ++reports;
+        if (state != last || report) {
             klog("[Q8B-WIFI] link state %u (%s, reason %u)\n", static_cast<unsigned>(state), mt::fail_name(fail),
                  reason);
             klog("[Q8B-WIFI] dropped so far: replayed %u, no packet number %u, bad %u, unprotected %u\n", replayed,
                  no_pn, bad, unprotected);
+            klog("[Q8B-WIFI] sent %u (never confirmed %u), received %u, beacon loss events %u; first bad %08x %08x %08x\n", sent, reclaimed,
+                 delivered, lost, first1, first2, first3);
             last = state;
         }
         waited = busy ? kBusyMs : kIdleMs;

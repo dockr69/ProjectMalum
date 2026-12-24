@@ -4,7 +4,7 @@
  * stays with Ethernet. Build on the Mac:
  *   clang++ -std=c++20 -O2 -arch arm64 malum-wifid.cpp malum_wpa.cpp ../wlan_frames.cpp \
  *       -framework IOKit -framework CoreFoundation -framework SystemConfiguration -o malum-wifid
- * Not yet run on the board. */
+ * Joined on the board on 2026-12-24. */
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
 #include <SystemConfiguration/SystemConfiguration.h>
