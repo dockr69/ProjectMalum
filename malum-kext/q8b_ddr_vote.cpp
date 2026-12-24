@@ -37,13 +37,13 @@ uint32_t word(const Env &e, uint32_t off) {
 }
 uint32_t half(const Env &e, uint32_t off) { return word(e, off) & 0xffffu; }
 
-/* The database: version, magic, eight tables {slave, entries at, aux data at, count, ...}, two words, then the
+/* The database: version, magic, eight tables of 16 bytes {slave, entries at, aux data at, count, ...}, two words, then the
  * data both offsets count from. An entry: name[8], two priorities, address, aux length, aux offset. */
 bool read_database(const Env &e, Bcm (&bcm)[kBcms]) {
-    constexpr uint32_t kData = 8 + 8 * 12 + 8, kEntry = 24;
+    constexpr uint32_t kTable = 16, kData = 8 + 8 * kTable + 8, kEntry = 24;
     if (word(e, 4) != 0x0c0330dbu) return false;
     for (uint32_t t = 0; t < 8; ++t) {
-        const uint32_t table = 8 + t * 12;
+        const uint32_t table = 8 + t * kTable;
         if (!half(e, table)) break;
         const uint32_t entries = kData + half(e, table + 2), aux = kData + half(e, table + 4);
         const uint32_t count = half(e, table + 6);

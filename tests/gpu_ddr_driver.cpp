@@ -25,7 +25,7 @@ struct Fake {
     void fill(bool with_acv = true) {
         const uint8_t magic[4] = {0xdb, 0x30, 0x03, 0x0c};
         std::memcpy(&db[4], magic, 4);
-        const uint32_t data = 8 + 8 * 12 + 8; /* the header: version, magic, eight tables, checksum, reserved */
+        const uint32_t data = 8 + 8 * 16 + 8; /* the header: version, magic, eight tables, checksum, reserved */
         put16(8, 5);                          /* slave id */
         put16(10, 0);                         /* entry headers at data + 0 */
         put16(12, 0x200);                     /* aux data at data + 0x200 */
