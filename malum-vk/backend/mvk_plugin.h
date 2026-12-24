@@ -7,6 +7,8 @@
 
 /* Is there a GPU? Asked once; the answer does not change while the process runs. */
 bool mvk_plugin_open(void);
+/* Whether an application gets the GPU: not one that cannot open it, nor any with the switch 'noappgpu' */
+bool mvk_plugin_apps(void);
 /* A buffer, or an IOSurface's memory as one. false: refused */
 bool mvk_plugin_create(uint64_t size, uint32_t *handle, uint64_t *address);
 bool mvk_plugin_import(uint32_t surface, uint32_t *handle, uint64_t *address, uint64_t *size);

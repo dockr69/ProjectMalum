@@ -3,6 +3,7 @@
  *           the time to encode passes, and the plug-in's CPU clears and presents
  *   whole   loaded targets are copied whole again, not only where the scissors reach (to compare)
  *   batch   in WindowServer, queued passes share a submission and keep their images for it (mvk_batch.c)
+ *   noappgpu   applications that start get no Metal device, as when the GPU refuses them: they draw on the CPU
  *   flushwhole  the CPU's caches of all of a surface are flushed around each job, not only the bytes it uses */
 #include "mvk.h"
 #include "../../malum-metal/switch_file.h"

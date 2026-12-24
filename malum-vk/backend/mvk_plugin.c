@@ -5,6 +5,9 @@
 bool mvk_plugin_open(void) {
     return mvk_open(NULL, 0);
 }
+bool mvk_plugin_apps(void) {
+    return !mvk_switched("noappgpu") && mvk_plugin_open();
+}
 bool mvk_plugin_create(uint64_t size, uint32_t *handle, uint64_t *address) {
     struct mvk_bo bo;
     *handle = mvk_bo_create(size);

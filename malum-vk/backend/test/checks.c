@@ -793,6 +793,24 @@ static void barrier_meanwhile(void) {
     mfrp_pipeline_destroy(copy);
     if (why[0]) printf("  %s\n", why);
 }
+/* The word 'noappgpu' refuses applications the GPU, as a full one does. Writes the switch file only where there is
+ * none, and removes what it wrote. */
+static void refused_on_request(void) {
+    static const char path[] = "/private/tmp/malum_vk";
+    const bool before = mvk_plugin_apps();
+    const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        printf("  %s exists: the refusal switch is not tested\n", path);
+        return;
+    }
+    expect(write(fd, "noappgpu", 8) == 8, "a switch file");
+    close(fd);
+    usleep(1100000); /* switches are read again after a second */
+    expect(before && !mvk_plugin_apps(), "applications are refused the GPU on request");
+    unlink(path);
+    usleep(1100000);
+    expect(mvk_plugin_apps(), "and get it again");
+}
 /* The helper's pointer file: only a whole one of the right owner is believed, and only while it lives. */
 static void pointer_write(const char *path, uint32_t seq, int32_t x, uint32_t pixel, size_t cut) {
     struct {
@@ -838,6 +856,7 @@ unsigned checks(void) {
     batched();
     batched_reads();
     barrier_meanwhile();
+    refused_on_request();
     flushed_rows();
     switch_file();
     copied();

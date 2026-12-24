@@ -92,7 +92,7 @@ RV_GPU_CALL kern_return_t rv_gpu_copy(mach_port_t conn, const RvGpuCopy *c, uint
 
 /* The service the plug-in was loaded for is there for the screen, also when there is no GPU. */
 RV_GPU_CALL bool rv_gpu_for_apps(void) {
-    return mvk_plugin_open();
+    return mvk_plugin_apps();
 }
 #include "../../malum-metal/plugin/gpu_display.h"
 
