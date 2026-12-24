@@ -28,6 +28,7 @@ class TestNvmeCoreStop(unittest.TestCase):
             "bool stop_controller(",
             "bool enable_controller_and_create_ioq(",
             "bool nvme_recover_controller_locked(",
+            "bool ready_for_io_locked(",
             "bool submit_io_cmd_locked(",
             "void discard_driver(",
         ]
