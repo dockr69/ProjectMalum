@@ -187,19 +187,21 @@ void enable_bit_not_held() {
 
 /* Pixel clock / link clock as MVID / NVID, totals as vertical << 16 | horizontal. */
 void rate_from_video() {
-    struct Case { uint32_t pixel_khz, h, v, mbps; };
+    struct Case { uint32_t pixel_khz, h, v, mbps, mhz; };
     static const Case cases[] = {
-        {594000, 4400, 2250, 5400}, {594000, 4400, 2250, 8100},  // 4K at 60 Hz
-        {148500, 2200, 1125, 2700}, {148500, 2200, 1125, 1620},  // 1080p at 60 Hz
-        {148352, 2200, 1125, 2700},                              // 59.94 Hz
-        {533250, 4000, 2222, 5400},                              // 4K at 60 Hz, reduced blanking
+        {594000, 4400, 2250, 5400, 60000}, {594000, 4400, 2250, 8100, 58000},  // 4K at 60 Hz
+        {148500, 2200, 1125, 2700, 60000}, {148500, 2200, 1125, 1620, 62000},  // 1080p at 60 Hz
+        {148352, 2200, 1125, 2700, 60000},                              // 59.94 Hz
+        {533250, 4000, 2222, 5400, 60000},                              // 4K at 60 Hz, reduced blanking
+        {297000, 4400, 2250, 2700, 30000}, {297000, 4400, 2250, 5400, 28000},  // 4K at 30 Hz
     };
     for (const Case &c : cases) {
         Model m = running();
         m.at(0x010) = static_cast<uint32_t>(uint64_t{c.pixel_khz} * 0x8000 / (c.mbps * 100));
         m.at(0x018) = 0x8000;
         m.at(0x01c) = c.v << 16 | c.h;
-        CHECK(dp::rate_at_60hz(bus(m)) == c.mbps);
+        CHECK(dp::rate_at(bus(m), c.mhz) == c.mbps);
+        CHECK(dp::rate_at(bus(m), 0) == 0);
         CHECK(m.writes.empty());
     }
     /* nothing to go by, or no rate that gives 60 Hz */
@@ -209,7 +211,7 @@ void rate_from_video() {
     for (const auto &n : none) {
         Model m = running();
         m.at(0x010) = n[0], m.at(0x018) = n[1], m.at(0x01c) = n[2];
-        CHECK(dp::rate_at_60hz(bus(m)) == 0);
+        CHECK(dp::rate_at(bus(m), 60000) == 0);
     }
 }
 

@@ -141,7 +141,7 @@ SOURCES_Q8B = ["kext_runtime.cpp", "osmetaclass_lock.cpp", "nvme_core.cpp", "nvm
                "gpu_a690_accel.cpp", "gpu_a690_spike.cpp", "q8b_thermal.cpp", "q8b_thermal_kext.cpp",
                "q8b_fan.cpp", "q8b_fan_kext.cpp",
                "q8b_regdump.cpp", "q8b_disp_probe.cpp", "q8b_smem.cpp", "q8b_adsp_probe.cpp", "q8b_adsp_link.cpp", "q8b_dp_play.cpp", "q8b_dp_audio.cpp",
-               "q8b_audio_out.cpp", "q8b_audio_kext.cpp", "hdmi_audio_engine.cpp",
+               "q8b_audio_check.cpp", "q8b_audio_out.cpp", "q8b_audio_kext.cpp", "hdmi_audio_engine.cpp",
                "qcom_unixnu/QcomGlink.c", "qcom_unixnu/QcomSmem.c", "qcom_unixnu/ShengAudioReach.c", "qcom_unixnu/ShengGpr.c",
                "cpu_accel_proto.cpp", "q8b_cpu_accel.cpp",
                "q8b_usb_host.cpp", "usb_host_q8b.cpp", "xhci_rp1.cpp", "usb_storage_rp1.cpp", "boot_device_q8b.cpp", "shutdown_q8b.cpp",

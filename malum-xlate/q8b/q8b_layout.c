@@ -202,6 +202,21 @@ int mq8b_place(const struct mq8b_region *regions, size_t count, uint64_t mem_siz
     return -1;
 }
 
+uint64_t mq8b_place_below(const struct mq8b_region *regions, size_t count, uint64_t size, uint64_t align,
+                          uint64_t limit) {
+    uint64_t best = 0;
+    if (!is_pow2(align) || size == 0) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t end;
+        if (!add_ok(regions[i].start, regions[i].size, &end)) continue;
+        if (end > limit) end = limit;
+        if (end < size) continue;
+        const uint64_t p = (end - size) & ~(align - 1);
+        if (p >= regions[i].start && p > best) best = p;
+    }
+    return best;
+}
+
 uint64_t mq8b_fixup_value(uint32_t kind, const struct mq8b_runtime *rt) {
     if (kind >= MQ8B_FIX_ETH0_BAR0 && kind <= MQ8B_FIX_ETH1_BAR4_SIZE)
         return rt->eth[(kind - MQ8B_FIX_ETH0_BAR0) / 4][(kind - MQ8B_FIX_ETH0_BAR0) % 4];
@@ -232,6 +247,8 @@ uint64_t mq8b_fixup_value(uint32_t kind, const struct mq8b_runtime *rt) {
         return rt->wifi_bar0;
     case MQ8B_FIX_WIFI_BAR0_SIZE:
         return rt->wifi_bar0_size;
+    case MQ8B_FIX_AUDIO_BUF:
+        return rt->audio_buf;
     default: /* MQ8B_FIX_FB_PRESENT; other kinds were rejected by mq8b_validate */
         return rt->fb_base != 0;
     }

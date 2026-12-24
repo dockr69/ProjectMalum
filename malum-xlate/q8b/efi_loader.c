@@ -10,6 +10,7 @@
  * enters the EL2 stub with the MMU off (mq8b_enter_stub, efi_jump.S).
  */
 #include "efi.h"
+#include "efi_cpu.h"
 #include "efi_out.h"
 #include "efi_gop.h"
 #include "efi_pci.h"
@@ -35,29 +36,6 @@ static const efi_guid kDtbTableGuid = {
 #define MAX_RESERVED 128U
 
 static struct mq8b_region g_regions[MAX_REGIONS];
-
-struct cpu_ids {
-    uint64_t current_el, midr, mpidr, mmfr0, isar0, isar1, isar2, pfr0, pfr1, cntfrq;
-};
-
-static void read_cpu_ids(struct cpu_ids *c) {
-    __asm__ volatile("mrs %0, CurrentEL" : "=r"(c->current_el));
-    __asm__ volatile("mrs %0, midr_el1" : "=r"(c->midr));
-    __asm__ volatile("mrs %0, mpidr_el1" : "=r"(c->mpidr));
-    __asm__ volatile("mrs %0, id_aa64mmfr0_el1" : "=r"(c->mmfr0));
-    __asm__ volatile("mrs %0, id_aa64isar0_el1" : "=r"(c->isar0));
-    __asm__ volatile("mrs %0, id_aa64isar1_el1" : "=r"(c->isar1));
-    __asm__ volatile("mrs %0, id_aa64pfr0_el1" : "=r"(c->pfr0));
-    __asm__ volatile("mrs %0, id_aa64pfr1_el1" : "=r"(c->pfr1));
-    __asm__ volatile("mrs %0, S3_0_C0_C6_2" : "=r"(c->isar2)); /* ID_AA64ISAR2_EL1 */
-    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(c->cntfrq));
-    c->current_el = (c->current_el >> 2) & 3;
-}
-
-static int tgran16_supported(const struct cpu_ids *c) {
-    uint64_t t = (c->mmfr0 >> 20) & 0xf; /* 0: absent, 1: 16 KiB, 2: 16 KiB with 52-bit addresses */
-    return t == 1 || t == 2;
-}
 
 /* Gates G1-G4 for the boot CPU only; the other cluster is checked when SMP comes up (Stage 2). */
 static void report_cpu_gates(const struct cpu_ids *c) {
@@ -210,6 +188,7 @@ static efi_status read_file(efi_file *root, const char16 *name, uint8_t **data, 
 
 /* \malum\trial.bin is started once: it is deleted before it runs, so that a build that hangs or resets the board
  * leaves the next start to bundle.bin. If it cannot be deleted it is not started. */
+static int g_trial; /* this start took trial.bin */
 static efi_status read_bundle(efi_file *root, uint8_t **data, uint64_t *size) {
     static const char16 kTrial[] = u"\\malum\\trial.bin";
     efi_file *f;
@@ -218,6 +197,7 @@ static efi_status read_bundle(efi_file *root, uint8_t **data, uint64_t *size) {
             f->delete_file(f);
         if (root->open(root, &f, kTrial, EFI_FILE_MODE_READ, 0) == EFI_NOT_FOUND) {
             out("[Q8B] trial bundle: started this once, then bundle.bin again\n");
+            g_trial = 1;
             return EFI_SUCCESS;
         }
         out("[Q8B] trial bundle: could not be deleted, not started\n");
@@ -729,6 +709,25 @@ static void install_dsp_dtb(efi_file *root) {
     out(")\n");
 }
 
+/* Memory for the audio DSP's samples, below 4 GiB and outside XNU's range. Before the stub takes any page it likes.
+ * Not written here: the kernel cleans the caches over it before the DSP hears of it. 0: no sound, the boot goes on. */
+static uint64_t reserve_audio_buffer(size_t n, uint64_t managed, uint64_t managed_size) {
+    const struct mq8b_region taken = {.start = managed, .size = managed_size};
+    n = mq8b_subtract_regions(g_regions, n, MAX_REGIONS, &taken, 1);
+    const uint64_t want = n == (size_t)-1 ? 0 : mq8b_place_below(g_regions, n, MQ8B_AUDIO_BUF_BYTES, MQ8B_XNU_PAGE,
+                                                                 1ULL << 32);
+    uint64_t got = want;
+    if (!want || g_bs->allocate_pages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, MQ8B_AUDIO_BUF_BYTES >> 12, &got) ||
+        got != want) {
+        out("[Q8B] HDMI audio: no buffer below 4 GiB, there will be no sound\n");
+        return 0;
+    }
+    out("[Q8B] HDMI audio buffer ");
+    out_hex(got);
+    out("\n");
+    return got;
+}
+
 static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, uint64_t bundle_size,
                        const struct cpu_ids *ids) {
     const char *err = mq8b_validate(bundle, bundle_size);
@@ -759,6 +758,9 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     uint8_t *drv;
     uint64_t drv_size;
     efi_status drv_st = read_file(root, u"\\malum\\qebspilaa64.efi", &drv, &drv_size);
+    /* the same driver under this name runs with a trial bundle only: if the DSPs hang the board, the next start is
+     * without them */
+    if (drv_st == EFI_NOT_FOUND && g_trial) drv_st = read_file(root, u"\\malum\\trial-dsp.efi", &drv, &drv_size);
     if (drv_st == EFI_NOT_FOUND) out("[Q8B] G1a skipped: no \\malum\\qebspilaa64.efi, the DSPs stay off\n");
     else if (drv_st) out_status("reading \\malum\\qebspilaa64.efi", drv_st);
     else {
@@ -789,6 +791,11 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     out(" + ");
     out_hex(h.mem_size);
     out("\n");
+
+    uint32_t audio_seg;
+    uint64_t audio_off;
+    if (mq8b_fixup_find(bundle, MQ8B_FIX_AUDIO_BUF, &audio_seg, &audio_off))
+        rt.audio_buf = reserve_audio_buffer(n, rt.phys_base, h.mem_size);
 
     uint8_t *seg_dest[MQ8B_MAX_SEGMENTS];
     uint64_t stub_pa = 0, stub_bytes = 0, handoff_pa = 0;

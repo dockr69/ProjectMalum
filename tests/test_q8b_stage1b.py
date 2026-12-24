@@ -68,7 +68,7 @@ FB = {qb.FIX_FB_BASE: 0x8C600000, qb.FIX_FB_SIZE: 7680 * 1200, qb.FIX_FB_STRIDE:
 # G10 Ethernet: BAR0, BAR0 size, BAR4, BAR4 size of TC956x function 0, then function 1 (fixup kinds 13..20)
 ETH = (0x40100000, 0x10000, 0x40200000, 0x80000, 0x40300000, 0x10000, 0x40400000, 0x80000)
 
-# G10 Wi-Fi: the MT7925's BAR0 and its size (fixup kinds 22, 23)
+# G10 Wi-Fi: the MT7925's BAR0 and its size (fixup kinds 23, 24)
 WIFI = (0x420000000, 0x200000)
 
 
@@ -76,7 +76,7 @@ def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.Devic
     out = bytearray(blob)
     for kind, width, off, addend in fixups:
         value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE, qb.FIX_NVME_BAR0: NVME_BAR0,
-                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, **FB,
+                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, qb.FIX_AUDIO_BUF: 0xF0000000, **FB,
                  **{13 + i: v for i, v in enumerate(ETH)},
                  qb.FIX_WIFI_BAR0: WIFI[0], qb.FIX_WIFI_BAR0_SIZE: WIFI[1]}[kind]
         out[off:off + width] = value.to_bytes(width, "little")
@@ -150,6 +150,15 @@ class TestDeviceTree(unittest.TestCase):
                          (PHYS + 0x5100000, 0x1234, PHYS + 0x5104000, 0x5678))
         blob, fixups = build()
         self.assertIsNone(apply(blob, fixups).nodes.get(node))
+
+    def test_dt_has_malum_audio_node(self) -> None:
+        """The audio DSP's sample buffer, only on request: a loader that does not know the fixup refuses the bundle."""
+        blob, fixups = build(audio_buffer=True)
+        node = "/device-tree/chosen/malum-audio"
+        self.assertEqual(struct.unpack("<2Q", apply(blob, fixups).get(node, "reg")), (0xF0000000, 0x4000))
+        blob, fixups = build()
+        self.assertNotIn(node, apply(blob, fixups).nodes)
+        self.assertNotIn(qb.FIX_AUDIO_BUF, {k for k, *_ in fixups})
 
     def test_dt_has_malum_usb_node(self) -> None:
         blob, fixups = build(usb_gadget=qb.parse_usb_gadget("usb0"))

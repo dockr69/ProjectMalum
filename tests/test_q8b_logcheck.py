@@ -119,6 +119,17 @@ class TestSections(unittest.TestCase):
         fatal = "[Q8B-ADSP] adsp at 0 ms: FATAL bit set (slave-kernel 0x00000001)\n"
         self.assertEqual(self.section(fatal, "DSPs (audio)").status, "fail")
 
+    def test_hdmi_audio_verdicts(self) -> None:
+        good = ("[Q8B-AUDIO] check: mdss gdsc 0xf822f001 on\n[Q8B-AUDIO] check: G9 stream 0xc01 translate or fault, "
+                "can be switched; sCR0 0x00000000, 128 groups; buffer 0xf0434000\n"
+                "[Q8B-AUDIO] check done: display on, buffer present, DSP link not ready; nothing written\n")
+        self.assertEqual(self.section(good, "HDMI audio").status, "ok")
+        for bad in ("check: mdss_ahb 0x80000000 OFF", "off: no sample buffer (make_bundle.py --hdmi-audio)",
+                    "check done: display on, buffer MISSING, DSP link ready; nothing written",
+                    "DP audio packets refused: main link not up (rate 5400, from the video mode 5400)"):
+            with self.subTest(bad):
+                self.assertEqual(self.section(f"[Q8B-AUDIO] {bad}\n", "HDMI audio").status, "fail")
+
     def test_panic_and_last_line(self) -> None:
         text = THERMAL_OK + "panic(cpu 0 caller 0xfffffe0008000000): Kernel data abort.\nlast words\n"
         r = lc.check(text)

@@ -36,10 +36,11 @@ Result enable(const Bus &b, uint32_t channels, uint32_t lane_mbps) noexcept;
 /* Clears the enable bit only and leaves the packet setup, as Linux does; works with the main link down too. */
 Result disable(const Bus &b) noexcept;
 
-/* The lane rate at which the running video mode has 60 Hz (within 1.5 %), or 0. An inference: the controller holds the
- * pixel clock only as a fraction of the link clock, and a firmware picture is nearly always 60 Hz. A 30 Hz mode on a
- * 2700 or a slower one looks like 60 Hz on twice the rate, so the caller logs the answer and lets a boot-arg win. */
-uint32_t rate_at_60hz(const Bus &b) noexcept;
+/* The lane rate at which the running video mode has the refresh rate `mhz` (1/1000 Hz), or 0. The controller holds the
+ * pixel clock only as a fraction of the link clock, so the refresh rate has to come from elsewhere: measured
+ * (q8b_audio_check::refresh_mhz), or 60 Hz as a guess, which takes 30 Hz at 2700 for 60 Hz at 5400. The rates are far
+ * apart, so 10 % is allowed: a frame more or less in half a second. */
+uint32_t rate_at(const Bus &b, uint32_t mhz) noexcept;
 
 /* The parity byte that follows each packet header byte. */
 uint8_t header_parity(uint8_t header) noexcept;

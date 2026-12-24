@@ -15,7 +15,7 @@
  * 5: NVMe BAR0 fixups (G10), PCIe SMMUv3 mode; 6: USB gadget stream (apps_smmu S2CR bypass, DT dma flag);
  * 9: handoff carries the gpucc base for the stub's G11 report after ExitBootServices;
  * 10: TC956x Ethernet BAR fixups (G10).
- * Fixups 22 and 23 (MT7925 BAR0) came without a new version: only bundles with the Wi-Fi probe carry them, and an
+ * Fixups 23 and 24 (MT7925 BAR0) came without a new version: only bundles with the Wi-Fi probe carry them, and an
  * older loader refuses those as an unknown fixup kind. */
 #define MQ8B_ABI_VERSION 10U
 
@@ -47,10 +47,11 @@ enum {
     MQ8B_FIX_ETH1_BAR0_SIZE = 18,
     MQ8B_FIX_ETH1_BAR4 = 19,
     MQ8B_FIX_ETH1_BAR4_SIZE = 20,
+    MQ8B_FIX_AUDIO_BUF = 22, /* physical base of MQ8B_AUDIO_BUF_BYTES the audio DSP can address, 0 if none */
     MQ8B_FIX_UNIX_TIME = 21, /* the firmware's clock in UTC seconds, or the addend if that is later */
     /* MT7925 Wi-Fi BAR0 (14c3:7925). A bundle with these asks the loader to prove and hand over the card; 0 without one */
-    MQ8B_FIX_WIFI_BAR0 = 22,
-    MQ8B_FIX_WIFI_BAR0_SIZE = 23,
+    MQ8B_FIX_WIFI_BAR0 = 23,
+    MQ8B_FIX_WIFI_BAR0_SIZE = 24,
 };
 
 enum {

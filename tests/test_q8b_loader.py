@@ -133,11 +133,11 @@ class TestAbi(HarnessTestCase):
             self.assertEqual(seconds(*bad), [0, 1798000000])
 
     def test_wifi_bar_reaches_its_fixups(self) -> None:
-        """G10 Wi-Fi (kinds 22, 23): only bundles with the Wi-Fi probe carry them, so the ABI stays 10."""
+        """G10 Wi-Fi (kinds 23, 24; 22 is the sound buffer): only bundles with the Wi-Fi probe carry them, so the ABI stays 10."""
         got = dict(line.split() for line in self.run_harness("abi").splitlines())
         self.assertEqual((int(got["fix.wifi_bar0"]), int(got["fix.wifi_bar0_size"])),
                          (qb.FIX_WIFI_BAR0, qb.FIX_WIFI_BAR0_SIZE))
-        self.assertEqual((qb.FIX_WIFI_BAR0, qb.FIX_WIFI_BAR0_SIZE), (22, 23))
+        self.assertEqual((qb.FIX_WIFI_BAR0, qb.FIX_WIFI_BAR0_SIZE), (23, 24))
         out = self.run_harness("wifi", "0x420000000", "0x200000")
         self.assertEqual([int(v, 16) for v in out.split()], [0x420000000, 0x200000])
 
@@ -757,6 +757,18 @@ class TestFixups(HarnessTestCase):
     def test_without_gop_display_is_off(self) -> None:
         ba = self.apply(sample_bundle(), 0x90000000, fb_base=0)[2]
         self.assertEqual(struct.unpack_from("<2Q", ba, 40), (0, 0))
+
+    def test_audio_buffer_is_below_4_gib(self) -> None:
+        """The highest free page of XNU's size under the limit; XNU's own memory starts above it on the board."""
+        def below(regions: str, size: str = "0x4000", limit: str = "0x100000000") -> str:
+            return self.run_harness("below", regions, size, "0x4000", limit)
+        self.assertEqual(below("0x140f04000+0x280000000"), "0")
+        self.assertEqual(below("0x90000000+0x1000000 0xf0000000+0x43a000 0x140f04000+0x280000000"), "0xf0434000")
+        self.assertEqual(below("0xf0000000+0x43a000 0x90000000+0x1000000"), "0xf0434000")
+        self.assertEqual(below("0xc0000000+0x100000000"), "0xffffc000")  # reaches past the limit
+        self.assertEqual(below("0x90001000+0x5000"), "0")  # no aligned page fits
+        self.assertEqual(below("0x90001000+0x7000"), "0x90004000")
+        self.assertEqual(below("0x90000000+0x4000", "0x8000"), "0")
 
     def test_four_byte_overflow_is_reported(self) -> None:
         b = bytearray(sample_bundle())
