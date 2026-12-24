@@ -27,6 +27,16 @@ typedef struct {
     size_t left, right; /* changed columns [left, right); none: left >= right */
 } MalumChange;
 
+#ifdef MALUM_GPU_VULKAN
+/* The pointer, in display pixels: premultiplied BGRA, width * height of them. It may reach past the edges.
+ * width 0: none. */
+typedef struct {
+    ptrdiff_t x, y;
+    size_t width, height;
+    const uint32_t *pixels;
+} MalumOverlay;
+#endif
+
 typedef struct {
     MalumPresentKey key;
     uint32_t *picture;    /* the source as last shown, BGRA */
@@ -34,6 +44,13 @@ typedef struct {
     size_t pixels, rows;  /* capacities */
     size_t count;         /* presents */
     bool valid;
+#ifdef MALUM_GPU_VULKAN
+    uint64_t (*clock)(void);    /* ns, or NULL: not timed */
+    uint64_t read_ns, write_ns; /* of the last present: reading the picture; scaling and writing */
+    MalumOverlay over;          /* the pointer as it shall be */
+    MalumOverlay drawn;         /* where it is on the display */
+    bool moved;                 /* 'over' changed since it was drawn */
+#endif
 } MalumPresented;
 
 typedef struct {
@@ -150,6 +167,9 @@ static inline void malum_scale_span(uint32_t *out, const uint32_t *top, const ui
 #undef MALUM_SCALE_ONE
 }
 
+#ifdef MALUM_GPU_VULKAN
+#include "present_pointer.h"
+#else
 /* Scale and write the target rows of one strip. */
 static inline void malum_present_write(void *context, size_t strip) {
     MalumPresentRun *run = context;
@@ -197,6 +217,7 @@ static inline void malum_present_write(void *context, size_t strip) {
     free(line);
     __atomic_fetch_add(&run->written, written, __ATOMIC_RELAXED);
 }
+#endif
 
 /* Same pixels as malum_blit(dst, src, alpha, layer, clip, false), dst.format 80. generation: of the display's mapping.
  * whole: draw all of it. Returns the pixels written, or -1 if there was no memory and nothing can be relied on. */
@@ -222,9 +243,23 @@ static inline ptrdiff_t malum_present(MalumPresented *shown, MalumBitmap dst, Ma
     run.refresh = shown->count++ % MALUM_PRESENT_REFRESH;
     shown->valid = false;
     shown->key = key;
+#ifdef MALUM_GPU_VULKAN
+    const uint64_t start = shown->clock ? shown->clock() : 0;
+#endif
     apply(MALUM_PRESENT_STRIPS, &run, malum_present_read);
+#ifdef MALUM_GPU_VULKAN
+    const uint64_t between = shown->clock ? shown->clock() : 0;
+#endif
     if (!run.failed) apply(MALUM_PRESENT_STRIPS, &run, malum_present_write);
+#ifdef MALUM_GPU_VULKAN
+    shown->read_ns = between - start;
+    shown->write_ns = (shown->clock ? shown->clock() : 0) - between;
+#endif
     if (run.failed) return -1;
+#ifdef MALUM_GPU_VULKAN
+    shown->drawn = shown->over;
+    shown->moved = false;
+#endif
     shown->valid = true;
     return (ptrdiff_t)run.written;
 }

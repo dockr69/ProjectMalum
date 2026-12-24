@@ -86,12 +86,16 @@ int mvk_fail(char *err, size_t err_size, const char *format, ...) __attribute__(
  * texture_in: into the images of textures; run_ns: from the submission to the fence. */
 struct mvk_stats {
     uint64_t passes, draws, jobs, run_ns, flush_ns, flushed, target_in, target_out, texture_in;
+    uint64_t encode_ns; /* from a pass's first call to its submission */
+    /* the plug-in's (mvk_plugin_count) */
+    uint64_t clears, clear_ns, cleared, presents, present_ns, read_ns, write_ns, written;
     uint64_t pools; /* command and descriptor pools made: each is GPU memory of its own */
 };
 extern struct mvk_stats mvk_stats;
 #define MVK_COUNT(field, n) __atomic_add_fetch(&mvk_stats.field, (n), __ATOMIC_RELAXED)
 uint64_t mvk_now(void); /* ns */
 void mvk_stats_report(void);
+bool mvk_stats_on(void); /* the word 'stats' is set */
 bool mvk_copies_whole(void);
 /* 'text': what is in the switch file at 'path', empty unless it is a regular file of root or of this user */
 void mvk_switch_read(const char *path, char *text, size_t size);

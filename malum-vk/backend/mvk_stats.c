@@ -1,5 +1,6 @@
 /* What the back end's work costs, and the switches to measure it on the board: words in /private/tmp/malum_vk.
- *   stats   every 5 s a line in the log: passes, draws, jobs, time waited for the GPU, memory copied and flushed
+ *   stats   every 5 s two lines in the log: passes, draws, jobs, time waited for the GPU, memory copied and flushed;
+ *           the time to encode passes, and the plug-in's CPU clears and presents
  *   whole   loaded targets are copied whole again, not only where the scissors reach (to compare) */
 #include "mvk.h"
 #include "../../malum-metal/switch_file.h"
@@ -48,6 +49,13 @@ static void look(uint64_t now) {
     state.whole = whole;
     pthread_mutex_unlock(&state.lock);
 }
+bool mvk_stats_on(void) {
+    look(mvk_now());
+    pthread_mutex_lock(&state.lock);
+    const bool stats = state.stats;
+    pthread_mutex_unlock(&state.lock);
+    return stats;
+}
 bool mvk_copies_whole(void) {
     look(mvk_now());
     pthread_mutex_lock(&state.lock);
@@ -70,6 +78,16 @@ void mvk_stats_report(void) {
                  (double)(s.run_ns - l->run_ns) / 1e6, (double)(s.flush_ns - l->flush_ns) / 1e6,
                  (double)(s.flushed - l->flushed) / 1e6, (double)(s.target_in - l->target_in) / 1e6,
                  (double)(s.target_out - l->target_out) / 1e6, (double)(s.texture_in - l->texture_in) / 1e6);
+        os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s", line);
+        snprintf(line, sizeof line,
+                 "%s: stages: %.0f ms encoding passes, %llu CPU clears %.0f ms %.0f MB, %llu presents %.0f ms "
+                 "(%.0f reading, %.0f scaling and writing) %.1f MB to the screen, %llu pools made",
+                 getprogname(), (double)(s.encode_ns - l->encode_ns) / 1e6,
+                 (unsigned long long)(s.clears - l->clears), (double)(s.clear_ns - l->clear_ns) / 1e6,
+                 (double)(s.cleared - l->cleared) / 1e6, (unsigned long long)(s.presents - l->presents),
+                 (double)(s.present_ns - l->present_ns) / 1e6, (double)(s.read_ns - l->read_ns) / 1e6,
+                 (double)(s.write_ns - l->write_ns) / 1e6, (double)(s.written - l->written) / 1e6,
+                 (unsigned long long)(s.pools - l->pools));
         os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s", line);
         state.logged = now;
         state.last = s;

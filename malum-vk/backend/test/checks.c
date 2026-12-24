@@ -2,6 +2,7 @@
 #include "../mvk.h"
 #include "scene.h"
 #include "mvk_plugin.h"
+#include "../mvk_pointer.h"
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -358,6 +359,23 @@ static void measurements(void) {
     expect(!set, "nothing is measured");
     mfcs_perf_take(NULL);
 }
+/* What the plug-in counts of its own work ends up beside the back end's counts. */
+static void stages(void) {
+    const struct mvk_stats before = mvk_stats;
+    mvk_plugin_count(MVK_STAGE_CLEAR, 5, 100);
+    mvk_plugin_count(MVK_STAGE_PRESENT, 7, 200);
+    mvk_plugin_count(MVK_STAGE_READ, 3, 0);
+    mvk_plugin_count(MVK_STAGE_WRITE, 4, 0);
+    expect(mvk_stats.clears - before.clears == 1 && mvk_stats.clear_ns - before.clear_ns == 5 &&
+               mvk_stats.cleared - before.cleared == 100,
+           "a clear is counted");
+    expect(mvk_stats.presents - before.presents == 1 && mvk_stats.present_ns - before.present_ns == 7 &&
+               mvk_stats.written - before.written == 200 && mvk_stats.read_ns - before.read_ns == 3 &&
+               mvk_stats.write_ns - before.write_ns == 4,
+           "a present is counted");
+    expect(mvk_stats.encode_ns, "passes were timed");
+    expect(!mvk_plugin_clock(), "no clock while the counters are off");
+}
 /* The file of compiled pipelines: only what was written whole, by this program, and by its user comes back. */
 static void pipeline_file(void) {
     char dir[] = "/tmp/mvk-cache-XXXXXX", path[64];
@@ -528,7 +546,48 @@ static void switch_file(void) {
     expect(!text[0], "a directory is not read");
     unlink(file), unlink(fifo), unlink(link), rmdir(dir);
 }
+/* The helper's pointer file: only a whole one of the right owner is believed, and only while it lives. */
+static void pointer_write(const char *path, uint32_t seq, int32_t x, uint32_t pixel, size_t cut) {
+    struct {
+        MalumPointer head;
+        uint32_t image[4];
+    } f = {{MALUM_POINTER_MAGIC, seq, 1, x, 7, 2, 2, 2, 0, 0}, {pixel, pixel, pixel, pixel}};
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    expect(fd >= 0 && write(fd, &f, sizeof f - cut) == (ssize_t)(sizeof f - cut), "a pointer file");
+    close(fd);
+}
+static void pointer_file(void) {
+    char dir[] = "/tmp/mvk_pointer.XXXXXX", file[64], link[64];
+    if (!mkdtemp(dir)) return expect(false, "a directory");
+    snprintf(file, sizeof file, "%s/file", dir);
+    snprintf(link, sizeof link, "%s/link", dir);
+    static struct mvk_pointer s;
+    const uint64_t second = 1000000000ull, me = geteuid();
+    expect(!mvk_pointer_read(file, me, second, &s), "no file, nothing to do");
+    pointer_write(file, 2, 5, 0xff0000ffu, 0);
+    expect(mvk_pointer_read(file, me, second, &s) && s.head.visible && s.head.x == 5 && s.image[3] == 0xff0000ffu,
+           "a pointer is read");
+    expect(!mvk_pointer_read(file, me, 2 * second, &s), "unchanged");
+    pointer_write(file, 4, 5, 0xff0000ffu, 0);
+    expect(!mvk_pointer_read(file, me, 3 * second, &s), "a sign of life changes nothing");
+    pointer_write(file, 6, 9, 0xff0000ffu, 0);
+    expect(mvk_pointer_read(file, me, 4 * second, &s) && s.head.x == 9, "a movement");
+    pointer_write(file, 7, 11, 0xff0000ffu, 0);
+    expect(!mvk_pointer_read(file, me, 4 * second, &s) && s.head.x == 9, "half-written is left alone");
+    pointer_write(file, 6, 9, 0xff0000ffu, 0);
+    expect(mvk_pointer_read(file, me, 8 * second, &s) && !s.head.visible, "a helper that stopped leaves no pointer");
+    pointer_write(file, 8, 9, 0xff00ff00u, 0);
+    expect(mvk_pointer_read(file, me, 9 * second, &s) && s.head.visible, "back");
+    pointer_write(file, 10, 9, 0xff00ff00u, 4);
+    expect(mvk_pointer_read(file, me, 10 * second, &s) && !s.head.visible, "a short file is not believed");
+    pointer_write(file, 12, 9, 0xff00ff00u, 0);
+    expect(mvk_pointer_read(file, me, 11 * second, &s) && s.head.visible, "back again");
+    expect(!symlink(file, link) && mvk_pointer_read(link, me, 11 * second, &s) && !s.head.visible,
+           "a link is not followed");
+    unlink(file), unlink(link), rmdir(dir);
+}
 unsigned checks(void) {
+    pointer_file();
     switch_file();
     copied();
     pools_reused();
@@ -537,6 +596,7 @@ unsigned checks(void) {
     pipeline_file();
     device_layer();
     measurements();
+    stages();
     argument_buffers();
     stencil_rows();
     heaps();

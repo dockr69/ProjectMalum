@@ -33,6 +33,7 @@ struct mfrp_pass {
     uint64_t *counts;
     uint32_t ncounts;
     struct mfrp_output output;
+    uint64_t began; /* ns */
     bool open;  /* the segment is rendering */
     bool drawn; /* something, since the segment began */
     bool wrote; /* a draw may have written to buffers */
@@ -235,6 +236,7 @@ struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, siz
     struct mfrp_pass *p = calloc(1, sizeof *p);
     if (!p) return mvk_fail(err, err_size, "no memory"), NULL;
     p->d = *d;
+    p->began = mvk_now();
     p->entry = MFRP_NOT_COUNTED;
     p->width = d->width;
     p->height = d->height;
@@ -270,6 +272,7 @@ int mfrp_pass_end(struct mfrp_pass *p, uint64_t *gpu_us, char *err, size_t err_s
     bool ok = p->open || mvk_fail(err, err_size, "the pass has failed before");
     if (ok) end_segment(p, true);
     MVK_COUNT(passes, 1);
+    MVK_COUNT(encode_ns, mvk_now() - p->began);
     ok = ok && mvk_run(&p->use, p->cb, 2 * p->segments, err, err_size) && read_counts(p, err, err_size);
     clock_gettime(CLOCK_MONOTONIC, &b);
     if (gpu_us) *gpu_us = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000);
