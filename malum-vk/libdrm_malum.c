@@ -2,10 +2,13 @@
  * malum_msm. Built as libdrm.dylib against libdrm 2.4.124's headers (malum-vk/turnip/build_turnip_macos.sh).
  *
  * The device: drmGetDevices2 reports one render node, /dev/null, when the backend says the accelerator is there.
- * Turnip opens that path (once for the physical device, again for each logical one); the first call on such a
- * descriptor attaches a fresh malum_msm and marks the open file description O_NONBLOCK. A descriptor whose
- * description is unmarked is a new open() even if its number is an old one's: whatever the closed one left is
- * replaced. Calls on other descriptors fail with EBADF. Buffers are mapped with drmMalumMap (Turnip patch), not
+ * Turnip opens that path (once for the physical device, again for each logical one). All such descriptors share
+ * one malum_msm connection of the process, since a kernel client slot is scarce; it is opened at the first call and
+ * kept for the life of the process, and replaced for new descriptors once a submission failed with EIO (the kernel
+ * refuses a client for good after a hang). Each descriptor records the buffers and queues it made; a buffer two
+ * descriptors imported is closed by the last. The first call on a descriptor marks the open file description
+ * O_NONBLOCK: an unmarked one is a new open() even if its number is an old one's, and what the closed one left is
+ * closed then. Calls on other descriptors fail with EBADF; if the kernel refuses a connection, errno says why. Buffers are mapped with drmMalumMap (Turnip patch), not
  * mmap: a /dev/null descriptor has no pages.
  * A surface to import is a /dev/null descriptor too, with a tag and the IOSurface id as its file offset (macOS keeps
  * one for the node): dup and close work as for a dma-buf, and there is no table that a reused number could confuse.
@@ -25,6 +28,7 @@
 
 #include "libdrm_malum.h"
 #include "malum_msm.h"
+#include "msm_drm_uapi.h"
 
 #define MALUM_NODE "/dev/null"
 #define MAX_FDS 64
@@ -33,18 +37,86 @@
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct malum_drm_backend g_backend;
 static int g_backend_set;
-static struct {
-    int fd;
+/* the kernel connection; `refs` descriptors use it */
+struct conn {
     struct malum_msm *dev;
+    int refs, lost;
+};
+static struct conn *g_conn; /* the one for new descriptors */
+static struct slot {
+    int fd;
+    struct conn *c; /* NULL: the slot is free */
+    uint32_t *bos;  /* the handles this descriptor made and has not closed */
+    uint32_t nbos, cap;
+    uint64_t queues;
 } g_fds[MAX_FDS];
+
+static const struct malum_drm_backend *backend(void);
+
+static int holds(const struct slot *s, uint32_t handle) {
+    for (uint32_t i = 0; i < s->nbos; ++i)
+        if (s->bos[i] == handle) return 1;
+    return 0;
+}
+
+/* Room for one more handle, made before the buffer is, so that recording it cannot fail. */
+static int reserve(struct slot *s) {
+    if (s->nbos < s->cap) return 0;
+    const uint32_t cap = s->cap ? 2 * s->cap : 64;
+    uint32_t *p = realloc(s->bos, cap * sizeof *p);
+    if (!p) return -ENOMEM;
+    s->bos = p;
+    s->cap = cap;
+    return 0;
+}
+
+static void record(struct slot *s, uint32_t handle) {
+    if (!holds(s, handle)) s->bos[s->nbos++] = handle;
+}
+
+/* GEM_CLOSE: the buffer goes with the last descriptor that holds it. */
+static int release_bo(struct slot *s, uint32_t handle) {
+    int mine = -1, shared = 0;
+    for (uint32_t i = 0; i < s->nbos; ++i)
+        if (s->bos[i] == handle) mine = (int)i;
+    for (int i = 0; i < MAX_FDS; ++i)
+        if (&g_fds[i] != s && g_fds[i].c == s->c && holds(&g_fds[i], handle)) shared = 1;
+    if (mine < 0) return shared ? -ENOENT : malum_msm_gem_close(s->c->dev, handle);
+    s->bos[mine] = s->bos[--s->nbos];
+    return shared ? 0 : malum_msm_gem_close(s->c->dev, handle);
+}
+
+static void unref(struct conn *c) {
+    if (--c->refs == 0 && c->lost) { /* a good one stays for the next descriptor */
+        backend()->close(backend()->ctx, c->dev);
+        free(c);
+    }
+}
+
+/* The descriptor is gone: what it made goes with it. */
+static void drop(struct slot *s) {
+    while (s->nbos) (void)release_bo(s, s->bos[s->nbos - 1]);
+    for (uint32_t id = 1; id < 64; ++id)
+        if (s->queues >> id & 1u) (void)malum_msm_command(s->c->dev, DRM_MSM_SUBMITQUEUE_CLOSE, &id, sizeof id);
+    free(s->bos);
+    unref(s->c);
+    memset(s, 0, sizeof *s);
+}
+
+static void lose(struct conn *c) {
+    c->lost = 1;
+    if (g_conn == c) g_conn = NULL;
+}
 
 void malum_drm_set_backend(const struct malum_drm_backend *b) {
     pthread_mutex_lock(&g_lock);
     for (int i = 0; i < MAX_FDS; ++i) /* connections of the old backend go with it */
-        if (g_fds[i].dev) {
-            g_backend.close(g_backend.ctx, g_fds[i].dev);
-            g_fds[i].dev = NULL;
-        }
+        if (g_fds[i].c) drop(&g_fds[i]);
+    if (g_conn) {
+        backend()->close(backend()->ctx, g_conn->dev);
+        free(g_conn);
+        g_conn = NULL;
+    }
     if (b) g_backend = *b;
     g_backend_set = b != NULL;
     pthread_mutex_unlock(&g_lock);
@@ -70,45 +142,77 @@ static uint32_t surface_of(int fd) {
     return at >= 0 && at >> 32 == SURFACE_TAG ? (uint32_t)at : 0;
 }
 
-/* The descriptor's device, attaching one to a new open file description; NULL if it is not the node or the
- * backend cannot connect. With g_lock held. */
-static struct malum_msm *attach(int fd) {
-    if (!is_node(fd)) return NULL;
+static int marked(int fd) {
     const int fl = fcntl(fd, F_GETFL);
-    if (fl < 0) return NULL;
-    int at = -1;
-    for (int i = 0; i < MAX_FDS; ++i)
-        if (g_fds[i].dev && g_fds[i].fd == fd) at = i;
-    if (at >= 0 && (fl & O_NONBLOCK)) return g_fds[at].dev;
-    if (at >= 0) { /* a closed descriptor's leftover under a reused number */
-        backend()->close(backend()->ctx, g_fds[at].dev);
-        g_fds[at].dev = NULL;
-    }
-    if (surface_of(fd)) return NULL; /* names a surface, not a device */
-    for (int i = 0; i < MAX_FDS && at < 0; ++i)
-        if (!g_fds[i].dev) at = i;
-    if (at < 0) return NULL;
-    struct malum_msm *d = backend()->open(backend()->ctx);
-    if (!d) return NULL;
-    if (fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
-        backend()->close(backend()->ctx, d);
-        return NULL;
-    }
-    g_fds[at].fd = fd;
-    g_fds[at].dev = d;
-    return d;
+    return fl >= 0 && (fl & O_NONBLOCK) && is_node(fd);
 }
 
-/* Runs `body` with `d` the descriptor's device under the lock; EBADF without one. */
+/* The descriptor's slot, attaching a new open file description to the process's connection; NULL with errno (EBADF:
+ * not the node; else why there is no connection). With g_lock held. */
+static struct slot *attach(int fd) {
+    const int fl = is_node(fd) ? fcntl(fd, F_GETFL) : -1;
+    if (fl < 0 || surface_of(fd)) { /* a surface's descriptor is not a device */
+        errno = EBADF;
+        return NULL;
+    }
+    struct slot *s = NULL;
+    for (int i = 0; i < MAX_FDS; ++i)
+        if (g_fds[i].c && g_fds[i].fd == fd) s = &g_fds[i];
+    if (s && (fl & O_NONBLOCK)) return s;
+    if (s) drop(s); /* a closed descriptor's leftover under a reused number */
+    for (int i = 0; i < MAX_FDS && !s; ++i)
+        if (!g_fds[i].c) s = &g_fds[i];
+    for (int i = 0; i < MAX_FDS && !s; ++i) /* full: closed descriptors' leftovers go */
+        if (!marked(g_fds[i].fd)) drop(s = &g_fds[i]);
+    if (!s) {
+        errno = EMFILE;
+        return NULL;
+    }
+    if (!g_conn) {
+        struct conn *c = calloc(1, sizeof *c);
+        errno = 0;
+        if (c && !(c->dev = backend()->open(backend()->ctx))) {
+            const int why = errno ? errno : ENODEV;
+            free(c);
+            errno = why;
+            return NULL;
+        }
+        if (!c) return NULL;
+        g_conn = c;
+    }
+    if (fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) return NULL;
+    s->fd = fd;
+    s->c = g_conn;
+    ++g_conn->refs;
+    return s;
+}
+
+/* An msm command of the descriptor, with what it makes recorded. */
+static int command(struct slot *s, uint32_t index, void *data, unsigned long size) {
+    const int new_bo = index == DRM_MSM_GEM_NEW && data && size == sizeof(struct drm_msm_gem_new);
+    if (new_bo && reserve(s)) return -ENOMEM;
+    const int rc = malum_msm_command(s->c->dev, index, data, size);
+    if (rc == -EIO && index == DRM_MSM_GEM_SUBMIT) lose(s->c);
+    if (rc) return rc;
+    if (new_bo) record(s, ((struct drm_msm_gem_new *)data)->handle);
+    if (index == DRM_MSM_SUBMITQUEUE_NEW) s->queues |= 1ull << (((struct drm_msm_submitqueue *)data)->id & 63);
+    if (index == DRM_MSM_SUBMITQUEUE_CLOSE) s->queues &= ~(1ull << (*(uint32_t *)data & 63));
+    return 0;
+}
+
+/* Runs `body` with `d` the descriptor's device (`s` its slot) under the lock; errno as attach says without one. */
 #define WITH_DEV(fd, on_badf, body)                                                                          \
     do {                                                                                                     \
         pthread_mutex_lock(&g_lock);                                                                         \
-        struct malum_msm *d = attach(fd);                                                                    \
-        if (!d) {                                                                                            \
+        struct slot *s = attach(fd);                                                                         \
+        if (!s) {                                                                                            \
+            const int why = errno;                                                                           \
             pthread_mutex_unlock(&g_lock);                                                                   \
-            errno = EBADF;                                                                                   \
+            errno = why;                                                                                     \
             on_badf;                                                                                         \
         }                                                                                                    \
+        struct malum_msm *d = s->c->dev;                                                                     \
+        (void)d;                                                                                             \
         body;                                                                                                \
         pthread_mutex_unlock(&g_lock);                                                                       \
     } while (0)
@@ -194,10 +298,10 @@ drmVersionPtr drmGetVersion(int fd) {
         return NULL;
     }
     pthread_mutex_lock(&g_lock);
-    const int ok = attach(fd) != NULL;
+    const int why = attach(fd) ? 0 : errno == EBADF ? ENODEV : errno;
     pthread_mutex_unlock(&g_lock);
-    if (!ok) {
-        errno = ENODEV;
+    if (why) {
+        errno = why;
         return NULL;
     }
     drmVersionPtr v = calloc(1, sizeof *v);
@@ -231,7 +335,7 @@ int drmIsKMS(int fd) {
 }
 
 int drmGetCap(int fd, uint64_t capability, uint64_t *value) {
-    WITH_DEV(fd, return -1, (void)d);
+    WITH_DEV(fd, return -1, (void)0);
     switch (capability) {
     case DRM_CAP_SYNCOBJ: *value = 1; return 0;
     case DRM_CAP_SYNCOBJ_TIMELINE: *value = 0; return 0;
@@ -242,7 +346,7 @@ int drmGetCap(int fd, uint64_t capability, uint64_t *value) {
 /* ---- msm commands, GEM close, mapping ---- */
 int drmCommandWrite(int fd, unsigned long index, void *data, unsigned long size) {
     int rc = 0;
-    WITH_DEV(fd, return -EBADF, rc = malum_msm_command(d, (uint32_t)index, data, size));
+    WITH_DEV(fd, return -errno, rc = command(s, (uint32_t)index, data, size));
     return neg_("drmCommand", index, rc);
 }
 int drmCommandWriteRead(int fd, unsigned long index, void *data, unsigned long size) {
@@ -255,7 +359,7 @@ int drmCommandRead(int fd, unsigned long index, void *data, unsigned long size) 
 int drmIoctl(int fd, unsigned long request, void *arg) {
     int rc = -ENOTTY;
     WITH_DEV(fd, return -1, {
-        if (request == DRM_IOCTL_GEM_CLOSE && arg) rc = malum_msm_gem_close(d, ((struct drm_gem_close *)arg)->handle);
+        if (request == DRM_IOCTL_GEM_CLOSE && arg) rc = release_bo(s, ((struct drm_gem_close *)arg)->handle);
     });
     return m1_("drmIoctl", request, rc);
 }
@@ -275,7 +379,11 @@ int drmPrimeHandleToFD(int fd, uint32_t handle, uint32_t flags, int *prime_fd) {
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle) {
     const uint32_t surface = surface_of(prime_fd);
     int rc = -EINVAL;
-    WITH_DEV(fd, return -1, if (surface) rc = malum_msm_import_surface(d, surface, handle));
+    WITH_DEV(fd, return -1, {
+        if (surface) rc = reserve(s);
+        if (surface && !rc) rc = malum_msm_import_surface(d, surface, handle);
+        if (surface && !rc) record(s, *handle);
+    });
     return m1(rc);
 }
 
@@ -328,7 +436,7 @@ int drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout_ns
     for (;;) {
         int rc = 0;
         int64_t now = 0;
-        WITH_DEV(fd, return -EBADF, {
+        WITH_DEV(fd, return -errno, {
             now = (int64_t)g_backend.now_ns(g_backend.ctx);
             const int64_t slice = timeout_nsec - now > 1000000 ? now + 1000000 : timeout_nsec;
             rc = malum_syncobj_wait(d, handles, count, slice, flags, first_signaled);

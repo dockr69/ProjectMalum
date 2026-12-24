@@ -1,0 +1,418 @@
+diff --git a/src/egl/drivers/dri2/egl_dri2.c b/src/egl/drivers/dri2/egl_dri2.c
+index aee795b..c912f29 100644
+--- a/src/egl/drivers/dri2/egl_dri2.c
++++ b/src/egl/drivers/dri2/egl_dri2.c
+@@ -523,8 +523,14 @@ dri2_add_pbuffer_configs_for_visuals(struct _egl_display *disp)
+          EGL_NONE,
+       };
+ 
++#ifdef __APPLE__
++      /* windows are CAMetalLayers; double-buffered configs only keep the window bit */
++      const EGLint surface_types = EGL_PBUFFER_BIT | (dri2_dpy->kopper ? EGL_WINDOW_BIT : 0);
++#else
++      const EGLint surface_types = EGL_PBUFFER_BIT;
++#endif
+       dri2_conf = dri2_add_config(disp, dri2_dpy->driver_configs[i],
+-                                  EGL_PBUFFER_BIT, attr_list);
++                                  surface_types, attr_list);
+       if (dri2_conf)
+          format_count[idx]++;
+    }
+diff --git a/src/egl/drivers/dri2/egl_dri2.h b/src/egl/drivers/dri2/egl_dri2.h
+index 6e02b9f..56a15e2 100644
+--- a/src/egl/drivers/dri2/egl_dri2.h
++++ b/src/egl/drivers/dri2/egl_dri2.h
+@@ -292,6 +292,9 @@ struct dri2_egl_display {
+    bool has_native_fence_fd;
+    bool pure_swrast;
+ #endif
++#ifdef __APPLE__
++   void *surfaceless_native_window; /* the CAMetalLayer of the surface being created */
++#endif
+ };
+ 
+ struct dri2_egl_context {
+@@ -386,6 +389,9 @@ struct dri2_egl_surface {
+ 
+    /* swrast device */
+    char *swrast_device_buffer;
++#ifdef __APPLE__
++   void *native_layer;
++#endif
+ };
+ 
+ struct dri2_egl_config {
+diff --git a/src/egl/drivers/dri2/platform_surfaceless.c b/src/egl/drivers/dri2/platform_surfaceless.c
+index b21c708..53c248f 100644
+--- a/src/egl/drivers/dri2/platform_surfaceless.c
++++ b/src/egl/drivers/dri2/platform_surfaceless.c
+@@ -41,6 +41,12 @@
+ #include "loader_dri_helper.h"
+ #include "dri_util.h"
+ #include "dri_screen.h"
++#ifdef __APPLE__
++#include <objc/message.h>
++#include <objc/runtime.h>
++#include <vulkan/vulkan.h>
++#include <vulkan/vulkan_metal.h>
++#endif
+ 
+ static struct dri_image *
+ surfaceless_alloc_image(struct dri2_egl_display *dri2_dpy,
+@@ -106,6 +112,17 @@ surfaceless_image_get_buffers(struct dri_drawable *driDrawable, unsigned int for
+    return 1;
+ }
+ 
++#ifdef __APPLE__
++static void
++metal_layer_size(void *layer, int *w, int *h)
++{
++   struct { double w, h; } size =
++      ((__typeof__(size) (*)(void *, SEL))objc_msgSend)(layer, sel_registerName("drawableSize"));
++   *w = size.w;
++   *h = size.h;
++}
++#endif
++
+ static struct _egl_surface *
+ dri2_surfaceless_create_surface(struct _egl_display *disp, EGLint type,
+                                 struct _egl_config *conf, const EGLint *attrib_list)
+@@ -137,6 +154,12 @@ dri2_surfaceless_create_surface(struct _egl_display *disp, EGLint type,
+       goto cleanup_surface;
+    }
+ 
++#ifdef __APPLE__
++   if (type == EGL_WINDOW_BIT) {
++      dri2_surf->native_layer = dri2_dpy->surfaceless_native_window;
++      metal_layer_size(dri2_surf->native_layer, &dri2_surf->base.Width, &dri2_surf->base.Height);
++   }
++#endif
+    dri2_surf->visual = dri2_image_format_for_pbuffer_config(dri2_dpy, config);
+    if (dri2_surf->visual == PIPE_FORMAT_NONE)
+       goto cleanup_surface;
+@@ -173,7 +196,100 @@ dri2_surfaceless_create_pbuffer_surface(struct _egl_display *disp, struct _egl_c
+                                           attrib_list);
+ }
+ 
++#ifdef __APPLE__
++/* macOS: the native window is a CAMetalLayer, presented through Kopper and VK_EXT_metal_surface. */
++static bool
++is_metal_layer(void *object)
++{
++   Class layer = objc_getClass("CAMetalLayer");
++   return layer && ((bool (*)(void *, SEL, Class))objc_msgSend)(object, sel_registerName("isKindOfClass:"), layer);
++}
++
++static void
++surfaceless_kopper_surface_info(void *loaderPrivate, struct kopper_loader_info *info)
++{
++   struct dri2_egl_surface *dri2_surf = loaderPrivate;
++   VkMetalSurfaceCreateInfoEXT *metal = (VkMetalSurfaceCreateInfoEXT *)&info->bos;
++
++   if (dri2_surf->base.Type != EGL_WINDOW_BIT)
++      return;
++   STATIC_ASSERT(sizeof(*metal) <= sizeof(info->bos));
++   metal->sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT;
++   metal->pNext = NULL;
++   metal->flags = 0;
++   metal->pLayer = dri2_surf->native_layer;
++   info->present_opaque = dri2_surf->base.PresentOpaque;
++   /* eglSwapInterval does nothing for the value a surface already has, so the swapchain starts with it */
++   info->initial_swap_interval = dri2_surf->base.SwapInterval;
++}
++
++static void
++surfaceless_kopper_drawable_info(struct dri_drawable *draw, int *w, int *h, void *loaderPrivate)
++{
++   struct dri2_egl_surface *dri2_surf = loaderPrivate;
++
++   if (dri2_surf->base.Type == EGL_WINDOW_BIT)
++      metal_layer_size(dri2_surf->native_layer, &dri2_surf->base.Width, &dri2_surf->base.Height);
++   *w = dri2_surf->base.Width;
++   *h = dri2_surf->base.Height;
++}
++
++static EGLBoolean
++surfaceless_swap_buffers(struct _egl_display *disp, struct _egl_surface *surf, const EGLint *rects,
++                         EGLint n_rects)
++{
++   struct dri2_egl_surface *dri2_surf = dri2_egl_surface(surf);
++
++   if (surf->Type != EGL_WINDOW_BIT)
++      return EGL_TRUE;
++   kopperSwapBuffers(dri2_surf->dri_drawable,
++                     __DRI2_FLUSH_CONTEXT | __DRI2_FLUSH_INVALIDATE_ANCILLARY, n_rects, rects);
++   metal_layer_size(dri2_surf->native_layer, &surf->Width, &surf->Height);
++   return EGL_TRUE;
++}
++
++static EGLBoolean
++surfaceless_swap_interval(struct _egl_display *disp, struct _egl_surface *surf, EGLint interval)
++{
++   if (surf->Type == EGL_WINDOW_BIT)
++      kopperSetSwapInterval(dri2_egl_surface(surf)->dri_drawable, interval);
++   return EGL_TRUE;
++}
++
++static struct _egl_surface *
++dri2_surfaceless_create_window_surface(struct _egl_display *disp, struct _egl_config *conf,
++                                       void *native_window, const EGLint *attrib_list)
++{
++   struct dri2_egl_display *dri2_dpy = dri2_egl_display(disp);
++   struct _egl_surface *surf;
++
++   if (!dri2_dpy->kopper || !is_metal_layer(native_window)) {
++      _eglError(EGL_BAD_NATIVE_WINDOW, "the native window must be a CAMetalLayer");
++      return NULL;
++   }
++   dri2_dpy->surfaceless_native_window = native_window;
++   surf = dri2_surfaceless_create_surface(disp, EGL_WINDOW_BIT, conf, attrib_list);
++   dri2_dpy->surfaceless_native_window = NULL;
++   return surf;
++}
++
++static const __DRIkopperLoaderExtension surfaceless_kopper_loader_extension = {
++   .SetSurfaceCreateInfo = surfaceless_kopper_surface_info,
++   .GetDrawableInfo = surfaceless_kopper_drawable_info,
++};
++
++static const struct dri_loader_funcs surfaceless_window_loader_funcs = {
++   .image_lookup = &image_lookup_extension,
++   .kopper = &surfaceless_kopper_loader_extension,
++};
++#endif
++
+ static const struct dri2_egl_display_vtbl dri2_surfaceless_display_vtbl = {
++#ifdef __APPLE__
++   .create_window_surface = dri2_surfaceless_create_window_surface,
++   .swap_buffers = surfaceless_swap_buffers,
++   .swap_interval = surfaceless_swap_interval,
++#endif
+    .create_pbuffer_surface = dri2_surfaceless_create_pbuffer_surface,
+    .destroy_surface = surfaceless_destroy_surface,
+    .create_image = dri2_create_image_khr,
+@@ -361,7 +477,11 @@ surfaceless_probe_device_sw(struct _egl_display *disp)
+    dri2_detect_swrast_kopper(disp);
+ 
+    if (dri2_dpy->kopper)
++#ifdef __APPLE__
++      dri2_dpy->loader_funcs = &surfaceless_window_loader_funcs;
++#else
+       dri2_dpy->loader_funcs = &kopper_loader_funcs;
++#endif
+    else
+       dri2_dpy->loader_funcs = &swrast_loader_funcs;
+ 
+@@ -393,6 +513,13 @@ dri2_initialize_surfaceless(struct _egl_display *disp)
+       _eglLog(_EGL_DEBUG, "Falling back to surfaceless swrast without DRM.");
+       driver_loaded = surfaceless_probe_device_sw(disp);
+    }
++#ifdef __APPLE__
++   /* macOS has no DRM devices to probe: Zink opens the Vulkan driver itself. */
++   if (!driver_loaded && !disp->Options.ForceSoftware) {
++      disp->Options.Zink = EGL_TRUE;
++      driver_loaded = surfaceless_probe_device_sw(disp);
++   }
++#endif
+ 
+    if (!driver_loaded) {
+       err = "DRI2: failed to load driver";
+@@ -408,6 +535,11 @@ dri2_initialize_surfaceless(struct _egl_display *disp)
+ #endif
+    dri2_set_WL_bind_wayland_display(disp);
+ 
++#ifdef __APPLE__
++   /* before the configs: they copy the interval range */
++   if (dri2_dpy->kopper)
++      dri2_setup_swap_interval(disp, 1);
++#endif
+    dri2_add_pbuffer_configs_for_visuals(disp);
+ 
+    /* Fill vtbl last to prevent accidentally calling virtual function during
+diff --git a/src/egl/main/eglapi.c b/src/egl/main/eglapi.c
+index e6c5e15..25cff5a 100644
+--- a/src/egl/main/eglapi.c
++++ b/src/egl/main/eglapi.c
+@@ -1054,8 +1054,13 @@ _eglCreateWindowSurfaceCommon(struct _egl_display *disp, EGLConfig config,
+    if (native_window == NULL)
+       RETURN_EGL_ERROR(disp, EGL_BAD_NATIVE_WINDOW, EGL_NO_SURFACE);
+ 
++#ifdef __APPLE__
++   /* on macOS the surfaceless platform takes a CAMetalLayer as its window */
++   if (disp && disp->Platform == _EGL_PLATFORM_DEVICE) {
++#else
+    if (disp && (disp->Platform == _EGL_PLATFORM_SURFACELESS ||
+                 disp->Platform == _EGL_PLATFORM_DEVICE)) {
++#endif
+       /* From the EGL_MESA_platform_surfaceless spec (v1):
+        *
+        *    eglCreatePlatformWindowSurface fails when called with a <display>
+diff --git a/src/egl/meson.build b/src/egl/meson.build
+index 1d68382..0f0d476 100644
+--- a/src/egl/meson.build
++++ b/src/egl/meson.build
+@@ -15,6 +15,9 @@ if with_platform_windows
+   link_for_egl += libgallium_wgl
+ endif
+ deps_for_egl = []
++if host_machine.system() == 'darwin'
++  deps_for_egl += cc.find_library('objc')
++endif
+ incs_for_egl = [inc_include, inc_src, inc_egl]
+ 
+ files_egl = files(
+diff --git a/src/freedreno/vulkan/meson.build b/src/freedreno/vulkan/meson.build
+index 8923a99..2cf3796 100644
+--- a/src/freedreno/vulkan/meson.build
++++ b/src/freedreno/vulkan/meson.build
+@@ -115,7 +115,7 @@ if with_platform_wayland
+   tu_wsi = true
+ endif
+ 
+-if system_has_kms_drm and not with_platform_android
++if with_platform_macos or (system_has_kms_drm and not with_platform_android)
+   tu_wsi = true
+ endif
+ 
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 7273a9a..af7e6b7 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -162,6 +162,9 @@ static const struct vk_instance_extension_table tu_instance_extensions_supported
+    .KHR_surface                         = true,
+    .KHR_surface_maintenance1            = true,
+    .KHR_surface_protected_capabilities  = true,
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   .EXT_metal_surface                   = true,
++#endif
+ #endif
+ #ifdef VK_USE_PLATFORM_WAYLAND_KHR
+    .KHR_wayland_surface                 = true,
+diff --git a/src/freedreno/vulkan/tu_wsi.cc b/src/freedreno/vulkan/tu_wsi.cc
+index 4db6d5e..631d627 100644
+--- a/src/freedreno/vulkan/tu_wsi.cc
++++ b/src/freedreno/vulkan/tu_wsi.cc
+@@ -38,7 +38,11 @@ tu_wsi_init(struct tu_physical_device *physical_device)
+ {
+    VkResult result;
+ 
++#ifdef __APPLE__
++   const struct wsi_device_options options = { .sw_device = true };
++#else
+    const struct wsi_device_options options = { .sw_device = false };
++#endif
+    result = wsi_device_init(&physical_device->wsi_device,
+                             tu_physical_device_to_handle(physical_device),
+                             tu_wsi_proc_addr,
+diff --git a/src/freedreno/vulkan/tu_wsi.h b/src/freedreno/vulkan/tu_wsi.h
+index db9de56..32e95db 100644
+--- a/src/freedreno/vulkan/tu_wsi.h
++++ b/src/freedreno/vulkan/tu_wsi.h
+@@ -15,6 +15,7 @@
+ #if defined(VK_USE_PLATFORM_WAYLAND_KHR) || \
+     defined(VK_USE_PLATFORM_XCB_KHR) || \
+     defined(VK_USE_PLATFORM_XLIB_KHR) || \
++    defined(VK_USE_PLATFORM_METAL_EXT) || \
+     defined(VK_USE_PLATFORM_DISPLAY_KHR)
+ #define TU_USE_WSI_PLATFORM
+ #endif
+diff --git a/src/gallium/drivers/zink/zink_instance.py b/src/gallium/drivers/zink/zink_instance.py
+index 1081915..0417794 100755
+--- a/src/gallium/drivers/zink/zink_instance.py
++++ b/src/gallium/drivers/zink/zink_instance.py
+@@ -49,6 +49,7 @@ EXTENSIONS = [
+     Extension("VK_KHR_wayland_surface"),
+     Extension("VK_KHR_xcb_surface"),
+     Extension("VK_KHR_win32_surface"),
++    Extension("VK_EXT_metal_surface"),
+     Extension("VK_EXT_swapchain_colorspace"),
+ ]
+ 
+diff --git a/src/gallium/drivers/zink/zink_kopper.c b/src/gallium/drivers/zink/zink_kopper.c
+index ef8866e..0318d17 100644
+--- a/src/gallium/drivers/zink/zink_kopper.c
++++ b/src/gallium/drivers/zink/zink_kopper.c
+@@ -75,6 +75,11 @@ init_dt_type(struct kopper_displaytarget *cdt)
+       cdt->type = KOPPER_WAYLAND;
+       break;
+ #endif
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   case VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT:
++      cdt->type = KOPPER_METAL;
++      break;
++#endif
+ #ifdef VK_USE_PLATFORM_WIN32_KHR
+    case VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR:
+       cdt->type = KOPPER_WIN32;
+@@ -112,6 +117,13 @@ kopper_CreateSurface(struct zink_screen *screen, struct kopper_displaytarget *cd
+       break;
+    }
+ #endif
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   case VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT: {
++      VkMetalSurfaceCreateInfoEXT *msci = (VkMetalSurfaceCreateInfoEXT *)&cdt->info.bos;
++      error = VKSCR(CreateMetalSurfaceEXT)(screen->instance, msci, NULL, &surface);
++      break;
++   }
++#endif
+ #ifdef VK_USE_PLATFORM_WIN32_KHR
+    case VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR: {
+       VkWin32SurfaceCreateInfoKHR *win32 = (VkWin32SurfaceCreateInfoKHR *)&cdt->info.bos;
+@@ -241,6 +253,13 @@ find_dt_entry(struct zink_screen *screen, const struct kopper_displaytarget *cdt
+       break;
+    }
+ #endif
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   case KOPPER_METAL: {
++      VkMetalSurfaceCreateInfoEXT *metal = (VkMetalSurfaceCreateInfoEXT *)&cdt->info.bos;
++      he = _mesa_hash_table_search(&screen->dts, metal->pLayer);
++      break;
++   }
++#endif
+ #ifdef VK_USE_PLATFORM_WIN32_KHR
+    case KOPPER_WIN32: {
+       VkWin32SurfaceCreateInfoKHR *win32 = (VkWin32SurfaceCreateInfoKHR *)&cdt->info.bos;
+@@ -326,6 +345,7 @@ kopper_CreateSwapchain(struct zink_screen *screen, struct kopper_displaytarget *
+ 
+    /* different display platforms have, by vulkan spec, different sizing methodologies */
+    switch (cdt->type) {
++   case KOPPER_METAL:
+    case KOPPER_X11:
+    case KOPPER_WIN32:
+       /* With Xcb, minImageExtent, maxImageExtent, and currentExtent must always equal the window size.
+@@ -465,6 +485,7 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
+             break;
+          case KOPPER_WAYLAND:
+          case KOPPER_WIN32:
++         case KOPPER_METAL:
+             _mesa_hash_table_init(&screen->dts, screen, _mesa_hash_pointer, _mesa_key_pointer_equal);
+             break;
+          default:
+@@ -530,6 +551,13 @@ zink_kopper_displaytarget_create(struct zink_screen *screen, unsigned tex_usage,
+       break;
+    }
+ #endif
++#ifdef VK_USE_PLATFORM_METAL_EXT
++   case KOPPER_METAL: {
++      VkMetalSurfaceCreateInfoEXT *metal = (VkMetalSurfaceCreateInfoEXT *)&cdt->info.bos;
++      _mesa_hash_table_insert(&screen->dts, metal->pLayer, cdt);
++      break;
++   }
++#endif
+ #ifdef VK_USE_PLATFORM_WIN32_KHR
+    case KOPPER_WIN32: {
+       VkWin32SurfaceCreateInfoKHR *win32 = (VkWin32SurfaceCreateInfoKHR *)&cdt->info.bos;
+diff --git a/src/gallium/drivers/zink/zink_kopper.h b/src/gallium/drivers/zink/zink_kopper.h
+index 54a9053..8564b62 100644
+--- a/src/gallium/drivers/zink/zink_kopper.h
++++ b/src/gallium/drivers/zink/zink_kopper.h
+@@ -76,7 +76,8 @@ struct kopper_swapchain {
+ enum kopper_type {
+    KOPPER_X11,
+    KOPPER_WAYLAND,
+-   KOPPER_WIN32
++   KOPPER_WIN32,
++   KOPPER_METAL
+ };
+ 
+ struct kopper_displaytarget

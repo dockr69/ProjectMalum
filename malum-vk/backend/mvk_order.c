@@ -1,35 +1,6 @@
-/* The rest of mfcs.h: what orders, queues, measures or shortens the V3D's work.
- *
- * Here every pass and every dispatch has run when its function returns, so there is nothing to wait for, no pass is
- * ever queued, and nothing is kept between passes that a write to memory could make stale. When passes get queued,
- * this file is where that has to become true again. */
+/* The rest of mfcs.h: what merges, measures or shortens the V3D's work. Queuing and waiting are mvk_batch.c's. */
 #include "mvk.h"
 
-void mfrp_enqueue(struct mfrp_pass *pass, struct mfrp_ticket *ticket) {
-    (void)pass, (void)ticket;
-}
-int mfrp_finish(struct mfrp_ticket *ticket) {
-    const int ok = !ticket->failed;
-    ticket->failed = 0;
-    return ok;
-}
-void mfrp_wait_resource(uint32_t handle) {
-    (void)handle;
-}
-int mfrp_resource_busy(uint32_t handle) {
-    (void)handle;
-    return 0;
-}
-int mfrp_range_busy(uint32_t handle, uint64_t lo, uint64_t hi) {
-    (void)handle, (void)lo, (void)hi;
-    return 0;
-}
-void mfrp_wait_range(uint32_t handle, uint64_t lo, uint64_t hi) {
-    (void)handle, (void)lo, (void)hi;
-}
-void mfrp_wait_cpu(uint32_t handle, int reads_stay) {
-    (void)handle, (void)reads_stay;
-}
 void mfrp_pass_note_range(struct mfrp_pass *pass, uint32_t handle, uint64_t lo, uint64_t hi) {
     (void)pass, (void)handle, (void)lo, (void)hi;
 }
@@ -63,14 +34,6 @@ void mfcs_clean(uint32_t conn, uint32_t handle, mf_gpu_va va, uint32_t bytes, in
 void mfcs_surface_written(uint32_t surface) {
     (void)surface;
 }
-void mfrp_wait_queued_access(uint32_t handle, uint32_t sid, int presync) {
-    (void)handle, (void)sid, (void)presync;
-}
-void mfrp_wait_draw(uint32_t handle) {
-    (void)handle;
-}
-void mfrp_draw_barrier(void) {}
-void mfrp_desktop_barrier(void) {}
 void mfrp_set_async(int on) {
     (void)on;
 }

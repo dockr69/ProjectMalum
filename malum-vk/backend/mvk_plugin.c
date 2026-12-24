@@ -31,6 +31,7 @@ void *mvk_plugin_map(uint32_t handle, uint64_t *size) {
 }
 void mvk_plugin_sync(uint32_t handle) {
     struct mvk_bo bo;
+    mvk_batch_wait(handle);
     if (mvk_bo_get(handle, &bo)) mvk_bo_sync(&bo);
 }
 
@@ -45,6 +46,7 @@ static bool place(struct mvk_use *u, uint64_t address, uint32_t row, const struc
 }
 bool mvk_plugin_copy(const struct mvk_plugin_copy *c) {
     if (!c->width || !c->height || !mvk_open(NULL, 0)) return false;
+    mvk_batch_flush(MVK_END_OTHER);
     struct mvk_use u;
     if (!mvk_use_begin(&u, NULL, 0)) return false;
     VkBuffer from, to;
@@ -67,4 +69,31 @@ bool mvk_plugin_copy(const struct mvk_plugin_copy *c) {
     free(rows);
     mvk_use_end(&u);
     return ok;
+}
+
+uint64_t mvk_plugin_clock(void) {
+    return mvk_stats_on() ? mvk_now() : 0;
+}
+void mvk_plugin_count(unsigned stage, uint64_t ns, uint64_t bytes) {
+    switch (stage) {
+    case MVK_STAGE_CLEAR:
+        MVK_COUNT(clears, 1);
+        MVK_COUNT(clear_ns, ns);
+        MVK_COUNT(cleared, bytes);
+        mvk_stall("CPU clear", ns, false);
+        break;
+    case MVK_STAGE_READ: MVK_COUNT(read_ns, ns); break;
+    case MVK_STAGE_WRITE: MVK_COUNT(write_ns, ns); break;
+    case MVK_STAGE_PRESENT:
+        MVK_COUNT(presents, 1);
+        MVK_COUNT(present_ns, ns);
+        MVK_COUNT(written, bytes);
+        mvk_stall("present", ns, false);
+        static uint64_t shown; /* presents come one at a time */
+        const uint64_t now = mvk_now();
+        if (shown) mvk_stall("since the picture before", now - shown, true);
+        shown = now;
+        mvk_stats_report(); /* also when no job runs: the screen alone changes */
+        break;
+    }
 }

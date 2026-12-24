@@ -50,25 +50,36 @@ static bool is_3d(const struct mfcs_texture *t) {
     return t->kind == MFCS_TEX_3D;
 }
 /* The copies between the image and the buffer, a region per level (and plane). */
-static uint32_t regions(const struct mvk_image *i, VkBufferImageCopy *r) {
+static uint32_t regions(const struct mvk_image *i, VkBufferImageCopy *r, const uint32_t *box, uint64_t *bytes) {
     const struct mfcs_texture *t = &i->t;
     const struct mvk_format *f = i->f;
     uint32_t n = 0;
+    *bytes = 0;
+    if (box && (box[0] >= box[2] || box[1] >= box[3])) return 0;
     for (unsigned l = 0; l < at_least_one(t->levels); l++) {
-        const uint32_t w = level_size(t->width, l), h = level_size(t->height, l);
-        const uint64_t offset = i->base + (l ? t->level_offset[l] : t->offset);
+        uint32_t w = level_size(t->width, l), h = level_size(t->height, l), x = 0, y = 0;
+        uint64_t offset = i->base + (l ? t->level_offset[l] : t->offset);
         const uint32_t pitch = l ? t->level_pitch[l] : t->pitch;
-        const uint32_t rows = (h + f->block - 1) / f->block * f->block;
+        const uint32_t rows = (h + f->block - 1) / f->block * f->block, whole = h;
+        if (box) { /* targets: blocks are single pixels */
+            x = box[0], y = box[1];
+            w = box[2] - x, h = box[3] - y;
+        }
         const VkImageSubresourceLayers all = {f->aspect, l, 0, is_3d(t) ? 1 : at_least_one(t->layers)};
         const VkExtent3D size = {w, h, is_3d(t) ? level_size(at_least_one(t->layers), l) : 1};
+        const VkOffset3D at = {(int32_t)x, (int32_t)y, 0};
+        *bytes += (uint64_t)(w + f->block - 1) / f->block * ((h + f->block - 1) / f->block) * size.depth *
+                  all.layerCount * (t->pixel_format == 260 ? 5 : f->bytes);
         if (t->pixel_format == 260) {
-            r[n++] = (VkBufferImageCopy){offset, pitch / 5, rows, all, {0}, size};
+            r[n++] = (VkBufferImageCopy){offset + (uint64_t)(pitch / 5 * 4) * y + 4ull * x, pitch / 5,
+                                         box ? 0 : rows, all, at, size};
             r[n - 1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
-            r[n++] =
-                (VkBufferImageCopy){offset + (uint64_t)(pitch / 5 * 4) * h, pitch / 5, rows, all, {0}, size};
+            r[n++] = (VkBufferImageCopy){offset + (uint64_t)(pitch / 5 * 4) * whole + (uint64_t)(pitch / 5) * y + x,
+                                         pitch / 5, box ? 0 : rows, all, at, size};
             r[n - 1].imageSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
         } else
-            r[n++] = (VkBufferImageCopy){offset, pitch / f->bytes * f->block, rows, all, {0}, size};
+            r[n++] = (VkBufferImageCopy){offset + (box ? (uint64_t)pitch * y + (uint64_t)f->bytes * x : 0),
+                                         pitch / f->bytes * f->block, box ? 0 : rows, all, at, size};
     }
     return n;
 }
@@ -104,6 +115,33 @@ static bool fits(const struct mfcs_texture *t, const struct mvk_format *f, uint6
     }
     return true;
 }
+bool mvk_image_range(const struct mfcs_texture *t, const struct mvk_bo *bo, uint64_t *lo, uint64_t *hi) {
+    const struct mvk_format *f = mvk_format(t->pixel_format);
+    uint64_t base;
+    if (!f || !mvk_bo_at(bo, t->va, &base) || !fits(t, f, base, bo->size, NULL, 0)) return false;
+    *lo = UINT64_MAX, *hi = 0;
+    for (unsigned l = 0; l < at_least_one(t->levels); l++) {
+        const uint64_t offset = base + (l ? t->level_offset[l] : t->offset),
+                       pitch = l ? t->level_pitch[l] : t->pitch,
+                       rows = (level_size(t->height, l) + f->block - 1) / f->block,
+                       layers = is_3d(t) ? level_size(at_least_one(t->layers), l) : at_least_one(t->layers);
+        /* a stencil plane ends with its rows, after all of the depth plane */
+        const uint64_t end = offset + pitch * rows * layers;
+        if (offset < *lo) *lo = offset;
+        if (end > *hi) *hi = end;
+    }
+    if (*hi > bo->size) *hi = bo->size;
+    return true;
+}
+uint64_t mvk_box_bytes(const struct mvk_image *i, const uint32_t *box) {
+    if (box[0] >= box[2] || box[1] >= box[3]) return 0;
+    return (uint64_t)(box[2] - box[0]) * (box[3] - box[1]) * i->f->bytes;
+}
+void mvk_use_rows(struct mvk_use *u, const struct mvk_image *i, const uint32_t *box, bool written) {
+    const uint64_t first = i->base + i->t.offset, pitch = i->t.pitch;
+    const uint32_t y0 = box ? box[1] : 0, y1 = box ? box[3] : i->t.height;
+    if (y0 < y1 && (!box || box[0] < box[2])) mvk_use_range(u, i->buffer, first + pitch * y0, first + pitch * y1, written);
+}
 static bool same_memory(const struct mfcs_texture *a, const struct mfcs_texture *b) {
     return a->handle == b->handle && a->va == b->va && a->offset == b->offset &&
            a->pixel_format == b->pixel_format && a->width == b->width && a->height == b->height &&
@@ -112,12 +150,15 @@ static bool same_memory(const struct mfcs_texture *a, const struct mfcs_texture 
            (a->levels < 2 || (!memcmp(a->level_offset + 1, b->level_offset + 1, (a->levels - 1) * 4) &&
                               !memcmp(a->level_pitch + 1, b->level_pitch + 1, (a->levels - 1) * 4)));
 }
+bool mvk_same_texture(const struct mfcs_texture *a, const struct mfcs_texture *b) {
+    return same_memory(a, b) && a->swizzle == b->swizzle;
+}
 struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCommandBuffer copy,
                                 const struct mfcs_texture *t, VkImageUsageFlags usage, bool fill, char *err,
                                 size_t err_size) {
 #define FAIL(...) return mvk_fail(err, err_size, __VA_ARGS__), NULL
     struct mvk_bo bo;
-    if (!mvk_use_bo(u, t->handle, &bo)) FAIL("texture without a buffer (%u)", t->handle);
+    if (!mvk_use_memory(u, t->handle, &bo)) FAIL("texture without a buffer (%u)", t->handle);
     for (struct mvk_image *i = list->first; i; i = i->next)
         if (i->buffer == bo.buffer && same_memory(&i->t, t) && (i->usage & usage) == usage) return i;
     const struct mvk_format *f = mvk_format(t->pixel_format);
@@ -138,6 +179,18 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     uint64_t base;
     if (!mvk_bo_at(&bo, t->va, &base)) FAIL("texture of %u x %u: not at its address", t->width, t->height);
     if (!fits(t, f, base, bo.size, err, err_size)) return NULL;
+    /* a target's pass says what of it it uses */
+    const bool sampled = !(usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT));
+    uint64_t lo = 0, hi = bo.size;
+    mvk_image_range(t, &bo, &lo, &hi);
+    if (sampled) mvk_use_range(u, bo.buffer, lo, hi, storage);
+    if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) {
+        struct mvk_image *kept = mvk_batch_sampled(copy, t, &bo, lo, hi, usage);
+        if (kept) {
+            MVK_COUNT(kept_textures, (uint64_t)kept->t.pitch * kept->t.height);
+            return kept;
+        }
+    }
     const uint32_t layers = is_3d(t) ? 1 : at_least_one(t->layers);
     const bool cube = t->kind == MFCS_TEX_CUBE || t->kind == MFCS_TEX_CUBE_ARRAY;
     const bool one = t->kind == MFCS_TEX_1D || t->kind == MFCS_TEX_1D_ARRAY;
@@ -183,18 +236,32 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
                            &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
                                                .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
     if (fill) {
-        VkBufferImageCopy c[2 * MFCS_MAX_LEVELS];
-        vk.CmdCopyBufferToImage(copy, bo.buffer, o->image, VK_IMAGE_LAYOUT_GENERAL, regions(i, c), c);
+        const uint64_t n = mvk_image_load(copy, i, NULL);
+        if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))
+            MVK_COUNT(target_in, n);
+        else
+            MVK_COUNT(texture_in, n);
     }
+    if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) mvk_batch_keep_texture(i, &bo, lo, hi);
     return i;
 memory:
     free(i);
     FAIL("no memory for a texture of %u x %u", t->width, t->height);
 #undef FAIL
 }
-void mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i) {
+uint64_t mvk_image_load(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box) {
     VkBufferImageCopy c[2 * MFCS_MAX_LEVELS];
-    vk.CmdCopyImageToBuffer(cb, i->image, VK_IMAGE_LAYOUT_GENERAL, i->buffer, regions(i, c), c);
+    uint64_t bytes;
+    const uint32_t n = regions(i, c, box, &bytes);
+    if (n) vk.CmdCopyBufferToImage(cb, i->buffer, i->image, VK_IMAGE_LAYOUT_GENERAL, n, c);
+    return bytes;
+}
+uint64_t mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box) {
+    VkBufferImageCopy c[2 * MFCS_MAX_LEVELS];
+    uint64_t bytes;
+    const uint32_t n = regions(i, c, box, &bytes);
+    if (n) vk.CmdCopyImageToBuffer(cb, i->image, VK_IMAGE_LAYOUT_GENERAL, i->buffer, n, c);
+    return bytes;
 }
 void mvk_images_drop(struct mvk_images *l) {
     for (struct mvk_image *i = l->first, *n; i; i = n) {

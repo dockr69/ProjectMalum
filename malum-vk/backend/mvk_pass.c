@@ -2,11 +2,15 @@
  *
  * A pass is one or more segments. A segment is two command buffers: 'copy' brings the memory of the targets and of
  * the textures into images while 'draw' records the draws, and they run in this order. A barrier inside the pass ends
- * a segment: the targets go back to memory, and the textures of the draws after it are copied from there again. */
+ * a segment: the targets go back to memory, and the textures of the draws after it are copied from there again.
+ *
+ * A target that is loaded is copied only in the box around the pass's scissors, both ways: no draw reaches further,
+ * and its memory outside stays as it is. The box is known when the pass ends, so the copy in is recorded then, into
+ * the first 'copy', which runs before all draws. */
 #include "mvk.h"
 #include <time.h>
 
-enum { MAX_SEGMENTS = 32, QUERIES = 64 };
+enum { QUERIES = 64 };
 /* Stretches of draws whose samples are counted, and what for */
 struct counting {
     struct counting *next;
@@ -19,14 +23,21 @@ struct mfrp_pass {
     uint32_t width, height;
     struct mvk_images targets, textures;
     struct mvk_image *color[MFRP_MAX_RTS], *zs;
+    bool boxed_color[MFRP_MAX_RTS], boxed_zs; /* copied in the box only */
+    uint32_t box[4];                          /* x0, y0, x1, y1 around the draws' scissors, empty before any */
     VkImageView view[MFRP_MAX_RTS], zs_view;
-    VkCommandBuffer cb[2 * MAX_SEGMENTS];
+    VkCommandBuffer cb[MVK_PASS_CBS];
     uint32_t segments, barriers;
     struct counting *counting;
     uint32_t entry; /* of the next draws; MFRP_NOT_COUNTED: none */
     uint64_t *counts;
     uint32_t ncounts;
     struct mfrp_output output;
+    uint64_t began; /* ns */
+    /* mvk_batch.c */
+    bool batched, queued, stored_textures;
+    struct mfrp_ticket *ticket;
+    struct mvk_kept *kept[MFRP_MAX_RTS];
     bool open;  /* the segment is rendering */
     bool drawn; /* something, since the segment began */
     bool wrote; /* a draw may have written to buffers */
@@ -99,8 +110,18 @@ static bool read_counts(const struct mfrp_pass *p, char *err, size_t err_size) {
     }
     return true;
 }
+struct reading {
+    const struct mfrp_pass *p;
+    char *err;
+    size_t err_size;
+    bool ok;
+};
+static void count_after(void *arg) {
+    struct reading *r = arg;
+    r->ok = read_counts(r->p, r->err, r->err_size);
+}
 static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
-    if (p->segments == MAX_SEGMENTS) return mvk_fail(err, err_size, "too many barriers in one pass");
+    if (p->segments == MVK_MAX_SEGMENTS) return mvk_fail(err, err_size, "too many barriers in one pass");
     const bool first = !p->segments;
     VkCommandBuffer copy = mvk_use_commands(&p->use), draw = mvk_use_commands(&p->use);
     if (!copy || !draw) return mvk_fail(err, err_size, "no memory for commands");
@@ -125,10 +146,18 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
                                            .pitch = a->pitch,
                                            .pixel_format = a->pixel_format};
             const bool whole = a->width <= p->width && a->height <= p->height;
-            p->color[i] =
-                mvk_image_get(&p->targets, &p->use, copy, &t,
-                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
-                              a->load == 1 || !whole, err, err_size);
+            p->boxed_color[i] = a->load == 1 && whole && (p->batched || !mvk_copies_whole());
+            if (p->batched) {
+                p->kept[i] = mvk_batch_target(
+                    &p->targets, &p->use, copy, &t,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, err, err_size);
+                if (!p->kept[i]) return false;
+                p->color[i] = mvk_kept_image(p->kept[i]);
+            } else
+                p->color[i] =
+                    mvk_image_get(&p->targets, &p->use, copy, &t,
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                                  (a->load == 1 && !p->boxed_color[i]) || !whole, err, err_size);
             if (!p->color[i]) return false;
             p->view[i] = mvk_image_view(&p->use, p->color[i], MF_AIR_TEX_2D, 0);
             if (!p->view[i]) return mvk_fail(err, err_size, "no memory for colour attachment %u", i);
@@ -157,9 +186,14 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
             const bool keep = (z && d->depth.load == 1) || (s && d->stencil.load == 1) ||
                               a->width > p->width || a->height > p->height ||
                               (a->pixel_format == 260 && z != s);
+            /* every plane loaded, and none that the pass does not have */
+            p->boxed_zs = keep && (!z || d->depth.load == 1) && (!s || d->stencil.load == 1) &&
+                          !(a->pixel_format == 260 && z != s) && a->width <= p->width && a->height <= p->height &&
+                          !mvk_copies_whole();
             p->zs = mvk_image_get(&p->targets, &p->use, copy, &t, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-                                  keep, err, err_size);
+                                  keep && !p->boxed_zs, err, err_size);
             if (!p->zs) return false;
+            mvk_use_range(&p->use, p->zs->buffer, 0, UINT64_MAX, true);
             p->zs_view = mvk_image_view(&p->use, p->zs, MF_AIR_TEX_2D, 0);
             if (!p->zs_view) return mvk_fail(err, err_size, "no memory for the depth attachment");
         }
@@ -192,16 +226,40 @@ static void end_segment(struct mfrp_pass *p, bool last) {
     mvk_barrier(copy);
     mvk_barrier(draw);
     for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
-        if (p->color[i] && (!last || d->color[i].store)) mvk_image_store(draw, p->color[i]);
+        if (p->color[i] && p->batched) {
+            /* kept in the image, whatever the store action says: more stored than asked is allowed */
+            const uint32_t *box = p->boxed_color[i] ? p->box : NULL;
+            if (last)
+                mvk_batch_ended(p->kept[i], p->cb[0], box);
+            else
+                mvk_batch_drawn(p->kept[i], box);
+        } else if (p->color[i]) {
+            /* what is read of the target, and written: the rows of the box */
+            const uint32_t *box = p->boxed_color[i] ? p->box : NULL;
+            const bool stored = !last || d->color[i].store;
+            mvk_use_rows(&p->use, p->color[i], box, stored);
+            if (stored) MVK_COUNT(target_out, mvk_image_store(draw, p->color[i], box));
+        }
     const bool z = d->depth.handle && d->depth.store, s = d->stencil.handle && d->stencil.store;
-    if (p->zs && (!last || z || s)) mvk_image_store(draw, p->zs);
+    if (p->zs && (!last || z || s))
+        MVK_COUNT(target_out, mvk_image_store(draw, p->zs, p->boxed_zs ? p->box : NULL));
     for (const struct mvk_image *i = p->textures.first; i; i = i->next)
-        if (i->written) mvk_image_store(draw, i);
+        if (i->written) {
+            mvk_image_store(draw, i, NULL);
+            p->stored_textures = true;
+        }
     mvk_images_drop(&p->textures);
     mvk_barrier(draw);
+    if (!last) return;
+    for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
+        if (p->color[i] && p->boxed_color[i] && !p->batched)
+            MVK_COUNT(target_in, mvk_image_load(p->cb[0], p->color[i], p->box));
+    if (p->zs && p->boxed_zs) MVK_COUNT(target_in, mvk_image_load(p->cb[0], p->zs, p->box));
+    mvk_barrier(p->cb[0]);
 }
 void mfrp_pass_abort(struct mfrp_pass *p) {
     if (!p) return;
+    if (p->batched) mvk_batch_abort();
     mvk_images_drop(&p->textures);
     mvk_images_drop(&p->targets);
     for (struct counting *c = p->counting, *n; c; c = n) {
@@ -217,6 +275,7 @@ struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, siz
     struct mfrp_pass *p = calloc(1, sizeof *p);
     if (!p) return mvk_fail(err, err_size, "no memory"), NULL;
     p->d = *d;
+    p->began = mvk_now();
     p->entry = MFRP_NOT_COUNTED;
     p->width = d->width;
     p->height = d->height;
@@ -229,10 +288,18 @@ struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, siz
         if (!p->width || all[i]->width < p->width) p->width = all[i]->width;
         if (!p->height || all[i]->height < p->height) p->height = all[i]->height;
     }
+    /* Batched: colour targets the size of the pass, and one pass at a time */
+    bool batched = mvk_batch_on() && !d->depth.handle && !d->stencil.handle;
+    for (unsigned i = 0; batched && i < MFRP_MAX_RTS; i++)
+        if (d->color[i].pixel_format && d->color[i].handle)
+            batched = d->color[i].width == p->width && d->color[i].height == p->height;
     if (!p->width || !p->height)
         mvk_fail(err, err_size, "a pass without a size");
-    else if (mvk_use_begin(&p->use, err, err_size) && begin_segment(p, err, err_size))
-        return p;
+    else if (mvk_use_begin(&p->use, err, err_size)) {
+        p->batched = p->textures.batched = batched && mvk_batch_begin(&p->use);
+        if (!p->batched) mvk_batch_flush(MVK_END_OTHER); /* what is pending runs first */
+        if (begin_segment(p, err, err_size)) return p;
+    }
     mfrp_pass_abort(p);
     return NULL;
 }
@@ -251,7 +318,22 @@ int mfrp_pass_end(struct mfrp_pass *p, uint64_t *gpu_us, char *err, size_t err_s
     clock_gettime(CLOCK_MONOTONIC, &a);
     bool ok = p->open || mvk_fail(err, err_size, "the pass has failed before");
     if (ok) end_segment(p, true);
-    ok = ok && mvk_run(&p->use, p->cb, 2 * p->segments, err, err_size) && read_counts(p, err, err_size);
+    MVK_COUNT(passes, 1);
+    const uint64_t encoded = mvk_now() - p->began;
+    MVK_COUNT(encode_ns, encoded);
+    mvk_stall("a pass, from its beginning to its submission", encoded, false);
+    if (ok && p->batched) {
+        /* runs now: not queued, or something waits for what it writes besides the targets */
+        const unsigned cause = !p->queued ? MVK_END_NOT_QUEUED
+                               /* a tracked output is reported as drawn below: it has to be */
+                               : p->counting || p->wrote || p->stored_textures || p->output.mark
+                                   ? MVK_END_OTHER
+                                   : MVK_END_NONE;
+        struct reading r = {p, err, err_size, true};
+        p->batched = false; /* the batch has it from here */
+        ok = mvk_batch_end(&p->use, p->cb, 2 * p->segments, p->ticket, cause, count_after, &r) && r.ok;
+    } else
+        ok = ok && mvk_run(&p->use, p->cb, 2 * p->segments, err, err_size) && read_counts(p, err, err_size);
     clock_gettime(CLOCK_MONOTONIC, &b);
     if (gpu_us) *gpu_us = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000);
     if (p->output.mark) {
@@ -266,6 +348,10 @@ int mfrp_pass_end_mip(struct mfrp_pass *p, const struct mfcs_texture *root, uint
                       uint64_t *gpu_us, char *err, size_t err_size) {
     (void)root, (void)next_gen; /* for a cache of copies, which this back end does not have */
     return mfrp_pass_end(p, gpu_us, err, err_size);
+}
+void mfrp_enqueue(struct mfrp_pass *p, struct mfrp_ticket *ticket) {
+    p->queued = ticket != NULL;
+    p->ticket = ticket;
 }
 void mfrp_track_output(struct mfrp_pass *p, struct mfrp_output output) {
     p->output = output;
@@ -323,12 +409,7 @@ static void stencil_face(VkCommandBuffer cb, VkStencilFaceFlags face, const stru
     vk.CmdSetStencilWriteMask(cb, face, f->write_mask);
     vk.CmdSetStencilReference(cb, face, ref & 0xff);
 }
-static void set_state(const struct mfrp_pass *p, VkCommandBuffer cb, const struct mfrp_draw_state *st) {
-    /* Metal's clip space has y up, Vulkan's down: a viewport of negative height */
-    const double *v = st->viewport;
-    vk.CmdSetViewport(cb, 0, 1,
-                      &(VkViewport){(float)v[0], (float)(v[1] + v[3]), (float)v[2], (float)-v[3], (float)v[4],
-                                    (float)v[5]});
+static VkRect2D scissor_of(const struct mfrp_pass *p, const struct mfrp_draw_state *st) {
     uint32_t x = 0, y = 0, w = p->width, h = p->height;
     if (st->has_scissor) {
         x = st->scissor[0] < p->width ? st->scissor[0] : p->width;
@@ -336,7 +417,30 @@ static void set_state(const struct mfrp_pass *p, VkCommandBuffer cb, const struc
         w = st->scissor[2] < p->width - x ? st->scissor[2] : p->width - x;
         h = st->scissor[3] < p->height - y ? st->scissor[3] : p->height - y;
     }
-    vk.CmdSetScissor(cb, 0, 1, &(VkRect2D){{(int32_t)x, (int32_t)y}, {w, h}});
+    return (VkRect2D){{(int32_t)x, (int32_t)y}, {w, h}};
+}
+/* The box around what was drawn so far, in steps of 16 pixels across: whole cache lines, and what a copy of the
+ * stencil plane needs. */
+static void grow_box(struct mfrp_pass *p, VkRect2D r) {
+    if (!r.extent.width || !r.extent.height) return;
+    const uint32_t x0 = (uint32_t)r.offset.x & ~15u, y0 = (uint32_t)r.offset.y, y1 = y0 + r.extent.height;
+    uint32_t x1 = ((uint32_t)r.offset.x + r.extent.width + 15u) & ~15u;
+    if (x1 > p->width) x1 = p->width;
+    uint32_t *b = p->box;
+    const bool empty = !b[2];
+    if (empty || x0 < b[0]) b[0] = x0;
+    if (empty || y0 < b[1]) b[1] = y0;
+    if (x1 > b[2]) b[2] = x1;
+    if (y1 > b[3]) b[3] = y1;
+}
+static void set_state(const struct mfrp_pass *p, VkCommandBuffer cb, const struct mfrp_draw_state *st) {
+    /* Metal's clip space has y up, Vulkan's down: a viewport of negative height */
+    const double *v = st->viewport;
+    vk.CmdSetViewport(cb, 0, 1,
+                      &(VkViewport){(float)v[0], (float)(v[1] + v[3]), (float)v[2], (float)-v[3], (float)v[4],
+                                    (float)v[5]});
+    const VkRect2D r = scissor_of(p, st);
+    vk.CmdSetScissor(cb, 0, 1, &r);
     vk.CmdSetCullMode(cb, st->cull_mode == 1   ? VK_CULL_MODE_FRONT_BIT
                           : st->cull_mode == 2 ? VK_CULL_MODE_BACK_BIT
                                                : VK_CULL_MODE_NONE);
@@ -367,6 +471,7 @@ static bool memory_of(struct mfrp_pass *p, const struct mfcs_buffer *b, VkBuffer
     }
     uint64_t at;
     if (!mvk_use_bo(&p->use, b->handle, &bo) || !mvk_bo_at(&bo, b->va, &at)) return false;
+    mvk_batch_buffer_read(&bo);
     at += b->offset;
     if (at >= bo.size) return false;
     *buffer = bo.buffer;
@@ -457,6 +562,8 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
     else
         vk.CmdDraw(cb, dr->vertex_count, dr->instance_count, dr->vertex_start, dr->base_instance);
     p->drawn = true;
+    grow_box(p, scissor_of(p, st));
+    MVK_COUNT(draws, 1);
     p->wrote |= mfrp_pipeline_writes_memory(pl);
     return 1;
 }

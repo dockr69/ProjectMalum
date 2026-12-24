@@ -1,5 +1,6 @@
-// Host checks for malum-vk/libdrm_malum.c: descriptors of the /dev/null node get their own connection, a reused
-// descriptor number after close gets a fresh one, other descriptors are refused; libdrm return conventions.
+// Host checks for malum-vk/libdrm_malum.c: all descriptors of the /dev/null node share one connection of the
+// process (a kernel client slot is scarce), an import lives until the last descriptor that made it closes it, a
+// lost connection is replaced for new descriptors, other descriptors are refused; libdrm return conventions.
 // Backend: tests/turnip_fake_backend.cpp (the real service on the fake CP).
 #include "libdrm_malum.h"
 #include "malum_msm.h"
@@ -9,6 +10,7 @@
 #include <cstdio>
 #include <fcntl.h>
 #include <initializer_list>
+#include <sys/ioccom.h>
 #include <unistd.h>
 
 extern "C" {
@@ -31,6 +33,7 @@ int drmSyncobjWait(int fd, uint32_t *handles, unsigned count, int64_t timeout, u
 int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle);
 int drmGetCap(int fd, uint64_t capability, uint64_t *value);
 int drmSyncobjTimelineSignal(int fd, const uint32_t *h, uint64_t *p, uint32_t n);
+int drmIoctl(int fd, unsigned long request, void *arg);
 }
 
 #define CHECK(e)                                                                                             \
@@ -44,6 +47,15 @@ int drmSyncobjTimelineSignal(int fd, const uint32_t *h, uint64_t *p, uint32_t n)
 /* tests/turnip_fake_backend.cpp */
 extern "C" void malum_fake_surface(uint64_t bytes);
 extern "C" int malum_fake_surface_refs(void);
+extern "C" uint32_t malum_fake_opens(void);
+extern "C" void malum_fake_stall(void);
+extern "C" void malum_fake_hang(void);
+extern "C" void malum_fake_refuse(int err);
+
+struct drm_gem_close {
+    uint32_t handle, pad;
+};
+#define DRM_IOCTL_GEM_CLOSE _IOW('d', 0x09, drm_gem_close)
 
 namespace {
 
@@ -62,15 +74,25 @@ bool descriptors() {
     CHECK(v && v->name_len == 3 && v->name[0] == 'm');
     drmFreeVersion(v);
     CHECK(fcntl(a, F_GETFL) & O_NONBLOCK); /* the description is marked */
-    /* separate connections: the same first handle on both */
+    /* one connection: handles are unique across the descriptors */
     const uint32_t ha = new_bo(a), hb = new_bo(b);
-    CHECK(ha != 0 && ha == hb);
-    CHECK(new_bo(a) != ha);
-    /* a reused number after close is a new connection, not the old one */
+    CHECK(ha != 0 && hb != 0 && ha != hb);
+    CHECK(malum_fake_opens() == 1);
+    /* a reused number after close is attached again, to the same connection */
     close(a);
     const int a2 = open("/dev/null", O_RDWR);
     CHECK(a2 == a);
-    CHECK(new_bo(a2) == ha);
+    const uint32_t hc = new_bo(a2);
+    CHECK(hc != 0 && hc != ha && hc != hb && malum_fake_opens() == 1);
+    /* many more descriptors than the table holds, each closed again: no slot, no connection is used up */
+    /* also with numbers that differ, so that the closed ones' entries have to be swept when the table is full */
+    for (int i = 0; i < 200; ++i) {
+        const int fd = open("/dev/null", O_RDWR), high = fcntl(fd, F_DUPFD, 100 + i);
+        CHECK(high >= 100 && drmGetVersion(high));
+        close(fd);
+        close(high);
+    }
+    CHECK(malum_fake_opens() == 1);
     /* not the node: refused */
     int p[2];
     CHECK(pipe(p) == 0);
@@ -108,7 +130,6 @@ bool conventions() {
 bool surfaces() {
     const int a = open("/dev/null", O_RDWR), b = open("/dev/null", O_RDWR);
     uint32_t ha = 0, h = 0, hb = 0;
-    CHECK(new_bo(b) != 0); /* so that the two connections number differently */
     malum_fake_surface(5 * 4096);
     errno = 0;
     CHECK(drmMalumSurfaceFD(0) == -1 && errno == EINVAL);
@@ -119,14 +140,17 @@ bool surfaces() {
     const int d = dup(s), s2 = drmMalumSurfaceFD(7);
     CHECK(drmPrimeFDToHandle(a, d, &h) == 0 && h == ha && drmPrimeFDToHandle(a, s2, &h) == 0 && h == ha);
     CHECK(malum_fake_surface_refs() == 1);
-    /* another connection has its own */
-    CHECK(drmPrimeFDToHandle(b, s, &hb) == 0 && hb != ha && malum_fake_surface_refs() == 2);
-    CHECK(drmMalumBoSize(a, hb) == 0);
-    /* the import does not need the descriptor any more */
+    /* a second device descriptor imports it too: the same buffer, one kernel reference */
+    CHECK(drmPrimeFDToHandle(b, s, &hb) == 0 && hb == ha && malum_fake_surface_refs() == 1);
     close(s);
     close(d);
     close(s2);
-    CHECK(drmMalumBoSize(a, ha) == 5 * 4096);
+    /* it ends with the last descriptor that closes it */
+    drm_gem_close gone{ha, 0};
+    CHECK(drmIoctl(a, DRM_IOCTL_GEM_CLOSE, &gone) == 0 && malum_fake_surface_refs() == 1);
+    CHECK(drmMalumBoSize(b, ha) == 5 * 4096);
+    CHECK(drmIoctl(b, DRM_IOCTL_GEM_CLOSE, &gone) == 0 && malum_fake_surface_refs() == 0);
+    CHECK(drmMalumBoSize(b, ha) == 0);
     /* an unknown surface; descriptors that name none; no device */
     s = drmMalumSurfaceFD(8);
     errno = 0;
@@ -153,10 +177,56 @@ bool surfaces() {
     return true;
 }
 
+/* after a hang the kernel refuses the client for good: new descriptors get a fresh one */
+bool lost_connection() {
+    const int fd = open("/dev/null", O_RDWR);
+    drm_msm_submitqueue q{};
+    CHECK(drmCommandWriteRead(fd, DRM_MSM_SUBMITQUEUE_NEW, &q, sizeof q) == 0);
+    drm_msm_gem_submit_bo bo{MSM_SUBMIT_BO_READ, new_bo(fd), 0};
+    drm_msm_gem_submit_cmd cmd{};
+    cmd.type = MSM_SUBMIT_CMD_BUF;
+    cmd.size = 8;
+    drm_msm_gem_submit s{};
+    s.flags = MSM_PIPE_3D0;
+    s.queueid = q.id;
+    s.nr_bos = 1;
+    s.bos = reinterpret_cast<uintptr_t>(&bo);
+    s.nr_cmds = 1;
+    s.cmds = reinterpret_cast<uintptr_t>(&cmd);
+    malum_fake_stall();
+    CHECK(drmCommandWriteRead(fd, DRM_MSM_GEM_SUBMIT, &s, sizeof s) == 0);
+    const uint32_t before = malum_fake_opens();
+    malum_fake_hang();
+    CHECK(drmCommandWriteRead(fd, DRM_MSM_GEM_SUBMIT, &s, sizeof s) == -EIO);
+    const int next = open("/dev/null", O_RDWR);
+    CHECK(drmGetVersion(next) && malum_fake_opens() == before + 1);
+    close(next);
+    close(fd);
+    std::printf("PASS lost_connection\n");
+    return true;
+}
+
+/* why the kernel refused reaches the caller */
+bool refused() {
+    malum_drm_set_backend(nullptr); /* drops the connection */
+    malum_fake_refuse(ENOSPC);
+    const int fd = open("/dev/null", O_RDWR);
+    errno = 0;
+    CHECK(drmGetVersion(fd) == nullptr && errno == ENOSPC);
+    drm_msm_param prm{MSM_PIPE_3D0, MSM_PARAM_GPU_ID, 0, 0, 0};
+    errno = 0;
+    CHECK(drmCommandWriteRead(fd, DRM_MSM_GET_PARAM, &prm, sizeof prm) == -ENOSPC && errno == ENOSPC);
+    malum_fake_refuse(0);
+    CHECK(drmCommandWriteRead(fd, DRM_MSM_GET_PARAM, &prm, sizeof prm) == 0);
+    close(fd);
+    std::printf("PASS refused\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
-    if (!(descriptors() && conventions() && surfaces())) return 1;
+    if (!(descriptors() && conventions() && surfaces() && lost_connection() && refused())) return 1;
     std::printf("PASS libdrm_malum\n");
     return 0;
 }

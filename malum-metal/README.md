@@ -116,6 +116,23 @@ The compositor log has a `shown in` line for each frame with the time and size o
 times both. `malum-vk/plugin/bench_windowserver.sh OLD.bundle NEW.bundle` runs frames through two finished bundles on
 a Mac and compares the display after each. Times on a Mac do not carry over to a board.
 
+The word `stats` in `/private/tmp/malum_vk` (root's or the process's own file) makes the Vulkan build log two
+`[malum:vk]` lines every 5 s: the GPU jobs, and the time spent encoding passes, clearing on the CPU and presenting
+(reading the picture, scaling and writing it). A stage of 50 ms or more, and a gap of 50 to 300 ms between two
+presents, gets a `stall:` line of its own.
+
+### The pointer on the Q8B
+
+The display service says it has a cursor plane, and the plug-in writes the screen itself, so no pointer is drawn.
+[pointer/malum_pointer_feed.m](pointer/malum_pointer_feed.m), run in the user's session, writes its place and image
+to `/private/tmp/malum_pointer`; the plug-in draws it over the picture ([present_pointer.h](present_pointer.h)), and
+a movement rewrites two small rectangles without a desktop frame. Without the helper nothing changes.
+
+```sh
+xcrun clang -fobjc-arc -O2 -Wall -framework Cocoa malum-metal/pointer/malum_pointer_feed.m -o malum_pointer_feed
+./malum_pointer_feed
+```
+
 ## Verification
 
 Run these after building. The AIR and Metal tests need access to the Metal compiler service. The last suite's

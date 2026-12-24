@@ -323,6 +323,13 @@ bool runs_out_cleanly() {
     uint32_t ids[kMaxClients] = {}, extra = 0;
     for (uint32_t i = 0; i < kMaxClients; ++i) CHECK(f.svc->open(ids[i]) == kOk);
     CHECK(f.svc->open(extra) == kNoSpc);
+    /* handles: the slot in the low half, 1-based, the generation above; every slot works, none beyond */
+    uint64_t v = 0;
+    for (uint32_t i = 0; i < kMaxClients; ++i) {
+        CHECK((ids[i] & 0xffffu) == i + 1 && ids[i] >> 16 != 0);
+        CHECK(f.svc->get_param(ids[i], kParamGpuId, v) == kOk);
+    }
+    CHECK(f.svc->get_param((ids[0] & 0xffff0000u) | (kMaxClients + 1), kParamGpuId, v) == kNoEnt);
     CHECK(f.svc->close(ids[3]) == kOk && f.svc->open(extra) == kOk && extra != ids[3]);
     f.svc->shutdown();
     g_obj_left = 0;
@@ -331,12 +338,30 @@ bool runs_out_cleanly() {
     return true;
 }
 
+bool one_process_cannot_take_all_slots() {
+    static_assert(kMaxClientsPerProcess < kMaxClients / 4, "several programs must fit beside a greedy one");
+    static_assert(kMaxClients < 0xffff, "the slot travels in 16 bits");
+    Fixture f;
+    uint32_t mine[kMaxClientsPerProcess] = {}, other = 0, extra = 0;
+    for (uint32_t i = 0; i < kMaxClientsPerProcess; ++i) CHECK(f.svc->open(mine[i], 7) == kOk);
+    CHECK(f.svc->open(extra, 7) == kNoSpc);
+    CHECK(f.svc->open(other, 8) == kOk); /* another process is not affected */
+    CHECK(f.svc->close(mine[0]) == kOk);
+    run_cp();
+    CHECK(f.svc->open(extra, 7) == kOk); /* a closed slot counts no longer */
+    CHECK(f.svc->open(extra) == kOk);    /* owner 0 (not a process): no limit of its own */
+    f.svc->shutdown();
+    std::printf("PASS one_process_cannot_take_all_slots (%zu bytes per open client)\n", sizeof(malum::a690vm::Vm));
+    return true;
+}
+
 } // namespace
 
 int main() {
     const bool ok = params() && buffer_flags() && submit_wait_and_isolation() && close_is_deferred() &&
                     client_close_retires() && hang_stops_and_counts() && runs_out_cleanly() &&
-                    retire_retried_until_idle() && watchdog_declares_hang() && reset_after_hang();
+                    retire_retried_until_idle() && watchdog_declares_hang() && reset_after_hang() &&
+                    one_process_cannot_take_all_slots();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_service\n");
     return 0;

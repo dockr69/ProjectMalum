@@ -155,6 +155,7 @@ struct mvk_shared {
 struct mvk_hold {
     struct mvk_hold *next;
     struct mvk_shared *s;
+    uint64_t lo, hi, wlo, whi; /* the bytes used, and written; empty: lo >= hi */
 };
 static struct mvk_shared **table; /* handle - 1 */
 static uint32_t table_size;
@@ -272,11 +273,8 @@ void mvk_bo_release(uint32_t handle) {
 bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size) {
     memset(u, 0, sizeof *u);
     if (!mvk_open(err, err_size)) return false;
-    MVK_TRY(vk.CreateCommandPool(gpu.dev,
-                                 &(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-                                                            .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT},
-                                 NULL, &u->pool),
-            err, err_size);
+    u->commands = mvk_commands_get();
+    if (!u->commands) return mvk_fail(err, err_size, "no memory for commands");
     return true;
 }
 /* The oldest is freed first. */
@@ -366,7 +364,7 @@ void mvk_use_end(struct mvk_use *u) {
         vk.DestroyImageView(gpu.dev, o->view, NULL);
         vk.DestroyImage(gpu.dev, o->image, NULL);
         mvk_memory_put(o->memory, o->size, o->type);
-        vk.DestroyDescriptorPool(gpu.dev, o->pool, NULL);
+        mvk_sets_put(o->pool);
         vk.DestroyQueryPool(gpu.dev, o->queries, NULL);
         free(o);
     }
@@ -374,7 +372,7 @@ void mvk_use_end(struct mvk_use *u) {
         n = b->next;
         block_put(b);
     }
-    if (u->pool) vk.DestroyCommandPool(gpu.dev, u->pool, NULL);
+    mvk_commands_put(u->commands);
     for (struct mvk_hold *h = u->holds, *n; h; h = n) {
         n = h->next;
         unref(h->s);
@@ -399,44 +397,68 @@ struct mvk_object *mvk_use_object(struct mvk_use *u) {
     o->next = u->objects;
     return u->objects = o;
 }
-/* by handle, or without one by address */
-static bool hold(struct mvk_use *u, uint32_t handle, uint64_t address, struct mvk_bo *bo) {
+static void widen(uint64_t *lo, uint64_t *hi, uint64_t from, uint64_t to) {
+    if (from >= to) return;
+    if (from < *lo) *lo = from;
+    if (to > *hi) *hi = to;
+}
+/* by handle, or without one by address. whole: all of it counts as used */
+static bool hold(struct mvk_use *u, uint32_t handle, uint64_t address, struct mvk_bo *bo, bool whole) {
     struct mvk_hold *h = calloc(1, sizeof *h);
     if (!h) return false;
     pthread_mutex_lock(&gpu.lock);
     struct mvk_shared *s = handle && handle <= table_size ? table[handle - 1] : NULL;
     for (uint32_t i = 0; !handle && !s && i < table_size; i++)
         if (table[i] && address - table[i]->bo.address < table[i]->bo.size) s = table[i];
-    const struct mvk_hold *held = u->holds;
+    struct mvk_hold *held = u->holds;
     while (held && held->s != s)
         held = held->next;
     if (s) *bo = s->bo;
     if (s && !held) {
         s->refs++;
-        *h = (struct mvk_hold){u->holds, s};
-        u->holds = h;
+        *h = (struct mvk_hold){u->holds, s, UINT64_MAX, 0, UINT64_MAX, 0};
+        u->holds = held = h;
         h = NULL;
+    }
+    if (s && whole) {
+        widen(&held->lo, &held->hi, 0, s->bo.size);
+        widen(&held->wlo, &held->whi, 0, s->bo.size);
     }
     pthread_mutex_unlock(&gpu.lock);
     free(h);
     return s != NULL;
 }
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
-    return handle && hold(u, handle, 0, bo);
+    return handle && hold(u, handle, 0, bo, true);
+}
+bool mvk_use_memory(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
+    return handle && hold(u, handle, 0, bo, false);
+}
+void mvk_use_range(struct mvk_use *u, VkBuffer buffer, uint64_t lo, uint64_t hi, bool written) {
+    for (struct mvk_hold *h = u->holds; h; h = h->next) {
+        if (h->s->bo.buffer != buffer) continue;
+        if (hi > h->s->bo.size) hi = h->s->bo.size;
+        widen(&h->lo, &h->hi, lo, hi);
+        if (written) widen(&h->wlo, &h->whi, lo, hi);
+    }
+}
+bool mvk_use_holds(const struct mvk_use *u, uint32_t handle) {
+    pthread_mutex_lock(&gpu.lock);
+    const struct mvk_shared *s = handle && handle <= table_size ? table[handle - 1] : NULL;
+    pthread_mutex_unlock(&gpu.lock);
+    const struct mvk_hold *h = u->holds;
+    while (h && h->s != s)
+        h = h->next;
+    return s && h;
 }
 bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo) {
-    return hold(u, 0, address, bo);
+    return hold(u, 0, address, bo, true);
 }
 VkCommandBuffer mvk_use_commands(struct mvk_use *u) {
-    VkCommandBuffer cb;
-    if (vk.AllocateCommandBuffers(
-            gpu.dev,
-            &(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, u->pool,
-                                           VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1},
-            &cb) != VK_SUCCESS ||
-        vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
-                                      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}) != VK_SUCCESS)
+    const VkCommandBuffer cb = mvk_commands_next(u->commands);
+    if (!cb || vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+                                             VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}) != VK_SUCCESS)
         return VK_NULL_HANDLE;
     return cb;
 }
@@ -454,19 +476,42 @@ void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_
     b->used = (b->used + size + align - 1) & ~(align - 1);
     return (uint8_t *)b->bo.map + *offset;
 }
-static void sync_held(const struct mvk_use *u) {
-    for (const struct mvk_hold *h = u->holds; h; h = h->next)
-        mvk_bo_sync(&h->s->bo);
+/* The CPU's caches of the surfaces the job uses: before it, what it reads or writes is written back and dropped;
+ * after it, what it wrote is dropped. A buffer that several uses hold is done once. */
+static void sync_held(struct mvk_use **u, uint32_t uses, bool after) {
+    const uint64_t start = mvk_now();
+    const bool whole = mvk_switched("flushwhole");
+    for (uint32_t i = 0; i < uses; i++)
+        for (const struct mvk_hold *h = u[i]->holds; h; h = h->next) {
+            if (!h->s->bo.surface) continue;
+            uint64_t lo = UINT64_MAX, hi = 0;
+            bool first = true;
+            for (uint32_t k = 0; k < uses; k++)
+                for (const struct mvk_hold *o = u[k]->holds; o; o = o->next) {
+                    if (o->s != h->s) continue;
+                    first &= !(k < i);
+                    widen(&lo, &hi, after ? o->wlo : o->lo, after ? o->whi : o->hi);
+                }
+            if (!first) continue; /* an earlier use has it: done there */
+            if (whole) lo = 0, hi = h->s->bo.size;
+            if (lo >= hi) continue;
+            mvk_flush((const uint8_t *)h->s->bo.map + lo, hi - lo);
+            MVK_COUNT(flushed, hi - lo);
+        }
+    MVK_COUNT(flush_ns, mvk_now() - start);
 }
-bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size) {
+bool mvk_run_many(struct mvk_use **u, uint32_t uses, VkCommandBuffer *cb, uint32_t count, char *err,
+                  size_t err_size) {
     for (uint32_t i = 0; i < count; i++)
         MVK_TRY(vk.EndCommandBuffer(cb[i]), err, err_size);
     VkFence done;
     MVK_TRY(vk.CreateFence(gpu.dev, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &done),
             err, err_size);
-    for (const struct mvk_late *l = u->late; l; l = l->next)
-        memcpy(l->to, l->from, l->size);
-    sync_held(u);
+    for (uint32_t i = 0; i < uses; i++)
+        for (const struct mvk_late *l = u[i]->late; l; l = l->next)
+            memcpy(l->to, l->from, l->size);
+    sync_held(u, uses, false);
+    const uint64_t start = mvk_now();
     pthread_mutex_lock(&gpu.lock);
     VkResult r = vk.QueueSubmit(
         gpu.queue, 1,
@@ -475,9 +520,17 @@ bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, 
     pthread_mutex_unlock(&gpu.lock);
     /* The driver ends a job that hangs, so there is an answer in the end. */
     if (r == VK_SUCCESS) r = vk.WaitForFences(gpu.dev, 1, &done, VK_TRUE, UINT64_MAX);
+    const uint64_t ran = mvk_now() - start;
+    MVK_COUNT(run_ns, ran);
+    mvk_stall("GPU job, from submission to its end", ran, false);
+    MVK_COUNT(jobs, 1);
     vk.DestroyFence(gpu.dev, done, NULL);
-    sync_held(u); /* what the CPU read ahead meanwhile is old */
+    sync_held(u, uses, true); /* what the CPU read ahead meanwhile is old */
+    mvk_stats_report();
     return r == VK_SUCCESS || mvk_fail(err, err_size, "the GPU did not run the job: VkResult %d", r);
+}
+bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size) {
+    return mvk_run_many(&u, 1, cb, count, err, err_size);
 }
 void mvk_barrier(VkCommandBuffer cb) {
     const VkMemoryBarrier2 all = {VK_STRUCTURE_TYPE_MEMORY_BARRIER_2,

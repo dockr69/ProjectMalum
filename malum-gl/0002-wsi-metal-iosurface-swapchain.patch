@@ -1,0 +1,718 @@
+--- a/src/vulkan/meson.build
++++ b/src/vulkan/meson.build
+@@ -73,7 +73,7 @@
+   vulkan_wsi_list += '-DVK_USE_PLATFORM_METAL_EXT'
+   vulkan_wsi_deps += dependency(
+     'appleframeworks',
+-    modules : ['QuartzCore', 'Metal']
++    modules : ['QuartzCore', 'Metal', 'IOSurface', 'CoreVideo']
+   )
+ endif
+ 
+--- a/src/vulkan/wsi/wsi_common.c
++++ b/src/vulkan/wsi/wsi_common.c
+@@ -3624,6 +3624,9 @@
+ wsi_cpu_image_needs_buffer_blit(const struct wsi_device *wsi,
+                                 const struct wsi_cpu_image_params *params)
+ {
++   if (params->create_mem)
++      return false;
++
+    if (WSI_DEBUG & WSI_DEBUG_BUFFER)
+       return true;
+ 
+@@ -3643,7 +3646,7 @@
+    assert(chain->blit.type == WSI_SWAPCHAIN_NO_BLIT ||
+           chain->blit.type == WSI_SWAPCHAIN_BUFFER_BLIT);
+ 
+-   VkExternalMemoryHandleTypeFlags handle_types = 0;
++   VkExternalMemoryHandleTypeFlags handle_types = params->handle_types;
+    if (params->alloc_shm && chain->blit.type != WSI_SWAPCHAIN_NO_BLIT)
+       handle_types = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
+ 
+@@ -3665,7 +3668,8 @@
+       /* Force the image to be linear */
+       info->create.tiling = VK_IMAGE_TILING_LINEAR;
+ 
+-      info->create_mem = wsi_create_cpu_linear_image_mem;
++      info->create_mem = params->create_mem ? params->create_mem
++                                            : wsi_create_cpu_linear_image_mem;
+    }
+ 
+    info->alloc_shm = params->alloc_shm;
+--- a/src/vulkan/wsi/wsi_common_metal.c
++++ b/src/vulkan/wsi/wsi_common_metal.c
+@@ -4,6 +4,11 @@
+  * SPDX-License-Identifier: MIT
+  */
+ 
++#include <dlfcn.h>
++#include <inttypes.h>
++#include <unistd.h>
++#include "util/u_debug.h"
++#include "util/os_time.h"
+ #include "vk_instance.h"
+ #include "vk_physical_device.h"
+ #include "vk_util.h"
+@@ -337,6 +342,9 @@
+ struct wsi_metal_image {
+    struct wsi_image base;
+    CAMetalDrawable *drawable;
++
++   void *surface; /* zero-copy: the IOSurface that is the image */
++   bool acquired;
+ };
+ 
+ struct wsi_metal_present_info {
+@@ -366,6 +374,16 @@
+    /* VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR */
+    bool opaque_composition;
+ 
++   /* Zero-copy (NULL: copying), the image it shows (-1: none), and pacing. */
++   struct wsi_metal_flip *flip;
++   int shown;
++   bool fifo;
++
++   /* MALUM_WSI_LOG: where presentation's time goes, printed with the swapchain. */
++   struct {
++      uint64_t acquires, acquire_ns, presents, present_ns, refresh_ns;
++   } stats;
++
+    struct wsi_metal_image images[0];
+ };
+ VK_DEFINE_NONDISP_HANDLE_CASTS(wsi_metal_swapchain, base.base, VkSwapchainKHR,
+@@ -587,10 +605,37 @@
+    return result;
+ }
+ 
++/* Any image the application does not hold and the screen does not show. One the
++ * window server still reads is waited for, but not for ever. */
+ static VkResult
+-wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
+-                                       const VkAcquireNextImageInfoKHR *info,
+-                                       uint32_t *image_index)
++wsi_metal_acquire_surface(struct wsi_metal_swapchain *chain, uint64_t timeout,
++                          uint32_t *image_index)
++{
++   const uint64_t start = os_time_get_nano();
++   const uint32_t count = chain->base.image_count;
++
++   while (1) {
++      const uint64_t waited = os_time_get_nano() - start;
++      for (uint32_t n = 0; n < count; n++) {
++         const uint32_t i = (chain->current_image_index + n) % count;
++         struct wsi_metal_image *image = &chain->images[i];
++         if (image->acquired || (int)i == chain->shown ||
++             (waited < 100000000 && wsi_metal_surface_in_use(image->surface)))
++            continue;
++         image->acquired = true;
++         chain->current_image_index = i + 1;
++         *image_index = i;
++         return VK_SUCCESS;
++      }
++      if (waited >= timeout)
++         return timeout ? VK_TIMEOUT : VK_NOT_READY;
++      os_time_sleep(200);
++   }
++}
++
++static VkResult
++wsi_metal_acquire(struct wsi_swapchain *wsi_chain,
++                  const VkAcquireNextImageInfoKHR *info, uint32_t *image_index)
+ {
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+@@ -602,6 +647,9 @@
+    clock_gettime(CLOCK_MONOTONIC, &start_time);
+    timespec_add(&end_time, &rel_timeout, &start_time);
+ 
++   if (chain->flip)
++      return wsi_metal_acquire_surface(chain, info->timeout, image_index);
++
+    while (1) {
+       /* Try to acquire an drawable. Unfortunately we might block for up to 1 second. */
+       CAMetalDrawable *drawable = wsi_metal_layer_acquire_drawable(chain->surface->pLayer);
+@@ -629,6 +677,20 @@
+ }
+ 
+ static VkResult
++wsi_metal_swapchain_acquire_next_image(struct wsi_swapchain *wsi_chain,
++                                       const VkAcquireNextImageInfoKHR *info,
++                                       uint32_t *image_index)
++{
++   struct wsi_metal_swapchain *chain =
++      (struct wsi_metal_swapchain *)wsi_chain;
++   const uint64_t start = os_time_get_nano();
++   const VkResult result = wsi_metal_acquire(wsi_chain, info, image_index);
++   chain->stats.acquire_ns += os_time_get_nano() - start;
++   chain->stats.acquires += result == VK_SUCCESS;
++   return result;
++}
++
++static VkResult
+ wsi_metal_swapchain_release_images(struct wsi_swapchain *wsi_chain,
+                                    uint32_t count, const uint32_t *indices)
+ {
+@@ -656,6 +718,7 @@
+          wsi_metal_release_drawable(image->drawable);
+          image->drawable = NULL;
+       }
++      image->acquired = false;
+    }
+ 
+    return VK_SUCCESS;
+@@ -668,6 +731,7 @@
+    struct wsi_metal_swapchain *chain = (struct wsi_metal_swapchain *)wsi_chain;
+    const bool immediate_mode = mode == VK_PRESENT_MODE_IMMEDIATE_KHR;
+    wsi_metal_layer_set_immediate(chain->surface->pLayer, immediate_mode);
++   chain->fifo = !immediate_mode && mode != VK_PRESENT_MODE_MAILBOX_KHR;
+ }
+ 
+ static void
+@@ -698,14 +762,28 @@
+ 
+    struct wsi_metal_image *image = &chain->images[image_index];
+ 
+-   if (present_id && wsi_chain->present_wait_enabled) {
++   const uint64_t start = os_time_get_nano();
++   uint64_t refresh_ns = 0;
++   if (chain->flip) {
++      /* The rendering is done (the software path waited for its fence). */
++      refresh_ns =
++         wsi_metal_flip_show(chain->flip, image->surface, chain->fifo);
++      chain->shown = image_index;
++      image->acquired = false;
++      if (present_id && wsi_chain->present_wait_enabled) {
++         wsi_metal_retain_present_info(chain->present_info);
++         wsi_metal_present_complete(chain->present_info, present_id);
++      }
++   } else if (present_id && wsi_chain->present_wait_enabled) {
+       wsi_metal_retain_present_info(chain->present_info);
+       wsi_metal_layer_add_presented_handler(
+          image->drawable, wsi_metal_present_complete, chain->present_info,
+          present_id);
+    }
+ 
+-   if (wsi_chain->wsi->sw) {
++   if (chain->flip) {
++      /* shown above */
++   } else if (wsi_chain->wsi->sw) {
+       wsi_metal_layer_blit_and_present(chain->blit_context,
+          &image->drawable,
+          image->base.cpu_map,
+@@ -715,6 +793,9 @@
+       /* Blit is already recorded, just present now */
+       wsi_metal_layer_present(&image->drawable);
+    }
++   chain->stats.presents++;
++   chain->stats.refresh_ns += refresh_ns;
++   chain->stats.present_ns += os_time_get_nano() - start - refresh_ns;
+ 
+    uint32_t width = 0u, height = 0u;
+    wsi_metal_layer_size(chain->surface->pLayer, &width, &height);
+@@ -838,6 +919,102 @@
+    return result;
+ }
+ 
++/* libdrm_malum names an IOSurface with a descriptor, which Turnip imports like a
++ * dma-buf (Turnip patch 0003). NULL under another driver. */
++typedef int (*wsi_metal_surface_fd_t)(uint32_t surface);
++
++static wsi_metal_surface_fd_t
++wsi_metal_find_surface_fd(void)
++{
++   void *symbol = dlsym(RTLD_DEFAULT, "drmMalumSurfaceFD");
++   if (!symbol) {
++      void *libdrm = dlopen("@loader_path/libdrm.dylib", RTLD_NOLOAD | RTLD_LAZY);
++      if (libdrm)
++         symbol = dlsym(libdrm, "drmMalumSurfaceFD");
++   }
++   return (wsi_metal_surface_fd_t)symbol;
++}
++
++/* The image's memory is a new IOSurface with the image's row pitch. */
++static VkResult
++wsi_metal_create_surface_mem(const struct wsi_swapchain *chain,
++                             const struct wsi_image_info *info,
++                             struct wsi_image *image)
++{
++   const struct wsi_device *wsi = chain->wsi;
++   struct wsi_metal_image *metal_image =
++      container_of(image, struct wsi_metal_image, base);
++   const wsi_metal_surface_fd_t surface_fd = wsi_metal_find_surface_fd();
++
++   VkMemoryRequirements reqs;
++   wsi->GetImageMemoryRequirements(chain->device, image->image, &reqs);
++
++   VkSubresourceLayout layout;
++   wsi->GetImageSubresourceLayout(chain->device, image->image,
++                                  &(VkImageSubresource) {
++                                     .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
++                                  }, &layout);
++   if (layout.offset != 0 || layout.rowPitch > UINT32_MAX)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   /* a host pointer is imported in whole pages */
++   const uint64_t size = surface_fd ? reqs.size : align64(reqs.size, 16384);
++   metal_image->surface =
++      wsi_metal_surface_create(info->create.extent.width,
++                               info->create.extent.height, layout.rowPitch, size);
++   if (!metal_image->surface)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++
++   VkImportMemoryFdInfoKHR fd_info = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
++      .fd = -1,
++   };
++   VkImportMemoryHostPointerInfoEXT host_info = {
++      .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_HOST_POINTER_INFO_EXT,
++      .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT,
++      .pHostPointer = wsi_metal_surface_base(metal_image->surface),
++   };
++   if (surface_fd) {
++      fd_info.fd = surface_fd(wsi_metal_surface_id(metal_image->surface));
++      if (fd_info.fd < 0)
++         return VK_ERROR_INVALID_EXTERNAL_HANDLE;
++   }
++
++   const VkMemoryAllocateInfo memory_info = {
++      .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++      .pNext = surface_fd ? (const void *)&fd_info : (const void *)&host_info,
++      .allocationSize = size,
++      .memoryTypeIndex = surface_fd ?
++         wsi_select_device_memory_type(wsi, reqs.memoryTypeBits) :
++         wsi_select_memory_type(wsi, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 0,
++                                reqs.memoryTypeBits),
++   };
++   VkResult result = wsi->AllocateMemory(chain->device, &memory_info,
++                                         &chain->alloc, &image->memory);
++   /* a successful import owns the descriptor */
++   if (result != VK_SUCCESS && fd_info.fd >= 0)
++      close(fd_info.fd);
++
++   image->num_planes = 1;
++   image->sizes[0] = reqs.size;
++   image->row_pitches[0] = layout.rowPitch;
++   image->offsets[0] = 0;
++
++   return result;
++}
++
++/* MALUM_WSI_COPY=1 keeps the copying swapchain. */
++static bool
++wsi_metal_zero_copy_possible(const struct wsi_device *wsi_device, VkFormat format)
++{
++   return wsi_device->sw &&
++          !debug_get_bool_option("MALUM_WSI_COPY", false) &&
++          (format == VK_FORMAT_B8G8R8A8_UNORM ||
++           format == VK_FORMAT_B8G8R8A8_SRGB) &&
++          (wsi_metal_find_surface_fd() || wsi_device->has_import_memory_host);
++}
++
+ static VkResult
+ wsi_metal_swapchain_destroy(struct wsi_swapchain *wsi_chain,
+                                const VkAllocationCallbacks *pAllocator)
+@@ -845,6 +1022,22 @@
+    struct wsi_metal_swapchain *chain =
+       (struct wsi_metal_swapchain *)wsi_chain;
+ 
++   if (debug_get_bool_option("MALUM_WSI_LOG", false) && chain->stats.presents) {
++      const double n = 1e6 * chain->stats.presents;
++      fprintf(stderr, "malum-wsi: %" PRIu64 " presents, per present ms: "
++              "waiting for an image %.2f, %s %.2f, waiting for the refresh "
++              "%.2f\n", chain->stats.presents, chain->stats.acquire_ns / n,
++              chain->flip ? "showing" : "copying and showing",
++              chain->stats.present_ns / n, chain->stats.refresh_ns / n);
++   }
++
++   if (chain->flip) {
++      void *surfaces[16] = { NULL };
++      for (uint32_t i = 0; i < MIN2(chain->base.image_count, 16); i++)
++         surfaces[i] = chain->images[i].surface;
++      wsi_metal_flip_destroy(chain->flip, surfaces, 16);
++   }
++
+    for (uint32_t i = 0; i < chain->base.image_count; i++) {
+       struct wsi_metal_image *image = &chain->images[i];
+       if (image->drawable) {
+@@ -854,9 +1047,11 @@
+ 
+       if (image != VK_NULL_HANDLE)
+          wsi_metal_destroy_image(chain, image);
++      if (image->surface)
++         wsi_metal_surface_release(image->surface);
+    }
+ 
+-   if (chain->base.wsi->sw)
++   if (chain->blit_context)
+       wsi_destroy_metal_layer_blit_context(chain->blit_context);
+ 
+    wsi_metal_release_present_info(chain->present_info);
+@@ -887,7 +1082,11 @@
+ 
+    assert(pCreateInfo->sType == VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR);
+ 
+-   const int num_images = pCreateInfo->minImageCount;
++   bool zero_copy =
++      wsi_metal_zero_copy_possible(wsi_device, pCreateInfo->imageFormat);
++   /* One image is on the screen. */
++   const int num_images = zero_copy ? CLAMP(pCreateInfo->minImageCount, 3, 16)
++                                    : pCreateInfo->minImageCount;
+    const bool opaque_composition =
+       pCreateInfo->compositeAlpha & VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+    const bool immediate_mode =
+@@ -904,12 +1103,14 @@
+ 
+    VkResult result = wsi_metal_layer_configure(metal_surface->pLayer,
+       pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+-      num_images, pCreateInfo->imageFormat, pCreateInfo->imageColorSpace,
++      pCreateInfo->minImageCount, pCreateInfo->imageFormat,
++      pCreateInfo->imageColorSpace,
+       layer_opaque, immediate_mode, framebuffer_only);
+    if (result != VK_SUCCESS)
+       return result;
+ 
+    struct wsi_metal_swapchain *chain;
++retry:;
+    size_t size = sizeof(*chain) + num_images * sizeof(chain->images[0]);
+    chain = vk_zalloc(pAllocator, size, 8, VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+    if (chain == NULL)
+@@ -924,6 +1125,12 @@
+    struct wsi_cpu_image_params cpu_params = {
+       .base.image_type = WSI_IMAGE_TYPE_CPU,
+    };
++   if (zero_copy) {
++      cpu_params.create_mem = wsi_metal_create_surface_mem;
++      cpu_params.handle_types = wsi_metal_find_surface_fd() ?
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT :
++         VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
++   }
+    struct wsi_base_image_params metal_params = {
+       .image_type = WSI_IMAGE_TYPE_METAL,
+    };
+@@ -950,6 +1157,9 @@
+    chain->surface = metal_surface;
+    chain->current_image_index = 0;
+    chain->opaque_composition = opaque_composition;
++   chain->shown = -1;
++   chain->fifo = !immediate_mode &&
++                 pCreateInfo->presentMode != VK_PRESENT_MODE_MAILBOX_KHR;
+ 
+    chain->present_info = wsi_metal_create_present_info();
+    if (chain->present_info == NULL) {
+@@ -974,8 +1184,25 @@
+       created_image_count++;
+    }
+ 
+-   if (is_sw_driver)
+-      chain->blit_context = wsi_create_metal_layer_blit_context();
++   if (zero_copy) {
++      chain->flip = wsi_metal_flip_create(metal_surface->pLayer);
++      if (!chain->flip) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         goto fail_init_images;
++      }
++   } else {
++      wsi_metal_flip_remove(metal_surface->pLayer);
++      if (is_sw_driver)
++         chain->blit_context = wsi_create_metal_layer_blit_context();
++   }
++
++   if (debug_get_bool_option("MALUM_WSI_LOG", false)) {
++      fprintf(stderr, "malum-wsi: %ux%u, %d images, %s\n",
++              pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
++              num_images, !zero_copy ? "copying" :
++              wsi_metal_find_surface_fd() ? "IOSurfaces imported as dma-buf" :
++                                            "IOSurfaces imported as host memory");
++   }
+ 
+    *swapchain_out = &chain->base;
+ 
+@@ -984,6 +1211,11 @@
+ fail_init_images:
+    for (uint32_t i = 0; i < created_image_count; i++)
+       wsi_metal_destroy_image(chain, &chain->images[i]);
++   /* also the one that failed may have a surface */
++   for (uint32_t i = 0; i < chain->base.image_count; i++) {
++      if (chain->images[i].surface)
++         wsi_metal_surface_release(chain->images[i].surface);
++   }
+ 
+    wsi_metal_release_present_info(chain->present_info);
+ 
+@@ -993,6 +1225,13 @@
+ fail_chain_alloc:
+    vk_free(pAllocator, chain);
+ 
++   if (zero_copy) {
++      fprintf(stderr, "malum-wsi: no IOSurface swapchain (VkResult %d), copying\n",
++              result);
++      zero_copy = false;
++      goto retry;
++   }
++
+    return result;
+ }
+ 
+--- a/src/vulkan/wsi/wsi_common_metal_layer.h
++++ b/src/vulkan/wsi/wsi_common_metal_layer.h
+@@ -59,6 +59,37 @@
+ void
+ wsi_metal_layer_present(CAMetalDrawable **drawable_ptr);
+ 
++/* Zero-copy swapchains: the images are IOSurfaces, shown as the contents of a
++ * layer over the CAMetalLayer. (A CAMetalLayer's drawables cannot back swapchain
++ * images: their pool is not fixed.) */
++void *
++wsi_metal_surface_create(uint32_t width, uint32_t height, uint32_t row_pitch,
++                         uint64_t size);
++uint32_t
++wsi_metal_surface_id(void *surface);
++void *
++wsi_metal_surface_base(void *surface);
++bool
++wsi_metal_surface_in_use(void *surface);
++void
++wsi_metal_surface_release(void *surface);
++
++struct wsi_metal_flip;
++
++struct wsi_metal_flip *
++wsi_metal_flip_create(const CAMetalLayer *metal_layer);
++/* fifo: at most one surface per refresh of the display. Returns the nanoseconds
++ * waited for that refresh. */
++uint64_t
++wsi_metal_flip_show(struct wsi_metal_flip *flip, void *surface, bool fifo);
++/* Removes the layer if it still shows one of these surfaces. */
++void
++wsi_metal_flip_destroy(struct wsi_metal_flip *flip, void *const *surfaces,
++                       uint32_t count);
++/* For a copying swapchain: nothing may cover the CAMetalLayer. */
++void
++wsi_metal_flip_remove(const CAMetalLayer *metal_layer);
++
+ void
+ wsi_metal_layer_make_queue_resident(const CAMetalLayer *metal_layer,
+    void *mtl4_command_queue);
+--- a/src/vulkan/wsi/wsi_common_metal_layer.m
++++ b/src/vulkan/wsi/wsi_common_metal_layer.m
+@@ -8,9 +8,14 @@
+ 
+ #include "vk_format.h"
+ 
+-#import <QuartzCore/CAMetalLayer.h>
++#import <CoreVideo/CoreVideo.h>
++#import <IOSurface/IOSurface.h>
++#import <QuartzCore/QuartzCore.h>
+ #import <Metal/Metal.h>
+ 
++#include <stdatomic.h>
++#include <unistd.h>
++
+ void
+ wsi_metal_layer_size(const CAMetalLayer *metal_layer,
+    uint32_t *width, uint32_t *height)
+@@ -395,3 +400,179 @@
+    }
+ #endif
+ }
++
++void *
++wsi_metal_surface_create(uint32_t width, uint32_t height, uint32_t row_pitch,
++                         uint64_t size)
++{
++   @autoreleasepool {
++      NSDictionary *properties = @{
++         (id)kIOSurfaceWidth : @(width),
++         (id)kIOSurfaceHeight : @(height),
++         (id)kIOSurfaceBytesPerElement : @4,
++         (id)kIOSurfaceBytesPerRow : @(row_pitch),
++         (id)kIOSurfaceAllocSize : @(size),
++         (id)kIOSurfacePixelFormat : @((uint32_t)'BGRA'),
++      };
++      IOSurfaceRef surface = IOSurfaceCreate((CFDictionaryRef)properties);
++      if (surface && (IOSurfaceGetBytesPerRow(surface) != row_pitch ||
++                      IOSurfaceGetAllocSize(surface) < size)) {
++         CFRelease(surface);
++         surface = NULL;
++      }
++      if (surface) {
++         CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
++         CFPropertyListRef space = CGColorSpaceCopyPropertyList(srgb);
++         IOSurfaceSetValue(surface, CFSTR("IOSurfaceColorSpace"), space);
++         CFRelease(space);
++         CGColorSpaceRelease(srgb);
++      }
++      return (void *)surface;
++   }
++}
++
++uint32_t
++wsi_metal_surface_id(void *surface)
++{
++   return IOSurfaceGetID((IOSurfaceRef)surface);
++}
++
++void *
++wsi_metal_surface_base(void *surface)
++{
++   return IOSurfaceGetBaseAddress((IOSurfaceRef)surface);
++}
++
++bool
++wsi_metal_surface_in_use(void *surface)
++{
++   return IOSurfaceIsInUse((IOSurfaceRef)surface);
++}
++
++void
++wsi_metal_surface_release(void *surface)
++{
++   CFRelease((IOSurfaceRef)surface);
++}
++
++#define WSI_METAL_FLIP_NAME @"malum-wsi"
++
++struct wsi_metal_flip {
++   CALayer *host, *layer;
++   CVDisplayLinkRef link;
++   _Atomic uint64_t refreshes;
++   uint64_t shown_at;
++};
++
++static CALayer *
++find_flip_layer(CALayer *host)
++{
++   for (CALayer *sub in host.sublayers) {
++      if ([sub.name isEqualToString:WSI_METAL_FLIP_NAME])
++         return sub;
++   }
++   return nil;
++}
++
++/* The display link calls are deprecated for NSView's, which needs a run loop. */
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++
++struct wsi_metal_flip *
++wsi_metal_flip_create(const CAMetalLayer *metal_layer)
++{
++   @autoreleasepool {
++      struct wsi_metal_flip *flip = calloc(1, sizeof(*flip));
++      if (!flip)
++         return NULL;
++      flip->host = [(CALayer *)metal_layer retain];
++
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
++      CALayer *layer = find_flip_layer(flip->host);
++      if (!layer) {
++         layer = [CALayer layer];
++         layer.name = WSI_METAL_FLIP_NAME;
++         layer.contentsGravity = kCAGravityResize;
++         layer.opaque = YES;
++         layer.frame = flip->host.bounds;
++         [flip->host addSublayer:layer];
++      }
++      flip->layer = [layer retain];
++      [CATransaction commit];
++      [CATransaction flush];
++
++      /* without a display link (no display) nothing paces */
++      if (CVDisplayLinkCreateWithActiveCGDisplays(&flip->link) == kCVReturnSuccess) {
++         CVDisplayLinkSetOutputHandler(
++            flip->link, ^CVReturn(CVDisplayLinkRef link, const CVTimeStamp *now,
++                                  const CVTimeStamp *out, CVOptionFlags in,
++                                  CVOptionFlags *flags) {
++               atomic_fetch_add(&flip->refreshes, 1);
++               return kCVReturnSuccess;
++            });
++         CVDisplayLinkStart(flip->link);
++      }
++      return flip;
++   }
++}
++
++uint64_t
++wsi_metal_flip_show(struct wsi_metal_flip *flip, void *surface, bool fifo)
++{
++   @autoreleasepool {
++      const uint64_t start = clock_gettime_nsec_np(CLOCK_MONOTONIC);
++      if (fifo && flip->link) {
++         /* at most 100 ms: a sleeping display does not call */
++         for (int i = 0; i < 200 && atomic_load(&flip->refreshes) == flip->shown_at; i++)
++            usleep(500);
++      }
++      const uint64_t waited = clock_gettime_nsec_np(CLOCK_MONOTONIC) - start;
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
++      flip->layer.frame = flip->host.bounds;
++      flip->layer.contents = (id)surface;
++      [CATransaction commit];
++      [CATransaction flush];
++      flip->shown_at = atomic_load(&flip->refreshes);
++      return waited;
++   }
++}
++
++void
++wsi_metal_flip_destroy(struct wsi_metal_flip *flip, void *const *surfaces,
++                       uint32_t count)
++{
++   @autoreleasepool {
++      if (flip->link) {
++         CVDisplayLinkStop(flip->link);
++         CVDisplayLinkRelease(flip->link);
++      }
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
++      for (uint32_t i = 0; i < count; i++) {
++         if (surfaces[i] && flip->layer.contents == (id)surfaces[i]) {
++            [flip->layer removeFromSuperlayer];
++            break;
++         }
++      }
++      [CATransaction commit];
++      [CATransaction flush];
++      [flip->layer release];
++      [flip->host release];
++      free(flip);
++   }
++}
++
++#pragma clang diagnostic pop
++
++void
++wsi_metal_flip_remove(const CAMetalLayer *metal_layer)
++{
++   @autoreleasepool {
++      [CATransaction begin];
++      [CATransaction setDisableActions:YES];
++      [find_flip_layer((CALayer *)metal_layer) removeFromSuperlayer];
++      [CATransaction commit];
++   }
++}
+--- a/src/vulkan/wsi/wsi_common_private.h
++++ b/src/vulkan/wsi/wsi_common_private.h
+@@ -55,10 +55,20 @@
+    enum wsi_image_type image_type;
+ };
+ 
++struct wsi_swapchain;
++struct wsi_image_info;
++
+ struct wsi_cpu_image_params {
+    struct wsi_base_image_params base;
+ 
+    uint8_t *(*alloc_shm)(struct wsi_image *image, unsigned size);
++
++   /* Set: the backend provides the memory of linear images, which are presented
++    * as they are (no buffer blit). The handle types are those it imports. */
++   VkResult (*create_mem)(const struct wsi_swapchain *chain,
++                          const struct wsi_image_info *info,
++                          struct wsi_image *image);
++   VkExternalMemoryHandleTypeFlags handle_types;
+ };
+ 
+ struct wsi_drm_image_params {

@@ -8,14 +8,18 @@
  *   mvk_bind.c      a stage's resources as a descriptor set
  *   mvk_pass.c      render passes and draws
  *   mvk_compute.c   kernels
- *   mvk_order.c     the functions of mfcs.h that have nothing to do while passes are not queued
+ *   mvk_batch.c     queued passes that share a submission, and waiting for them
+ *   mvk_order.c     the functions of mfcs.h that have nothing to do here
+ *   mvk_stats.c     counters and the switches to measure on the board
+ *   mvk_keep.c      command and descriptor pools kept from one pass to the next
  *   mvk_plugin.c    what the plug-in's device layer (malum-vk/plugin/gpu_device.h) is made of
  *   mvk_surface.c   an IOSurface's memory as a buffer, through Turnip
  *   mvk_ws.c        mfws.h, the V3D's own desktop compositor, as switched off
  *
  * Buffers are the memory everything lives in, as on the V3D: a texture is rows of pixels in a buffer (or in an
  * IOSurface). The GPU's own images are copies of it, made for one pass: filled before the pass and, if the pass
- * wrote them, copied back after it. A pass runs when it ends, and mfrp_pass_end returns when it has run. */
+ * wrote them, copied back after it. A pass runs when it ends, and mfrp_pass_end returns when it has run; with the
+ * switch 'batch', a queued one runs later, together with its neighbours (mvk_batch.c). */
 #ifndef MVK_H
 #define MVK_H
 #include <pthread.h>
@@ -48,7 +52,7 @@
     F(DestroyCommandPool) F(DestroyDescriptorPool) F(DestroyDescriptorSetLayout) F(DestroyFence)            \
     F(DestroyImage) F(DestroyImageView) F(DestroyPipeline) F(DestroyPipelineLayout) F(DestroyQueryPool)     \
     F(EndCommandBuffer) F(FreeMemory) F(GetBufferMemoryRequirements) F(GetDeviceQueue)                      \
-    F(GetImageMemoryRequirements) F(GetPipelineCacheData) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit)                        \
+    F(GetImageMemoryRequirements) F(GetPipelineCacheData) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit) F(ResetCommandPool) F(ResetDescriptorPool)                        \
     F(UpdateDescriptorSets) F(WaitForFences)
 /* clang-format on */
 struct mvk_functions {
@@ -79,6 +83,34 @@ int mvk_fail(char *err, size_t err_size, const char *format, ...) __attribute__(
         if (r_ != VK_SUCCESS) return mvk_fail(err, size, "%s: VkResult %d", #call, r_);                      \
     } while (0)
 
+/* --- mvk_stats.c --------------------------------------------------------- */
+/* Since the process began. target_in, target_out: bytes copied between memory and the images of render targets;
+ * texture_in: into the images of textures; run_ns: from the submission to the fence. */
+struct mvk_stats {
+    uint64_t passes, draws, jobs, run_ns, flush_ns, flushed, target_in, target_out, texture_in;
+    uint64_t encode_ns; /* from a pass's first call to its submission */
+    /* the plug-in's (mvk_plugin_count) */
+    uint64_t clears, clear_ns, cleared, presents, present_ns, read_ns, write_ns, written;
+    uint64_t pools; /* command and descriptor pools made: each is GPU memory of its own */
+    /* mvk_batch.c: passes that joined a batch, why batches were submitted, and the copies that keeping images saved */
+    uint64_t batched, ended[4], kept_in, kept_out, kept_textures;
+};
+extern struct mvk_stats mvk_stats;
+#define MVK_COUNT(field, n) __atomic_add_fetch(&mvk_stats.field, (n), __ATOMIC_RELAXED)
+uint64_t mvk_now(void); /* ns */
+void mvk_stats_report(void);
+bool mvk_stats_on(void); /* the word 'stats' is set */
+/* A stage this long is logged by itself. gap: the time from one picture on the screen to the next, which is also long
+ * when nothing changes. */
+static inline bool mvk_stalled(uint64_t ns, bool gap) {
+    return ns >= 50000000u && (!gap || ns < 300000000u);
+}
+void mvk_stall(const char *what, uint64_t ns, bool gap); /* logs it if it is one and 'stats' is set */
+bool mvk_copies_whole(void);
+bool mvk_switched(const char *word); /* the switch file has it */
+/* 'text': what is in the switch file at 'path', empty unless it is a regular file of root or of this user */
+void mvk_switch_read(const char *path, char *text, size_t size);
+
 /* Buffers. The plug-in names one by its handle; 0 is none. */
 struct mvk_bo {
     VkBuffer buffer;
@@ -99,7 +131,7 @@ void mvk_flush(const void *memory, uint64_t size); /* writes the CPU's caches ba
 
 /* What a pass or a dispatch uses until it has run: command buffers, images, views, descriptor pools, uploads. */
 struct mvk_use {
-    VkCommandPool pool;
+    struct mvk_commands *commands;
     struct mvk_block {
         struct mvk_block *next;
         struct mvk_bo bo;
@@ -116,7 +148,7 @@ struct mvk_use {
         VkQueryPool queries;
     } *objects;
     VkDescriptorPool sets;  /* the newest pool */
-    struct mvk_hold *holds; /* the buffers, whatever their handles name by now */
+    struct mvk_hold *holds; /* the buffers, whatever their handles name by now, and the bytes used */
     struct mvk_late {
         struct mvk_late *next;
         const void *from;
@@ -134,6 +166,11 @@ void mvk_memory_put(VkDeviceMemory memory, uint64_t size, uint32_t type); /* the
 struct mvk_object *mvk_use_object(struct mvk_use *u);
 /* A buffer for commands: every one they name must come from here. false: no such buffer, or no memory */
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
+/* mvk_use_bo counts all of the buffer as read and written, for the CPU's caches. This one counts nothing: say what
+ * with mvk_use_range. */
+bool mvk_use_memory(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
+void mvk_use_range(struct mvk_use *u, VkBuffer buffer, uint64_t lo, uint64_t hi, bool written);
+bool mvk_use_holds(const struct mvk_use *u, uint32_t handle);
 /* The same for the buffer that has the byte at 'address' */
 bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo);
 /* Where in the buffer 'va' is: what is in a heap has the heap's handle and an address of its own. 0: at byte 0.
@@ -143,10 +180,22 @@ static inline bool mvk_bo_at(const struct mvk_bo *bo, uint64_t va, uint64_t *at)
     return *at < bo->size;
 }
 VkCommandBuffer mvk_use_commands(struct mvk_use *u); /* begun; VK_NULL_HANDLE on failure */
+
+/* --- mvk_keep.c ---------------------------------------------------------- */
+/* Command and descriptor pools hold GPU memory, which takes the driver long to make and give back, so they are reset
+ * and kept for the passes to come. 'put' only when the GPU is done with what came from them. */
+struct mvk_commands *mvk_commands_get(void);                   /* NULL: no memory */
+VkCommandBuffer mvk_commands_next(struct mvk_commands *c);     /* not begun; VK_NULL_HANDLE: none */
+void mvk_commands_put(struct mvk_commands *c);
+VkDescriptorPool mvk_sets_get(void); /* empty; VK_NULL_HANDLE: no memory */
+void mvk_sets_put(VkDescriptorPool pool);
 /* 'size' bytes for the GPU to read, NULL: none left */
 void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_t *offset);
 /* Ends the command buffers, which use what 'u' holds, runs them in order, and waits. */
 bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size);
+/* The same for command buffers that use what several hold */
+bool mvk_run_many(struct mvk_use **u, uint32_t uses, VkCommandBuffer *cb, uint32_t count, char *err,
+                  size_t err_size);
 /* Everything before is done and seen by everything after. */
 void mvk_barrier(VkCommandBuffer cb);
 
@@ -187,6 +236,7 @@ struct mvk_image {
 };
 struct mvk_images {
     struct mvk_image *first;
+    bool batched; /* sampled images may be the batch's, and stay for it */
 };
 /* The image of 't', copied from its memory in 'copy' unless 'fill' is off. */
 struct mvk_image *mvk_image_get(struct mvk_images *l, struct mvk_use *u, VkCommandBuffer copy,
@@ -194,10 +244,48 @@ struct mvk_image *mvk_image_get(struct mvk_images *l, struct mvk_use *u, VkComma
                                 size_t err_size);
 /* dim: MF_AIR_TEX_*, the type the function declares. level: one level (to write), or -1 for all. */
 VkImageView mvk_image_view(struct mvk_use *u, const struct mvk_image *i, unsigned dim, int level);
-void mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i);
+/* box: x0, y0, x1, y1 of level 0, for a target of one level and layer; NULL: all of the image. An empty box copies
+ * nothing. Both return the bytes copied. */
+uint64_t mvk_image_load(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box);
+uint64_t mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box);
+/* The bytes [lo, hi) of the buffer that the texture is in; false: not all of it */
+bool mvk_image_range(const struct mfcs_texture *t, const struct mvk_bo *bo, uint64_t *lo, uint64_t *hi);
+bool mvk_same_texture(const struct mfcs_texture *a, const struct mfcs_texture *b); /* one image serves both */
+uint64_t mvk_box_bytes(const struct mvk_image *i, const uint32_t *box);
+/* A pass uses the rows of the box (x0, y0, x1, y1) of a target of one level, NULL: all of it; for the CPU's caches */
+void mvk_use_rows(struct mvk_use *u, const struct mvk_image *i, const uint32_t *box, bool written);
 void mvk_images_drop(struct mvk_images *l); /* forgets them; the objects are the mvk_use's */
 VkSampler mvk_sampler(const struct mfcs_sampler *s, bool compare); /* compare: for sample_compare */
 struct mfcs_sampler mvk_inline_sampler(uint64_t bits);             /* AIR's packed constexpr sampler */
+
+/* --- mvk_batch.c ---------------------------------------------------------- */
+enum { MVK_MAX_SEGMENTS = 32, MVK_PASS_CBS = 2 * MVK_MAX_SEGMENTS };
+/* why a batch was submitted (mvk_stats.ended) */
+enum { MVK_END_BARRIER, MVK_END_WAIT, MVK_END_NOT_QUEUED, MVK_END_OTHER, MVK_END_NONE };
+struct mvk_kept; /* an image the batch keeps */
+bool mvk_batch_on(void);
+void mvk_batch_force(int on);         /* for the tests; -1: as the switch says */
+bool mvk_batch_flush(unsigned cause); /* runs what is pending */
+void mvk_batch_wait(uint32_t handle); /* runs it if it uses this buffer, or a surface is meant; 0: always */
+/* One pass at a time is encoded into the batch: false, another one is. True: end with _end or _abort */
+bool mvk_batch_begin(struct mvk_use *u);
+void mvk_batch_abort(void);
+/* Takes over 'u' and the command buffers. cause other than MVK_END_NONE: submit now, then 'then' (arg) */
+bool mvk_batch_end(struct mvk_use *u, const VkCommandBuffer *cb, uint32_t count, struct mfrp_ticket *ticket,
+                   unsigned cause, void (*then)(void *), void *arg);
+struct mvk_kept *mvk_batch_target(struct mvk_images *list, struct mvk_use *u, VkCommandBuffer copy,
+                                  const struct mfcs_texture *t, VkImageUsageFlags usage, char *err,
+                                  size_t err_size);
+struct mvk_image *mvk_kept_image(struct mvk_kept *k);
+/* After a segment of the pass, and after its last one: box NULL, the target was cleared and so is all new; else it
+ * was loaded and drawn inside the box, which mvk_batch_ended loads in 'copy' as far as the image lacks it. */
+void mvk_batch_drawn(struct mvk_kept *k, const uint32_t *box);
+void mvk_batch_ended(struct mvk_kept *k, VkCommandBuffer copy, const uint32_t *box);
+struct mvk_image *mvk_batch_sampled(VkCommandBuffer copy, const struct mfcs_texture *t,
+                                    const struct mvk_bo *bo, uint64_t lo, uint64_t hi,
+                                    VkImageUsageFlags usage);
+void mvk_batch_keep_texture(const struct mvk_image *img, const struct mvk_bo *bo, uint64_t lo, uint64_t hi);
+void mvk_batch_buffer_read(const struct mvk_bo *bo);
 
 /* --- mvk_cache.c --------------------------------------------------------- */
 VkPipelineCache mvk_cache(void);     /* every pipeline is made with it */

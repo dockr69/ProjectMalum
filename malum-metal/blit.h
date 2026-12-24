@@ -127,12 +127,26 @@ static inline void malum_fill(MalumBitmap dst, MalumLayer area, uint32_t value, 
     if (!composite) { /* every pixel is the same: convert one, then copy */
         uint8_t *first = dst.base + area.y * dst.pitch;
         const size_t bytes = area.width * unit;
+#ifdef MALUM_GPU_VULKAN
+        /* The Q8B's GPU buffers are write-combined: every read of one goes to memory, so the pixels are copied from
+         * ordinary memory. Each pixel size divides the pattern. */
+        uint8_t pattern[256];
+        malum_write(pattern, 0, dst.format, value);
+        for (size_t done = unit; done < sizeof pattern; done *= 2)
+            memcpy(pattern + done, pattern, done);
+        for (size_t y = 0; y < area.height; ++y) {
+            uint8_t *row = first + y * dst.pitch + area.x * unit;
+            for (size_t done = 0; done < bytes; done += sizeof pattern)
+                memcpy(row + done, pattern, bytes - done < sizeof pattern ? bytes - done : sizeof pattern);
+        }
+#else
         malum_write(first, area.x, dst.format, value);
         first += area.x * unit;
         for (size_t done = unit; done < bytes; done *= 2)
             memcpy(first + done, first, done < bytes - done ? done : bytes - done);
         for (size_t y = 1; y < area.height; ++y)
             memcpy(first + y * dst.pitch, first, bytes);
+#endif
         return;
     }
     for (size_t y = 0; y < area.height; ++y) {

@@ -117,7 +117,16 @@ import instead of before.
   while the old memory is still imported.
 - **Lifetime:** the memory stays wired until the last `vkFreeMemory` and the last submission that may use it. The plug-in
   still has to hold its `IOSurfaceRef` and use count, or other processes will consider the surface free.
-- **Each `VkDevice`** has its own connection, so its own buffer and address.
+- **All `VkDevice`s of a process** share one connection (below): the same surface is one buffer at one address for
+  them, closed by the last that holds it.
+
+### Client slots
+
+A GPU client is an address space in the kernel (its object table, 170 KB, and page tables). Turnip opens the device
+once for the physical device and once per logical device, so every process held two and the 17th GPU program got
+none. libdrm_malum now keeps one connection per process (per copy of the library); the kernel has 128 slots and gives
+one process at most 8. A refused open says why on stderr and in errno (`ENOSPC`: no slot; `EIO`: the GPU is stopped,
+or this process hung it).
 
 ### Caches
 

@@ -12,6 +12,15 @@ static struct {
     char **only;
 } run = {.parts = 1};
 
+static bool in_batch; /* -b: the scenes that can be split, as queued passes of one submission */
+static bool splits(void) {
+    if (!s.draws || s.counts || s.pass.depth.handle || s.pass.stencil.handle) return false;
+    for (unsigned k = 0; k < MFRP_MAX_RTS; k++)
+        if (s.pass.color[k].handle && (!s.pass.color[k].store || s.pass.color[k].load == 0)) return false;
+    for (unsigned i = 0; i < s.draws; i++)
+        if (s.draw[i].barrier) return false;
+    return true;
+}
 bool backend_run(struct memory *out, char *why, size_t why_size) {
     struct mfrp_pipeline *p[PIPELINES] = {NULL};
     struct mfrp_pass *pass = NULL;
@@ -38,6 +47,23 @@ bool backend_run(struct memory *out, char *why, size_t why_size) {
         struct mfcs_pipeline *k = mfcs_pipeline_create(air, size, s.kernel, NULL, why, why_size);
         ok = k && mfcs_dispatch(k, &s.bind, s.groups, s.local, s.grid[0] ? s.grid : NULL, why, why_size);
         mfcs_pipeline_destroy(k);
+        goto read;
+    }
+    if (in_batch && splits()) { /* a queued pass for each draw: together what the one pass draws */
+        struct mfrp_ticket ticket = {0};
+        struct mfrp_pass_desc d = s.pass;
+        for (unsigned i = 0; i < s.draws; i++) {
+            if (!(pass = mfrp_pass_begin(&d, why, why_size))) goto out;
+            s.draw[i].st.pipeline = p[s.draw[i].pipeline];
+            if (!mfrp_draw(pass, &s.draw[i].st, &s.draw[i].d, why, why_size)) goto out;
+            mfrp_enqueue(pass, &ticket);
+            ok = mfrp_pass_end(pass, NULL, why, why_size);
+            pass = NULL;
+            if (!ok) goto out;
+            for (unsigned k = 0; k < MFRP_MAX_RTS; k++)
+                d.color[k].load = 1;
+        }
+        ok = mfrp_finish(&ticket);
         goto read;
     }
     if (!(pass = mfrp_pass_begin(&s.pass, why, why_size))) goto out;
@@ -239,6 +265,7 @@ int main(int argc, char **argv) {
     int i = 2;
     for (; i < argc && argv[i][0] == '-'; i++) {
         if (!strcmp(argv[i], "-v")) run.verbose = true;
+        if (!strcmp(argv[i], "-b")) in_batch = true;
         if (!strcmp(argv[i], "-p") && i + 1 < argc) sscanf(argv[++i], "%u/%u", &run.part, &run.parts);
     }
     run.only = argv + i;
@@ -247,6 +274,7 @@ int main(int argc, char **argv) {
     mvk_cache_use(NULL); /* what is compared here is compiled here */
     if (!mvk_open(why, sizeof why)) return fprintf(stderr, "%s\n", why), 2;
     const unsigned broken = run.part || *run.only ? 0 : checks();
+    if (in_batch) mvk_batch_force(1);
     scenes();
     printf("%u same, %u different, %u failed, %u without effect\n", run.same, run.different, run.failed,
            run.still);

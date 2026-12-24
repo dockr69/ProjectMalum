@@ -21,4 +21,10 @@ struct mvk_plugin_copy {
     uint32_t src_row, dst_row, width, height;
 };
 bool mvk_plugin_copy(const struct mvk_plugin_copy *copy);
+
+/* What the plug-in does on the CPU, counted with the back end's work (mvk_stats.c). The time in ns, or 0 while the
+ * counters are off: then there is nothing to measure. */
+uint64_t mvk_plugin_clock(void);
+enum { MVK_STAGE_CLEAR, MVK_STAGE_READ, MVK_STAGE_WRITE, MVK_STAGE_PRESENT };
+void mvk_plugin_count(unsigned stage, uint64_t ns, uint64_t bytes);
 #endif

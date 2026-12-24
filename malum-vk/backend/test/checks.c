@@ -2,7 +2,9 @@
 #include "../mvk.h"
 #include "scene.h"
 #include "mvk_plugin.h"
+#include "../mvk_pointer.h"
 #include <fcntl.h>
+#include <pthread.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -358,6 +360,31 @@ static void measurements(void) {
     expect(!set, "nothing is measured");
     mfcs_perf_take(NULL);
 }
+/* What the plug-in counts of its own work ends up beside the back end's counts. */
+static void stages(void) {
+    const struct mvk_stats before = mvk_stats;
+    mvk_plugin_count(MVK_STAGE_CLEAR, 5, 100);
+    mvk_plugin_count(MVK_STAGE_PRESENT, 7, 200);
+    mvk_plugin_count(MVK_STAGE_READ, 3, 0);
+    mvk_plugin_count(MVK_STAGE_WRITE, 4, 0);
+    expect(mvk_stats.clears - before.clears == 1 && mvk_stats.clear_ns - before.clear_ns == 5 &&
+               mvk_stats.cleared - before.cleared == 100,
+           "a clear is counted");
+    expect(mvk_stats.presents - before.presents == 1 && mvk_stats.present_ns - before.present_ns == 7 &&
+               mvk_stats.written - before.written == 200 && mvk_stats.read_ns - before.read_ns == 3 &&
+               mvk_stats.write_ns - before.write_ns == 4,
+           "a present is counted");
+    expect(mvk_stats.encode_ns, "passes were timed");
+    expect(!mvk_plugin_clock(), "no clock while the counters are off");
+}
+/* What counts as a stall: a long stage, and a long but not idle wait for the next picture. */
+static void stalls(void) {
+    const uint64_t ms = 1000000;
+    expect(!mvk_stalled(49 * ms, false) && mvk_stalled(110 * ms, false) && mvk_stalled(5000 * ms, false),
+           "a stage of 50 ms or more is a stall");
+    expect(!mvk_stalled(33 * ms, true) && mvk_stalled(110 * ms, true) && !mvk_stalled(500 * ms, true),
+           "a gap between pictures is one unless the screen was just still");
+}
 /* The file of compiled pipelines: only what was written whole, by this program, and by its user comes back. */
 static void pipeline_file(void) {
     char dir[] = "/tmp/mvk-cache-XXXXXX", path[64];
@@ -439,12 +466,389 @@ static void pipelines_in_threads(void) {
     }
     expect(!bad, "pipelines made in several threads");
 }
+/* What a loaded target costs in copies: the box around the scissors, in steps of 16 pixels across. */
+static void copied(void) {
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_full", .fs_name = "f_uniform", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    static const struct {
+        const char *what;
+        uint8_t load, draws, scissored;
+        uint32_t in, out;
+    } k[] = {{"a scissored draw over a loaded target", 1, 1, 1, 16 * 14 * 4, 16 * 14 * 4},
+             {"a draw without scissor", 1, 1, 0, 32 * 32 * 4, 32 * 32 * 4},
+             {"a cleared target is stored whole", 2, 1, 1, 0, 32 * 32 * 4},
+             {"a loaded target nobody draws to", 1, 0, 0, 0, 0}};
+    const uint32_t target = filled(32 * 128, 0), uniform = filled(256, 0);
+    for (unsigned i = 0; pl && i < sizeof k / sizeof *k; i++) {
+        const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, k[i].load)};
+        const struct mvk_stats before = mvk_stats;
+        struct mfrp_pass *p = mfrp_pass_begin(&d, why, sizeof why);
+        struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7,
+                                     .has_scissor = k[i].scissored, .scissor = {3, 5, 11, 14}};
+        st.fs.buffers[0].handle = uniform;
+        const struct mfrp_draw dr = {.primitive = 3, .vertex_count = 3, .instance_count = 1};
+        expect(p && (!k[i].draws || mfrp_draw(p, &st, &dr, why, sizeof why)) &&
+                   mfrp_pass_end(p, NULL, why, sizeof why), k[i].what);
+        expect(mvk_stats.target_in - before.target_in == k[i].in &&
+                   mvk_stats.target_out - before.target_out == k[i].out, k[i].what);
+        expect(mvk_stats.passes - before.passes == 1 && mvk_stats.draws - before.draws == k[i].draws, "counted");
+    }
+    mvk_bo_release(uniform);
+    mvk_bo_release(target);
+    mfrp_pipeline_destroy(pl);
+    if (why[0]) printf("  %s\n", why);
+}
+/* A desktop frame has dozens of passes: none after the first makes pools again (each is GPU memory of its own). */
+static void pools_reused(void) {
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_full", .fs_name = "f_uniform", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    const uint32_t target = filled(32 * 128, 0), uniform = filled(256, 0x66);
+    const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, 1)};
+    uint64_t made = 0;
+    for (unsigned i = 0; pl && i < 4; i++) {
+        struct mfrp_pass *p = mfrp_pass_begin(&d, why, sizeof why);
+        struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+        st.fs.buffers[0].handle = uniform;
+        const struct mfrp_draw dr = {.primitive = 3, .vertex_count = 3, .instance_count = 1};
+        expect(p && mfrp_draw(p, &st, &dr, why, sizeof why) && mfrp_pass_end(p, NULL, why, sizeof why), "a pass");
+        if (!i) made = mvk_stats.pools;
+    }
+    expect(made && mvk_stats.pools == made, "the later passes use the pools of the first");
+    mvk_bo_release(uniform);
+    mvk_bo_release(target);
+    mfrp_pipeline_destroy(pl);
+    if (why[0]) printf("  %s\n", why);
+}
+/* Anyone can put something at the switch file's place in /private/tmp: nothing there may block or mislead. */
+static void switch_file(void) {
+    char dir[] = "/tmp/mvk_switch.XXXXXX", file[64], fifo[64], link[64], text[64];
+    if (!mkdtemp(dir)) return expect(false, "a directory");
+    snprintf(file, sizeof file, "%s/file", dir);
+    snprintf(fifo, sizeof fifo, "%s/fifo", dir);
+    snprintf(link, sizeof link, "%s/link", dir);
+    const int fd = open(file, O_WRONLY | O_CREAT, 0600);
+    expect(fd >= 0 && write(fd, "stats", 5) == 5, "a switch file");
+    close(fd);
+    mvk_switch_read(file, text, sizeof text);
+    expect(!strcmp(text, "stats"), "a regular file of ours is read");
+    expect(!mkfifo(fifo, 0600), "a FIFO");
+    alarm(5); /* an open that blocks ends the test */
+    mvk_switch_read(fifo, text, sizeof text);
+    alarm(0);
+    expect(!text[0], "a FIFO is not read");
+    expect(!symlink(file, link), "a link");
+    mvk_switch_read(link, text, sizeof text);
+    expect(!text[0], "a link is not followed");
+    mvk_switch_read(dir, text, sizeof text);
+    expect(!text[0], "a directory is not read");
+    unlink(file), unlink(fifo), unlink(link), rmdir(dir);
+}
+/* Passes that may run later share a submission; a target they share is copied once each way. */
+static bool queued(const struct mfrp_pass_desc *d, struct mfrp_ticket *ticket) {
+    char why[300] = "";
+    struct mfrp_pass *p = mfrp_pass_begin(d, why, sizeof why);
+    if (!p) return false;
+    if (ticket) mfrp_enqueue(p, ticket);
+    return mfrp_pass_end(p, NULL, why, sizeof why);
+}
+static bool pixels(uint32_t handle, uint32_t value) {
+    struct mvk_bo bo;
+    if (!mvk_bo_get(handle, &bo)) return false;
+    for (unsigned i = 0; i < 32 * 32; i++)
+        if (((uint32_t *)bo.map)[i] != value) return false;
+    return true;
+}
+static void batched(void) {
+    mvk_batch_force(1);
+    struct mfrp_ticket t = {0};
+    const uint32_t h = filled(32 * 128, 0x5a), other = filled(32 * 128, 0);
+    struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(h, 80, 128, 2)};
+    const struct mvk_stats before = mvk_stats;
+    expect(queued(&d, &t), "a queued clear");
+    d.color[0].load = 1;
+    expect(queued(&d, &t) && queued(&d, &t), "two queued passes on it");
+    expect(mvk_stats.jobs == before.jobs && pixels(h, 0x5a5a5a5au), "nothing has run yet");
+    mfrp_wait_cpu(other, 0);
+    expect(mvk_stats.jobs == before.jobs, "a wait for another buffer runs nothing");
+    mfrp_wait_cpu(h, 0);
+    expect(mvk_stats.jobs - before.jobs == 1 && pixels(h, 0xffffffffu), "one submission for three passes");
+    expect(mvk_stats.target_in == before.target_in && mvk_stats.target_out - before.target_out == 32 * 128,
+           "no copy in after a clear, one copy out");
+    expect(mfrp_finish(&t), "nothing failed");
+
+    /* finish and the barriers run what is pending */
+    d.color[0].load = 2;
+    d.color[0].clear[0] = d.color[0].clear[1] = d.color[0].clear[2] = d.color[0].clear[3] = 0;
+    expect(queued(&d, &t) && mfrp_finish(&t) && pixels(h, 0), "finish runs it");
+    d.color[0].clear[3] = 1;
+    expect(queued(&d, &t), "queued");
+    mfrp_desktop_barrier();
+    expect(pixels(h, 0xff000000u), "a barrier runs it");
+
+    /* a pass that was not queued has run when it ends, after those before it */
+    d.color[0] = attachment(h, 80, 128, 2);
+    expect(queued(&d, &t), "queued");
+    d.color[0] = attachment(other, 80, 128, 2);
+    const uint64_t jobs = mvk_stats.jobs;
+    expect(queued(&d, NULL) && pixels(h, 0xffffffffu) && pixels(other, 0xffffffffu) &&
+               mvk_stats.jobs == jobs + 1,
+           "a pass that was not queued takes the queued ones along");
+
+    /* many passes: memory and pools stay bounded */
+    for (unsigned i = 0; i < 100; i++)
+        expect(queued(&d, &t), "one of many");
+    expect(mfrp_finish(&t), "all of them ran");
+    /* a NULL ticket: not queued */
+    const uint64_t before_null = mvk_stats.jobs;
+    struct mfrp_pass *now = mfrp_pass_begin(&d, (char[300]){0}, 300);
+    if (now) mfrp_enqueue(now, NULL);
+    expect(now && mfrp_pass_end(now, NULL, (char[300]){0}, 300) && mvk_stats.jobs == before_null + 1,
+           "a pass enqueued without a ticket runs when it ends");
+    mvk_batch_force(-1);
+    mvk_bo_release(h), mvk_bo_release(other);
+}
+/* Partial draws into one target, sampled in between: memory ends up the same batched and not. */
+static struct mfrp_pipeline *plain_pipeline(const char *vs, const char *fs) {
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = vs, .fs_name = fs, .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(vs, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(fs, &pd.fs_size);
+    if (!strcmp(vs, "v_plain")) {
+        pd.has_vertex_desc = 1;
+        pd.attr[0] = (struct mfrp_vertex_attr){31, 1, 0};
+        pd.attr[1] = (struct mfrp_vertex_attr){31, 1, 16};
+        pd.layout[1] = (struct mfrp_vertex_layout){32, 1, 1};
+    }
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    return mfrp_pipeline_create(&pd, why, sizeof why);
+}
+/* into 'target', loaded: a quad of the colour in 'vertices', or what 'source' holds, inside the scissor */
+static bool step(struct mfrp_pipeline *pl, uint32_t target, uint32_t vertices, uint32_t source,
+                 const uint32_t scissor[4], struct mfrp_ticket *ticket) {
+    char why[300] = "";
+    const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, 1)};
+    struct mfrp_pass *p = mfrp_pass_begin(&d, why, sizeof why);
+    struct mfrp_draw_state st = {
+        .pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7, .has_scissor = 1};
+    memcpy(st.scissor, scissor, sizeof st.scissor);
+    if (vertices) st.vs.buffers[1].handle = vertices;
+    if (source)
+        st.fs.textures[0] = (struct mfcs_texture){
+            .handle = source, .width = 32, .height = 32, .pitch = 128, .pixel_format = 80};
+    const struct mfrp_draw dr = {
+        .primitive = source ? 3 : 4, .vertex_count = source ? 3 : 4, .instance_count = 1};
+    const bool drawn = p && mfrp_draw(p, &st, &dr, why, sizeof why);
+    if (!drawn) printf("  %s\n", why);
+    if (p) mfrp_enqueue(p, ticket);
+    return p && mfrp_pass_end(p, NULL, why, sizeof why) && drawn;
+}
+static uint32_t colour(float r, float g, float b) {
+    const float corner[4][8] = {{-1, -1, 0, 1, r, g, b, 1},
+                                {1, -1, 0, 1, r, g, b, 1},
+                                {-1, 1, 0, 1, r, g, b, 1},
+                                {1, 1, 0, 1, r, g, b, 1}};
+    const uint32_t h = mvk_bo_create(sizeof corner);
+    struct mvk_bo bo;
+    if (mvk_bo_get(h, &bo)) memcpy(bo.map, corner, sizeof corner);
+    return h;
+}
+static void batched_reads(void) {
+    enum { SIZE = 32 * 128, TARGETS = 4 };
+    static uint8_t seen[2][TARGETS][SIZE];
+    struct mfrp_pipeline *quad = plain_pipeline("v_plain", "f_color"),
+                         *copy = plain_pipeline("v_full", "f_read");
+    const uint32_t red = colour(1, 0, 0), green = colour(0, 1, 0), blue = colour(0, 0, 1);
+    const uint32_t all32[4] = {0, 0, 32, 32}, corner[4] = {0, 0, 8, 8}, far[4] = {20, 20, 8, 8},
+                   across[4] = {4, 10, 24, 6}, low[4] = {0, 24, 32, 8};
+    for (unsigned on = 0; on < 2; on++) {
+        mvk_batch_force((int)on);
+        struct mfrp_ticket t = {0};
+        uint32_t x[TARGETS];
+        for (unsigned i = 0; i < TARGETS; i++) {
+            x[i] = mvk_bo_create(SIZE);
+            struct mvk_bo bo;
+            if (mvk_bo_get(x[i], &bo))
+                for (unsigned k = 0; k < SIZE; k++)
+                    ((uint8_t *)bo.map)[k] = (uint8_t)(k * 7 + i);
+        }
+        const struct mvk_stats before = mvk_stats;
+        bool ok = quad && copy;
+        ok = ok && step(quad, x[0], red, 0, corner, &t) && step(quad, x[0], green, 0, far, &t);
+        ok = ok && step(copy, x[1], 0, x[0], all32, &t);  /* what the two drew, and what was there */
+        ok = ok && step(quad, x[0], blue, 0, across, &t); /* the kept texture of it is old now */
+        ok = ok && step(copy, x[2], 0, x[0], all32, &t);
+        ok = ok && step(copy, x[3], 0, x[0], low, &t); /* the kept texture serves */
+        ok = ok && mfrp_finish(&t);
+        expect(ok, "a sequence of passes");
+        if (on) {
+            expect(mvk_stats.jobs - before.jobs == 1, "one submission for the sequence");
+            expect(mvk_stats.kept_textures > before.kept_textures, "an unchanged texture is not read again");
+        }
+        for (unsigned i = 0; i < TARGETS; i++) {
+            struct mvk_bo bo;
+            if (mvk_bo_get(x[i], &bo)) memcpy(seen[on][i], bo.map, SIZE);
+            mvk_bo_release(x[i]);
+        }
+    }
+    mvk_batch_force(-1);
+    for (unsigned i = 0; i < TARGETS; i++)
+        expect(!memcmp(seen[0][i], seen[1][i], SIZE),
+               i ? "a sampled target is the same batched and not"
+                 : "a target drawn in parts is the same batched and not");
+    expect(memcmp(seen[0][0], seen[0][2], SIZE) == 0, "the copy shows the target");
+    mvk_bo_release(red), mvk_bo_release(green), mvk_bo_release(blue);
+    mfrp_pipeline_destroy(quad);
+    mfrp_pipeline_destroy(copy);
+}
+/* The CPU's caches of a surface are flushed for the rows a pass uses, before and after it. */
+static void flushed_rows(void) {
+    enum { SIDE = 64, PITCH = 4 * SIDE };
+    const uint32_t id = test_surface(SIDE, SIDE), h = id ? mvk_bo_import(id) : 0, red = colour(1, 0, 0);
+    struct mfrp_pipeline *quad = plain_pipeline("v_plain", "f_color");
+    expect(h && quad, "a surface as a buffer");
+    for (unsigned on = 0; on < 2 && h && quad; on++) {
+        mvk_batch_force((int)on);
+        struct mfrp_ticket t = {0};
+        char why[300] = "";
+        const struct mfrp_pass_desc d = {.width = SIDE, .height = SIDE,
+                                         .color[0] = {.pixel_format = 80, .handle = h, .width = SIDE,
+                                                      .height = SIDE, .pitch = PITCH, .load = 1, .store = 1}};
+        const uint64_t before = mvk_stats.flushed;
+        for (unsigned k = 0; k < 2; k++) { /* rows 8 to 16, then 16 to 24 */
+            struct mfrp_pass *p = mfrp_pass_begin(&d, why, sizeof why);
+            struct mfrp_draw_state st = {.pipeline = quad, .viewport = {0, 0, SIDE, SIDE, 0, 1},
+                                         .depth_compare = 7, .has_scissor = 1, .scissor = {0, 8 + 8 * k, SIDE, 8}};
+            st.vs.buffers[1].handle = red;
+            const struct mfrp_draw dr = {.primitive = 4, .vertex_count = 4, .instance_count = 1};
+            expect(p && mfrp_draw(p, &st, &dr, why, sizeof why), "a draw into the surface");
+            if (p) mfrp_enqueue(p, &t);
+            expect(p && mfrp_pass_end(p, NULL, why, sizeof why), "a pass into the surface");
+        }
+        expect(mfrp_finish(&t), "it ran");
+        /* unbatched: each pass its rows, before and after; batched: once the rows of both */
+        expect(mvk_stats.flushed - before == 2 * 16 * PITCH,
+               on ? "batched, the rows of both passes are flushed once" : "only the rows drawn are flushed");
+        const uint32_t *pixel = test_surface_memory();
+        expect(pixel[SIDE * 8] == 0xffff0000u && pixel[SIDE * 23 + 63] == 0xffff0000u && !pixel[SIDE * 7] &&
+                   !pixel[SIDE * 24],
+               "what was drawn is in the surface");
+    }
+    mvk_batch_force(-1);
+    mvk_bo_release(h), mvk_bo_release(red);
+    mfrp_pipeline_destroy(quad);
+}
+static _Atomic int barrier_done;
+static void *barrier(void *arg) {
+    (void)arg;
+    mfrp_desktop_barrier();
+    barrier_done = 1;
+    return NULL;
+}
+/* WindowServer keeps a pass open over many calls: a barrier of another thread must not wait for its end, and
+ * what passes before it drew has to be in memory when it returns, also what the open pass has read. */
+static void barrier_meanwhile(void) {
+    struct mfrp_pipeline *quad = plain_pipeline("v_plain", "f_color"),
+                         *copy = plain_pipeline("v_full", "f_read");
+    const uint32_t red = colour(1, 0, 0), a = filled(32 * 128, 0), b = filled(32 * 128, 0);
+    const uint32_t all32[4] = {0, 0, 32, 32};
+    char why[300] = "";
+    mvk_batch_force(1);
+    struct mfrp_ticket t = {0};
+    expect(quad && copy && step(quad, a, red, 0, all32, &t) && pixels(a, 0), "a pass that is pending");
+    const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(b, 80, 128, 1)};
+    struct mfrp_pass *p = mfrp_pass_begin(&d, why, sizeof why);
+    struct mfrp_draw_state st = {.pipeline = copy, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+    st.fs.textures[0] =
+        (struct mfcs_texture){.handle = a, .width = 32, .height = 32, .pitch = 128, .pixel_format = 80};
+    const struct mfrp_draw dr = {.primitive = 3, .vertex_count = 3, .instance_count = 1};
+    expect(p && mfrp_draw(p, &st, &dr, why, sizeof why), "a pass that stays open and samples the target");
+    pthread_t other;
+    barrier_done = 0;
+    const bool started = !pthread_create(&other, NULL, barrier, NULL);
+    for (unsigned i = 0; i < 2000 && !barrier_done; i++)
+        usleep(1000);
+    expect(started && barrier_done, "a barrier of another thread does not wait for the open pass");
+    expect(!barrier_done || pixels(a, 0xffff0000u), "and what was drawn before is in memory");
+    if (p) mfrp_enqueue(p, &t);
+    expect(p && mfrp_pass_end(p, NULL, why, sizeof why), "the open pass ends");
+    if (started) pthread_join(other, NULL);
+    expect(mfrp_finish(&t) && pixels(b, 0xffff0000u), "and shows what it read");
+    mvk_batch_force(-1);
+    mvk_bo_release(a), mvk_bo_release(b), mvk_bo_release(red);
+    mfrp_pipeline_destroy(quad);
+    mfrp_pipeline_destroy(copy);
+    if (why[0]) printf("  %s\n", why);
+}
+/* The helper's pointer file: only a whole one of the right owner is believed, and only while it lives. */
+static void pointer_write(const char *path, uint32_t seq, int32_t x, uint32_t pixel, size_t cut) {
+    struct {
+        MalumPointer head;
+        uint32_t image[4];
+    } f = {{MALUM_POINTER_MAGIC, seq, 1, x, 7, 2, 2, 2, 0, 0}, {pixel, pixel, pixel, pixel}};
+    const int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    expect(fd >= 0 && write(fd, &f, sizeof f - cut) == (ssize_t)(sizeof f - cut), "a pointer file");
+    close(fd);
+}
+static void pointer_file(void) {
+    char dir[] = "/tmp/mvk_pointer.XXXXXX", file[64], link[64];
+    if (!mkdtemp(dir)) return expect(false, "a directory");
+    snprintf(file, sizeof file, "%s/file", dir);
+    snprintf(link, sizeof link, "%s/link", dir);
+    static struct mvk_pointer s;
+    const uint64_t second = 1000000000ull, me = geteuid();
+    expect(!mvk_pointer_read(file, me, second, &s), "no file, nothing to do");
+    pointer_write(file, 2, 5, 0xff0000ffu, 0);
+    expect(mvk_pointer_read(file, me, second, &s) && s.head.visible && s.head.x == 5 && s.image[3] == 0xff0000ffu,
+           "a pointer is read");
+    expect(!mvk_pointer_read(file, me, 2 * second, &s), "unchanged");
+    pointer_write(file, 4, 5, 0xff0000ffu, 0);
+    expect(!mvk_pointer_read(file, me, 3 * second, &s), "a sign of life changes nothing");
+    pointer_write(file, 6, 9, 0xff0000ffu, 0);
+    expect(mvk_pointer_read(file, me, 4 * second, &s) && s.head.x == 9, "a movement");
+    pointer_write(file, 7, 11, 0xff0000ffu, 0);
+    expect(!mvk_pointer_read(file, me, 4 * second, &s) && s.head.x == 9, "half-written is left alone");
+    pointer_write(file, 6, 9, 0xff0000ffu, 0);
+    expect(mvk_pointer_read(file, me, 8 * second, &s) && !s.head.visible, "a helper that stopped leaves no pointer");
+    pointer_write(file, 8, 9, 0xff00ff00u, 0);
+    expect(mvk_pointer_read(file, me, 9 * second, &s) && s.head.visible, "back");
+    pointer_write(file, 10, 9, 0xff00ff00u, 4);
+    expect(mvk_pointer_read(file, me, 10 * second, &s) && !s.head.visible, "a short file is not believed");
+    pointer_write(file, 12, 9, 0xff00ff00u, 0);
+    expect(mvk_pointer_read(file, me, 11 * second, &s) && s.head.visible, "back again");
+    expect(!symlink(file, link) && mvk_pointer_read(link, me, 11 * second, &s) && !s.head.visible,
+           "a link is not followed");
+    unlink(file), unlink(link), rmdir(dir);
+}
 unsigned checks(void) {
+    pointer_file();
+    batched();
+    batched_reads();
+    barrier_meanwhile();
+    flushed_rows();
+    switch_file();
+    copied();
+    pools_reused();
     filled_late();
     pipelines_in_threads();
     pipeline_file();
     device_layer();
     measurements();
+    stages();
+    stalls();
     argument_buffers();
     stencil_rows();
     heaps();

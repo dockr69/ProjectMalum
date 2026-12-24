@@ -163,19 +163,74 @@ static void malum_apply(size_t count, void *context, void (*work)(void *, size_t
 
 static uint64_t gPresentPixels, gPresentTicks; /* the last present, for the log */
 
+#ifdef MALUM_GPU_VULKAN
+/* The pointer is drawn from a queue of its own, over the picture presented last (pointer.h). */
+#include "../pointer.h"
+#include "../../malum-vk/backend/mvk_pointer.h"
+extern void os_unfair_lock_lock(void *lock);
+extern void os_unfair_lock_unlock(void *lock);
+static MalumPresented gShown;
+static uint32_t gPresentLock; /* gShown, the pointer and the display's pixels */
+static MalumPointer gPointer;
+static uint32_t gPointerImage[MALUM_POINTER_SIDE * MALUM_POINTER_SIDE];
+static uint32_t gPointerScaled[MALUM_POINTER_SHOWN * MALUM_POINTER_SHOWN];
+
+/* With gPresentLock. changed: the image may be another one. */
+static void malum_pointer_place(bool changed) {
+    if (!gShown.valid || gShown.key.dst.base != gDisplay.cpu[0] ||
+        gShown.key.generation != gDisplay.mode.generation)
+        return;
+    const MalumOverlay over = malum_pointer_overlay(&gPointer, gPointerImage, &gShown.key, gPointerScaled);
+    if (!changed && over.x == gShown.drawn.x && over.y == gShown.drawn.y &&
+        over.width == gShown.drawn.width && over.height == gShown.drawn.height)
+        return;
+    malum_present_set_pointer(&gShown, over);
+    (void)malum_present_pointer(&gShown);
+}
+static void malum_pointer_changed(const MalumPointer *head, const uint32_t *image) {
+    os_unfair_lock_lock(&gPresentLock);
+    gPointer = *head;
+    if (head->visible) memcpy(gPointerImage, image, 4ull * head->width * head->height);
+    malum_pointer_place(true);
+    os_unfair_lock_unlock(&gPresentLock);
+}
+#endif
+
 /* Returns the pixels written. */
 static size_t present_texture(MalumBitmap target, MalumV3DTexture *texture, MalumLayer layer,
                               MalumClip bounds, uint64_t generation) {
-    static MalumPresented shown;
     static double last;
+#ifndef MALUM_GPU_VULKAN
+    static MalumPresented shown;
+#else
+#define shown gShown
+    mvk_plugin_pointer_watch(malum_pointer_changed);
+    gShown.clock = mvk_plugin_clock;
+    const uint64_t start = mvk_plugin_clock();
+#endif
     /* after a pause (display sleep, another owner of the screen) all of it */
     const double now = rv_host_seconds();
     const bool whole = now - last > 1.0;
     last = now;
     const MalumBitmap source = texture_bitmap(texture);
     const MalumCoverage alpha = texture_coverage(texture);
+#ifdef MALUM_GPU_VULKAN
+    os_unfair_lock_lock(&gPresentLock);
+#endif
     const ptrdiff_t written =
         malum_present(&shown, target, source, alpha, layer, bounds, generation, whole, malum_apply);
+#ifdef MALUM_GPU_VULKAN
+    malum_pointer_place(false); /* the first picture, or one that sits elsewhere on the display */
+    const uint64_t read_ns = gShown.read_ns, write_ns = gShown.write_ns;
+    os_unfair_lock_unlock(&gPresentLock);
+    if (start) {
+        mvk_plugin_count(MVK_STAGE_READ, read_ns, 0);
+        mvk_plugin_count(MVK_STAGE_WRITE, write_ns, 0);
+        mvk_plugin_count(MVK_STAGE_PRESENT, mvk_plugin_clock() - start,
+                         written > 0 ? 4 * (uint64_t)written : 0);
+    }
+#undef shown
+#endif
     if (written >= 0) return (size_t)written;
     malum_blit(target, source, alpha, layer, bounds, false);
     return target.width * target.height;
@@ -205,5 +260,13 @@ static void dump_texture_rgb(const char *path, MalumV3DTexture *texture, uint32_
 static void fill_texture(MalumV3DTexture *dst, NSUInteger x, NSUInteger y, NSUInteger w, NSUInteger h,
                          uint32_t bgra, BOOL blend) {
     if (!dst || dst->_ioLockOpts == 1) return;
+#ifdef MALUM_GPU_VULKAN
+    const uint64_t start = mvk_plugin_clock();
+#endif
     malum_fill(texture_bitmap(dst), (MalumLayer){x, y, w, h}, bgra, blend);
+#ifdef MALUM_GPU_VULKAN
+    if (start)
+        mvk_plugin_count(MVK_STAGE_CLEAR, mvk_plugin_clock() - start,
+                         (uint64_t)w * h * malum_bpp(dst->_pixelFormat));
+#endif
 }
