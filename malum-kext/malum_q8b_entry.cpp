@@ -17,6 +17,7 @@
 #include "shutdown_q8b.hpp"
 #include "q8b_disp_probe.hpp"
 #include "q8b_thermal_kext.hpp"
+#include "q8b_wifi_probe.hpp"
 #include "usb_host_q8b.hpp"
 #include "usb_storage_rp1.hpp"
 #include "usb_q8b.hpp"
@@ -67,6 +68,7 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             (void)malum::q8b_audio::start_if_requested(display); /* silent without malum_q8b_audio=1 */
             /* NVMe write cache and xHCI DMA stopped before PSCI off/reset (halt/restart action) */
             (void)malum::shutdown_q8b::register_quiesce();
+            malum::q8b_wifi_probe::run_if_requested(); /* silent without malum_wifi_probe=1 or 2 */
             /* Board-only GPU spike after display, NVMe, Ethernet and USB; silent without malum_gpu_spike=N */
             (void)malum::gpu_a690_spike::run_if_requested();
             malum::klog(
