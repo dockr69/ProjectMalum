@@ -100,6 +100,23 @@ void mvk_stats_report(void) {
                  (double)(s.write_ns - l->write_ns) / 1e6, (double)(s.written - l->written) / 1e6,
                  (unsigned long long)(s.pools - l->pools));
         os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s", line);
+        const unsigned long long presents = s.presents - l->presents, jobs = s.jobs - l->jobs;
+        uint64_t ended[4];
+        for (unsigned i = 0; i < 4; i++)
+            ended[i] = s.ended[i] - l->ended[i];
+        snprintf(
+            line, sizeof line,
+            "%s: batches: %.1f passes and %.1f submissions (each waited for) a picture; %llu passes batched, "
+            "ended by a barrier %llu, a buffer wait %llu, a pass not queued %llu, other %llu; copies saved: "
+            "%.0f MB in, %.0f MB out, %.0f MB of textures",
+            getprogname(), presents ? (double)(s.passes - l->passes) / presents : 0,
+            presents ? (double)jobs / presents : 0, (unsigned long long)(s.batched - l->batched),
+            (unsigned long long)ended[MVK_END_BARRIER], (unsigned long long)ended[MVK_END_WAIT],
+            (unsigned long long)ended[MVK_END_NOT_QUEUED], (unsigned long long)ended[MVK_END_OTHER],
+            (double)(int64_t)(s.kept_in - l->kept_in) / 1e6,
+            (double)(int64_t)(s.kept_out - l->kept_out) / 1e6,
+            (double)(s.kept_textures - l->kept_textures) / 1e6);
+        os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s", line);
         state.logged = now;
         state.last = s;
     }
