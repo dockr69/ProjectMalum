@@ -133,6 +133,22 @@ static void drop_images(void) {
     for (unsigned i = 0; i < IMAGES; i++)
         batch.image[i].live = false;
 }
+/* Switch 'passtime', with 'passlog': every pass is a job of its own, and its time is logged, in the order of the lines
+ * that describe the passes. The whole takes longer than it does together. */
+static bool run_timed(struct mvk_use **uses, uint32_t nu, VkCommandBuffer *cb, char *why, size_t size) {
+    bool ok = true;
+    for (uint32_t i = 0, at = 0; i < nu && ok; i++) {
+        const uint32_t n = i < batch.count ? batch.pending[i].count : 1;
+        const uint64_t start = mvk_now();
+        ok = !n || mvk_run_many(&uses[i], 1, cb + at, n, why, size);
+        at += n;
+        char line[64];
+        snprintf(line, sizeof line, "%s %u ran %.2f ms", i < batch.count ? "pass" : "writing back", i,
+                 (double)(mvk_now() - start) / 1e6);
+        mvk_log(line);
+    }
+    return ok;
+}
 /* With the lock. then: runs when the job has, before its objects go. */
 static bool submit(unsigned cause, void (*then)(void *), void *arg) {
     bool ok = true, dirty = false;
@@ -176,7 +192,8 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
             batch.current = current;
             if (last) cb[ncb++] = last, uses[nu++] = &tail;
         }
-        ok = !ncb || mvk_run_many(uses, nu, cb, ncb, why, sizeof why);
+        ok = !ncb || (mvk_passlog() && mvk_switched("passtime") ? run_timed(uses, nu, cb, why, sizeof why)
+                                                                : mvk_run_many(uses, nu, cb, ncb, why, sizeof why));
         for (uint32_t i = 0; i < batch.count; i++) {
             const struct mfrp_output *o = &batch.pending[i].output;
             /* where it drew is not known: everywhere; after a failure nothing is known */

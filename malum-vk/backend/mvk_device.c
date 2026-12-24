@@ -354,7 +354,7 @@ bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size) {
     return true;
 }
 /* The oldest is freed first. */
-enum { SPARES = 256, SPARE_BLOCKS = 32, BLOCK = 65536 };
+enum { SPARES = 256, SPARE_BLOCKS = 256, /* a pass has one or more: 60 to 90 passes a picture */ BLOCK = 65536 };
 /* WindowServer's half-float pictures of a 4K screen are 66 MB each, and a window that is dragged takes several. */
 static uint64_t spare_bytes(void) {
     return (mvk_batch_on() ? 768ull : 256ull) << 20;
