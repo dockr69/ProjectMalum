@@ -104,20 +104,8 @@ static VkDescriptorSet allocate(struct mvk_use *u, VkDescriptorSetLayout l) {
         const VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, u->sets,
                                                 1, &l};
         if (u->sets && vk.AllocateDescriptorSets(gpu.dev, &ai, &s) == VK_SUCCESS) return s;
-        const VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 512},
-                                              {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 512},
-                                              {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 512},
-                                              {VK_DESCRIPTOR_TYPE_SAMPLER, 512},
-                                              {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 16 * AIR_VK_LEVELS},
-                                              {VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, 64}};
         struct mvk_object *o = mvk_use_object(u);
-        if (!o ||
-            vk.CreateDescriptorPool(gpu.dev,
-                                    &(VkDescriptorPoolCreateInfo){
-                                        VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO, .maxSets = 128,
-                                        .poolSizeCount = sizeof sizes / sizeof *sizes, .pPoolSizes = sizes},
-                                    NULL, &o->pool) != VK_SUCCESS)
-            return VK_NULL_HANDLE;
+        if (!o || !(o->pool = mvk_sets_get())) return VK_NULL_HANDLE;
         u->sets = o->pool;
     }
     return VK_NULL_HANDLE;

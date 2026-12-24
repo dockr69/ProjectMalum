@@ -477,6 +477,33 @@ static void copied(void) {
     mfrp_pipeline_destroy(pl);
     if (why[0]) printf("  %s\n", why);
 }
+/* A desktop frame has dozens of passes: none after the first makes pools again (each is GPU memory of its own). */
+static void pools_reused(void) {
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_full", .fs_name = "f_uniform", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    const uint32_t target = filled(32 * 128, 0), uniform = filled(256, 0x66);
+    const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, 1)};
+    uint64_t made = 0;
+    for (unsigned i = 0; pl && i < 4; i++) {
+        struct mfrp_pass *p = mfrp_pass_begin(&d, why, sizeof why);
+        struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+        st.fs.buffers[0].handle = uniform;
+        const struct mfrp_draw dr = {.primitive = 3, .vertex_count = 3, .instance_count = 1};
+        expect(p && mfrp_draw(p, &st, &dr, why, sizeof why) && mfrp_pass_end(p, NULL, why, sizeof why), "a pass");
+        if (!i) made = mvk_stats.pools;
+    }
+    expect(made && mvk_stats.pools == made, "the later passes use the pools of the first");
+    mvk_bo_release(uniform);
+    mvk_bo_release(target);
+    mfrp_pipeline_destroy(pl);
+    if (why[0]) printf("  %s\n", why);
+}
 /* Anyone can put something at the switch file's place in /private/tmp: nothing there may block or mislead. */
 static void switch_file(void) {
     char dir[] = "/tmp/mvk_switch.XXXXXX", file[64], fifo[64], link[64], text[64];
@@ -504,6 +531,7 @@ static void switch_file(void) {
 unsigned checks(void) {
     switch_file();
     copied();
+    pools_reused();
     filled_late();
     pipelines_in_threads();
     pipeline_file();

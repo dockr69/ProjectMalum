@@ -10,6 +10,7 @@
  *   mvk_compute.c   kernels
  *   mvk_order.c     the functions of mfcs.h that have nothing to do while passes are not queued
  *   mvk_stats.c     counters and the switches to measure on the board
+ *   mvk_keep.c      command and descriptor pools kept from one pass to the next
  *   mvk_plugin.c    what the plug-in's device layer (malum-vk/plugin/gpu_device.h) is made of
  *   mvk_surface.c   an IOSurface's memory as a buffer, through Turnip
  *   mvk_ws.c        mfws.h, the V3D's own desktop compositor, as switched off
@@ -49,7 +50,7 @@
     F(DestroyCommandPool) F(DestroyDescriptorPool) F(DestroyDescriptorSetLayout) F(DestroyFence)            \
     F(DestroyImage) F(DestroyImageView) F(DestroyPipeline) F(DestroyPipelineLayout) F(DestroyQueryPool)     \
     F(EndCommandBuffer) F(FreeMemory) F(GetBufferMemoryRequirements) F(GetDeviceQueue)                      \
-    F(GetImageMemoryRequirements) F(GetPipelineCacheData) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit)                        \
+    F(GetImageMemoryRequirements) F(GetPipelineCacheData) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit) F(ResetCommandPool) F(ResetDescriptorPool)                        \
     F(UpdateDescriptorSets) F(WaitForFences)
 /* clang-format on */
 struct mvk_functions {
@@ -85,6 +86,7 @@ int mvk_fail(char *err, size_t err_size, const char *format, ...) __attribute__(
  * texture_in: into the images of textures; run_ns: from the submission to the fence. */
 struct mvk_stats {
     uint64_t passes, draws, jobs, run_ns, flush_ns, flushed, target_in, target_out, texture_in;
+    uint64_t pools; /* command and descriptor pools made: each is GPU memory of its own */
 };
 extern struct mvk_stats mvk_stats;
 #define MVK_COUNT(field, n) __atomic_add_fetch(&mvk_stats.field, (n), __ATOMIC_RELAXED)
@@ -114,7 +116,7 @@ void mvk_flush(const void *memory, uint64_t size); /* writes the CPU's caches ba
 
 /* What a pass or a dispatch uses until it has run: command buffers, images, views, descriptor pools, uploads. */
 struct mvk_use {
-    VkCommandPool pool;
+    struct mvk_commands *commands;
     struct mvk_block {
         struct mvk_block *next;
         struct mvk_bo bo;
@@ -158,6 +160,15 @@ static inline bool mvk_bo_at(const struct mvk_bo *bo, uint64_t va, uint64_t *at)
     return *at < bo->size;
 }
 VkCommandBuffer mvk_use_commands(struct mvk_use *u); /* begun; VK_NULL_HANDLE on failure */
+
+/* --- mvk_keep.c ---------------------------------------------------------- */
+/* Command and descriptor pools hold GPU memory, which takes the driver long to make and give back, so they are reset
+ * and kept for the passes to come. 'put' only when the GPU is done with what came from them. */
+struct mvk_commands *mvk_commands_get(void);                   /* NULL: no memory */
+VkCommandBuffer mvk_commands_next(struct mvk_commands *c);     /* not begun; VK_NULL_HANDLE: none */
+void mvk_commands_put(struct mvk_commands *c);
+VkDescriptorPool mvk_sets_get(void); /* empty; VK_NULL_HANDLE: no memory */
+void mvk_sets_put(VkDescriptorPool pool);
 /* 'size' bytes for the GPU to read, NULL: none left */
 void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_t *offset);
 /* Ends the command buffers, which use what 'u' holds, runs them in order, and waits. */

@@ -272,11 +272,8 @@ void mvk_bo_release(uint32_t handle) {
 bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size) {
     memset(u, 0, sizeof *u);
     if (!mvk_open(err, err_size)) return false;
-    MVK_TRY(vk.CreateCommandPool(gpu.dev,
-                                 &(VkCommandPoolCreateInfo){VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-                                                            .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT},
-                                 NULL, &u->pool),
-            err, err_size);
+    u->commands = mvk_commands_get();
+    if (!u->commands) return mvk_fail(err, err_size, "no memory for commands");
     return true;
 }
 /* The oldest is freed first. */
@@ -366,7 +363,7 @@ void mvk_use_end(struct mvk_use *u) {
         vk.DestroyImageView(gpu.dev, o->view, NULL);
         vk.DestroyImage(gpu.dev, o->image, NULL);
         mvk_memory_put(o->memory, o->size, o->type);
-        vk.DestroyDescriptorPool(gpu.dev, o->pool, NULL);
+        mvk_sets_put(o->pool);
         vk.DestroyQueryPool(gpu.dev, o->queries, NULL);
         free(o);
     }
@@ -374,7 +371,7 @@ void mvk_use_end(struct mvk_use *u) {
         n = b->next;
         block_put(b);
     }
-    if (u->pool) vk.DestroyCommandPool(gpu.dev, u->pool, NULL);
+    mvk_commands_put(u->commands);
     for (struct mvk_hold *h = u->holds, *n; h; h = n) {
         n = h->next;
         unref(h->s);
@@ -428,15 +425,10 @@ bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo) {
     return hold(u, 0, address, bo);
 }
 VkCommandBuffer mvk_use_commands(struct mvk_use *u) {
-    VkCommandBuffer cb;
-    if (vk.AllocateCommandBuffers(
-            gpu.dev,
-            &(VkCommandBufferAllocateInfo){VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, NULL, u->pool,
-                                           VK_COMMAND_BUFFER_LEVEL_PRIMARY, 1},
-            &cb) != VK_SUCCESS ||
-        vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
-                                      VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-                                      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}) != VK_SUCCESS)
+    const VkCommandBuffer cb = mvk_commands_next(u->commands);
+    if (!cb || vk.BeginCommandBuffer(cb, &(VkCommandBufferBeginInfo){
+                                             VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+                                             .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT}) != VK_SUCCESS)
         return VK_NULL_HANDLE;
     return cb;
 }
