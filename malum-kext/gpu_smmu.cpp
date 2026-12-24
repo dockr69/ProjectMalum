@@ -66,13 +66,13 @@ uint64_t lookup(const Env &e, const Root &r, uint64_t iova) noexcept {
 
 int map(const Env &e, const Root &r, int bank, bool kernel_half, uint64_t iova, uint64_t phys, uint64_t size,
         uint32_t perm) noexcept {
-    if (r.phys == 0 || (bank != 0 && bank != 1) || (perm & ~(kPermPriv | kPermReadOnly)) != 0 || ((iova | phys | size) & (kPage - 1)) != 0 ||
+    if (r.phys == 0 || (bank != 0 && bank != 1) || (perm & ~(kPermPriv | kPermReadOnly | kPermCoherent)) != 0 || ((iova | phys | size) & (kPage - 1)) != 0 ||
         !range_ok(iova, size, kernel_half) || phys + size < phys || ((phys + size - 1) >> 48) != 0)
         return kInval;
     for (uint64_t off = 0; off < size; off += kPage)
         if (lookup(e, r, iova + off) != 0) return kExist;
     const uint64_t attr = (bank == 1 || (perm & kPermPriv) ? kDescPagePriv : kDescPage) |
-                          (perm & kPermReadOnly ? kDescReadOnly : 0);
+                          (perm & kPermReadOnly ? kDescReadOnly : 0) | (perm & kPermCoherent ? kDescCoherent : 0);
     for (uint64_t off = 0; off < size; off += kPage) {
         const uint64_t l3 = leaf_table(e, r.phys, iova + off, true);
         if (l3 == 0) {

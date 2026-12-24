@@ -121,7 +121,8 @@ int Vm::bo_adopt(uint64_t cookie, uint64_t size, uint32_t flags, uint32_t &handl
 /* Maps the backing at `at` and fills the slot; without success the backing is freed or quarantined. */
 int Vm::install(uint32_t idx, uint32_t pos, uint64_t at, uint64_t cookie, uint64_t size, uint32_t flags,
                 uint32_t &handle, uint64_t &iova) noexcept {
-    const uint32_t perm = (flags & kBoGpuReadOnly) ? gpu_smmu::kPermReadOnly : gpu_smmu::kPermRw;
+    const uint32_t perm = ((flags & kBoGpuReadOnly) ? gpu_smmu::kPermReadOnly : gpu_smmu::kPermRw) |
+                          ((flags & kBoGpuCoherent) ? gpu_smmu::kPermCoherent : 0u);
     int rc = gpu_smmu::kOk;
     uint64_t mapped = 0;
     while (mapped < size) {

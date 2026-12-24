@@ -137,7 +137,9 @@ int Service::gem_import(uint32_t client, uint32_t surface, uint32_t &handle, uin
     const uint64_t cookie = mem_.open_surface(mem_.ctx, client, surface, &bytes);
     if (cookie == 0) return kNoEnt;
     /* the screen's memory is mapped write-combined by its other users: no cached alias of it */
-    const uint32_t mode = surface == kScreenSurface ? a690vm::kBoCpuWc : a690vm::kBoCpuCached;
+    const uint32_t mode = surface == kScreenSurface ? a690vm::kBoCpuWc
+                          : mem_.coherent_surfaces     ? a690vm::kBoCpuCached | a690vm::kBoGpuCoherent
+                                                       : a690vm::kBoCpuCached;
     if (const int rc = c->vm->bo_adopt(cookie, bytes, mode, handle, iova); rc != a690vm::kOk)
         return vm_err(rc);
     size = bytes;

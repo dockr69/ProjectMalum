@@ -182,6 +182,7 @@ uint64_t surface_refused(uint32_t surface, const char *why) noexcept {
     return 0;
 }
 
+bool g_coherent; /* not with boot-arg malum_gpu_coherent=0: the GPU sees the CPU's caches of surfaces */
 bool g_screen_wanted; /* boot-arg malum_gpu_screen=1: WindowServer may draw on the screen with the GPU */
 
 /* The firmware's framebuffer (/chosen/malum-fb) as one memory descriptor, made once; each open takes a reference and
@@ -545,7 +546,7 @@ bool build_service(bool cp_switch) noexcept {
                                                          cp_switch ? nullptr : q_set_ttbr0});
     g_svc = new (smem) a690svc::Service(*g_queue,
                                         gpu_smmu::Env{nullptr, table_alloc, table_free, table_va, smmu_flush, barrier},
-                                        a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys, open_surface},
+                                        a690vm::MemEnv{nullptr, mem_alloc, mem_free, mem_phys, open_surface, g_coherent},
                                         a690svc::ObjEnv{nullptr, obj_alloc, obj_free});
     return true;
 }
@@ -569,6 +570,9 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     int screen = 0;
     (void)kpi_PE_parse_boot_argn("malum_gpu_screen", &screen, sizeof(screen));
     g_screen_wanted = screen == 1;
+    int coherent = 1;
+    (void)kpi_PE_parse_boot_argn("malum_gpu_coherent", &coherent, sizeof(coherent));
+    g_coherent = coherent != 0;
     g_reset_wanted = want_reset == 1;
     g_root_only = root_only == 1;
     const bool cp_switch = want_cp == 1 && scm_gpu_aperture();

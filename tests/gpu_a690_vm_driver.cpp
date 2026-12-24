@@ -127,6 +127,11 @@ bool maps_pages_and_guard() {
     CHECK(f.vm->bo_new(kPage, kBoGpuReadOnly, h2, iova2) == kOk && h2 != h);
     CHECK(iova2 == iova + 3 * kPage); /* after the guard page */
     CHECK(f.desc(iova2) == ((g_mem[1].base & sm::kDescAddr) | sm::kDescPage | sm::kDescReadOnly));
+    uint32_t h3 = 0;
+    uint64_t iova3 = 0;
+    CHECK(f.vm->bo_new(kPage, kBoCpuCached | kBoGpuCoherent, h3, iova3) == kOk);
+    CHECK((f.desc(iova3) & ~sm::kDescAddr) == (sm::kDescPage | sm::kDescCoherent));
+    CHECK(f.vm->bo_close(h3, 0) == kOk);
     CHECK(f.vm->live() == 2);
     f.vm->destroy();
     CHECK(tables_live() == 0 && mem_live() == 0);

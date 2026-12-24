@@ -295,6 +295,7 @@ uint32_t mvk_bo_import(uint32_t surface) {
         if (idle[i].s->bo.id == surface) s = idle_take(i);
     pthread_mutex_unlock(&gpu.lock);
     if (s) return enter(s);
+    (void)mvk_coherent(); /* tried before there is a job that depends on it */
     MVK_COUNT(imports, 1);
     s = calloc(1, sizeof *s);
     if (!s || !mvk_surface_open(surface, usage, &s->bo)) {
@@ -308,7 +309,8 @@ uint32_t mvk_bo_import(uint32_t surface) {
     }
     return enter(s);
 }
-/* Not sys_dcache_flush: since macOS 27 it is only a barrier, as Apple's GPUs see the CPU's caches. The A690 does not. */
+/* Not sys_dcache_flush: since macOS 27 it is only a barrier, as Apple's GPUs see the CPU's caches. The A690
+ * does only where the kernel driver maps it so (mvk_coherent). */
 void mvk_flush(const void *memory, uint64_t size) {
 #ifdef __aarch64__
     enum { LINE = 64 }; /* the smallest line of the machines this runs on */
@@ -318,7 +320,7 @@ void mvk_flush(const void *memory, uint64_t size) {
 #endif
 }
 void mvk_bo_sync(const struct mvk_bo *bo) {
-    if (bo->surface) mvk_flush(bo->map, bo->size);
+    if (bo->surface && !mvk_coherent()) mvk_flush(bo->map, bo->size);
 }
 bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo) {
     pthread_mutex_lock(&gpu.lock);
@@ -549,6 +551,7 @@ void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_
 /* The CPU's caches of the surfaces the job uses: before it, what it reads or writes is written back and dropped;
  * after it, what it wrote is dropped. A buffer that several uses hold is done once. */
 static void sync_held(struct mvk_use **u, uint32_t uses, bool after) {
+    if (mvk_coherent()) return;
     const uint64_t start = mvk_now();
     const bool whole = mvk_switched("flushwhole");
     for (uint32_t i = 0; i < uses; i++)

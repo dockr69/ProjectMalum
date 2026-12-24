@@ -53,7 +53,7 @@
     F(DestroyImage) F(DestroyImageView) F(DestroyPipeline) F(DestroyPipelineLayout) F(DestroyQueryPool)     \
     F(EndCommandBuffer) F(FreeMemory) F(GetBufferMemoryRequirements) F(GetDeviceQueue)                      \
     F(GetImageMemoryRequirements) F(GetImageSubresourceLayout) F(GetPipelineCacheData) F(GetQueryPoolResults) F(MapMemory) F(QueueSubmit) F(ResetCommandPool) F(ResetDescriptorPool)                        \
-    F(UpdateDescriptorSets) F(WaitForFences)
+    F(ResetFences) F(UpdateDescriptorSets) F(WaitForFences)
 /* clang-format on */
 struct mvk_functions {
 #define F(n) PFN_vk##n n;
@@ -134,6 +134,7 @@ bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo); /* false: no such buffer */
 uint32_t mvk_bo_import(uint32_t surface); /* the IOSurface with this id; released like any buffer */
 /* The CPU's writes reach memory, and it reads from there next */
 void mvk_bo_sync(const struct mvk_bo *bo);
+bool mvk_coherent(void); /* mvk_coherent.c: surfaces need no flushing */
 void mvk_flush(const void *memory, uint64_t size); /* writes the CPU's caches back and empties them */
 
 /* What a pass or a dispatch uses until it has run: command buffers, images, views, descriptor pools, uploads. */

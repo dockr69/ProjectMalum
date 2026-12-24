@@ -37,7 +37,8 @@ enum : uint32_t {
     kBoGpuReadOnly = 1u << 0,
     kBoCpuCached = 1u << 1,
     kBoCpuWc = 1u << 2,
-    kBoFlagsKnown = kBoGpuReadOnly | kBoCpuCached | kBoCpuWc,
+    kBoGpuCoherent = 1u << 3, /* the GPU goes through the CPU's caches (gpu_smmu::kPermCoherent) */
+    kBoFlagsKnown = kBoGpuReadOnly | kBoCpuCached | kBoCpuWc | kBoGpuCoherent,
 };
 
 struct MemEnv {
@@ -52,6 +53,7 @@ struct MemEnv {
      * and free and its size in bytes, or 0. Each success is one reference (one free); the same memory has the same
      * cookie as long as a reference is held. */
     uint64_t (*open_surface)(void *ctx, uint32_t client, uint32_t surface, uint64_t *size) = nullptr;
+    bool coherent_surfaces = false; /* surfaces are mapped kBoGpuCoherent */
 };
 
 struct BoInfo {
