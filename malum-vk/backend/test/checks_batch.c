@@ -369,6 +369,8 @@ static void waits_for_writers(void) {
     mfrp_wait_queued_access(red, 0, 1);
     mfrp_wait_queued_access(a, 0, 1);
     expect(mvk_stats.jobs == jobs, "what only reads a buffer does not run for its cache maintenance");
+    mfrp_wait_cpu(0, 1);
+    expect(mvk_stats.jobs == jobs, "nor for a buffer in host memory: no pass writes that");
     mvk_plugin_sync(a);
     expect(mvk_stats.jobs == jobs + 1 && pixels(a, 0xffff0000u), "what writes it does");
     expect(step(quad, a, red, 0, all32, &t), "another pass");

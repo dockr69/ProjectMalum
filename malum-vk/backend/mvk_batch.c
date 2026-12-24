@@ -236,12 +236,13 @@ static bool written(const struct mvk_bo *bo) {
     return false;
 }
 /* The CPU reads the buffer, or has written it and cleans its caches: what only reads it may run later, its copies
- * are made then. 0: whatever it is */
+ * are made then. 0: a buffer in host memory, as all of WindowServer's are. Passes read a copy of it (its mirror), a
+ * kernel that writes one is not queued, so there is nothing to wait for; waiting cost 20 submissions a picture. */
 void mvk_batch_wait_writes(uint32_t handle, void *asker) {
     lock();
     struct mvk_bo bo;
     asked_from = asker;
-    if (!handle || (mvk_bo_get(handle, &bo) && written(&bo))) submit(MVK_END_WAIT, NULL, NULL);
+    if (handle && mvk_bo_get(handle, &bo) && written(&bo)) submit(MVK_END_WAIT, NULL, NULL);
     asked_from = NULL;
     unlock();
 }
