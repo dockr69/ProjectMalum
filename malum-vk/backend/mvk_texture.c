@@ -133,6 +133,10 @@ bool mvk_image_range(const struct mfcs_texture *t, const struct mvk_bo *bo, uint
     if (*hi > bo->size) *hi = bo->size;
     return true;
 }
+uint64_t mvk_box_bytes(const struct mvk_image *i, const uint32_t *box) {
+    if (box[0] >= box[2] || box[1] >= box[3]) return 0;
+    return (uint64_t)(box[2] - box[0]) * (box[3] - box[1]) * i->f->bytes;
+}
 void mvk_use_rows(struct mvk_use *u, const struct mvk_image *i, const uint32_t *box, bool written) {
     const uint64_t first = i->base + i->t.offset, pitch = i->t.pitch;
     const uint32_t y0 = box ? box[1] : 0, y1 = box ? box[3] : i->t.height;
@@ -145,6 +149,9 @@ static bool same_memory(const struct mfcs_texture *a, const struct mfcs_texture 
            at_least_one(a->levels) == at_least_one(b->levels) &&
            (a->levels < 2 || (!memcmp(a->level_offset + 1, b->level_offset + 1, (a->levels - 1) * 4) &&
                               !memcmp(a->level_pitch + 1, b->level_pitch + 1, (a->levels - 1) * 4)));
+}
+bool mvk_same_texture(const struct mfcs_texture *a, const struct mfcs_texture *b) {
+    return same_memory(a, b) && a->swizzle == b->swizzle;
 }
 struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCommandBuffer copy,
                                 const struct mfcs_texture *t, VkImageUsageFlags usage, bool fill, char *err,
@@ -177,6 +184,13 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     uint64_t lo = 0, hi = bo.size;
     mvk_image_range(t, &bo, &lo, &hi);
     if (sampled) mvk_use_range(u, bo.buffer, lo, hi, storage);
+    if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) {
+        struct mvk_image *kept = mvk_batch_sampled(copy, t, &bo, lo, hi, usage);
+        if (kept) {
+            MVK_COUNT(kept_textures, (uint64_t)kept->t.pitch * kept->t.height);
+            return kept;
+        }
+    }
     const uint32_t layers = is_3d(t) ? 1 : at_least_one(t->layers);
     const bool cube = t->kind == MFCS_TEX_CUBE || t->kind == MFCS_TEX_CUBE_ARRAY;
     const bool one = t->kind == MFCS_TEX_1D || t->kind == MFCS_TEX_1D_ARRAY;
@@ -228,6 +242,7 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
         else
             MVK_COUNT(texture_in, n);
     }
+    if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) mvk_batch_keep_texture(i, &bo, lo, hi);
     return i;
 memory:
     free(i);

@@ -4,7 +4,7 @@
 #include "air_vk.h"
 
 /* kept when idle: a pass takes one of each, a pass with more than 128 sets a second descriptor pool */
-enum { KEPT = 8, SETS = 128 };
+enum { KEPT = 24, SETS = 128 }; /* a batch holds up to 16 passes' pools */
 
 struct mvk_commands {
     VkCommandPool pool;

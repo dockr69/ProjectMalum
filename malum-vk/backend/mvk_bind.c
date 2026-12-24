@@ -68,6 +68,7 @@ static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform,
     } else if (b->handle) {
         struct mvk_bo bo;
         if (!mvk_use_bo(u, b->handle, &bo)) return mvk_fail(err, err_size, "buffer %u: unknown memory", slot);
+        mvk_batch_buffer_read(&bo);
         uint64_t at;
         if (!mvk_bo_at(&bo, b->va, &at))
             return mvk_fail(err, err_size, "buffer %u: not at its address", slot);

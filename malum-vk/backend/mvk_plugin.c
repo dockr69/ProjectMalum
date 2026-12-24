@@ -31,6 +31,7 @@ void *mvk_plugin_map(uint32_t handle, uint64_t *size) {
 }
 void mvk_plugin_sync(uint32_t handle) {
     struct mvk_bo bo;
+    mvk_batch_wait(handle);
     if (mvk_bo_get(handle, &bo)) mvk_bo_sync(&bo);
 }
 
@@ -45,6 +46,7 @@ static bool place(struct mvk_use *u, uint64_t address, uint32_t row, const struc
 }
 bool mvk_plugin_copy(const struct mvk_plugin_copy *c) {
     if (!c->width || !c->height || !mvk_open(NULL, 0)) return false;
+    mvk_batch_flush(MVK_END_OTHER);
     struct mvk_use u;
     if (!mvk_use_begin(&u, NULL, 0)) return false;
     VkBuffer from, to;

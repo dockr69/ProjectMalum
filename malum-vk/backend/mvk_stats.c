@@ -2,6 +2,7 @@
  *   stats   every 5 s two lines in the log: passes, draws, jobs, time waited for the GPU, memory copied and flushed;
  *           the time to encode passes, and the plug-in's CPU clears and presents
  *   whole   loaded targets are copied whole again, not only where the scissors reach (to compare)
+ *   batch   in WindowServer, queued passes share a submission and keep their images for it (mvk_batch.c)
  *   flushwhole  the CPU's caches of all of a surface are flushed around each job, not only the bytes it uses */
 #include "mvk.h"
 #include "../../malum-metal/switch_file.h"

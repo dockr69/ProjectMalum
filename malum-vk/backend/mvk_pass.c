@@ -10,7 +10,7 @@
 #include "mvk.h"
 #include <time.h>
 
-enum { MAX_SEGMENTS = 32, QUERIES = 64 };
+enum { QUERIES = 64 };
 /* Stretches of draws whose samples are counted, and what for */
 struct counting {
     struct counting *next;
@@ -26,7 +26,7 @@ struct mfrp_pass {
     bool boxed_color[MFRP_MAX_RTS], boxed_zs; /* copied in the box only */
     uint32_t box[4];                          /* x0, y0, x1, y1 around the draws' scissors, empty before any */
     VkImageView view[MFRP_MAX_RTS], zs_view;
-    VkCommandBuffer cb[2 * MAX_SEGMENTS];
+    VkCommandBuffer cb[MVK_PASS_CBS];
     uint32_t segments, barriers;
     struct counting *counting;
     uint32_t entry; /* of the next draws; MFRP_NOT_COUNTED: none */
@@ -34,6 +34,10 @@ struct mfrp_pass {
     uint32_t ncounts;
     struct mfrp_output output;
     uint64_t began; /* ns */
+    /* mvk_batch.c */
+    bool batched, queued, stored_textures;
+    struct mfrp_ticket *ticket;
+    struct mvk_kept *kept[MFRP_MAX_RTS];
     bool open;  /* the segment is rendering */
     bool drawn; /* something, since the segment began */
     bool wrote; /* a draw may have written to buffers */
@@ -106,8 +110,18 @@ static bool read_counts(const struct mfrp_pass *p, char *err, size_t err_size) {
     }
     return true;
 }
+struct reading {
+    const struct mfrp_pass *p;
+    char *err;
+    size_t err_size;
+    bool ok;
+};
+static void count_after(void *arg) {
+    struct reading *r = arg;
+    r->ok = read_counts(r->p, r->err, r->err_size);
+}
 static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
-    if (p->segments == MAX_SEGMENTS) return mvk_fail(err, err_size, "too many barriers in one pass");
+    if (p->segments == MVK_MAX_SEGMENTS) return mvk_fail(err, err_size, "too many barriers in one pass");
     const bool first = !p->segments;
     VkCommandBuffer copy = mvk_use_commands(&p->use), draw = mvk_use_commands(&p->use);
     if (!copy || !draw) return mvk_fail(err, err_size, "no memory for commands");
@@ -132,11 +146,18 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
                                            .pitch = a->pitch,
                                            .pixel_format = a->pixel_format};
             const bool whole = a->width <= p->width && a->height <= p->height;
-            p->boxed_color[i] = a->load == 1 && whole && !mvk_copies_whole();
-            p->color[i] =
-                mvk_image_get(&p->targets, &p->use, copy, &t,
-                              VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
-                              (a->load == 1 && !p->boxed_color[i]) || !whole, err, err_size);
+            p->boxed_color[i] = a->load == 1 && whole && (p->batched || !mvk_copies_whole());
+            if (p->batched) {
+                p->kept[i] = mvk_batch_target(
+                    &p->targets, &p->use, copy, &t,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT, err, err_size);
+                if (!p->kept[i]) return false;
+                p->color[i] = mvk_kept_image(p->kept[i]);
+            } else
+                p->color[i] =
+                    mvk_image_get(&p->targets, &p->use, copy, &t,
+                                  VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
+                                  (a->load == 1 && !p->boxed_color[i]) || !whole, err, err_size);
             if (!p->color[i]) return false;
             p->view[i] = mvk_image_view(&p->use, p->color[i], MF_AIR_TEX_2D, 0);
             if (!p->view[i]) return mvk_fail(err, err_size, "no memory for colour attachment %u", i);
@@ -205,7 +226,14 @@ static void end_segment(struct mfrp_pass *p, bool last) {
     mvk_barrier(copy);
     mvk_barrier(draw);
     for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
-        if (p->color[i]) {
+        if (p->color[i] && p->batched) {
+            /* kept in the image, whatever the store action says: more stored than asked is allowed */
+            const uint32_t *box = p->boxed_color[i] ? p->box : NULL;
+            if (last)
+                mvk_batch_ended(p->kept[i], p->cb[0], box);
+            else
+                mvk_batch_drawn(p->kept[i], box);
+        } else if (p->color[i]) {
             /* what is read of the target, and written: the rows of the box */
             const uint32_t *box = p->boxed_color[i] ? p->box : NULL;
             const bool stored = !last || d->color[i].store;
@@ -216,17 +244,22 @@ static void end_segment(struct mfrp_pass *p, bool last) {
     if (p->zs && (!last || z || s))
         MVK_COUNT(target_out, mvk_image_store(draw, p->zs, p->boxed_zs ? p->box : NULL));
     for (const struct mvk_image *i = p->textures.first; i; i = i->next)
-        if (i->written) mvk_image_store(draw, i, NULL);
+        if (i->written) {
+            mvk_image_store(draw, i, NULL);
+            p->stored_textures = true;
+        }
     mvk_images_drop(&p->textures);
     mvk_barrier(draw);
     if (!last) return;
     for (unsigned i = 0; i < MFRP_MAX_RTS; i++)
-        if (p->color[i] && p->boxed_color[i]) MVK_COUNT(target_in, mvk_image_load(p->cb[0], p->color[i], p->box));
+        if (p->color[i] && p->boxed_color[i] && !p->batched)
+            MVK_COUNT(target_in, mvk_image_load(p->cb[0], p->color[i], p->box));
     if (p->zs && p->boxed_zs) MVK_COUNT(target_in, mvk_image_load(p->cb[0], p->zs, p->box));
     mvk_barrier(p->cb[0]);
 }
 void mfrp_pass_abort(struct mfrp_pass *p) {
     if (!p) return;
+    if (p->batched) mvk_batch_abort();
     mvk_images_drop(&p->textures);
     mvk_images_drop(&p->targets);
     for (struct counting *c = p->counting, *n; c; c = n) {
@@ -255,10 +288,18 @@ struct mfrp_pass *mfrp_pass_begin(const struct mfrp_pass_desc *d, char *err, siz
         if (!p->width || all[i]->width < p->width) p->width = all[i]->width;
         if (!p->height || all[i]->height < p->height) p->height = all[i]->height;
     }
+    /* Batched: colour targets the size of the pass, and one pass at a time */
+    bool batched = mvk_batch_on() && !d->depth.handle && !d->stencil.handle;
+    for (unsigned i = 0; batched && i < MFRP_MAX_RTS; i++)
+        if (d->color[i].pixel_format && d->color[i].handle)
+            batched = d->color[i].width == p->width && d->color[i].height == p->height;
     if (!p->width || !p->height)
         mvk_fail(err, err_size, "a pass without a size");
-    else if (mvk_use_begin(&p->use, err, err_size) && begin_segment(p, err, err_size))
-        return p;
+    else if (mvk_use_begin(&p->use, err, err_size)) {
+        p->batched = p->textures.batched = batched && mvk_batch_begin(&p->use);
+        if (!p->batched) mvk_batch_flush(MVK_END_OTHER); /* what is pending runs first */
+        if (begin_segment(p, err, err_size)) return p;
+    }
     mfrp_pass_abort(p);
     return NULL;
 }
@@ -281,7 +322,18 @@ int mfrp_pass_end(struct mfrp_pass *p, uint64_t *gpu_us, char *err, size_t err_s
     const uint64_t encoded = mvk_now() - p->began;
     MVK_COUNT(encode_ns, encoded);
     mvk_stall("a pass, from its beginning to its submission", encoded, false);
-    ok = ok && mvk_run(&p->use, p->cb, 2 * p->segments, err, err_size) && read_counts(p, err, err_size);
+    if (ok && p->batched) {
+        /* runs now: not queued, or something waits for what it writes besides the targets */
+        const unsigned cause = !p->queued ? MVK_END_NOT_QUEUED
+                               /* a tracked output is reported as drawn below: it has to be */
+                               : p->counting || p->wrote || p->stored_textures || p->output.mark
+                                   ? MVK_END_OTHER
+                                   : MVK_END_NONE;
+        struct reading r = {p, err, err_size, true};
+        p->batched = false; /* the batch has it from here */
+        ok = mvk_batch_end(&p->use, p->cb, 2 * p->segments, p->ticket, cause, count_after, &r) && r.ok;
+    } else
+        ok = ok && mvk_run(&p->use, p->cb, 2 * p->segments, err, err_size) && read_counts(p, err, err_size);
     clock_gettime(CLOCK_MONOTONIC, &b);
     if (gpu_us) *gpu_us = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000);
     if (p->output.mark) {
@@ -296,6 +348,10 @@ int mfrp_pass_end_mip(struct mfrp_pass *p, const struct mfcs_texture *root, uint
                       uint64_t *gpu_us, char *err, size_t err_size) {
     (void)root, (void)next_gen; /* for a cache of copies, which this back end does not have */
     return mfrp_pass_end(p, gpu_us, err, err_size);
+}
+void mfrp_enqueue(struct mfrp_pass *p, struct mfrp_ticket *ticket) {
+    p->queued = ticket != NULL;
+    p->ticket = ticket;
 }
 void mfrp_track_output(struct mfrp_pass *p, struct mfrp_output output) {
     p->output = output;
@@ -415,6 +471,7 @@ static bool memory_of(struct mfrp_pass *p, const struct mfcs_buffer *b, VkBuffer
     }
     uint64_t at;
     if (!mvk_use_bo(&p->use, b->handle, &bo) || !mvk_bo_at(&bo, b->va, &at)) return false;
+    mvk_batch_buffer_read(&bo);
     at += b->offset;
     if (at >= bo.size) return false;
     *buffer = bo.buffer;

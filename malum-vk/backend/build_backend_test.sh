@@ -24,4 +24,12 @@ for i in 0 1 2 3 4 5 6 7; do
 done
 for p in "${pids[@]}"; do wait "$p" || rc=1; done
 cat "$O"/?.log
+# once more with the passes queued and batched (mvk_batch.c)
+for i in 0 1 2 3 4 5 6 7; do
+    "$O/backend_test" "$SHADERS" -b -p $i/8 "$@" > "$O/batch-$i.log" 2>&1 &
+    pids[$i]=$!
+done
+for p in "${pids[@]}"; do wait "$p" || rc=1; done
+echo "batched:"
+cat "$O"/batch-?.log
 exit $rc

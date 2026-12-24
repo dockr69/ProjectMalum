@@ -189,6 +189,7 @@ int mfcs_dispatch(struct mfcs_pipeline *p, struct mfcs_bindings *b, const uint32
     key.xr = mvk_xr_mask(&p->stage, b->textures);
     const struct kernel_variant *v = variant(p, &key, err, err_size);
     if (!v) return 0;
+    mvk_batch_flush(MVK_END_OTHER); /* what is queued runs first */
     struct mvk_use u;
     struct mvk_images images = {NULL};
     if (!mvk_use_begin(&u, err, err_size)) return 0;
