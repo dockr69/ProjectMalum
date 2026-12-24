@@ -13,6 +13,9 @@ Build: `build_gl_macos.sh` (add `--host-test` to run it on this Mac over Lavapip
 - `test/glwindow`: moving picture in a window, frame times, pixel check, `--resize`, `--expect-surfaces`,
   time per stage, at most 19 s a run (`--seconds`, `--no-check`).
 
+- `check_lwjgl.sh`: the LWJGL and SDL3 of a game release on these libraries, over Vulkan; start options in
+  `docs/research/2026-12-24-q8b-minecraft-start.md`.
+
 ## Presentation
 
 With `0002-wsi-metal-iosurface-swapchain.patch` the swapchain images of a window are IOSurfaces that
