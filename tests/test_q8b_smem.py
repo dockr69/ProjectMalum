@@ -47,6 +47,18 @@ class TestQ8bSmem(unittest.TestCase):
         """Huge entry counts, partitions past the region, wrapping sizes, bad canaries, mismatched headers."""
         self.scenario("survives_corrupt_tables")
 
+    def test_describes_the_smp2p_item(self) -> None:
+        """Header and entries as the probe logs them; the remote's entry count is bounded."""
+        self.scenario("describes_the_smp2p_item")
+
+    def test_an_item_without_entries_is_not_off(self) -> None:
+        """Today's board state (item, no entry) is no proof that the DSP is off: the fan is left to it."""
+        self.scenario("an_item_without_entries_is_not_off")
+
+    def test_reads_the_crash_reason(self) -> None:
+        """Global item 423 (adsp), cut and made printable."""
+        self.scenario("reads_the_crash_reason")
+
 
 if __name__ == "__main__":
     unittest.main()

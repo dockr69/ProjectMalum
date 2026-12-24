@@ -93,7 +93,7 @@ AREAS = (
     Area("DSPs (audio)", re.compile(r"^\[Q8B-ADSP\]"),
          ok=_rx(r"probe done: adsp alive"),
          bad=_rx(r"adsp NOT up", r"FATAL bit set", r"mapping SMEM failed"),
-         keep=_rx(r"adsp at", r"cdsp at", r"partition")),
+         keep=_rx(r"adsp at", r"cdsp at", r"partition", r"smp2p", r"crash reason")),
     Area("HDMI audio", re.compile(r"^\[Q8B-AUDIO\]"),
          ok=_rx(r"check done: display on, buffer present", r"ready for macOS", r"DP audio packets on"),
          bad=_rx(r"\boff: ", r"OFF$", r"is off: ", r"refused", r"does not hold", r"NOT usable", r"MISSING",

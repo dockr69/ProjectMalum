@@ -43,10 +43,11 @@ struct DspSpec {
     const char *name;   // for the log
     uint16_t host;      // SMEM host / remote-pid
     uint16_t item;      // the DSP's outbound SMP2P item (qcom,smem index 0, SMP2P_INBOUND for Linux)
+    uint16_t crash_item;  // its crash reason, in the global partition (qcom_q6v5_pas.c crash_reason_smem)
 };
 /* sc8280xp.dtsi: smp2p-adsp qcom,smem = <443>, <429>, remote-pid 2; smp2p-nsp0 <94>, <432>, remote-pid 5 */
-inline constexpr DspSpec kAdsp{"adsp", 2, 443};
-inline constexpr DspSpec kCdsp{"cdsp", 5, 94};
+inline constexpr DspSpec kAdsp{"adsp", 2, 443, 423};
+inline constexpr DspSpec kCdsp{"cdsp", 5, 94, 601};
 
 enum class State : uint8_t { kNoTable, kNoPartition, kCorrupt, kNoItem, kBadItem, kNoEntry, kNotReady, kReady, kFatal };
 
@@ -62,5 +63,19 @@ Dsp probe(const Mem &m, const DspSpec &dsp) noexcept;
 /* Proof that the DSP has not booted: its own partition is there, sound to the end, and without its SMP2P item. */
 constexpr bool not_booted(const Dsp &d) noexcept { return d.state == State::kNoItem && d.own_partition; }
 const char *state_name(State s) noexcept;
+
+/* The DSP's SMP2P item as it stands, for the log. */
+inline constexpr uint32_t kSmp2pEntries = 16, kSmp2pName = 16;
+struct Smp2pView {
+    uint32_t version, features, local_pid, remote_pid, total, valid, flags;  // valid: at most kSmp2pEntries
+    struct {
+        char name[kSmp2pName + 1];
+        uint32_t value;
+    } entry[kSmp2pEntries];
+};
+/* False without an item carrying "$SMP". */
+bool read_smp2p(const Mem &m, const DspSpec &dsp, Smp2pView &out) noexcept;
+/* The DSP's crash reason, made printable and cut to len - 1; false (and empty) when there is none. */
+bool read_crash_reason(const Mem &m, const DspSpec &dsp, char *out, uint32_t len) noexcept;
 
 }  // namespace malum::q8b_smem

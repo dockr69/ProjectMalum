@@ -22,7 +22,7 @@ class TestQ8bAudioOut(unittest.TestCase):
         out = Path(tmp.name)
         san = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
         objs = []
-        for name in ("QcomGlink", "QcomSmem", "ShengAudioReach", "ShengGpr"):
+        for name in ("QcomGlink", "QcomSmem", "QcomSmp2p", "ShengAudioReach", "ShengGpr"):
             obj = out / f"{name}.o"
             subprocess.run([cc, "-std=c11", *san, "-c", UNIXNU / f"{name}.c", "-o", obj], check=True)
             objs.append(obj)

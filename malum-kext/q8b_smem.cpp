@@ -13,7 +13,7 @@ constexpr uint32_t kMagicPrt = 0x54525024;  // "$PRT"
 constexpr uint32_t kMagicSmp = 0x504d5324;  // "$SMP"
 constexpr uint16_t kCanary = 0xa5a5;
 constexpr uint16_t kAppsHost = 0, kGlobalHost = 0xfffe;
-constexpr uint32_t kSmp2pEntries = 16, kSmp2pEntryAt = 20, kSmp2pEntrySize = 20, kSmp2pName = 16;
+constexpr uint32_t kSmp2pEntryAt = 20, kSmp2pEntrySize = 20;
 constexpr uint32_t kMaxItems = 4096;  // bounds every walk, whatever the headers say
 
 bool rd(const Mem &m, uint64_t off, uint32_t &v) {
@@ -157,6 +157,50 @@ Dsp probe(const Mem &m, const DspSpec &dsp) noexcept {
         return {(v & kBitFatal) ? State::kFatal : (v & kBitReady) ? State::kReady : State::kNotReady, v, own};
     }
     return {State::kNoEntry, 0, own};
+}
+
+bool read_smp2p(const Mem &m, const DspSpec &dsp, Smp2pView &out) noexcept {
+    Part p{};
+    uint32_t off, len, smp, ver, pids, counts, flags;
+    if (!find_partition(m, dsp.host, p) || !find_item(m, p, dsp.item, off, len) || len < kSmp2pEntryAt ||
+        !rd(m, off, smp) || smp != kMagicSmp || !rd(m, uint64_t(off) + 4, ver) || !rd(m, uint64_t(off) + 8, pids) ||
+        !rd(m, uint64_t(off) + 12, counts) || !rd(m, uint64_t(off) + 16, flags))
+        return false;
+    out.version = ver & 0xff, out.features = ver >> 8;
+    out.local_pid = pids & 0xffff, out.remote_pid = pids >> 16;
+    out.total = counts & 0xffff, out.flags = flags;
+    uint32_t valid = counts >> 16;
+    if (valid > kSmp2pEntries) valid = kSmp2pEntries;
+    for (out.valid = 0; out.valid < valid; ++out.valid) {
+        const uint64_t e = uint64_t(off) + kSmp2pEntryAt + uint64_t(kSmp2pEntrySize) * out.valid;
+        auto &to = out.entry[out.valid];
+        uint32_t w;
+        if (e + kSmp2pEntrySize > uint64_t(off) + len || !rd(m, e + kSmp2pName, to.value)) break;
+        for (uint32_t i = 0; i < kSmp2pName; ++i) {
+            if (!rd(m, e + (i & ~3u), w)) return false;
+            const char c = char(w >> (8 * (i & 3u)));
+            to.name[i] = !c || (c >= ' ' && c <= '~') ? c : '?';
+        }
+        to.name[kSmp2pName] = 0;
+    }
+    return true;
+}
+
+bool read_crash_reason(const Mem &m, const DspSpec &dsp, char *out, uint32_t len) noexcept {
+    if (!len) return false;
+    out[0] = 0;
+    Part p{};
+    uint32_t off, bytes, w = 0;
+    if (!find_partition(m, kGlobalHost, p) || !find_item(m, p, dsp.crash_item, off, bytes)) return false;
+    uint32_t n = 0;
+    for (; n + 1 < len && n < bytes; ++n) {
+        if (!(n & 3u) && !rd(m, uint64_t(off) + n, w)) break;
+        const char c = char(w >> (8 * (n & 3u)));
+        if (!c) break;
+        out[n] = c >= ' ' && c <= '~' ? c : '?';
+    }
+    out[n] = 0;
+    return n != 0;
 }
 
 const char *state_name(State s) noexcept {

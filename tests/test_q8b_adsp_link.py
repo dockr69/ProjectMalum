@@ -22,7 +22,7 @@ class TestQ8bAdspLink(unittest.TestCase):
         out = Path(tmp.name)
         san = ["-O1", "-g", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined", "-fno-sanitize-recover=all"]
         objs = []
-        for name in ("QcomGlink", "QcomSmem", "ShengGpr"):
+        for name in ("QcomGlink", "QcomSmem", "QcomSmp2p", "ShengGpr"):
             obj = out / f"{name}.o"
             subprocess.run([cc, "-std=c11", *san, "-c", UNIXNU / f"{name}.c", "-o", obj], check=True)
             objs.append(obj)
@@ -61,6 +61,13 @@ class TestQ8bAdspLink(unittest.TestCase):
 
     def test_needs_receive_buffers(self) -> None:
         self.scenario("needs_receive_buffers")
+
+    def test_answers_smp2p(self) -> None:
+        """The apps side of SMP2P: item 429 in the DSP's version, "master-kernel", one SMP2P doorbell."""
+        self.scenario("answers_smp2p")
+
+    def test_smp2p_needs_the_dsp_item(self) -> None:
+        self.scenario("smp2p_needs_the_dsp_item")
 
 
 if __name__ == "__main__":

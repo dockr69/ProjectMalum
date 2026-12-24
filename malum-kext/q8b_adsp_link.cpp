@@ -1,6 +1,8 @@
 /* Apps side of the Q8B audio DSP link (q8b_adsp_link.hpp). */
 #include "q8b_adsp_link.hpp"
 
+#include "qcom_unixnu/QcomSmp2p.h"
+
 namespace malum::q8b_adsp_link {
 
 namespace {
@@ -44,6 +46,13 @@ volatile uint8_t *item(Link &l, uint16_t id, uint32_t min_bytes, uint32_t *bytes
     return l.hw.smem + at;
 }
 
+/* What the DSP's SMP2P item says, checked before anything is written; 0: no answer to it can be given. */
+uint32_t smp2p_answer_word(const volatile uint32_t *in) noexcept {
+    const uint32_t version = in[1] & 0xff;
+    if (in[0] != QCOM_SMP2P_MAGIC || version < 1 || version > 2 || in[2] != kAdspPid) return 0;  // pids: ADSP -> apps
+    return version | ((in[1] >> 8) & QCOM_SMP2P_FEATURE_SSR_ACK) << 8;
+}
+
 void kick(void *ctx) {
     Link &l = *static_cast<Link *>(ctx);
     l.hw.wr32(l.hw.ctx, Reg::kIpccSend, kDoorbell);
@@ -74,6 +83,40 @@ void on_receive(void *ctx, QcomGlinkChannel *, const uint8_t *data, uint32_t len
 }
 
 } // namespace
+
+Smp2p smp2p_open(Link &l, const Hw &hw) noexcept {
+    l.hw = hw;
+    l.stage = Stage::kIdle;
+    l.smem = QcomSmem{hw.smem, hw.smem_size};
+    if (qcom_smem_partition(&l.smem, QCOM_SMEM_HOST_APPS, kAdspPid, &l.part) != QcomSmemOk) return Smp2p::kNoPartition;
+    volatile uint8_t *in = item(l, kItemSmp2pIn, QCOM_SMP2P_ITEM_BYTES, nullptr);
+    if (!in) return Smp2p::kNoDspItem;
+    const uint32_t word = smp2p_answer_word(reinterpret_cast<volatile uint32_t *>(in));
+    if (!word) return Smp2p::kBadDspItem;
+    if (!make(l, kItemSmp2pOut, QCOM_SMP2P_ITEM_BYTES))
+        return l.stage == Stage::kMutexBusy ? Smp2p::kMutexBusy : Smp2p::kAllocFailed;
+    volatile uint8_t *out = item(l, kItemSmp2pOut, QCOM_SMP2P_ITEM_BYTES, nullptr);
+    if (!out) return Smp2p::kAllocFailed;
+    QcomSmp2p s;
+    auto *w = reinterpret_cast<volatile uint32_t *>(out);
+    qcom_smp2p_init_out(&s, w, 0, kAdspPid);
+    qcom_smp2p_add_entry(&s, "master-kernel");
+    w[1] = word;  // the DSP's version, and only features both have
+    hw.wr32(hw.ctx, Reg::kIpccSend, kSmp2pDoorbell);
+    return Smp2p::kSent;
+}
+
+const char *smp2p_name(Smp2p s) noexcept {
+    switch (s) {
+    case Smp2p::kSent: return "item 429 written, ADSP rung";
+    case Smp2p::kNoPartition: return "no SMEM partition shared with the ADSP";
+    case Smp2p::kNoDspItem: return "the ADSP has no SMP2P item 443";
+    case Smp2p::kBadDspItem: return "item 443 has no magic, version or pids to answer";
+    case Smp2p::kMutexBusy: return "SMEM mutex held by another processor";
+    case Smp2p::kAllocFailed: return "item 429 not made";
+    }
+    return "?";
+}
 
 bool finished(Stage s) noexcept {
     return s != Stage::kWaitRxFifo && s != Stage::kWaitChannel && s != Stage::kWaitApm;
