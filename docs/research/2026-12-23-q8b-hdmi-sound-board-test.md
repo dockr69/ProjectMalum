@@ -57,6 +57,41 @@ After step 4: `system_profiler SPAudioDataType` lists the device, `afplay /Syste
 - The DSP plays (`ready for macOS`) and the TV is silent: the DisplayPort half; send the `dp2` line.
 - `failed` with a DSP step name: the graph; the Linux capture (`2026-12-22-q8b-golden-capture.md`) shows the full one.
 
+## Step 2 on the board (2026-12-24)
+
+qebspil printed `Starting remoteproc` for the ADSP and the CDSP and no error; the probe said `no slave-kernel entry`
+for both, unchanged for 10 s. That is not "not booted" (`no SMP2P item`): both items 443 and 94 carry `$SMP`, so
+both DSPs most likely ran as far as SMP2P. Nobody had written the apps side (items 429/432), which Linux's `smp2p`
+driver creates; a DSP speaking SMP2P version 1 adds its entries only after that (`smp2p.c`: only version 2 lets an
+early-started processor write them before). Assumed, not shown: the version, and that nothing but the DSPs writes
+items 443 and 94.
+
+Facts from qebspil's source (commit 8e4d9e6):
+
+- It never reads the SCM results, only the protocol's status, so a TrustZone refusal would be silent.
+- It does not wait after `auth and reset` (the stall is on an error path it cannot reach).
+- It votes through the firmware's PIL proxy protocols when it loads and never drops the vote.
+- The stick's driver starts remoteprocs without `qcom,broken-reset`, which `dsp.dtb` does not set.
+
+ExitBootServices is called twice (stale map key); qebspil's start ran once, in the second call. The ADSP file on the
+stick is linux-firmware's (build of 2026-08-19); Radxa's image ships a newer one (2026-09-16). Both are ELF32 `.mbn`
+with 32 MiB of relocatable segments for the 32 MiB carve-out.
+
+## Next board test
+
+New kext (this branch), same loader, same `dsp-stick/`. The probe now logs each DSP's SMP2P item and crash reason,
+and with `malum_adsp_smp2p=1` it writes item 429 and rings the ADSP before it waits.
+
+| # | `--extra-args` | Expected | It can stop the board at |
+|---|---|---|---|
+| 2a | `malum_q8b_audio=2 malum_adsp_probe=1 malum_adsp_smp2p=1` | `adsp smp2p item: version 1 ..., 0 of 16 entries`, `smp2p: item 429 written, ADSP rung`, `entry "slave-kernel" 0x00000006` or `adsp at N ms: ready`, `probe done: adsp alive, cdsp not up` | the first TCSR mutex or IPCC access, after the line `smp2p: writing item 429 ...` |
+| 3, 4 | as above (`malum_adsp_link=1` includes the SMP2P step) | as above | |
+
+- `no SMP2P item (not booted)`: the DSP did not start; build qebspil with its SCM results printed.
+- `crash reason: ...`: it started and crashed; the text says where.
+- Item there, 429 written, still no entry and no crash reason: send the `smp2p item` lines (version, pids, flags).
+- Control, if the first line is in doubt: the same bundle without `qebspilaa64.efi` must say `no SMP2P item`.
+
 If step 2 does not get past ExitBootServices, remove `malum\qebspilaa64.efi`: the board then starts as before. On a
 volume with a `trial.bin`, name the driver `malum\trial-dsp.efi` instead: it then runs with the trial bundle only, and
 the next start is without it.

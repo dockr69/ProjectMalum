@@ -73,6 +73,16 @@ struct Link {
     uint8_t *intents = nullptr;  // kIntentBytesTotal of receive buffers, set by the owner before start (data only)
 };
 
+/* The apps side of SMP2P (drivers/soc/qcom/smp2p.c): item 429 with "master-kernel", then the doorbell. A DSP started
+ * before the OS has its own item (443) and, in SMP2P version 1, adds "slave-kernel" only once ours is there.
+ * Writes nothing and touches no register unless the DSP's item is sound. l is only the work space (too large for a
+ * kernel stack); start() sets it up again afterwards. */
+inline constexpr uint16_t kItemSmp2pIn = 443, kItemSmp2pOut = 429;
+inline constexpr uint32_t kSmp2pDoorbell = 3u << 16 | 2u;  // IPCC client LPASS, signal SMP2P
+enum class Smp2p : uint8_t { kSent, kNoPartition, kNoDspItem, kBadDspItem, kMutexBusy, kAllocFailed };
+Smp2p smp2p_open(Link &l, const Hw &hw) noexcept;
+const char *smp2p_name(Smp2p s) noexcept;
+
 /* Finds the partition, makes items 478 and 479 under the mutex, sets GLINK up on them and waits for the ADSP to
  * open "adsp_apps". Returns the stage reached; kAllocFailed without l.intents. */
 Stage start(Link &l, const Hw &hw) noexcept;

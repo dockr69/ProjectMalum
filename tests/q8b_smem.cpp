@@ -186,6 +186,51 @@ void survives_corrupt_tables() {
     CHECK(!find_partition(mem(hdr), 2, part));
 }
 
+void describes_the_smp2p_item() {
+    Image img;
+    const uint32_t p = img.partition(0x10000, 0x8000, 0, 2);
+    const uint32_t at = img.uncached(p, 443, 340);
+    Smp2pView v{};
+    CHECK(!read_smp2p(mem(img), kAdsp, v));  // no "$SMP" yet
+    img.smp2p(at, 2, 0, "slave-kernel", 0x6);
+    img.put16(at + 14, 0);  // as after a DSP boot with no apps side: header only
+    img.put32(at + 16, 0x2);
+    CHECK(read_smp2p(mem(img), kAdsp, v));
+    CHECK(v.version == 1 && v.features == 0 && v.local_pid == 2 && v.remote_pid == 0);
+    CHECK(v.total == 16 && v.valid == 0 && v.flags == 0x2);
+    img.put16(at + 14, 1);
+    CHECK(read_smp2p(mem(img), kAdsp, v) && v.valid == 1);
+    CHECK(!std::strcmp(v.entry[0].name, "slave-kernel") && v.entry[0].value == 0x6);
+    img.put16(at + 14, 0xffff);  // the remote's count is not trusted
+    CHECK(read_smp2p(mem(img), kAdsp, v) && v.valid == 16);
+}
+
+/* A DSP that runs but waits for the apps side is not "not booted": the fan stays its business. */
+void an_item_without_entries_is_not_off() {
+    Image img;
+    const uint32_t p = img.partition(0x10000, 0x8000, 0, 2);
+    const uint32_t at = img.uncached(p, 443, 340);
+    img.smp2p(at, 2, 0, "slave-kernel", 0);
+    img.put16(at + 14, 0);
+    CHECK(probe(mem(img), kAdsp).state == State::kNoEntry);
+    CHECK(!not_booted(probe(mem(img), kAdsp)));
+}
+
+void reads_the_crash_reason() {
+    Image img;
+    const uint32_t g = img.partition(0x20000, 0x8000, 0xfffe, 0xfffe);
+    Mem m = mem(img);
+    char why[16] = "x";
+    CHECK(!read_crash_reason(m, kAdsp, why, sizeof(why)) && why[0] == 0);
+    const uint32_t at = img.uncached(g, 423, 32);
+    std::memcpy(&img.b[at], "err_fatal: audio\x01 pd", 21);
+    CHECK(read_crash_reason(m, kAdsp, why, sizeof(why)) && !std::strcmp(why, "err_fatal: audi"));
+    std::memcpy(&img.b[at], "a\x01z", 4);
+    CHECK(read_crash_reason(m, kAdsp, why, sizeof(why)) && !std::strcmp(why, "a?z"));
+    img.b[at] = 0;
+    CHECK(!read_crash_reason(m, kAdsp, why, sizeof(why)));
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -196,6 +241,9 @@ int main(int argc, char **argv) {
     else if (s == "reads_the_adsp_ready_bit") reads_the_adsp_ready_bit();
     else if (s == "reports_each_missing_step") reports_each_missing_step();
     else if (s == "survives_corrupt_tables") survives_corrupt_tables();
+    else if (s == "describes_the_smp2p_item") describes_the_smp2p_item();
+    else if (s == "an_item_without_entries_is_not_off") an_item_without_entries_is_not_off();
+    else if (s == "reads_the_crash_reason") reads_the_crash_reason();
     else return 2;
     if (g_fail) return 1;
     std::printf("%s PASS\n", s.c_str());
