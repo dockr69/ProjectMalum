@@ -135,6 +135,7 @@ uint32_t mvk_bo_import(uint32_t surface); /* the IOSurface with this id; release
 /* The CPU's writes reach memory, and it reads from there next */
 void mvk_bo_sync(const struct mvk_bo *bo);
 bool mvk_coherent(void); /* mvk_coherent.c: surfaces need no flushing */
+void mvk_coherent_force(int on); /* for the tests; -1: as it is */
 void mvk_flush(const void *memory, uint64_t size); /* writes the CPU's caches back and empties them */
 
 /* What a pass or a dispatch uses until it has run: command buffers, images, views, descriptor pools, uploads. */

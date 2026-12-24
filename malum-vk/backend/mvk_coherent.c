@@ -83,7 +83,12 @@ static void try_it(void) {
     mvk_log(coherent ? "the GPU sees the CPU's caches: surfaces are not flushed"
                      : "the GPU does not see the CPU's caches: surfaces are flushed");
 }
+static int forced = -1;
+void mvk_coherent_force(int on) {
+    forced = on;
+}
 bool mvk_coherent(void) {
+    if (forced >= 0) return forced;
     static pthread_once_t once = PTHREAD_ONCE_INIT;
     pthread_once(&once, try_it);
     return coherent && !mvk_switched("flushwhole");

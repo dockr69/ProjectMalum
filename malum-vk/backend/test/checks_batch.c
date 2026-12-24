@@ -169,6 +169,7 @@ static void batched_reads(void) {
 }
 /* The CPU's caches of a surface are flushed for the rows a pass uses, before and after it. */
 static void flushed_rows(void) {
+    mvk_coherent_force(0); /* a GPU that does not see them */
     enum { SIDE = 64, PITCH = 4 * SIDE };
     const uint32_t id = test_surface(SIDE, SIDE), h = id ? mvk_bo_import(id) : 0, red = colour(1, 0, 0);
     struct mfrp_pipeline *quad = plain_pipeline("v_plain", "f_color");
@@ -203,6 +204,8 @@ static void flushed_rows(void) {
     mvk_batch_force(-1);
     mvk_bo_release(h), mvk_bo_release(red);
     mfrp_pipeline_destroy(quad);
+    mvk_coherent_force(-1);
+    expect(mvk_coherent(), "this Mac's CPU, which Lavapipe draws with, sees its own caches");
 }
 static _Atomic int barrier_done;
 static void *barrier(void *arg) {
