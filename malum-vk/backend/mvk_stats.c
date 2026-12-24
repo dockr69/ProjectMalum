@@ -7,6 +7,7 @@
  *   sysmem, gmem, automode   passes render straight to memory, in tiles, or as the driver chooses (to compare).
  *           Else straight to memory in WindowServer, whose passes touch little of a large target; the driver's choice
  *           in applications
+ *   nostay   the pictures on the screen are drawn in their surfaces' memory, not in images that stay (mvk_batch.c)
  *   nooverlap   each picture is waited for before the next one is encoded (mvk_flight.c)
  *   passlog  the next 600 passes and batch submissions, one line each; set it anew for more
  *   drawtime  with passlog: the GPU's time for each draw of the batched passes (mvk_draw_times.c)
@@ -107,7 +108,7 @@ void mvk_stats_report(void) {
     pthread_mutex_lock(&state.lock);
     if (state.stats && now - state.logged >= 5000000000ull) {
         const struct mvk_stats s = mvk_stats, *l = &state.last;
-        char line[420];
+        char line[560];
         snprintf(line, sizeof line,
                  "%s: in %.1f s: %llu passes, %llu draws, %llu jobs, %.0f ms submit to done, %.0f ms flushing "
                  "%.0f MB, copied %.0f MB into targets, %.0f MB out of them, %.0f MB of textures",
@@ -119,7 +120,7 @@ void mvk_stats_report(void) {
         os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s", line);
         snprintf(line, sizeof line,
                  "%s: stages: %.0f ms encoding passes, %llu CPU clears %.0f ms %.0f MB, %llu presents %.0f ms "
-                 "(%.0f reading, %.0f scaling and writing) %.1f MB to the screen, %llu pools, %llu imports and %llu memories made, %llu stale",
+                 "(%.0f reading, %.0f scaling and writing) %.1f MB to the screen, %llu pools, %llu imports and %llu memories made, %llu stale, %llu shown from images that stay, %llu of those written back",
                  getprogname(), (double)(s.encode_ns - l->encode_ns) / 1e6,
                  (unsigned long long)(s.clears - l->clears), (double)(s.clear_ns - l->clear_ns) / 1e6,
                  (double)(s.cleared - l->cleared) / 1e6, (unsigned long long)(s.presents - l->presents),
@@ -127,7 +128,8 @@ void mvk_stats_report(void) {
                  (double)(s.write_ns - l->write_ns) / 1e6, (double)(s.written - l->written) / 1e6,
                  (unsigned long long)(s.pools - l->pools), (unsigned long long)(s.imports - l->imports),
                  (unsigned long long)(s.memories - l->memories),
-                 (unsigned long long)(s.stale - l->stale));
+                 (unsigned long long)(s.stale - l->stale), (unsigned long long)(s.stays_shown - l->stays_shown),
+                 (unsigned long long)(s.stays_out - l->stays_out));
         os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s", line);
         const unsigned long long presents = s.presents - l->presents, jobs = s.jobs - l->jobs;
         uint64_t ended[4];

@@ -32,6 +32,7 @@ static void run(struct mvk_job *j) {
     free(uses);
     if (!ok) {
         mvk_lasting_drop(); /* what was to fill them has not run */
+        mvk_batch_failed();
         fprintf(stderr, "[malum:vk] a picture of %u passes failed: %s\n", j->passes, why);
     }
     for (uint32_t i = 0; i < j->passes; i++) {

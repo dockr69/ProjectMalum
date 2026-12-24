@@ -43,7 +43,7 @@ static VkImage screen_image(struct mvk_use *u, const struct mvk_bo *bo, const st
 }
 
 /* The picture, scaled, into its place on the screen. */
-static bool blit(struct mvk_use *u, VkCommandBuffer cb, const struct mvk_bo *to,
+static bool blit(struct mvk_use *u, VkCommandBuffer cb, const struct mvk_bo *to, const struct mvk_image *from,
                  const struct mvk_screen_picture *p) {
     const VkImage target = screen_image(u, to, p);
     if (!target) return false;
@@ -55,7 +55,7 @@ static bool blit(struct mvk_use *u, VkCommandBuffer cb, const struct mvk_bo *to,
                                    .pixel_format = p->format == 115 ? 115 : 80};
     struct mvk_images list = {0};
     char err[200];
-    const struct mvk_image *from = mvk_image_get(&list, u, cb, &t, VK_IMAGE_USAGE_SAMPLED_BIT, true, err, sizeof err);
+    if (!from) from = mvk_image_get(&list, u, cb, &t, VK_IMAGE_USAGE_SAMPLED_BIT, true, err, sizeof err);
     if (!from) {
         mvk_log(err);
         return false;
@@ -139,9 +139,20 @@ static bool present(const struct mvk_screen_picture *p) {
         memset(screen.cleared, 0, sizeof screen.cleared);
         if (!screen.handle) return false;
     }
-    mvk_batch_settle(p->handle); /* another thread may be encoding the next picture: that stays pending */
     struct mvk_use u;
     if (!mvk_use_begin(&u, NULL, 0)) return false;
+    /* another thread may be encoding the next picture: that stays pending */
+    struct mvk_image image;
+    struct mvk_bo source;
+    uint64_t first = 0;
+    const bool stays = mvk_bo_get(p->handle, &source) && mvk_bo_at(&source, p->source, &first) &&
+                       mvk_batch_shown(p->handle, &u, &image) && image.base + image.t.offset == first &&
+                       image.t.width == p->source_width && image.t.height == p->source_height &&
+                       (image.t.pixel_format == 115) == half;
+    if (stays)
+        MVK_COUNT(stays_shown, 1);
+    else
+        mvk_batch_settle(p->handle);
     struct mvk_bo to, from;
     uint64_t at = 0;
     VkCommandBuffer cb = mvk_use_commands(&u);
@@ -155,8 +166,8 @@ static bool present(const struct mvk_screen_picture *p) {
             vk.CmdFillBuffer(cb, to.buffer, 0, VK_WHOLE_SIZE, 0);
             mvk_barrier(cb);
         }
-        ok = !half && r[2] == p->source_width && r[3] == p->source_height ? copy(cb, &u, &from, at, &to, p)
-                                                                 : blit(&u, cb, &to, p);
+        ok = !stays && !half && r[2] == p->source_width && r[3] == p->source_height ? copy(cb, &u, &from, at, &to, p)
+                                                                 : blit(&u, cb, &to, stays ? &image : NULL, p);
         ok = ok && patch(cb, &u, &to, p);
         mvk_barrier(cb);
         ok = ok && mvk_run(&u, &cb, 1, NULL, 0);

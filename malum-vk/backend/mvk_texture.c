@@ -292,7 +292,7 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     struct mvk_object *o = mvk_use_object(u);
     struct mvk_image *i = calloc(1, sizeof *i);
     if (!o || !i) goto memory;
-    if (!storage && direct(list, t, f, usage, &bo, base, o)) {
+    if (!storage && !list->tiled && direct(list, t, f, usage, &bo, base, o)) {
         *i = (struct mvk_image){list->first, *t, f, usage, o->image, bo.buffer, base, false, true};
         list->first = i;
         transition(copy, o->image, f->aspect);

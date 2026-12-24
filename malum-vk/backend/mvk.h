@@ -100,6 +100,7 @@ struct mvk_stats {
     /* mvk_batch.c: passes that joined a batch, why batches were submitted, and the copies that keeping images saved */
     uint64_t batched, ended[4], kept_in, kept_out, kept_textures;
     uint64_t destroyed; /* pipelines */
+    uint64_t stays_out, stays_shown; /* what stays (mvk_batch.c): written back, and shown from the image */
     /* mvk_flight.c: pictures another thread ran, and how often and long someone waited for one */
     uint64_t handed, joined, joined_ns;
 };
@@ -167,6 +168,7 @@ struct mvk_use {
         uint32_t type;
         VkDescriptorPool pool;
         VkQueryPool queries;
+        uint32_t *shared; /* how many objects have this image and memory; the last one destroys them. NULL: one */
     } *objects;
     VkDescriptorPool sets;  /* the newest pool */
     struct mvk_hold *holds; /* the buffers, whatever their handles name by now, and the bytes used */
@@ -186,6 +188,10 @@ bool mvk_use_copy(struct mvk_use *u, void *to, const void *from, uint64_t size);
 VkDeviceMemory mvk_memory_get(uint64_t *size, uint32_t type);
 void mvk_memory_put(VkDeviceMemory memory, uint64_t size, uint32_t type); /* the GPU is done with it */
 struct mvk_object *mvk_use_object(struct mvk_use *u);
+/* 'u' has the image and the memory of 'o' too, until it ends */
+bool mvk_use_share(struct mvk_use *u, struct mvk_object *o);
+void mvk_use_merge(struct mvk_use *u, struct mvk_use *from); /* objects and buffers of 'from', which is empty then */
+bool mvk_use_holding(struct mvk_use *u, const struct mvk_use *from); /* holds the buffers that 'from' holds, unused so far */
 /* A buffer for commands: every one they name must come from here. false: no such buffer, or no memory */
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
 /* mvk_use_bo counts all of the buffer as read and written, for the CPU's caches. This one counts nothing: say what
@@ -282,6 +288,7 @@ struct mvk_image {
 struct mvk_images {
     struct mvk_image *first;
     bool batched; /* sampled images may be the batch's, and stay for it */
+    bool tiled;   /* an image of its own, not the surface's memory */
     /* memory the open pass draws into: a texture of it must not be the memory itself */
     struct mvk_drawn {
         VkBuffer buffer;
@@ -330,6 +337,12 @@ bool mvk_batch_flush(unsigned cause); /* runs what is pending */
 bool mvk_batch_hand_over(void);
 /* The CPU is about to read the buffer for a picture that has run: runs what still writes it */
 void mvk_batch_settle(uint32_t handle);
+/* The surface goes to the screen now: from the next batch on its image stays. Returns the one that has the picture, held
+ * by 'u'; NULL: read memory, after mvk_batch_settle */
+struct mvk_kept *mvk_batch_shown(uint32_t handle, struct mvk_use *u, struct mvk_image *out);
+void mvk_batch_failed(void);     /* the job of a picture in flight has failed; takes no lock */
+void mvk_stays_force(int on);    /* for the tests: surfaces of any size; -1: as the switches say */
+unsigned mvk_stays_count(void);
 
 /* --- mvk_draw_times.c ----------------------------------------------------- */
 bool mvk_draw_times_on(void);

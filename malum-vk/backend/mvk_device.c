@@ -444,8 +444,12 @@ void mvk_use_end(struct mvk_use *u) {
     for (struct mvk_object *o = u->objects, *n; o; o = n) {
         n = o->next;
         vk.DestroyImageView(gpu.dev, o->view, NULL);
-        vk.DestroyImage(gpu.dev, o->image, NULL);
-        mvk_memory_put(o->memory, o->size, o->type);
+        const bool last = !o->shared || !__atomic_sub_fetch(o->shared, 1, __ATOMIC_ACQ_REL);
+        if (last) {
+            vk.DestroyImage(gpu.dev, o->image, NULL);
+            mvk_memory_put(o->memory, o->size, o->type);
+            free(o->shared);
+        }
         mvk_sets_put(o->pool);
         vk.DestroyQueryPool(gpu.dev, o->queries, NULL);
         free(o);
@@ -489,6 +493,32 @@ struct mvk_object *mvk_use_object(struct mvk_use *u) {
     o->next = u->objects;
     return u->objects = o;
 }
+bool mvk_use_share(struct mvk_use *u, struct mvk_object *o) {
+    if (!o->shared) {
+        o->shared = malloc(sizeof *o->shared);
+        if (!o->shared) return false;
+        *o->shared = 1;
+    }
+    struct mvk_object *mine = mvk_use_object(u);
+    if (!mine) return false;
+    mine->image = o->image, mine->memory = o->memory, mine->size = o->size, mine->type = o->type;
+    mine->shared = o->shared;
+    __atomic_add_fetch(o->shared, 1, __ATOMIC_ACQ_REL);
+    return true;
+}
+void mvk_use_merge(struct mvk_use *u, struct mvk_use *from) {
+    struct mvk_object **o = &from->objects;
+    while (*o)
+        o = &(*o)->next;
+    *o = u->objects;
+    u->objects = from->objects;
+    struct mvk_hold **h = &from->holds;
+    while (*h)
+        h = &(*h)->next;
+    *h = u->holds;
+    u->holds = from->holds;
+    from->objects = NULL, from->holds = NULL;
+}
 static void widen(uint64_t *lo, uint64_t *hi, uint64_t from, uint64_t to) {
     if (from >= to) return;
     if (from < *lo) *lo = from;
@@ -519,6 +549,18 @@ static bool hold(struct mvk_use *u, uint32_t handle, uint64_t address, struct mv
     pthread_mutex_unlock(&gpu.lock);
     free(h);
     return s != NULL;
+}
+bool mvk_use_holding(struct mvk_use *u, const struct mvk_use *from) {
+    for (const struct mvk_hold *f = from->holds; f; f = f->next) {
+        struct mvk_hold *h = calloc(1, sizeof *h);
+        if (!h) return false;
+        pthread_mutex_lock(&gpu.lock);
+        f->s->refs++;
+        pthread_mutex_unlock(&gpu.lock);
+        *h = (struct mvk_hold){u->holds, f->s, UINT64_MAX, 0, UINT64_MAX, 0};
+        u->holds = h;
+    }
+    return true;
 }
 bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
     return handle && hold(u, handle, 0, bo, true);

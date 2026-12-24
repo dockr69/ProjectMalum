@@ -604,6 +604,7 @@ unsigned checks(void) {
     checks_direct();
     checks_lasting();
     checks_screen();
+    checks_stays();
     switch_file();
     copied();
     pools_reused();
