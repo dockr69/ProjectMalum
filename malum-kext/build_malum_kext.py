@@ -146,6 +146,7 @@ SOURCES_Q8B = ["kext_runtime.cpp", "osmetaclass_lock.cpp", "nvme_core.cpp", "nvm
                "cpu_accel_proto.cpp", "q8b_cpu_accel.cpp",
                "q8b_usb_host.cpp", "usb_host_q8b.cpp", "xhci_rp1.cpp", "usb_storage_rp1.cpp",
                "mt7925_bt_fw.cpp", "mt7925_bt.cpp", "mt7925_bt_usb.cpp", "boot_device_q8b.cpp", "shutdown_q8b.cpp",
+               "bt_port_q8b.cpp",
                "malum_q8b_entry.cpp"]
 TARGET_SOURCES = {"pi5": SOURCES, "q8b": SOURCES_Q8B}
 ENTRY_SYMBOL = {"pi5": "malum_pi5_before_find_bsd_root", "q8b": "malum_q8b_before_find_bsd_root"}
@@ -713,7 +714,8 @@ def main() -> None:
     elf_path = build / elf_name
     subprocess.run(
         ["ld.lld", "-T", str(ld_path), "--gc-sections", "--icf=safe", "-z", "max-page-size=16384",
-         *(["-u", "malum_hv_vmm_present_hook", "-u", "malum_halt_hook"] if pi5 else []),
+         "-u", "malum_hv_vmm_present_hook",
+         *(["-u", "malum_halt_hook"] if pi5 else []),
          *[str(o) for o in objs], "-o", str(elf_path)],
         check=True,
     )
@@ -774,7 +776,7 @@ def main() -> None:
     rx2_span = syms["_rx2_end"] - KEXT_RX2_VA
     rw2_span = syms["_rw2_end"] - KEXT_RW2_VA
     entry_va = syms[entry_symbol]
-    vmm_hook_va = 0
+    vmm_hook_va = syms["malum_hv_vmm_present_hook"]  # each target's Bluetooth code defines its own
     if pi5:
         # The EL1 shim reads the trap-census switch at the first word of the RW region (TRAP_ABI_VA).
         if syms["malum_trap_census_abi"] != KEXT_RW_VA:
@@ -782,7 +784,6 @@ def main() -> None:
                 f"ERROR: malum_trap_census_abi at {syms['malum_trap_census_abi']:#x}, "
                 f"the EL1 shim expects it at {KEXT_RW_VA:#x}"
             )
-        vmm_hook_va = syms["malum_hv_vmm_present_hook"]
 
     validate_region_sizes(len(ro_bytes), ro_span, len(rx_bytes), rx_span, rw_span,
                           rx2_span=rx2_span, rw2_span=rw2_span)
@@ -830,23 +831,23 @@ def main() -> None:
     ref = args.kc_ref.read_bytes()
     kc_syms, _ = gen_vma2_kpi.load_symbols(args.kc_ref)
 
-    if pi5:
-        # Patch sysctl_hv_vmm_present -> malum_hv_vmm_present_hook (no-op unless malum_bt=1)
-        vmm_target_va = gen_vma2_kpi.find_sysctl_hv_vmm_present(ref, kc_syms)
-        vmm_off = vmm_target_va - VIRT_BASE
-        cur_vmm = struct.unpack_from("<I", kc, vmm_off)[0]
-        new_vmm = enc_b(vmm_target_va, vmm_hook_va)
-        cur_is_kext_b = False
-        if (cur_vmm & 0xfc000000) == 0x14000000:
-            imm26 = cur_vmm & 0x3ffffff
-            if imm26 & (1 << 25):
-                imm26 -= (1 << 26)
-            cur_target = vmm_target_va + (imm26 << 2)
-            cur_is_kext_b = KEXT_RX_VA <= cur_target < KEXT_RX_VA + KEXT_RX_MAX
-        if cur_vmm not in (0xD503237F, 0xD503245F, new_vmm) and not cur_is_kext_b:
-            raise RuntimeError(f"Unexpected instruction at sysctl_hv_vmm_present {vmm_target_va:#x}: {cur_vmm:#010x}")
-        struct.pack_into("<I", kc, vmm_off, new_vmm)
+    # Patch sysctl_hv_vmm_present -> malum_hv_vmm_present_hook (answers as before unless malum_bt=1)
+    vmm_target_va = gen_vma2_kpi.find_sysctl_hv_vmm_present(ref, kc_syms)
+    vmm_off = vmm_target_va - VIRT_BASE
+    cur_vmm = struct.unpack_from("<I", kc, vmm_off)[0]
+    new_vmm = enc_b(vmm_target_va, vmm_hook_va)
+    cur_is_kext_b = False
+    if (cur_vmm & 0xfc000000) == 0x14000000:
+        imm26 = cur_vmm & 0x3ffffff
+        if imm26 & (1 << 25):
+            imm26 -= (1 << 26)
+        cur_target = vmm_target_va + (imm26 << 2)
+        cur_is_kext_b = KEXT_RX_VA <= cur_target < KEXT_RX_VA + KEXT_RX_MAX
+    if cur_vmm not in (0xD503237F, 0xD503245F, new_vmm) and not cur_is_kext_b:
+        raise RuntimeError(f"Unexpected instruction at sysctl_hv_vmm_present {vmm_target_va:#x}: {cur_vmm:#010x}")
+    struct.pack_into("<I", kc, vmm_off, new_vmm)
 
+    if pi5:
         halt_va = hook_halt(kc, syms["malum_halt_hook"])
         print(f"[PI5-KEXT] halt hook: {f'{halt_va:#x}' if halt_va else 'none, halt_all_cpus is not the shim version'}")
 
@@ -862,7 +863,7 @@ def main() -> None:
 
     args.kc_out.write_bytes(kc)
     print(f"{tag} Injected into {args.kc_out} | hook {HOOK_BL_VA:#x} -> {entry_va:#x}"
-          + (f" | vmm_hook {vmm_target_va:#x} -> {vmm_hook_va:#x}" if pi5 else ""))
+          + f" | vmm_hook {vmm_target_va:#x} -> {vmm_hook_va:#x}")
 
 
 if __name__ == "__main__":
