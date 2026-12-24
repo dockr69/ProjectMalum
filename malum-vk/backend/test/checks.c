@@ -599,6 +599,7 @@ static void pointer_file(void) {
 unsigned checks(void) {
     pointer_file();
     checks_batch();
+    checks_flight();
     checks_frame();
     checks_direct();
     checks_lasting();

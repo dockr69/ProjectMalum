@@ -82,6 +82,12 @@ bool mvk_plugin_copy(const struct mvk_plugin_copy *c) {
     return ok;
 }
 
+bool mvk_plugin_hand_over(void) {
+    return mvk_batch_hand_over();
+}
+void mvk_plugin_run_picture(void) {
+    mvk_flight_run();
+}
 bool mvk_plugin_batching(void) {
     return mvk_batch_on();
 }

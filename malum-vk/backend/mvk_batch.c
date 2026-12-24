@@ -51,6 +51,7 @@ static struct {
     int forced;
 } batch = {.once = PTHREAD_ONCE_INIT, .forced = -1};
 
+static bool written(const struct mvk_bo *bo);
 static void init(void) {
     pthread_mutexattr_t a;
     pthread_mutexattr_init(&a);
@@ -72,10 +73,13 @@ void (*mvk_batch_test_point)(void);
 void mvk_batch_force(int on) {
     batch.forced = on;
 }
+bool mvk_batch_wanted(void) {
+    return !strcmp(getprogname(), "WindowServer");
+}
 bool mvk_batch_on(void) {
     if (batch.forced >= 0) return batch.forced;
     if (getenv("MALUM_VK_BATCH")) return true; /* runs of the finished plug-in on a Mac */
-    return !mvk_switched("nobatch") && !strcmp(getprogname(), "WindowServer");
+    return !mvk_switched("nobatch") && mvk_batch_wanted();
 }
 
 /* --- boxes --------------------------------------------------------------- */
@@ -149,49 +153,66 @@ static bool run_timed(struct mvk_use **uses, uint32_t nu, VkCommandBuffer *cb, c
     }
     return ok;
 }
-/* With the lock. then: runs when the job has, before its objects go. */
-static bool submit(unsigned cause, void (*then)(void *), void *arg) {
-    bool ok = true, dirty = false;
+static void announce(unsigned cause) {
+    MVK_COUNT(ended[cause], 1);
+    if (mvk_passlog()) {
+        static const char *const why_ended[] = {"a barrier", "a buffer wait", "a pass not queued",
+                                                "other"};
+        Dl_info from = {0};
+        const bool named = asked_from && dladdr(asked_from, &from) && from.dli_sname;
+        char line[240];
+        snprintf(line, sizeof line, "submit of %u passes: %s%s%s", batch.count, why_ended[cause],
+                 named ? " from " : "", named ? from.dli_sname : "");
+        mvk_log(line);
+    }
+}
+static bool is_dirty(void) {
+    bool dirty = false;
     for (unsigned i = 0; i < IMAGES; i++)
         dirty |= batch.image[i].live && !empty(batch.image[i].dirty);
-    if (batch.count || dirty) {
-        MVK_COUNT(ended[cause], 1);
-        if (mvk_passlog()) {
-            static const char *const why_ended[] = {"a barrier", "a buffer wait", "a pass not queued",
-                                                    "other"};
-            Dl_info from = {0};
-            const bool named = asked_from && dladdr(asked_from, &from) && from.dli_sname;
-            char line[240];
-            snprintf(line, sizeof line, "submit of %u passes: %s%s%s", batch.count, why_ended[cause],
-                     named ? " from " : "", named ? from.dli_sname : "");
-            mvk_log(line);
+    return dirty;
+}
+/* All that is pending, in order, and after it 'tail', which writes back what images have newer than memory. */
+static void gather(struct mvk_use *tail, bool dirty, bool *have_tail, struct mvk_use **uses, uint32_t *uses_n,
+                   VkCommandBuffer *cb, uint32_t *cb_n, char *why, size_t size) {
+    uint32_t nu = 0, ncb = 0;
+    for (uint32_t i = 0; i < batch.count; i++) {
+        uses[nu++] = &batch.pending[i].use;
+        for (uint32_t c = 0; c < batch.pending[i].count; c++)
+            cb[ncb++] = batch.pending[i].cb[c];
+    }
+    *have_tail = dirty && mvk_use_begin(tail, why, size);
+    if (*have_tail) {
+        VkCommandBuffer last = mvk_use_commands(tail);
+        struct mvk_use *const current = batch.current;
+        batch.current = tail;
+        for (unsigned i = 0; last && i < IMAGES; i++) {
+            struct mvk_kept *k = &batch.image[i];
+            if (!k->live || empty(k->dirty)) continue;
+            struct mvk_bo bo;
+            if (!batch.count) mvk_use_memory(tail, k->img.t.handle, &bo);
+            store(last, k, k->dirty);
+            memset(k->dirty, 0, sizeof k->dirty);
         }
+        batch.current = current;
+        if (last) cb[ncb++] = last, uses[nu++] = tail;
+    }
+    *uses_n = nu, *cb_n = ncb;
+}
+/* With the lock. then: runs when the job has, before its objects go. */
+static bool submit(unsigned cause, void (*then)(void *), void *arg) {
+    bool ok = true;
+    const bool dirty = is_dirty();
+    mvk_flight_run(); /* the picture before comes first, and its caller waits for all */
+    if (batch.count || dirty) {
+        announce(cause);
         struct mvk_use tail;
         static struct mvk_use *uses[PENDING + 1];
         static VkCommandBuffer cb[PENDING * MVK_PASS_CBS + 1];
         uint32_t nu = 0, ncb = 0;
-        for (uint32_t i = 0; i < batch.count; i++) {
-            uses[nu++] = &batch.pending[i].use;
-            for (uint32_t c = 0; c < batch.pending[i].count; c++)
-                cb[ncb++] = batch.pending[i].cb[c];
-        }
         char why[300] = "";
-        const bool have = dirty && mvk_use_begin(&tail, why, sizeof why);
-        if (have) {
-            VkCommandBuffer last = mvk_use_commands(&tail);
-            struct mvk_use *const current = batch.current;
-            batch.current = &tail;
-            for (unsigned i = 0; last && i < IMAGES; i++) {
-                struct mvk_kept *k = &batch.image[i];
-                if (!k->live || empty(k->dirty)) continue;
-                struct mvk_bo bo;
-                if (!batch.count) mvk_use_memory(&tail, k->img.t.handle, &bo);
-                store(last, k, k->dirty);
-                memset(k->dirty, 0, sizeof k->dirty);
-            }
-            batch.current = current;
-            if (last) cb[ncb++] = last, uses[nu++] = &tail;
-        }
+        bool have;
+        gather(&tail, dirty, &have, uses, &nu, cb, &ncb, why, sizeof why);
         ok = !ncb || (mvk_passlog() && mvk_switched("passtime") ? run_timed(uses, nu, cb, why, sizeof why)
                                                                 : mvk_run_many(uses, nu, cb, ncb, why, sizeof why));
         for (uint32_t i = 0; i < batch.count; i++) {
@@ -222,7 +243,7 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
             mvk_use_end(&batch.done[i]);
         batch.ndone = 0;
         drop_images();
-        mvk_lasting_collect();
+        mvk_lasting_collect(mvk_lasting_next());
     } else
         /* the CPU may write now: textures are read again, targets of the open pass are loaded again */
         for (unsigned i = 0; i < IMAGES; i++) {
@@ -237,6 +258,74 @@ bool mvk_batch_flush(unsigned cause) {
     const bool ok = submit(cause, NULL, NULL);
     unlock();
     return ok;
+}
+static bool overlapping(void) {
+    return mvk_batch_on() && !mvk_switched("nooverlap") && !mvk_switched("passtime");
+}
+bool mvk_batch_hand_over(void) {
+    struct mvk_job j = {0};
+    lock();
+    bool ok = batch.count && !batch.open && overlapping();
+    if (ok) {
+        uint32_t cbs = 1, writes = IMAGES;
+        for (uint32_t i = 0; i < batch.count; i++)
+            cbs += batch.pending[i].count, writes += batch.pending[i].nwrote;
+        j.use = calloc(batch.count + 1, sizeof *j.use), j.cb = calloc(cbs, sizeof *j.cb);
+        j.pass = calloc(batch.count, sizeof *j.pass), j.wrote = calloc(writes, sizeof *j.wrote);
+        ok = j.use && j.cb && j.pass && j.wrote;
+        if (ok) mvk_flight_run(); /* one at a time */
+    }
+    if (ok) {
+        announce(MVK_END_BARRIER);
+        for (unsigned i = 0; i < IMAGES; i++) {
+            const struct mvk_kept *k = &batch.image[i];
+            if (k->live && k->target) j.wrote[j.writes++] = (struct mvk_job_write){k->img.buffer, k->surface};
+        }
+        for (uint32_t i = 0; i < batch.count; i++) {
+            const struct pending *p = &batch.pending[i];
+            j.pass[j.passes++] = (struct mvk_job_pass){p->ticket, p->output};
+            for (uint32_t w = 0; w < p->nwrote; w++)
+                j.wrote[j.writes++] = (struct mvk_job_write){p->wrote[w].buffer, p->wrote[w].surface};
+        }
+        struct mvk_use tail, *uses[PENDING + 1];
+        bool have;
+        char why[300] = "";
+        gather(&tail, is_dirty(), &have, uses, &j.uses, j.cb, &j.cbs, why, sizeof why);
+        uint32_t holds = 0;
+        for (uint32_t i = 0; i < j.uses; i++) {
+            mvk_use_copy_now(uses[i]); /* the plug-in fills its buffers again when -commit returns */
+            holds += mvk_use_buffers(uses[i], NULL);
+            j.use[i] = *uses[i];
+        }
+        if (have && j.uses == batch.count) mvk_use_end(&tail); /* without commands */
+        j.held = calloc(holds + 1, sizeof *j.held);
+        for (uint32_t i = 0; j.held && i < j.uses; i++)
+            j.holds += mvk_use_buffers(&j.use[i], j.held + j.holds);
+        const bool known = j.held;
+        for (uint32_t i = 0; i < batch.ndone; i++)
+            mvk_use_end(&batch.done[i]);
+        batch.count = batch.ndone = 0;
+        drop_images();
+        j.number = mvk_lasting_next();
+        MVK_COUNT(handed, 1);
+        mvk_flight_hand_over(&j);
+        if (!known) mvk_flight_run(); /* nobody could tell what it uses */
+    } else
+        mvk_job_free(&j);
+    asked_from = NULL;
+    unlock();
+    return ok;
+}
+void mvk_batch_settle(uint32_t handle) {
+    struct mvk_bo bo;
+    lock();
+    if (mvk_bo_get(handle, &bo)) {
+        if (written(&bo))
+            submit(MVK_END_WAIT, NULL, NULL);
+        else if (mvk_flight_uses(&bo, true))
+            mvk_flight_run();
+    }
+    unlock();
 }
 /* Something pending writes the buffer: a target of a pass, which memory has not got yet. Buffers that only are read,
  * vertices and constants, are not. With the lock. */
@@ -262,7 +351,10 @@ void mvk_batch_wait_writes(uint32_t handle, void *asker) {
     struct mvk_bo bo;
     asked_from = asker;
     if (handle && mvk_bo_get(handle, &bo)) {
-        if (written(&bo)) submit(MVK_END_WAIT, NULL, NULL);
+        if (written(&bo))
+            submit(MVK_END_WAIT, NULL, NULL);
+        else if (mvk_flight_uses(&bo, true))
+            mvk_flight_run();
         mvk_lasting_touched(&bo);
     }
     asked_from = NULL;
@@ -276,7 +368,10 @@ void mvk_batch_wait(uint32_t handle, void *asker) {
     bool used = !handle || (mvk_bo_get(handle, &bo) && bo.surface);
     for (uint32_t i = 0; !used && i < batch.count; i++)
         used = mvk_use_holds(&batch.pending[i].use, handle);
-    if (used) submit(MVK_END_WAIT, NULL, NULL);
+    if (used)
+        submit(MVK_END_WAIT, NULL, NULL);
+    else if (mvk_bo_get(handle, &bo) && mvk_flight_uses(&bo, false))
+        mvk_flight_run();
     if (handle && mvk_bo_get(handle, &bo)) mvk_lasting_touched(&bo);
     asked_from = NULL;
     unlock();
@@ -530,9 +625,15 @@ void mvk_batch_abort(void) {
 int mfrp_finish(struct mfrp_ticket *ticket) {
     lock();
     asked_from = __builtin_return_address(0);
-    finishing = ticket;
-    submit(MVK_END_BARRIER, NULL, NULL);
-    finishing = NULL;
+    bool pending = false;
+    for (uint32_t i = 0; i < batch.count && !pending; i++)
+        pending = batch.pending[i].ticket == ticket;
+    if (pending) {
+        finishing = ticket;
+        submit(MVK_END_BARRIER, NULL, NULL);
+        finishing = NULL;
+    } else if (mvk_flight_has(ticket))
+        mvk_flight_run();
     const int ok = !ticket->failed;
     ticket->failed = 0;
     unlock();

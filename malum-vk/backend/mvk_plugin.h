@@ -11,6 +11,10 @@ bool mvk_plugin_open(void);
 bool mvk_plugin_apps(void);
 /* Whether queued passes share submissions (in WindowServer; off: 'nobatch') */
 bool mvk_plugin_batching(void);
+/* The queued passes, a finished picture, are handed over: mvk_plugin_run_picture on another thread runs them and waits
+ * for the GPU, while the next picture is encoded here. false: not done ('nooverlap'), wait as for any other work. */
+bool mvk_plugin_hand_over(void);
+void mvk_plugin_run_picture(void);
 /* A buffer, or an IOSurface's memory as one. false: refused */
 bool mvk_plugin_create(uint64_t size, uint32_t *handle, uint64_t *address);
 bool mvk_plugin_import(uint32_t surface, uint32_t *handle, uint64_t *address, uint64_t *size);

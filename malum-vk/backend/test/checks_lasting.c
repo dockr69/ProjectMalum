@@ -74,7 +74,7 @@ void checks_lasting(void) {
     expect(shows(other, 0x55555555, true) && shows(other, 0x55555555, true), "a buffer the app can write is read each time");
     expect(shows(h, 0x44444444, false), "beside the one that is kept");
     for (unsigned i = 0; i < 250; i++)
-        mvk_lasting_collect();
+        mvk_lasting_collect(mvk_lasting_next());
     expect(shows(h, 0x44444444, true), "one that is not used for a while is given up");
     mvk_bo_release(h), mvk_bo_release(other), mvk_bo_release(red), mvk_bo_release(blue);
     mfrp_pipeline_destroy(quad), mfrp_pipeline_destroy(copy);

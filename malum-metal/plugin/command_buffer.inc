@@ -2,6 +2,7 @@
  * Part of MalumV3DMetal.m, which is compiled as a whole. */
 @interface MalumV3DCommandBuffer (MalumDefer)
 - (void)rvFinishDeferred;
+- (void)rvCommitRest:(BOOL)folded;
 @end
 /* Runs the queue's recorded command buffers in commit order until one waits (or none is left).
  * One runner at a time; a wake-up while it runs makes it look again. */
@@ -789,6 +790,10 @@ static MalumDispatchQueue rv_overlap_queue(void) {
     return q;
 }
 
+#ifdef MALUM_GPU_VULKAN
+#include "picture_flight.inc"
+#endif
+
 static void malum_stage_dual_scanout(MalumV3DMTLDevice *device, MalumV3DTexture *source, BOOL mayOverlap,
                                      uint64_t *job) {
     if (!source || !source->_iosurface || source->_pixelFormat != 115u || source->_width > 4096u ||
@@ -1146,6 +1151,15 @@ static int malum_present_timing_fd(void) {
 
 - (void)commit {
     if (gIsWindowServer && !gDev.displayDirectedSwaps) malum_hold_unfinished(self, __builtin_return_address(0));
+#ifdef MALUM_GPU_VULKAN
+    if (gIsWindowServer) {
+        rv_picture_wait();
+        if (!gDev.displayDirectedSwaps && !t_rvPicture)
+            malum_fb_follow(_presentTex && (_presentTex->_width != gDisplay.mode.width ||
+                                            _presentTex->_height != gDisplay.mode.height));
+        if (rv_picture_hand_over(self)) return;
+    }
+#endif
     /* The scanout converter may read another import of the same IOSurface. It joins the compositor's open
      * job, so the passes folded into that job are finished after it is queued. */
     const BOOL queue = rv_ws_commit_queue() && gDev.displayDirectedSwaps && _presentTex && !_cpuWrotePresent;
@@ -1171,9 +1185,16 @@ static int malum_present_timing_fd(void) {
             rv_gpu_bo_sync(gDev.conn, &handle);
         }
     }
+#ifndef MALUM_GPU_VULKAN
     if (gDev.isWindowServer && !gDev.displayDirectedSwaps)
         malum_fb_follow(_presentTex && (_presentTex->_width != gDisplay.mode.width ||
                                         _presentTex->_height != gDisplay.mode.height));
+#endif
+    [self rvCommitRest:folded];
+}
+/* From here on the command buffer's work is in the GPU's hands or done. In WindowServer with the Vulkan back end this
+ * is the thread's that ran the picture (rv_picture_run). */
+- (void)rvCommitRest:(BOOL)folded {
     // With two outputs, IOMobileFramebuffer SwapSubmit carries the
     // authoritative IOSurface and display ID and performs the hardware flip.
     BOOL doPresent = (!gDev.displayDirectedSwaps && gDisplay.cpu[0] && _presentTex &&
@@ -1622,8 +1643,13 @@ static int malum_present_timing_fd(void) {
         free(completed.list); /* the blocks are the deferred list's now */
         _status = 4;
     } else {
-        _status = _rvErr[0] ? 5 /* MTLCommandBufferStatusError */ : 4;
-        rv_handlers_run(completed, self, malum_invoke_block1);
+        __atomic_store_n(&_status, (NSUInteger)(_rvErr[0] ? 5 /* MTLCommandBufferStatusError */ : 4),
+                         __ATOMIC_RELEASE);
+        if (rv_overlap_job_runs(&_rvOverlap)) {
+            struct rv_overlap o = {self, 0, completed};
+            rv_overlap_complete(&_rvOverlap, rv_overlap_handlers, &o);
+        } else
+            rv_handlers_run(completed, self, malum_invoke_block1);
     }
     if (logIdx) {
         char tmp[96];

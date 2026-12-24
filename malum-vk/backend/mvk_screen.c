@@ -139,7 +139,7 @@ static bool present(const struct mvk_screen_picture *p) {
         memset(screen.cleared, 0, sizeof screen.cleared);
         if (!screen.handle) return false;
     }
-    if (!mvk_batch_flush(MVK_END_OTHER)) return false;
+    mvk_batch_settle(p->handle); /* another thread may be encoding the next picture: that stays pending */
     struct mvk_use u;
     if (!mvk_use_begin(&u, NULL, 0)) return false;
     struct mvk_bo to, from;

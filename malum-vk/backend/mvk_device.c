@@ -466,6 +466,14 @@ void mvk_use_end(struct mvk_use *u) {
     }
     memset(u, 0, sizeof *u);
 }
+void mvk_use_copy_now(struct mvk_use *u) {
+    for (struct mvk_late *l = u->late, *n; l; l = n) {
+        n = l->next;
+        memcpy(l->to, l->from, l->size);
+        free(l);
+    }
+    u->late = NULL;
+}
 bool mvk_use_copy(struct mvk_use *u, void *to, const void *from, uint64_t size) {
     struct mvk_late *l = malloc(sizeof *l);
     if (!l) return false;
@@ -534,6 +542,12 @@ bool mvk_use_holds(const struct mvk_use *u, uint32_t handle) {
         h = h->next;
     return s && h;
 }
+uint32_t mvk_use_buffers(const struct mvk_use *u, VkBuffer *to) {
+    uint32_t n = 0;
+    for (const struct mvk_hold *h = u->holds; h; h = h->next, n++)
+        if (to) to[n] = h->s->bo.buffer;
+    return n;
+}
 bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo) {
     if (!hold(u, 0, address, bo, true)) return false;
     mvk_lasting_touched(bo); /* a texture's memory as a buffer */
@@ -594,8 +608,7 @@ bool mvk_run_many(struct mvk_use **u, uint32_t uses, VkCommandBuffer *cb, uint32
     MVK_TRY(vk.CreateFence(gpu.dev, &(VkFenceCreateInfo){VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}, NULL, &done),
             err, err_size);
     for (uint32_t i = 0; i < uses; i++)
-        for (const struct mvk_late *l = u[i]->late; l; l = l->next)
-            memcpy(l->to, l->from, l->size);
+        mvk_use_copy_now(u[i]);
     sync_held(u, uses, false);
     const uint64_t start = mvk_now();
     pthread_mutex_lock(&gpu.lock);

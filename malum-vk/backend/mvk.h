@@ -99,6 +99,8 @@ struct mvk_stats {
     /* mvk_batch.c: passes that joined a batch, why batches were submitted, and the copies that keeping images saved */
     uint64_t batched, ended[4], kept_in, kept_out, kept_textures;
     uint64_t destroyed; /* pipelines */
+    /* mvk_flight.c: pictures another thread ran, and how often and long someone waited for one */
+    uint64_t handed, joined, joined_ns;
 };
 extern struct mvk_stats mvk_stats;
 #define MVK_COUNT(field, n) __atomic_add_fetch(&mvk_stats.field, (n), __ATOMIC_RELAXED)
@@ -189,6 +191,8 @@ bool mvk_use_bo(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
 bool mvk_use_memory(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo);
 void mvk_use_range(struct mvk_use *u, VkBuffer buffer, uint64_t lo, uint64_t hi, bool written);
 bool mvk_use_holds(const struct mvk_use *u, uint32_t handle);
+uint32_t mvk_use_buffers(const struct mvk_use *u, VkBuffer *to); /* all it holds; to NULL: how many */
+void mvk_use_copy_now(struct mvk_use *u);                        /* makes the copies of mvk_use_copy */
 /* The same for the buffer that has the byte at 'address' */
 bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo);
 /* Where in the buffer 'va' is: what is in a heap has the heap's handle and an address of its own. 0: at byte 0.
@@ -256,7 +260,8 @@ bool mvk_lasting_keep(const struct mvk_image *img, struct mvk_object *o, const s
 void mvk_lasting_written(VkBuffer buffer, uint64_t lo, uint64_t hi);
 void mvk_lasting_touched(const struct mvk_bo *bo); /* perhaps written, by whomever */
 void mvk_lasting_drop(void);                       /* all of them: a job failed */
-void mvk_lasting_collect(void); /* every job has run and no pass is open: destroys what is not used any more */
+uint64_t mvk_lasting_next(void); /* numbers the submission that is made now; what is used from here on is the next one's */
+void mvk_lasting_collect(uint64_t done); /* up to this number all have run */ /* every job has run and no pass is open: destroys what is not used any more */
 
 /* --- mvk_texture.c ------------------------------------------------------- */
 /* The images a pass has made so far, by the memory they copy */
@@ -311,11 +316,39 @@ enum { MVK_MAX_SEGMENTS = 32, MVK_PASS_CBS = 2 * MVK_MAX_SEGMENTS };
 enum { MVK_END_BARRIER, MVK_END_WAIT, MVK_END_NOT_QUEUED, MVK_END_OTHER, MVK_END_NONE };
 struct mvk_kept; /* an image the batch keeps */
 bool mvk_batch_on(void);
+bool mvk_batch_wanted(void); /* this is WindowServer, whatever the switches say */
 void mvk_batch_hold(bool on); /* the batch's lock, around the steps of the thread that encodes */
 extern void (*mvk_batch_test_point)(
     void);                            /* tests: between a pass's last commands and its joining the batch */
 void mvk_batch_force(int on);         /* for the tests; -1: as the switch says */
 bool mvk_batch_flush(unsigned cause); /* runs what is pending */
+/* What is pending becomes the picture in flight: mvk_flight_run, on any thread, runs it. false: nothing is pending, or
+ * it cannot be handed over; nothing has changed then. */
+bool mvk_batch_hand_over(void);
+/* The CPU is about to read the buffer for a picture that has run: runs what still writes it */
+void mvk_batch_settle(uint32_t handle);
+
+/* --- mvk_flight.c --------------------------------------------------------- */
+struct mvk_job {
+    struct mvk_use *use;
+    VkCommandBuffer *cb;
+    struct mvk_job_pass {
+        struct mfrp_ticket *ticket;
+        struct mfrp_output output;
+    } *pass;
+    struct mvk_job_write {
+        VkBuffer buffer;
+        uint32_t surface;
+    } *wrote;       /* memory it writes */
+    VkBuffer *held; /* all it uses */
+    uint32_t uses, cbs, passes, writes, holds;
+    uint64_t number; /* mvk_lasting_next */
+};
+void mvk_job_free(struct mvk_job *j);              /* the arrays */
+void mvk_flight_hand_over(struct mvk_job *j);      /* takes it over; there is none in flight */
+void mvk_flight_run(void);                         /* on return there is none: run here, or by another thread */
+bool mvk_flight_has(const struct mfrp_ticket *t);  /* a pass of it has the ticket */
+bool mvk_flight_uses(const struct mvk_bo *bo, bool only_writes);
 /* A kernel joins the batch like a pass, between mvk_batch_begin and mvk_batch_end, with mvk_batch_hold around all of
  * it. Then, for each texture it wrote: */
 void mvk_batch_wrote(const struct mvk_bo *bo, uint64_t lo, uint64_t hi);

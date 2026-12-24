@@ -95,15 +95,20 @@ void mvk_lasting_touched(const struct mvk_bo *bo) {
 void mvk_lasting_drop(void) {
     end(VK_NULL_HANDLE, 0, 0, 0, true);
 }
-void mvk_lasting_collect(void) {
+uint64_t mvk_lasting_next(void) {
+    pthread_mutex_lock(&all.lock);
+    const uint64_t number = all.now++;
+    pthread_mutex_unlock(&all.lock);
+    return number;
+}
+void mvk_lasting_collect(uint64_t done) {
     if (!__atomic_load_n(&all.count, __ATOMIC_RELAXED)) return;
     struct lasting *old[MOST];
     unsigned n = 0;
     pthread_mutex_lock(&all.lock);
-    all.now++;
     for (unsigned i = 0; i < MOST; i++) {
         struct lasting *l = &all.e[i];
-        if (l->img.image && (l->gone || all.now - l->used > IDLE)) l->gone = true, old[n++] = l;
+        if (l->img.image && l->used <= done && (l->gone || all.now - l->used > IDLE)) l->gone = true, old[n++] = l;
     }
     pthread_mutex_unlock(&all.lock);
     for (unsigned i = 0; i < n; i++) {
