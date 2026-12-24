@@ -61,6 +61,8 @@ grep -q drmMalumBoSize "$MESA/src/freedreno/vulkan/tu_knl_drm_msm.cc" ||
     patch -s -d "$MESA" -p1 < "$HERE/0003-turnip-import-iosurfaces.patch"
 grep -q "starting over for each deleted block" "$MESA/src/freedreno/ir3/ir3_legalize.c" ||
     patch -s -d "$MESA" -p1 < "$HERE/0004-ir3-jumps-in-one-pass.patch"
+grep -q "What is never a number" "$MESA/src/compiler/nir/nir_search_helpers.h" ||
+    patch -s -d "$MESA" -p1 < "$REPO/malum-metal/mesa/patches/nan-clamp.patch"
     patch -s -d "$MESA" -p1 < "$HERE/0005-turnip-no-sync-payload-copy.patch"
 BUILD="$WORK/build"
 if [ ! -f "$BUILD/build.ninja" ]; then
