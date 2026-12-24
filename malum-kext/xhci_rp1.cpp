@@ -17,6 +17,8 @@
 #include "device_memory.hpp"
 #ifndef MALUM_Q8B
 #include "eth_rp1_macb.hpp"
+#else
+#include "mt7925_bt_usb.hpp"
 #endif
 #include "dwc3_quirks.hpp"
 #include "malum_platform.hpp"
@@ -657,6 +659,9 @@ void dispatch_hid_xfer_event_locked(XhciController &hc, const Trb &ev) noexcept 
             return;
         }
     }
+#ifdef MALUM_Q8B
+    bt_usb::transfer_event_locked(hc.idx, slot_id, ep_id, cc, ev.status & 0xFFFFFFu);
+#endif
 }
 
 bool usb_control_xfer(XhciController &hc, uint8_t slot_id, uint8_t bmReq, uint8_t bReq, uint16_t wVal,
@@ -1241,6 +1246,9 @@ void teardown_slot_locked(XhciController &hc, uint8_t slot_id, uint32_t depth = 
     }
 
     usb_stor::detach_slot(hc.idx, slot_id);
+#ifdef MALUM_Q8B
+    bt_usb::slot_gone_locked(hc.idx, slot_id, static_cast<bool>(done));
+#endif
     for (uint32_t i = 0; i < kMaxHidDevs; ++i) {
         HidDeviceCtx &h = g_usb->hid[i];
         if (h.active && h.hc_idx == hc.idx && h.slot_id == slot_id) {
@@ -1618,6 +1626,12 @@ void enumerate_device_locked(XhciController &hc, uint32_t port_idx, uint32_t spe
             }
         }
     }
+
+#ifdef MALUM_Q8B
+    bt_usb::offer_locked(
+        {hc.idx, slot_id, static_cast<uint8_t>(speed), static_cast<uint8_t>(port_idx), route_str, tt_word},
+        vid, pid, cfg, got);
+#endif
 
     const usb::BulkEndpoint &msc_in = walk.msc_in, &msc_out = walk.msc_out;
     if (msc_in.address != 0u && msc_out.address != 0u) {
@@ -2007,3 +2021,122 @@ void quiesce() noexcept {
 }
 
 } // namespace malum::xhci
+
+#ifdef MALUM_Q8B
+namespace malum::xhci::raw {
+
+bool alloc_page_locked(Page &page) noexcept {
+    DmaPage pg{};
+    if (!alloc_dma_page(pg)) return false;
+    page = {pg.md, pg.nc_va, pg.pa}; /* identity: the stream bypasses the SMMU */
+    return true;
+}
+void free_page_locked(Page &page) noexcept {
+    DmaPage pg{static_cast<IOBufferMemoryDescriptor *>(page.md), page.va, page.dma};
+    free_dma_page(pg);
+    page = {};
+}
+void lock(uint8_t hc) noexcept {
+    kpi_IOLockLock(g_usb->hc[hc].lock);
+}
+void unlock(uint8_t hc) noexcept {
+    kpi_IOLockUnlock(g_usb->hc[hc].lock);
+}
+bool online_locked(uint8_t hc) noexcept {
+    return g_usb->hc[hc].online;
+}
+
+bool configure_locked(const Device &dev, const Endpoint *ep, uint32_t count) noexcept {
+    XhciController &hc = g_usb->hc[dev.hc];
+    const uint32_t cs = hc.ctx_size;
+    mem_zero(hc.in_ctx.nc_va, 34u * cs);
+    auto *icc = reinterpret_cast<volatile uint32_t *>(hc.in_ctx.nc_va);
+    auto *slot = reinterpret_cast<volatile uint32_t *>(hc.in_ctx.nc_va + cs);
+    uint32_t add = 1u, max_dci = 1u;
+    for (uint32_t i = 0; i < count; ++i) {
+        const Endpoint &e = ep[i];
+        auto *c = reinterpret_cast<volatile uint32_t *>(hc.in_ctx.nc_va + (1u + e.dci) * cs);
+        c[0] = static_cast<uint32_t>(e.interval) << 16;
+        c[1] = (3u << 1) | (static_cast<uint32_t>(e.type) << 3) | (static_cast<uint32_t>(e.burst) << 8) |
+               (static_cast<uint32_t>(e.mps) << 16);
+        c[2] = static_cast<uint32_t>(e.ring_dma) | 1u;
+        c[3] = static_cast<uint32_t>(e.ring_dma >> 32);
+        /* average TRB length; an interrupt endpoint also gets its Max ESIT Payload */
+        c[4] = e.type == 7u ? e.mps | (static_cast<uint32_t>(e.mps) << 16) : 1024u;
+        add |= 1u << e.dci;
+        if (e.dci > max_dci) max_dci = e.dci;
+    }
+    icc[1] = add;
+    slot[0] = (max_dci << 27) | (static_cast<uint32_t>(dev.speed) << 20) | (dev.route & 0xFFFFFu);
+    slot[1] = (static_cast<uint32_t>(dev.root_port) + 1u) << 16;
+    slot[2] = dev.tt;
+    __asm__ volatile("dsb st" ::: "memory");
+    const uint64_t in_dma = to_rp1_dma(hc.in_ctx.pa);
+    Trb comp{};
+    return submit_cmd(hc, static_cast<uint32_t>(in_dma), static_cast<uint32_t>(in_dma >> 32), 0u,
+                      (kTrbConfigEp << 10) | (static_cast<uint32_t>(dev.slot) << 24), comp);
+}
+
+/* usb_control_xfer puts no ISP on its Data TRB, so its event is the Status TRB's and a short answer looks full.
+ * This driver must see the length (an empty answer means "no event yet"), so IN requests are built here. */
+static bool control_in(XhciController &hc, uint8_t slot, uint8_t type, uint8_t req, uint16_t value,
+                       uint16_t index, uint16_t len, uint8_t *data, uint32_t *got) noexcept {
+    if (!len || len > kHostPageSize) return false;
+    auto *ring = reinterpret_cast<Trb *>(hc.ep0_ring[slot].nc_va);
+    const uint64_t ring_dma = to_rp1_dma(hc.ep0_ring[slot].pa);
+    const uint64_t buf_dma = to_rp1_dma(hc.ctrl_buf.pa);
+    uint32_t &enq = hc.ep0_enq[slot];
+    uint8_t &pcs = hc.ep0_pcs[slot];
+    ring_push(ring, ring_dma, enq, pcs,
+              type | (static_cast<uint32_t>(req) << 8) | (static_cast<uint32_t>(value) << 16),
+              index | (static_cast<uint32_t>(len) << 16), 8u,
+              (kTrbSetup << 10) | (1u << 6) /* IDT */ | (3u << 16) /* IN data */);
+    const auto data_trb = static_cast<uint32_t>(ring_push(
+        ring, ring_dma, enq, pcs, static_cast<uint32_t>(buf_dma), static_cast<uint32_t>(buf_dma >> 32), len,
+        (kTrbData << 10) | (1u << 16) | (1u << 2) /* ISP */));
+    const auto status_trb = static_cast<uint32_t>(
+        ring_push(ring, ring_dma, enq, pcs, 0u, 0u, 0u, (kTrbStatus << 10) | (1u << 5) /* IOC */));
+    ring_db(hc, slot, 1u);
+
+    uint32_t left = 0u;
+    for (;;) {
+        Trb ev{};
+        if (!wait_event_type(hc, kTrbXferEvt, 300u, ev, slot, 1u)) {
+            Trb comp{}; /* take the transfer back, as usb_control_xfer does */
+            if (submit_cmd(hc, 0u, 0u, 0u,
+                           (usb::kTrbStopEp << 10) | (1u << 16) | (static_cast<uint32_t>(slot) << 24),
+                           comp) ||
+                comp.ctrl != 0u)
+                reset_halted_ep_locked(hc, slot, 1u, hc.ep0_ring[slot].pa, enq, pcs);
+            return false;
+        }
+        const uint32_t cc = (ev.status >> 24) & 0xFFu;
+        if (cc != usb::kCompSuccess && cc != usb::kCompShortPkt) {
+            reset_halted_ep_locked(hc, slot, 1u, hc.ep0_ring[slot].pa, enq, pcs);
+            return false;
+        }
+        if (ev.p0 == status_trb) break;
+        if (ev.p0 == data_trb) left = ev.status & 0xFFFFFFu;
+    }
+    __asm__ volatile("dsb ld" ::: "memory");
+    *got = left < len ? len - left : 0u;
+    mem_copy(data, hc.ctrl_buf.nc_va, *got);
+    return true;
+}
+
+bool control_locked(uint8_t hc, uint8_t slot, uint8_t type, uint8_t req, uint16_t value, uint16_t index,
+                    uint16_t len, uint8_t *data, uint32_t *got) noexcept {
+    if (type & 0x80u) return control_in(g_usb->hc[hc], slot, type, req, value, index, len, data, got);
+    return usb_control_xfer(g_usb->hc[hc], slot, type, req, value, index, len, data, got);
+}
+
+void queue_locked(uint8_t hc, uint8_t slot, uint8_t dci, Ring &ring, uint64_t buffer_dma,
+                  uint32_t len) noexcept {
+    ring_push(reinterpret_cast<Trb *>(ring.page.va), ring.page.dma, ring.enq, ring.pcs,
+              static_cast<uint32_t>(buffer_dma), static_cast<uint32_t>(buffer_dma >> 32), len,
+              (kTrbNormal << 10) | (1u << 5) /* IOC */ | (1u << 2) /* ISP */);
+    ring_db(g_usb->hc[hc], slot, dci);
+}
+
+} // namespace malum::xhci::raw
+#endif

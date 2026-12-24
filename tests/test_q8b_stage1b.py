@@ -83,6 +83,15 @@ def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.Devic
     return appledt.DeviceTree(bytes(out))
 
 
+def bt_image() -> bytes:
+    """An MT7925 patch image with one section of 300 bytes (layout: malum-kext/mt7925_bt_fw.hpp)."""
+    head = bytearray(32 + 64 + 64)
+    struct.pack_into("<I", head, 32 + 12, 1)
+    struct.pack_into("<I", head, 96 + 4, len(head))
+    struct.pack_into("<I", head, 96 + 16, 300)
+    return bytes(head) + bytes(range(100)) * 3
+
+
 def build(profile: str = "q8b", console: str = "relay", **kw):
     args = dict(mem_size=0xBC000000, tc_offset=0, tc_size=0x5000, random_seed=bytes(256))
     args.update(kw)
@@ -858,6 +867,64 @@ class TestBundleLayout(HarnessTestCase):
         for bad in ((b"", b"\x10" * 16), (b"\x01\x02\x03", b"\x10" * 16), (b"\0" * 8, b"\x10" * 15)):
             with self.assertRaises(ValueError):
                 self.bundle(gpu_fw=bad)
+
+    def test_bt_firmware_segment(self) -> None:
+        """--bt-fw, alone and beside --gpu-fw: a managed segment below topOfKernelData and its DT node."""
+        image = bt_image()
+        name = "BT_RAM_CODE_MT7925_1_1_hdr.bin"
+        sqe, gmu = bytes(range(256)) * 9, b"\x10" * 0x4100
+        for gpu in (None, (sqe, gmu)):
+            with self.subTest(gpu=gpu is not None):
+                blob = self.bundle(gpu_fw=gpu, bt_fw=(name, image), ramdisk=b"\x77" * 0x3000,
+                                   devicetree=lambda tc, ts, ro, rs, gf, **kw: build(mem_size=0x10000000, gpu_fw=gf,
+                                                                                     **kw))
+                self.assertEqual(self.validate(blob), "OK")
+                p = self.tmp / "btfw.bin"
+                p.write_bytes(blob)
+                out = self.run_harness("fixup", str(p), hex(PHYS), str(TIMEBASE), "0", "0", "0", "0", "0", "0")
+                self.assertFalse(out.startswith("ERR"), out)
+                lines = out.splitlines()
+                dt = appledt.DeviceTree(bytes.fromhex(lines[-1]))
+                pa, size = struct.unpack("<2Q", dt.get("/device-tree/chosen/malum-bt-fw", "reg"))
+                self.assertEqual(dt.get("/device-tree/chosen/malum-bt-fw", "file"), name.encode().ljust(64, b"\0"))
+                self.assertEqual(size, len(image))
+                off = pa - PHYS
+                self.assertEqual(off % 0x4000, 0)
+                managed = [s for s in self.segments(blob) if s[0] == qb.SEG_MANAGED]
+                by_load = {s[5]: i for i, s in enumerate(self.segments(blob)) if s[0] == qb.SEG_MANAGED}
+                self.assertEqual(bytes.fromhex(lines[by_load[off]])[:len(image)], image)
+                for s in managed:  # nothing overlaps it
+                    self.assertTrue(s[5] == off or s[5] + s[4] <= off or s[5] >= off + size, hex(s[5]))
+                top = struct.unpack_from("<Q", bytes.fromhex(lines[2]), 32)[0] - PHYS
+                self.assertLessEqual(off + size, top)
+                if gpu:
+                    reg = struct.unpack("<4Q", dt.get("/device-tree/chosen/malum-gpu-fw", "reg"))
+                    self.assertLessEqual(reg[2] + reg[3], pa)
+
+    def test_without_bt_firmware_nothing_changes(self) -> None:
+        sqe, gmu = b"\x01" * 16, b"\x02" * 32
+        dt = lambda tc, ts, ro, rs, gf: build(mem_size=0x10000000, gpu_fw=gf)  # noqa: E731
+        with_none = self.bundle(gpu_fw=(sqe, gmu), devicetree=dt, bt_fw=None)
+        self.assertEqual(with_none, self.bundle(gpu_fw=(sqe, gmu), devicetree=dt))
+        self.assertNotIn(b"malum-bt-fw", with_none)
+
+    def test_bt_firmware_is_checked(self) -> None:
+        good = bt_image()
+        for name, image in (("BT_RAM_CODE_MT7925_1_1_hdr.bin", good[:-1]),  # a section is cut
+                            ("BT_RAM_CODE_MT7925_1_1_hdr.bin", good[:80]),
+                            ("BT_RAM_CODE_MT7925_1_1_hdr.bin", bytes(96)),  # no sections
+                            ("BT_RAM_CODE_MT7925_1_1_hdr.bin", good + bytes(4 << 20)),
+                            ("mt7925.bin", good)):
+            with self.assertRaises(ValueError, msg=f"{name} {len(image)}"):
+                self.bundle(bt_fw=(name, image))
+
+    def test_read_bt_fw(self) -> None:
+        import make_bundle
+        p = self.tmp / "BT_RAM_CODE_MT7925_1_1_hdr.bin"
+        p.write_bytes(bt_image())
+        self.assertEqual(make_bundle.read_bt_fw(p), (p.name, bt_image()))
+        with self.assertRaises(SystemExit):
+            make_bundle.read_bt_fw(self.tmp / "absent.bin")
 
     def nvme_reg(self, bar0: str, size: str) -> tuple[int, int]:
         p = self.tmp / "nvme.bin"
