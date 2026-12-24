@@ -188,6 +188,7 @@ static efi_status read_file(efi_file *root, const char16 *name, uint8_t **data, 
 
 /* \malum\trial.bin is started once: it is deleted before it runs, so that a build that hangs or resets the board
  * leaves the next start to bundle.bin. If it cannot be deleted it is not started. */
+static int g_trial; /* this start took trial.bin */
 static efi_status read_bundle(efi_file *root, uint8_t **data, uint64_t *size) {
     static const char16 kTrial[] = u"\\malum\\trial.bin";
     efi_file *f;
@@ -196,6 +197,7 @@ static efi_status read_bundle(efi_file *root, uint8_t **data, uint64_t *size) {
             f->delete_file(f);
         if (root->open(root, &f, kTrial, EFI_FILE_MODE_READ, 0) == EFI_NOT_FOUND) {
             out("[Q8B] trial bundle: started this once, then bundle.bin again\n");
+            g_trial = 1;
             return EFI_SUCCESS;
         }
         out("[Q8B] trial bundle: could not be deleted, not started\n");
@@ -756,6 +758,9 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     uint8_t *drv;
     uint64_t drv_size;
     efi_status drv_st = read_file(root, u"\\malum\\qebspilaa64.efi", &drv, &drv_size);
+    /* the same driver under this name runs with a trial bundle only: if the DSPs hang the board, the next start is
+     * without them */
+    if (drv_st == EFI_NOT_FOUND && g_trial) drv_st = read_file(root, u"\\malum\\trial-dsp.efi", &drv, &drv_size);
     if (drv_st == EFI_NOT_FOUND) out("[Q8B] G1a skipped: no \\malum\\qebspilaa64.efi, the DSPs stay off\n");
     else if (drv_st) out_status("reading \\malum\\qebspilaa64.efi", drv_st);
     else {

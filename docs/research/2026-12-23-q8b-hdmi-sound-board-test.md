@@ -57,4 +57,6 @@ After step 4: `system_profiler SPAudioDataType` lists the device, `afplay /Syste
 - The DSP plays (`ready for macOS`) and the TV is silent: the DisplayPort half; send the `dp2` line.
 - `failed` with a DSP step name: the graph; the Linux capture (`2026-12-22-q8b-golden-capture.md`) shows the full one.
 
-If step 2 does not get past ExitBootServices, remove `malum\qebspilaa64.efi`: the board then starts as before.
+If step 2 does not get past ExitBootServices, remove `malum\qebspilaa64.efi`: the board then starts as before. On a
+volume with a `trial.bin`, name the driver `malum\trial-dsp.efi` instead: it then runs with the trial bundle only, and
+the next start is without it.
