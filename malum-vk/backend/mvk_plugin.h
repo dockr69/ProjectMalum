@@ -15,6 +15,7 @@ bool mvk_plugin_batching(void);
 bool mvk_plugin_create(uint64_t size, uint32_t *handle, uint64_t *address);
 bool mvk_plugin_import(uint32_t surface, uint32_t *handle, uint64_t *address, uint64_t *size);
 void mvk_plugin_release(uint32_t handle);
+void mvk_plugin_texture(uint32_t handle); /* made for a texture alone; the CPU waits before it writes there */
 /* Where the CPU sees it, for as long as the buffer lives; NULL: no such buffer */
 void *mvk_plugin_map(uint32_t handle, uint64_t *size);
 void mvk_plugin_sync(uint32_t handle);

@@ -94,6 +94,7 @@ struct mvk_stats {
     uint64_t clears, clear_ns, cleared, presents, present_ns, read_ns, write_ns, written;
     uint64_t pools; /* command and descriptor pools made: each is GPU memory of its own */
     uint64_t imports; /* IOSurfaces mapped for the GPU */
+    uint64_t stale; /* kept images whose memory had changed unannounced */
     uint64_t memories; /* made for images, none that was kept fitted */
     /* mvk_batch.c: passes that joined a batch, why batches were submitted, and the copies that keeping images saved */
     uint64_t batched, ended[4], kept_in, kept_out, kept_textures;
@@ -128,8 +129,10 @@ struct mvk_bo {
     void *
         surface; /* the IOSurface it is the memory of; its CPU caches are cleaned around every job (mvk_run) */
     uint32_t id; /* the surface's: two imports of one surface are two buffers with one memory */
+    bool texture; /* mvk_bo_texture */
 };
 uint32_t mvk_bo_create(uint64_t size);
+void mvk_bo_texture(uint32_t handle); /* it was made for a texture alone, and nobody else has a pointer into it */
 void mvk_bo_release(uint32_t handle); /* the memory stays until the passes that use it have run */
 bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo); /* false: no such buffer */
 uint32_t mvk_bo_import(uint32_t surface); /* the IOSurface with this id; released like any buffer */
@@ -242,6 +245,18 @@ const struct mvk_format *mvk_format(uint32_t mtl); /* NULL: not supported */
 VkFormat mvk_linear(VkFormat f);                   /* the format of the same bits that is not sRGB */
 /* 'wants': the shader input is a float, an unsigned or a signed integer */
 VkFormat mvk_vertex_format(uint32_t mtl, unsigned wants);
+
+/* --- mvk_lasting.c -------------------------------------------------------- */
+struct mvk_image;
+/* Batched passes only sample these: large textures' images that outlive a submission, until their memory is written. */
+struct mvk_image *mvk_lasting_find(const struct mfcs_texture *t, const struct mvk_bo *bo);
+/* Takes the image and its memory out of 'o'. false: not such a texture, or no room */
+bool mvk_lasting_keep(const struct mvk_image *img, struct mvk_object *o, const struct mvk_bo *bo, uint64_t lo,
+                      uint64_t hi);
+void mvk_lasting_written(VkBuffer buffer, uint64_t lo, uint64_t hi);
+void mvk_lasting_touched(const struct mvk_bo *bo); /* perhaps written, by whomever */
+void mvk_lasting_drop(void);                       /* all of them: a job failed */
+void mvk_lasting_collect(void); /* every job has run and no pass is open: destroys what is not used any more */
 
 /* --- mvk_texture.c ------------------------------------------------------- */
 /* The images a pass has made so far, by the memory they copy */

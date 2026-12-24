@@ -601,6 +601,7 @@ unsigned checks(void) {
     checks_batch();
     checks_frame();
     checks_direct();
+    checks_lasting();
     checks_screen();
     switch_file();
     copied();

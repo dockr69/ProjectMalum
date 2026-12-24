@@ -329,6 +329,11 @@ bool mvk_bo_get(uint32_t handle, struct mvk_bo *bo) {
     pthread_mutex_unlock(&gpu.lock);
     return ok;
 }
+void mvk_bo_texture(uint32_t handle) {
+    pthread_mutex_lock(&gpu.lock);
+    if (handle && handle <= table_size && table[handle - 1]) table[handle - 1]->bo.texture = true;
+    pthread_mutex_unlock(&gpu.lock);
+}
 void mvk_bo_release(uint32_t handle) {
     struct mvk_shared *s = NULL;
     pthread_mutex_lock(&gpu.lock);
@@ -512,6 +517,7 @@ bool mvk_use_memory(struct mvk_use *u, uint32_t handle, struct mvk_bo *bo) {
     return handle && hold(u, handle, 0, bo, false);
 }
 void mvk_use_range(struct mvk_use *u, VkBuffer buffer, uint64_t lo, uint64_t hi, bool written) {
+    if (written) mvk_lasting_written(buffer, lo, hi);
     for (struct mvk_hold *h = u->holds; h; h = h->next) {
         if (h->s->bo.buffer != buffer) continue;
         if (hi > h->s->bo.size) hi = h->s->bo.size;
@@ -529,7 +535,9 @@ bool mvk_use_holds(const struct mvk_use *u, uint32_t handle) {
     return s && h;
 }
 bool mvk_use_address(struct mvk_use *u, uint64_t address, struct mvk_bo *bo) {
-    return hold(u, 0, address, bo, true);
+    if (!hold(u, 0, address, bo, true)) return false;
+    mvk_lasting_touched(bo); /* a texture's memory as a buffer */
+    return true;
 }
 VkCommandBuffer mvk_use_commands(struct mvk_use *u) {
     const VkCommandBuffer cb = mvk_commands_next(u->commands);

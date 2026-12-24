@@ -23,6 +23,9 @@ bool mvk_plugin_import(uint32_t surface, uint32_t *handle, uint64_t *address, ui
     *size = bo.size;
     return true;
 }
+void mvk_plugin_texture(uint32_t handle) {
+    mvk_bo_texture(handle);
+}
 void mvk_plugin_release(uint32_t handle) {
     mvk_bo_release(handle);
 }

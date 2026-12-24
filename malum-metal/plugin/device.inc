@@ -730,6 +730,9 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
         if (rv_create_bo(gDev.conn, bytes, out3)) {
             tex->_boHandle = (uint32_t)out3[0];
             tex->_gpuVa = (mf_gpu_va)out3[1];
+#ifdef MALUM_GPU_VULKAN
+            mvk_plugin_texture(tex->_boHandle);
+#endif
             mach_vm_address_t addr = 0;
             mach_vm_size_t sz = 0;
             if (rv_gpu_bo_map(gDev.conn, tex->_boHandle, &addr, &sz) == KERN_SUCCESS && addr) {

@@ -264,6 +264,11 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
             MVK_COUNT(kept_textures, (uint64_t)kept->t.pitch * kept->t.height);
             return kept;
         }
+        kept = mvk_lasting_find(t, &bo);
+        if (kept) {
+            MVK_COUNT(kept_textures, hi - lo);
+            return kept;
+        }
     }
     const uint32_t layers = is_3d(t) ? 1 : at_least_one(t->layers);
     const bool cube = t->kind == MFCS_TEX_CUBE || t->kind == MFCS_TEX_CUBE_ARRAY;
@@ -311,7 +316,15 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
         else
             MVK_COUNT(texture_in, n);
     }
-    if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) mvk_batch_keep_texture(i, &bo, lo, hi);
+    if (list->batched && usage == VK_IMAGE_USAGE_SAMPLED_BIT) {
+        if (hi - lo >= 1u << 20 && mvk_passlog()) {
+            char line[160];
+            snprintf(line, sizeof line, "texture %ux%u fmt %u read: %.1f MB of %s memory", t->width, t->height,
+                     t->pixel_format, (double)(hi - lo) / 1e6, bo.surface ? "a surface's" : bo.texture ? "its own" : "other");
+            mvk_log(line);
+        }
+        if (!mvk_lasting_keep(i, o, &bo, lo, hi)) mvk_batch_keep_texture(i, &bo, lo, hi);
+    }
     return i;
 memory:
     free(i);

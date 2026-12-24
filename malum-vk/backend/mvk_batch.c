@@ -184,6 +184,7 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
         }
         if (ok && then) then(arg);
         if (!ok) {
+            mvk_lasting_drop(); /* what was to fill them has not run */
             fprintf(stderr, "[malum:vk] a batch of %u passes failed: %s\n", batch.count, why);
             for (uint32_t i = 0; i < batch.count; i++)
                 if (finishing && batch.pending[i].ticket == finishing) finishing->failed = 1;
@@ -204,6 +205,7 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
             mvk_use_end(&batch.done[i]);
         batch.ndone = 0;
         drop_images();
+        mvk_lasting_collect();
     } else
         /* the CPU may write now: textures are read again, targets of the open pass are loaded again */
         for (unsigned i = 0; i < IMAGES; i++) {
@@ -242,7 +244,10 @@ void mvk_batch_wait_writes(uint32_t handle, void *asker) {
     lock();
     struct mvk_bo bo;
     asked_from = asker;
-    if (handle && mvk_bo_get(handle, &bo) && written(&bo)) submit(MVK_END_WAIT, NULL, NULL);
+    if (handle && mvk_bo_get(handle, &bo)) {
+        if (written(&bo)) submit(MVK_END_WAIT, NULL, NULL);
+        mvk_lasting_touched(&bo);
+    }
     asked_from = NULL;
     unlock();
 }
@@ -255,6 +260,7 @@ void mvk_batch_wait(uint32_t handle, void *asker) {
     for (uint32_t i = 0; !used && i < batch.count; i++)
         used = mvk_use_holds(&batch.pending[i].use, handle);
     if (used) submit(MVK_END_WAIT, NULL, NULL);
+    if (handle && mvk_bo_get(handle, &bo)) mvk_lasting_touched(&bo);
     asked_from = NULL;
     unlock();
 }
@@ -335,6 +341,7 @@ struct mvk_image *mvk_kept_image(struct mvk_kept *k) {
 }
 /* Textures of memory that is drawn over are old from here on. */
 static void outdate(const struct mvk_kept *target) {
+    mvk_lasting_written(target->img.buffer, target->lo, target->hi);
     for (unsigned i = 0; i < IMAGES; i++) {
         struct mvk_kept *k = &batch.image[i];
         if (k->live && !k->target &&
@@ -493,6 +500,7 @@ void mvk_batch_abort(void) {
     lock();
     batch.open = 0;
     batch.current = NULL;
+    mvk_lasting_drop();
     for (unsigned i = 0; i < IMAGES; i++) {
         memset(batch.image[i].open_dirty, 0, sizeof batch.image[i].open_dirty);
         batch.image[i].open = false;
