@@ -14,6 +14,7 @@
 #include "efi_out.h"
 #include "efi_gop.h"
 #include "efi_pci.h"
+#include "efi_reserve.h"
 #include "efi_rproc.h"
 #include "q8b_abi.h"
 #include "q8b_gunyah.h"
@@ -709,23 +710,20 @@ static void install_dsp_dtb(efi_file *root) {
     out(")\n");
 }
 
-/* Memory for the audio DSP's samples, below 4 GiB and outside XNU's range. Before the stub takes any page it likes.
- * Not written here: the kernel cleans the caches over it before the DSP hears of it. 0: no sound, the boot goes on. */
-static uint64_t reserve_audio_buffer(size_t n, uint64_t managed, uint64_t managed_size) {
-    const struct mq8b_region taken = {.start = managed, .size = managed_size};
-    n = mq8b_subtract_regions(g_regions, n, MAX_REGIONS, &taken, 1);
-    const uint64_t want = n == (size_t)-1 ? 0 : mq8b_place_below(g_regions, n, MQ8B_AUDIO_BUF_BYTES, MQ8B_XNU_PAGE,
-                                                                 1ULL << 32);
-    uint64_t got = want;
-    if (!want || g_bs->allocate_pages(EFI_ALLOCATE_ADDRESS, EFI_LOADER_DATA, MQ8B_AUDIO_BUF_BYTES >> 12, &got) ||
-        got != want) {
-        out("[Q8B] HDMI audio: no buffer below 4 GiB, there will be no sound\n");
+/* Memory below 4 GiB for a device, outside XNU's range and the earlier reservations (efi_reserve.c), with one line
+ * either way. Not written here: the kernel cleans the caches over it first. 0: none, the boot goes on without. */
+static uint64_t reserve_low(size_t *n, const struct mq8b_runtime *rt, uint64_t managed_size, uint64_t bytes,
+                            const char *what, const char *none) {
+    const struct mq8b_region managed = {.start = rt->phys_base, .size = managed_size};
+    const uint64_t at = mq8b_reserve_below_4g(g_regions, n, MAX_REGIONS, managed, bytes);
+    if (!at) {
+        out(none);
         return 0;
     }
-    out("[Q8B] HDMI audio buffer ");
-    out_hex(got);
+    out(what);
+    out_hex(at);
     out("\n");
-    return got;
+    return at;
 }
 
 static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, uint64_t bundle_size,
@@ -795,7 +793,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     uint32_t audio_seg;
     uint64_t audio_off;
     if (mq8b_fixup_find(bundle, MQ8B_FIX_AUDIO_BUF, &audio_seg, &audio_off))
-        rt.audio_buf = reserve_audio_buffer(n, rt.phys_base, h.mem_size);
+        rt.audio_buf = reserve_low(&n, &rt, h.mem_size, MQ8B_AUDIO_BUF_BYTES, "[Q8B] HDMI audio buffer ",
+                                   "[Q8B] HDMI audio: no buffer below 4 GiB, there will be no sound\n");
 
     uint8_t *seg_dest[MQ8B_MAX_SEGMENTS];
     uint64_t stub_pa = 0, stub_bytes = 0, handoff_pa = 0;
@@ -839,8 +838,10 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     uint32_t wifi_seg; /* only a bundle with the Wi-Fi probe makes the loader touch the card */
     uint64_t wifi_off;
     if (mq8b_fixup_find(bundle, MQ8B_FIX_WIFI_BAR0, &wifi_seg, &wifi_off))
-        g10_wifi_inventory(&rt.wifi_bar0, &rt.wifi_bar0_size,
-                           mq8b_fixup_find(bundle, MQ8B_FIX_WIFI_DMA, &audio_seg, &audio_off) ? &rt.wifi_dma : 0);
+        g10_wifi_inventory(&rt.wifi_bar0, &rt.wifi_bar0_size);
+    if (rt.wifi_bar0 && mq8b_fixup_find(bundle, MQ8B_FIX_WIFI_DMA, &wifi_seg, &wifi_off))
+        rt.wifi_dma = reserve_low(&n, &rt, h.mem_size, MQ8B_WIFI_DMA_BYTES, "[Q8B] G10 Wi-Fi DMA memory ",
+                                  "[Q8B] G10 Wi-Fi: no DMA memory below 4 GiB, the probe stops before DMA\n");
     uint64_t apps_smmu = 0;
     usb_gadget_route(h.usb_sid, &apps_smmu, &rt.usb_dma);
     err = mq8b_apply_fixups(bundle, seg_dest, &rt);

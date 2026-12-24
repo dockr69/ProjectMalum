@@ -143,6 +143,21 @@ class TestAbi(HarnessTestCase):
         out = self.run_harness("wifi", "0x420000000", "0x200000", "0xc8600000")
         self.assertEqual([int(v, 16) for v in out.split()], [0xc8600000, 0x420000000, 0x200000])
 
+    def test_dma_memory_comes_from_the_filtered_regions(self) -> None:
+        """efi_reserve.c: not from /reserved-memory, XNU's memory or an earlier reservation; 0 without room."""
+        loader = Path(__file__).resolve().parent.parent / "malum-xlate/q8b"
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "efi_reserve_driver"
+            subprocess.run([shutil.which("clang") or "cc", "-std=c11", "-Wall", "-Wextra", "-Werror",
+                            "-fsanitize=address,undefined", "-I", loader, Path(__file__).parent / "efi_reserve_driver.c",
+                            loader / "efi_reserve.c", loader / "q8b_layout.c", "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        source = (loader / "efi_loader.c").read_text()
+        order = [source.index(s) for s in ('out("[Q8B] G5 PASS managed range ")', "MQ8B_AUDIO_BUF_BYTES,",
+                                           "MQ8B_WIFI_DMA_BYTES,")]
+        self.assertEqual(order, sorted(order))
+
     def test_eth_functions_reach_their_fixups(self) -> None:
         """G10 Ethernet: each TC956x function's BARs go to its own four fixup kinds; a function UEFI did not
         enumerate gives zeros (the kext then creates no instance for it)."""

@@ -228,7 +228,10 @@ void bring_up(int mode, mt::Io io) noexcept {
     step("stop WFDMA and bus mastering");
     (void)stage("WFDMA stop", mt::dma_stop(io));
     g_config.wr32(pcie::kCommand, (card | kIntxDisable) & ~pcie::kBusMaster);
+    const uint32_t after = g_config.rd32(pcie::kCommand); /* the read also pushes what the card had posted */
     g_root.wr32(pcie::kCommand, root);
+    klog("[Q8B-WIFI] card command 0x%04x: bus mastering %s; root port back to 0x%04x\n", after & 0xffffu,
+         after & pcie::kBusMaster ? "STILL ON" : "off", g_root.rd32(pcie::kCommand) & 0xffffu);
 }
 
 void probe(int mode) noexcept {
