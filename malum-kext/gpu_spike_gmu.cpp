@@ -126,6 +126,13 @@ int send(State &s, uint32_t *hfi, const gmu::Msg &m) {
 
 } // namespace
 
+int handoff_clock(void *ctx, bool low) noexcept {
+    State &s = *static_cast<State *>(ctx);
+    uint32_t *hfi = reinterpret_cast<uint32_t *>(gmu_cpu(s, gmu::kHfiTable, gmu::kHfiWords * 4));
+    if (!hfi || s.smmu_down) return kInval;
+    return send(s, hfi, low ? gmu::kVoteIdle : gmu::kVote) == gmu::kOk ? kOk : kIo;
+}
+
 int step_gmu(State &s) noexcept {
     const Env &e = s.e;
     if (int rc = back_ranges(s); rc != kOk) return rc;

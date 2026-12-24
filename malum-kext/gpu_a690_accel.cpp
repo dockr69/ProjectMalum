@@ -1,4 +1,5 @@
 #include "gpu_a690_accel.hpp"
+#include "gpu_a690_clock.hpp"
 
 #include "placement_new.hpp"
 
@@ -216,7 +217,30 @@ void *obj_alloc(void *, size_t n) noexcept {
 }
 void obj_free(void *, void *p, size_t n) noexcept { kpi_IOFreeData(p, n); }
 
-void q_kick(void *, uint32_t wptr) noexcept { g_h.kick(g_h.ctx, wptr); }
+bool g_reset_failed; /* a GPU reset did not bring the GPU back: it stays stopped until a reboot */
+GpuClock g_clock;
+
+void clock_to(bool low) noexcept {
+    const int rc = g_h.clock(g_h.ctx, low);
+    g_clock.voted(low, rc == 0);
+    if (rc != 0) klog("[Q8B-GPU] the GMU did not take the %s clock (err %d): it stays as it is\n", low ? "idle" : "full", rc);
+}
+
+/* Every submission comes through here with the lock held: full clock first. */
+void q_kick(void *, uint32_t wptr) noexcept {
+    if (g_clock.need_full()) clock_to(false);
+    g_h.kick(g_h.ctx, wptr);
+}
+
+void clock_thread(void *) noexcept {
+    for (;;) {
+        kpi_IOSleep(GpuClock::kPollMs);
+        kpi_IOLockLock(g_lock);
+        const bool idle = !g_queue->dead() && !g_reset_failed && g_queue->idle();
+        if (g_clock.poll(idle, g_queue->completed())) clock_to(true);
+        kpi_IOLockUnlock(g_lock);
+    }
+}
 uint64_t q_now(void *) noexcept { return now_usec(); }
 void q_delay(void *, uint32_t us) noexcept { kpi_IODelay(us); }
 int q_set_ttbr0(void *, uint64_t table) noexcept { return g_h.set_ttbr0(g_h.ctx, table); }
@@ -226,7 +250,6 @@ bool g_cp_switch;    /* the CP switches tables (the SCM aperture was granted) */
  * crash-dump mode, so a hung GPU is reported and left alone, submissions stay stopped until a reboot. */
 bool g_reset_wanted;
 bool g_root_only; /* boot-arg malum_gpu_root=1: only root may open the GPU, for tests without WindowServer */
-bool g_reset_failed; /* a GPU reset did not bring the GPU back: it stays stopped until a reboot */
 bool scm_gpu_aperture() noexcept;
 
 /* With the lock held, after a declared hang: the GPU reset (a690svc reset_begin/reset_done around the spike's
@@ -246,6 +269,7 @@ void try_reset() noexcept {
         return;
     }
     g_svc->reset_done();
+    g_clock.restarted();
     klog("[Q8B-GPU] GPU reset done: submissions resumed from fence %u\n", keep + 1u);
 }
 
@@ -553,6 +577,10 @@ bool start(const gpu_spike::Handoff &h) noexcept {
     __atomic_store_n(&g_ready, true, __ATOMIC_RELEASE);
     kpi_IOService_registerService(svc, 0u);
     klog("[Q8B-GPU] MalumA690Accelerator registered (P3 service, ABI 1)\n");
+    int idle_clock = 1;
+    (void)kpi_PE_parse_boot_argn("malum_gpu_idle", &idle_clock, sizeof(idle_clock));
+    if (idle_clock != 0 && g_h.clock && kpi_IOCreateThread(clock_thread, nullptr) != nullptr)
+        klog("[Q8B-GPU] 270 MHz after %u ms without work\n", GpuClock::kPollMs * GpuClock::kIdlePolls);
     return true;
 }
 

@@ -19,7 +19,7 @@ int ring_err(int rc) noexcept {
 int Queue::cpu_switch(uint64_t table) noexcept {
     /* never waits here: the caller holds the service lock, and one client's long work must not stall the
      * others' calls; a caller that gets kAgain waits for its own fence outside the lock and retries */
-    if (!(gpu_ring::fence_passed(*fence_, last_) && ring_.idle())) return kAgain;
+    if (!idle()) return kAgain;
     if (env_.set_ttbr0(env_.ctx, table) != 0) return kIo;
     current_ = table;
     return kOk;

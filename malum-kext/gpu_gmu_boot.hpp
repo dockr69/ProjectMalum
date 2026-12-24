@@ -56,6 +56,7 @@ inline constexpr size_t kInitMsgs = 4;
 extern const Msg kInit[kInitMsgs];
 extern const Write kAfterInit[2];
 extern const Msg kVote; /* ack type 1, GX level 8 (690 MHz), bandwidth 0 */
+extern const Msg kVoteIdle; /* the same for level 1, 270 MHz: the lowest that keeps GX on */
 extern const Write kScache[2];
 
 /* This firmware's GPU OOB: bit 30 requests, bit 31 is granted and releases (a6xx_gmu.xml's 18/26 do not apply). */

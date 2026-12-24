@@ -822,6 +822,9 @@ bool recovery_after_hang() {
     CHECK(g.dma.size() == dmas && smrs == 4 && valid_smrs() == 4); /* the same memory, the same stream matches */
     CHECK(reg(Win::Smmu, 0x800 + 4) == (0x80000000u | 0x7u));    /* the firmware's left alone */
     CHECK(*g_h.fence == keep && bank0_ttbr0() == g_h.user_table);
+    /* the clock votes: one message each, also with the restarted GMU */
+    const uint32_t msgs = g.hfi_msgs;
+    CHECK(g_h.clock(g_h.ctx, true) == kOk && g_h.clock(g_h.ctx, false) == kOk && g.hfi_msgs == msgs + 2);
     /* R1: the reset line released after its 100 us, GX down and clamped before CX (gdsc.c: "GX be powered down
      * before the CX"), and undone once CX is back (a6xx_gmu_resume's gxpd get) */
     const char *order[] = {"sqe_halt",    "cm3_reset", "gbif_halt",   "sw_reset", "sw_reset_clear", "rsc_off",

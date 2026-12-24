@@ -43,6 +43,7 @@ constexpr Words<58> kPerf = make_perf();
 constexpr Words<159> kBw = make_bw();
 constexpr uint32_t kCoreFwStart[1] = {0}; /* handle 0 */
 constexpr uint32_t kVoteWords[3] = {1, 8, 0};
+constexpr uint32_t kVoteIdleWords[3] = {1, 1, 0};
 
 } // namespace
 
@@ -85,6 +86,7 @@ const Msg kInit[kInitMsgs] = {
 const Write kAfterInit[2] = {gmu(0x1f991, 0xffffffff) /* GMU2HOST_INTR_CLR */,
                              gmu(0x1f993, 0xff7fffff) /* GMU2HOST_INTR_MASK: CM3 fault only */};
 const Msg kVote = {30, kVoteWords, 3};
+const Msg kVoteIdle = {30, kVoteIdleWords, 3};
 const Write kScache[2] = {gpu(0x3c01, 0x00003100), gpu(0x3c02, 0x00c6318c)};
 
 } // namespace malum::gmu

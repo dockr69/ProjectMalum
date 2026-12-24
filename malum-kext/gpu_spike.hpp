@@ -80,6 +80,9 @@ struct Handoff {
     /* After a declared hang, before anything is stopped: logs the fence, the ring and IB pointers, the CP's and
      * RBBM's error registers and the SMMU banks' faults. Reads only; GPU registers only with GX on. */
     void (*report)(void *ctx);
+    /* GX clock: 270 MHz (low) or 690 MHz, by the vote message Linux's devfreq sends while the GPU runs. kOk once the
+     * GMU acknowledged it (about 0.1 ms; bounded at 1 s). */
+    int (*clock)(void *ctx, bool low);
 };
 
 /* `out`, when given, is filled only by a run with req.last_step == 9 that passed it: later steps leave

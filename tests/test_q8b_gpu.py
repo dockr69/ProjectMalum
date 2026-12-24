@@ -280,6 +280,21 @@ class TestDdrVote(unittest.TestCase):
                         "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "q8b_ddr_vote.cpp"], check=True)
 
 
+class TestGpuClock(unittest.TestCase):
+    """The GX clock while there is no work (gpu_a690_clock)."""
+
+    def test_scenarios(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "gpu_clock"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", KEXT,
+                            TESTS / "gpu_a690_clock_driver.cpp", "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 class TestGpuSpike(unittest.TestCase):
     """P2 spike orchestration (gpu_spike): gates, firmware checks, step order, bounded failures."""
 
