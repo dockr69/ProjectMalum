@@ -14,6 +14,7 @@ struct Card {
     uint8_t encap = 1;
     uint16_t refuse = 0;
     bool no_scan_done = false;
+    Bytes by_mcu; /* a frame the firmware hands over between its events */
     Bytes air[4][4]; /* per band: what a scan of it receives */
 
     Card() {
@@ -35,6 +36,7 @@ struct Card {
         const uint8_t band = scan_band(p);
         for (const Bytes &b : air[band])
             if (!b.empty()) CHECK(f.receive(kRxqData, b));
+        if (!by_mcu.empty()) CHECK(f.receive(kRxqMcu, by_mcu));
         if (!no_scan_done) {
             Bytes done(kEventHeader + 4, 0);
             done[kEventEid] = kEventScanDone;
@@ -108,6 +110,10 @@ int main(int argc, char **argv) {
         const Bytes &dev = c.uni[1].second, &bss = c.uni[2].second;
         CHECK(dev.size() == 16 && dev[8] == 1 && !memcmp(&dev[10], mac, 6));
         CHECK(bss.size() == 36 && bss[8] == 1 && bss[12] == 1 && bss[14] == 1 /* INFRA_STA 0x10001 */);
+        CHECK(rx_filter(d) == Err::kOk && c.uni.size() == 4 && c.uni[3].first == kUniBandConfig);
+        const Bytes &filter = c.uni[3].second;
+        CHECK(filter.size() == 72 && filter[4] == 0x0c && filter[6] == 68 && filter[8] == 0 /* the flags count */);
+        CHECK(filter[12] == 0 && filter[15] == 0x80 /* on; nothing for other stations */ && filter[20] == 0);
         c.refuse = kUniBssInfo;
         CHECK(add_interface(d, mac) == Err::kMcuRefused);
     } else if (s == "clc") {
@@ -170,6 +176,15 @@ int main(int argc, char **argv) {
         CHECK(ssid && len == 364 && ssid[1] == 0);
         const uint8_t *chan = Card::tlv(p, 12, len);
         CHECK(chan && len == 132 && chan[0] == 4 && chan[1] == 13 && chan[4] == 1 && chan[5] == 1);
+        CHECK(st.unreadable == 0);
+        CHECK((req[4] | req[5] << 8) == 120 && (req[6] | req[7] << 8) == 120 && (req[8] | req[9] << 8) == 13 * 120);
+        c.by_mcu = rx_buffer(beacon(4, "by-mcu", 9, false), 9, -50);
+        c.by_mcu[2] = 1, c.by_mcu[3] = 7 << 3; /* event, flag 1 */
+        const uint32_t known = t.count;
+        CHECK(scan(d, 1, t, st) == Err::kOk && st.by_mcu == 1 && st.unreadable == 0 && t.count == known + 1);
+        c.by_mcu.clear();
+        c.air[1][3] = Bytes(40, 0); /* no frame of any kind */
+        CHECK(scan(d, 1, t, st) == Err::kOk && st.unreadable == 1);
         /* the rings keep going over many scans: descriptors are handed back */
         for (int i = 0; i < 40; ++i) CHECK(scan(d, 1, t, st) == Err::kOk);
         c.no_scan_done = true;

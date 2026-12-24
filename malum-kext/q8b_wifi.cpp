@@ -54,7 +54,8 @@ bool bring_up(mt::Io &io) noexcept {
     klog("[Q8B-WIFI] MAC vendor %02x:%02x:%02x, %u streams, 5 GHz %u, 6 GHz %u, HE %u, EHT %u\n", g_cap.mac[0],
          g_cap.mac[1], g_cap.mac[2], g_cap.nss, g_cap.has_5ghz, g_cap.has_6ghz, g_cap.he, g_cap.eht);
     if (!hw::stage("radio setup", mt::radio_setup(g_dev)) ||
-        !hw::stage("interface", mt::add_interface(g_dev, g_cap.mac)))
+        !hw::stage("interface", mt::add_interface(g_dev, g_cap.mac)) ||
+        !hw::stage("receive filter", mt::rx_filter(g_dev)))
         return false;
     uint32_t rules = 0;
     const mt::Err clc = mt::load_clc(g_dev, fw.ram, fw.ram_size, rules);
@@ -76,9 +77,15 @@ void scan_all() noexcept {
         klog("[Q8B-WIFI] next: passive scan, %s GHz\n", kBandName[band]);
         mt::ScanStats st{};
         const mt::Err e = mt::scan(g_dev, band, *g_scan_table, st);
-        klog("[Q8B-WIFI] scan %s GHz: %s; %u frames, %u beacons\n", kBandName[band], mt::err_name(e), st.frames,
-             st.beacons);
+        klog("[Q8B-WIFI] scan %s GHz: %s; %u frames, %u beacons, %u by the firmware, strongest %d dBm, %u ms\n", kBandName[band],
+             mt::err_name(e), st.frames, st.beacons, st.by_mcu, st.strongest, st.ms);
+        for (uint32_t k = 0; k < mt::kKinds; ++k)
+            if (st.kinds[k]) klog("[Q8B-WIFI] management frames of subtype %u: %u\n", k, st.kinds[k]);
+        if (st.unreadable)
+            klog("[Q8B-WIFI] %u buffers were no frame, the first began %08x %08x %08x %08x\n", st.unreadable,
+                 st.first[0], st.first[1], st.first[2], st.first[3]);
     }
+    if (!g_scan_table->count) hw::dump(g_dev);
     klog("[Q8B-WIFI] %u networks (%u more did not fit)\n", g_scan_table->count, g_scan_table->dropped);
     for (uint32_t i = 0; i < g_scan_table->count; ++i) {
         const wlan::ScanEntry &n = g_scan_table->entry[i];

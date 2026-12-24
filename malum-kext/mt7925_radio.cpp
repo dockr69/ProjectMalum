@@ -20,6 +20,7 @@ constexpr uint32_t kHwTypeOffset = 0xa71;
 constexpr uint8_t kEnvIndoor = 1;
 
 constexpr uint32_t kScanTimeoutUs = 15000000u, kScanStepUs = 1000u;
+constexpr uint32_t kDwellMs = 120; /* longer than the usual beacon interval, 102.4 ms */
 
 void put16(uint8_t *p, uint32_t v) noexcept {
     p[0] = static_cast<uint8_t>(v);
@@ -123,8 +124,15 @@ Err send_clc(Dev &dev, const uint8_t *record, uint32_t record_len, uint32_t &sen
 void take_frame(const uint8_t *buf, uint32_t len, uint8_t band, wlan::ScanTable &table, ScanStats &stats,
                 ScanTarget *target) noexcept {
     RxFrame rx;
-    if (!parse_rx(buf, len, rx) || rx.header_translated || rx.fcs_error) return;
+    if (!parse_rx(buf, len, rx) || rx.header_translated || rx.fcs_error) {
+        for (uint32_t i = 0; !stats.unreadable && i < 4 && 4 * i + 4 <= len; ++i)
+            stats.first[i] = get32(buf + 4 * i);
+        ++stats.unreadable;
+        return;
+    }
     ++stats.frames;
+    if (rx.len && !(rx.data[0] & 0x0fu)) ++stats.kinds[rx.data[0] >> 4];
+    if (rx.has_signal && (!stats.strongest || rx.signal > stats.strongest)) stats.strongest = rx.signal;
     wlan::Bss bss;
     if (!wlan::parse_beacon(rx.data, rx.len, bss)) {
         ++stats.other;
@@ -246,6 +254,14 @@ Err add_interface(Dev &dev, const uint8_t mac[6]) noexcept {
     return uni(dev, kUniBssInfo, bss, sizeof(bss));
 }
 
+Err rx_filter(Dev &dev) noexcept {
+    uint8_t req[72] = {}; /* band 0; mode 0: the flags, not a bit map */
+    put16(req + 4, 0x0c);
+    put16(req + 6, sizeof(req) - 4);
+    put32(req + 12, 1u << 31); /* enable; no broken, control or foreign frames */
+    return uni(dev, kUniBandConfig, req, sizeof(req));
+}
+
 Err load_clc(Dev &dev, const uint8_t *ram, size_t size, uint32_t &sent) noexcept {
     sent = 0;
     uint32_t len = 0;
@@ -318,6 +334,10 @@ Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats, ScanT
     Tlv t{cmd, kUniMax, 4, false};
     uint8_t *req = t.add(1, 16);             /* type 0: passive, no probe requests */
     if (req) req[2] = 1u << 5;               /* split scan */
+    if (req) {
+        put16(req + 4, kDwellMs), put16(req + 6, kDwellMs); /* shortest and usual stay on a channel */
+        put16(req + 8, n * kDwellMs);
+    }
     uint8_t *ssid = t.add(10, 364);          /* room for ten names */
     if (ssid) ssid[0] = 1;                   /* any */
     uint8_t *bssid = t.add(11, 12);
@@ -339,14 +359,24 @@ Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats, ScanT
     for (uint32_t waited = 0; waited < kScanTimeoutUs;) {
         const bool frames = drain_data(dev, band, table, stats, target);
         uint32_t len = 0;
-        if (ring_receive(dev, dev.rx_mcu, dev.work->answer, sizeof(dev.work->answer), len, 0) == Err::kOk) {
-            if (len >= kEventHeader && dev.work->answer[kEventEid] == kEventScanDone) {
+        bool event = false;
+        /* the firmware passes management frames on between its own events */
+        uint8_t *const buf = dev.work->frame;
+        if (ring_receive(dev, dev.rx_mcu, buf, sizeof(dev.work->frame), len, 0) == Err::kOk) {
+            event = true;
+            if (len > sizeof(dev.work->frame)) len = sizeof(dev.work->frame);
+            RxFrame rx;
+            if (parse_rx(buf, len, rx)) {
+                ++stats.by_mcu;
+                take_frame(buf, len, band, table, stats, target);
+            } else if (len >= kEventHeader && buf[kEventEid] == kEventScanDone) {
                 (void)drain_data(dev, band, table, stats, target);
                 return Err::kOk;
             }
         }
-        if (!frames) dev.io.sleep_us(dev.io.ctx, kScanStepUs);
+        if (!frames && !event) dev.io.sleep_us(dev.io.ctx, kScanStepUs);
         waited += kScanStepUs;
+        stats.ms = waited / 1000u;
     }
     return Err::kEventTimeout;
 }

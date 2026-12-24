@@ -121,9 +121,9 @@ bool stage(const char *what, mt::Err e) noexcept {
 void dump(const mt::Dev &dev) noexcept {
     klog("[Q8B-WIFI] GLO_CFG 0x%08x HOST_INT_STA 0x%08x CONN_ON_MISC 0x%08x\n", g_bar.rd32(mt::kGloCfg),
          g_bar.rd32(0xd4200u), g_bar.rd32(0xe00f0u));
-    const mt::Ring *const rings[] = {&dev.wm, &dev.fwdl, &dev.rx_mcu};
-    const char *const names[] = {"command", "download", "event"};
-    for (int i = 0; i < 3; ++i)
+    const mt::Ring *const rings[] = {&dev.wm, &dev.fwdl, &dev.rx_mcu, &dev.rx_data};
+    const char *const names[] = {"command", "download", "event", "receive"};
+    for (int i = 0; i < 4; ++i)
         klog("[Q8B-WIFI] %s ring: base 0x%08x cpu %u dma %u, mine %u\n", names[i], g_bar.rd32(rings[i]->regs),
              g_bar.rd32(rings[i]->regs + 8), g_bar.rd32(rings[i]->regs + 12), rings[i]->index);
 }
