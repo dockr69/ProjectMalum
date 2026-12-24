@@ -91,6 +91,8 @@ extern struct mvk_stats mvk_stats;
 uint64_t mvk_now(void); /* ns */
 void mvk_stats_report(void);
 bool mvk_copies_whole(void);
+/* 'text': what is in the switch file at 'path', empty unless it is a regular file of root or of this user */
+void mvk_switch_read(const char *path, char *text, size_t size);
 
 /* Buffers. The plug-in names one by its handle; 0 is none. */
 struct mvk_bo {

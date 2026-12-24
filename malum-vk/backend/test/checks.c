@@ -477,7 +477,32 @@ static void copied(void) {
     mfrp_pipeline_destroy(pl);
     if (why[0]) printf("  %s\n", why);
 }
+/* Anyone can put something at the switch file's place in /private/tmp: nothing there may block or mislead. */
+static void switch_file(void) {
+    char dir[] = "/tmp/mvk_switch.XXXXXX", file[64], fifo[64], link[64], text[64];
+    if (!mkdtemp(dir)) return expect(false, "a directory");
+    snprintf(file, sizeof file, "%s/file", dir);
+    snprintf(fifo, sizeof fifo, "%s/fifo", dir);
+    snprintf(link, sizeof link, "%s/link", dir);
+    const int fd = open(file, O_WRONLY | O_CREAT, 0600);
+    expect(fd >= 0 && write(fd, "stats", 5) == 5, "a switch file");
+    close(fd);
+    mvk_switch_read(file, text, sizeof text);
+    expect(!strcmp(text, "stats"), "a regular file of ours is read");
+    expect(!mkfifo(fifo, 0600), "a FIFO");
+    alarm(5); /* an open that blocks ends the test */
+    mvk_switch_read(fifo, text, sizeof text);
+    alarm(0);
+    expect(!text[0], "a FIFO is not read");
+    expect(!symlink(file, link), "a link");
+    mvk_switch_read(link, text, sizeof text);
+    expect(!text[0], "a link is not followed");
+    mvk_switch_read(dir, text, sizeof text);
+    expect(!text[0], "a directory is not read");
+    unlink(file), unlink(fifo), unlink(link), rmdir(dir);
+}
 unsigned checks(void) {
+    switch_file();
     copied();
     filled_late();
     pipelines_in_threads();

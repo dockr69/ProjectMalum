@@ -5,6 +5,7 @@
 #include "../../malum-metal/switch_file.h"
 #include <fcntl.h>
 #include <os/log.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -19,32 +20,45 @@ static struct {
 uint64_t mvk_now(void) {
     return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
-static void look(uint64_t now) { /* with the lock */
-    if (state.looked && now - state.looked < 1000000000ull) return;
-    state.looked = now;
-    char text[MALUM_SWITCH_BYTES] = "";
-    const int fd = open("/private/tmp/malum_vk", O_RDONLY | O_CLOEXEC);
-    if (fd >= 0) {
-        const ssize_t n = read(fd, text, sizeof text - 1);
+/* /private/tmp is everyone's: what stands at the path may be a FIFO, a link or another user's file. */
+void mvk_switch_read(const char *path, char *text, size_t size) {
+    text[0] = 0;
+    const int fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+    if (fd < 0) return;
+    struct stat st;
+    if (!fstat(fd, &st) && S_ISREG(st.st_mode) && (st.st_uid == 0 || st.st_uid == geteuid())) {
+        const ssize_t n = read(fd, text, size - 1);
         text[n > 0 ? n : 0] = 0;
-        close(fd);
     }
-    const bool stats = malum_switch_word(text, "stats");
+    close(fd);
+}
+/* Reads the switches again when they are a second old. The file is read without the lock. */
+static void look(uint64_t now) {
+    pthread_mutex_lock(&state.lock);
+    const bool due = !state.looked || now - state.looked >= 1000000000ull;
+    if (due) state.looked = now;
+    pthread_mutex_unlock(&state.lock);
+    if (!due) return;
+    char text[MALUM_SWITCH_BYTES];
+    mvk_switch_read("/private/tmp/malum_vk", text, sizeof text);
+    const bool stats = malum_switch_word(text, "stats"), whole = malum_switch_word(text, "whole");
+    pthread_mutex_lock(&state.lock);
     if (stats && !state.stats) state.logged = now, state.last = mvk_stats;
     state.stats = stats;
-    state.whole = malum_switch_word(text, "whole");
+    state.whole = whole;
+    pthread_mutex_unlock(&state.lock);
 }
 bool mvk_copies_whole(void) {
-    pthread_mutex_lock(&state.lock);
     look(mvk_now());
+    pthread_mutex_lock(&state.lock);
     const bool whole = state.whole;
     pthread_mutex_unlock(&state.lock);
     return whole;
 }
 void mvk_stats_report(void) {
     const uint64_t now = mvk_now();
-    pthread_mutex_lock(&state.lock);
     look(now);
+    pthread_mutex_lock(&state.lock);
     if (state.stats && now - state.logged >= 5000000000ull) {
         const struct mvk_stats s = mvk_stats, *l = &state.last;
         char line[320];
