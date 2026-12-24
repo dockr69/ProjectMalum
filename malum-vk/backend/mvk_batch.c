@@ -19,6 +19,7 @@
  * such a surface by itself would see an old picture; what it is given to read are surfaces that are not shown. Off:
  * 'nostay'. */
 #include "mvk.h"
+#include "mvk_plugin.h"
 #include <dlfcn.h>
 
 enum { PENDING = 160, IMAGES = 384, DONE = 4 * PENDING, WRITTEN = 4, SHOWN = 8, IDLE = 240 };
@@ -478,20 +479,29 @@ void mvk_batch_settle(uint32_t handle) {
     }
     unlock();
 }
-bool mvk_batch_read(uint32_t handle, const uint32_t *box) {
+/* The surface may have been given another size or format since the image was made. */
+static bool part_of(const struct mvk_image *image, const struct mvk_bo *bo, const struct mvk_screen_part *p) {
+    uint64_t first = 0;
+    return mvk_bo_at(bo, p->source, &first) && image->base + image->t.offset == first && image->t.width == p->width &&
+           image->t.height == p->height && image->t.pitch == p->pitch &&
+           (image->t.pixel_format == 115) == (p->format == 115) && p->box[0] < p->box[2] && p->box[1] < p->box[3] &&
+           p->box[2] <= image->t.width && p->box[3] <= image->t.height;
+}
+bool mvk_batch_read(const struct mvk_screen_part *part) {
+    const uint32_t *box = part->box;
     struct mvk_bo bo;
     struct mvk_use u = {0};
     struct mvk_kept *k = NULL;
     bool ok = true;
     lock();
-    if (mvk_bo_get(handle, &bo) && bo.id) {
+    if (mvk_bo_get(part->handle, &bo) && bo.id) {
         if (mvk_flight_uses(&bo, true)) land();
         for (unsigned i = 0; i < IMAGES && !k; i++)
             if (batch.image[i].live && batch.image[i].stays && batch.image[i].surface == bo.id) k = &batch.image[i];
     }
     /* what the next picture draws is not in the image yet, and is not meant */
     if (k && !empty(k->behind)) {
-        ok = mvk_use_begin(&u, NULL, 0) && mvk_use_share(&u, k->own.objects) && mvk_use_holding(&u, &k->own);
+        ok = part_of(&k->img, &bo, part) && mvk_use_begin(&u, NULL, 0) && mvk_use_share(&u, k->own.objects) && mvk_use_holding(&u, &k->own);
         VkCommandBuffer cb = ok ? mvk_use_commands(&u) : VK_NULL_HANDLE;
         ok = cb != VK_NULL_HANDLE;
         if (ok) {

@@ -57,13 +57,23 @@ void checks_stays(void) {
     expect(draw(quad, a, red, 0, left, &t) && draw(quad, a, blue, 0, left, &t) && mfrp_finish(&t) &&
                mvk_stats.target_in == in, "nothing is loaded again");
     expect(draw(copy, other, 0, a, whole, &t) && mfrp_finish(&t) && all(seen.map, BLUE, RED), "a pass reads the image");
-    mvk_plugin_screen_read(a, (const uint32_t[4]){4, 2, 8, 6});
+    struct mvk_screen_part part = {.handle = a, .source = bo.address, .width = W, .height = H, .pitch = 4 * W,
+                                   .format = 80, .box = {4, 2, 8, 6}};
+    mvk_plugin_screen_read(&part);
     expect(px[2 * W + 4] == BLUE && px[5 * W + 7] == BLUE && px[2 * W + 3] == RED && px[6 * W + 4] == RED,
            "the CPU reads a part: memory has that part");
     mfrp_wait_cpu(a, 1);
     expect(all(px, BLUE, RED), "the CPU reads: memory has it");
 
     expect(draw(quad, a, red, 0, left, &t) && mfrp_finish(&t) && all(px, BLUE, RED), "behind again");
+    part.height = H / 2;
+    mvk_plugin_screen_read(&part);
+    expect(all(px, RED, RED), "a part of a picture of another size: memory has all of it");
+    expect(draw(quad, a, blue, 0, left, &t) && mfrp_finish(&t) && all(px, RED, RED), "behind before a part too large");
+    part.height = H, part.box[2] = W + 1;
+    mvk_plugin_screen_read(&part);
+    expect(all(px, BLUE, RED), "a part outside the picture: memory has all of it, and nothing else is written");
+    expect(draw(quad, a, red, 0, left, &t) && mfrp_finish(&t) && all(px, BLUE, RED), "behind before the barrier");
     mfrp_desktop_barrier();
     expect(all(px, RED, RED), "a barrier brings memory up to date");
     expect(draw(quad, a, blue, 0, left, &t) && mfrp_finish(&t), "once more");

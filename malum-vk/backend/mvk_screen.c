@@ -180,8 +180,8 @@ static bool present(const struct mvk_screen_picture *p) {
     return ok;
 }
 
-void mvk_plugin_screen_read(uint32_t handle, const uint32_t box[4]) {
-    if (!mvk_batch_read(handle, box)) mvk_batch_settle(handle);
+void mvk_plugin_screen_read(const struct mvk_screen_part *part) {
+    if (!mvk_batch_read(part)) mvk_batch_settle(part->handle);
 }
 
 void mvk_screen_close(void) {

@@ -29,14 +29,16 @@ static void malum_screen_under(MalumV3DTexture *texture, MalumLayer layer, Malum
     if (!layer.width || !layer.height || !malum_screen_source(texture, &mt)) return;
     const size_t from[2] = {layer.x, layer.y}, size[2] = {layer.width, layer.height},
                  pixels[2] = {mt.width, mt.height}, lo[2] = {r.left, r.top}, hi[2] = {r.right, r.bottom};
-    uint32_t box[4];
+    struct mvk_screen_part part = {.handle = mt.handle, .source = mt.va + mt.offset, .width = mt.width,
+                                   .height = mt.height, .pitch = mt.pitch, .format = (uint32_t)texture->_pixelFormat};
+    uint32_t *box = part.box;
     for (unsigned i = 0; i < 2; ++i) {
         const size_t a = lo[i] > from[i] ? (lo[i] - from[i]) * pixels[i] / size[i] : 0;
         const size_t z = hi[i] > from[i] ? (hi[i] - from[i]) * pixels[i] / size[i] + 2 : 0; /* its neighbours, scaled */
         box[i] = (uint32_t)(a ? a - 1 : 0);
         box[i + 2] = (uint32_t)(z < pixels[i] ? z : pixels[i]);
     }
-    if (box[0] < box[2] && box[1] < box[3]) mvk_plugin_screen_read(mt.handle, box);
+    if (box[0] < box[2] && box[1] < box[3]) mvk_plugin_screen_read(&part);
 }
 
 static MalumOverlay malum_screen_pointer(const MalumV3DTexture *texture, MalumLayer layer) {
