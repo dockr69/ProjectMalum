@@ -875,6 +875,33 @@ static void dirty_with_the_pass(void) {
     mvk_bo_release(a), mvk_bo_release(red);
     mfrp_pipeline_destroy(quad);
 }
+static unsigned marks, marked_rows;
+static void mark(uint32_t sid, uint32_t w, uint32_t h, uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1) {
+    (void)sid, (void)w, (void)h, (void)x0, (void)x1;
+    marks++;
+    marked_rows = y1 - y0;
+}
+/* A tracked output is reported as drawn when it is: it does not end the batch by itself. */
+static void tracked_output(void) {
+    const uint32_t a = filled(32 * 128, 0);
+    mvk_batch_force(1);
+    struct mfrp_ticket t = {0};
+    char why[300] = "";
+    const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(a, 80, 128, 2)};
+    const uint64_t jobs = mvk_stats.jobs;
+    for (unsigned i = 0; i < 2; i++) {
+        struct mfrp_pass *p = mfrp_pass_begin(&d, why, sizeof why);
+        if (!p) return expect(false, "a pass");
+        mfrp_track_output(p, (struct mfrp_output){.sid = 1, .width = 32, .height = 32, .mark = mark});
+        mfrp_enqueue(p, &t);
+        expect(mfrp_pass_end(p, NULL, why, sizeof why), "a pass into a tracked output");
+    }
+    expect(mvk_stats.jobs == jobs && !marks, "queued like any other, and not yet reported");
+    mfrp_desktop_barrier();
+    expect(mvk_stats.jobs == jobs + 1 && marks == 2 && marked_rows == 32, "reported when the job has run");
+    mvk_batch_force(-1);
+    mvk_bo_release(a);
+}
 /* The helper's pointer file: only a whole one of the right owner is believed, and only while it lives. */
 static void pointer_write(const char *path, uint32_t seq, int32_t x, uint32_t pixel, size_t cut) {
     struct {
@@ -922,6 +949,7 @@ unsigned checks(void) {
     barrier_meanwhile();
     destroyed_while_pending();
     dirty_with_the_pass();
+    tracked_output();
     refused_on_request();
     flushed_rows();
     switch_file();

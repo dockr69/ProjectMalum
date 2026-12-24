@@ -328,14 +328,14 @@ int mfrp_pass_end(struct mfrp_pass *p, uint64_t *gpu_us, char *err, size_t err_s
     mvk_stall("a pass, from its beginning to its submission", encoded, false);
     if (ok && p->batched) {
         /* runs now: not queued, or something waits for what it writes besides the targets */
-        const unsigned cause = !p->queued ? MVK_END_NOT_QUEUED
-                               /* a tracked output is reported as drawn below: it has to be */
-                               : p->counting || p->wrote || p->stored_textures || p->output.mark
-                                   ? MVK_END_OTHER
-                                   : MVK_END_NONE;
+        const unsigned cause = !p->queued                                      ? MVK_END_NOT_QUEUED
+                               : p->counting || p->wrote || p->stored_textures ? MVK_END_OTHER
+                                                                               : MVK_END_NONE;
         struct reading r = {p, err, err_size, true};
         p->batched = false; /* the batch has it from here */
-        ok = mvk_batch_end(&p->use, p->cb, 2 * p->segments, p->ticket, cause, count_after, &r) && r.ok;
+        ok = mvk_batch_end(&p->use, p->cb, 2 * p->segments, p->ticket, &p->output, cause, count_after, &r) &&
+             r.ok;
+        p->output.mark = NULL; /* the batch's to report */
         mvk_batch_hold(false);
     } else
         ok = ok && mvk_run(&p->use, p->cb, 2 * p->segments, err, err_size) && read_counts(p, err, err_size);

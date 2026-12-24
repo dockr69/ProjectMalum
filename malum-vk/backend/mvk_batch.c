@@ -29,6 +29,7 @@ struct pending {
     VkCommandBuffer cb[MVK_PASS_CBS];
     uint32_t count;
     struct mfrp_ticket *ticket;
+    struct mfrp_output output; /* reported as drawn once the job has run */
 };
 static struct {
     pthread_mutex_t lock; /* per call, not for a whole pass: WindowServer's stays open over many */
@@ -157,6 +158,11 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
             if (last) cb[ncb++] = last, uses[nu++] = &tail;
         }
         ok = !ncb || mvk_run_many(uses, nu, cb, ncb, why, sizeof why);
+        for (uint32_t i = 0; i < batch.count; i++) {
+            const struct mfrp_output *o = &batch.pending[i].output;
+            /* where it drew is not known: everywhere; after a failure nothing is known */
+            if (o->mark) o->mark(o->sid, o->width, o->height, 0, 0, ok ? o->width : 0, ok ? o->height : 0);
+        }
         if (ok && then) then(arg);
         if (!ok) {
             fprintf(stderr, "[malum:vk] a batch of %u passes failed: %s\n", batch.count, why);
@@ -360,7 +366,7 @@ void mvk_batch_buffer_read(const struct mvk_bo *bo) {
     unlock();
 }
 bool mvk_batch_end(struct mvk_use *u, const VkCommandBuffer *cb, uint32_t count, struct mfrp_ticket *ticket,
-                   unsigned cause, void (*then)(void *), void *arg) {
+                   const struct mfrp_output *output, unsigned cause, void (*then)(void *), void *arg) {
     lock();
     if (batch.count == PENDING) submit(MVK_END_OTHER, NULL, NULL);
     struct pending *p = &batch.pending[batch.count++];
@@ -369,6 +375,7 @@ bool mvk_batch_end(struct mvk_use *u, const VkCommandBuffer *cb, uint32_t count,
     memcpy(p->cb, cb, count * sizeof *cb);
     p->count = count;
     p->ticket = ticket;
+    p->output = *output;
     MVK_COUNT(batched, 1);
     batch.open = 0;
     batch.current = NULL;

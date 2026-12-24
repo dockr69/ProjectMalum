@@ -281,7 +281,7 @@ bool mvk_batch_begin(struct mvk_use *u);
 void mvk_batch_abort(void);
 /* Takes over 'u' and the command buffers. cause other than MVK_END_NONE: submit now, then 'then' (arg) */
 bool mvk_batch_end(struct mvk_use *u, const VkCommandBuffer *cb, uint32_t count, struct mfrp_ticket *ticket,
-                   unsigned cause, void (*then)(void *), void *arg);
+                   const struct mfrp_output *output, unsigned cause, void (*then)(void *), void *arg);
 struct mvk_kept *mvk_batch_target(struct mvk_images *list, struct mvk_use *u, VkCommandBuffer copy,
                                   const struct mfcs_texture *t, VkImageUsageFlags usage, char *err,
                                   size_t err_size);
