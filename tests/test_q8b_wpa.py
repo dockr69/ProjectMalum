@@ -39,6 +39,17 @@ class Handshake(unittest.TestCase):
     def test_refusals(self):
         self.run_scenario("refusals")
 
+    def test_password_file(self):
+        self.run_scenario("config")
+
+    def test_helper_builds(self):
+        tools = ROOT / "malum-kext/tools"
+        subprocess.run([shutil.which("clang++") or "clang++", "-std=c++20", "-Wall", "-Wextra", "-Werror", "-O1",
+                        str(tools / "malum-wifid.cpp"), str(tools / "malum_wpa.cpp"),
+                        str(ROOT / "malum-kext/wlan_frames.cpp"), "-framework", "IOKit", "-framework",
+                        "CoreFoundation", "-framework", "SystemConfiguration", "-o",
+                        str(Path(self.tmp.name) / "wifid")], check=True)
+
     def test_fuzz(self):
         self.run_scenario("fuzz")
 

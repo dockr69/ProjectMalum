@@ -2,7 +2,7 @@
 /* The user client of the Q8B Wi-Fi driver, for the root helper (tools/malum-wifid.cpp). Plain C layout. */
 #include <stdint.h>
 
-#define MWQ_SERVICE "MalumQ8BWiFiControl" /* the IOClass the helper matches */
+#define MWQ_SERVICE "MalumQ8BWiFi" /* the class of the network controller the helper opens */
 #define MWQ_ABI 1u
 
 enum {

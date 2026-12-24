@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "../malum-kext/tools/malum_wifi_conf.hpp"
 #include "../malum-kext/tools/malum_wpa.hpp"
 
 using namespace malum;
@@ -210,6 +211,36 @@ void fuzz() {
     }
 }
 
+void config() {
+    namespace conf = wifi_conf;
+    static conf::Config c, d;
+    const auto parse = [](const std::string &t, conf::Config &out) { return conf::parse(t.data(), t.size(), out); };
+    CHECK(!parse("# home\nssid=IEEE\r\npassword=password\n", c) && c.ssid_len == 4 && c.pmk[0] == 0xf4);
+    CHECK(!parse("ssid=IEEE\npsk=f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e", d));
+    CHECK(!memcmp(c.pmk, d.pmk, 32));
+    for (const char *bad : {"password=password", "ssid=x", "ssid=x\npassword=short", "ssid=x\npsk=12",
+                            "ssid=x\npsk=zz2c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e",
+                            "ssid=x\npassword=password\npsk=00", "ssid=x\nkey=secretsecret"}) {
+        const char *why = parse(bad, c);
+        CHECK(why && !strstr(why, "secret"));
+    }
+    CHECK(parse("ssid=" + std::string(33, 'a') + "\npassword=password", c));
+    char path[] = "/tmp/malum-wifi-test.XXXXXX";
+    const int fd = mkstemp(path);
+    const char *text = "ssid=IEEE\npassword=password\n";
+    CHECK(fd >= 0 && write(fd, text, strlen(text)) == static_cast<ssize_t>(strlen(text)));
+    close(fd);
+    CHECK(!conf::load(path, getuid(), c) && c.pmk[0] == 0xf4);
+    CHECK(conf::load(path, getuid() + 1, c) && !c.ssid_len && !c.pmk[0]); /* somebody else's file */
+    CHECK(chmod(path, 0640) == 0 && conf::load(path, getuid(), c));
+    CHECK(chmod(path, 0600) == 0);
+    const std::string link = std::string(path) + ".link";
+    CHECK(symlink(path, link.c_str()) == 0 && conf::load(link.c_str(), getuid(), c));
+    unlink(link.c_str());
+    unlink(path);
+    CHECK(conf::load(path, getuid(), c));
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -218,6 +249,7 @@ int main(int argc, char **argv) {
     else if (s == "handshake") handshake();
     else if (s == "refusals") refusals();
     else if (s == "fuzz") fuzz();
+    else if (s == "config") config();
     else return 2;
     puts("OK");
     return 0;
