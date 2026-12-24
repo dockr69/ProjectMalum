@@ -13,7 +13,8 @@ constexpr bool may_import(bool boot_on, uint32_t uid, const char *name) noexcept
     if (uid == 0u) return true;
     if (uid != 88u) return false;
     const char *expected = "WindowServer";
-    while (*expected && *name == *expected) ++expected, ++name;
+    while (*expected && *name == *expected)
+        ++expected, ++name;
     return *expected == 0 && *name == 0;
 }
 

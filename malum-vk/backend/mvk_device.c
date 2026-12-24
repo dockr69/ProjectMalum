@@ -141,6 +141,13 @@ bool mvk_format_supported(VkFormat f, VkFormatFeatureFlags2 needs) {
     return (p3.optimalTilingFeatures & needs) == needs;
 }
 
+bool mvk_format_linear(VkFormat f, VkFormatFeatureFlags2 needs) {
+    VkFormatProperties3 p3 = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_3};
+    VkFormatProperties2 p = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2, &p3};
+    format_properties(pd, f, &p);
+    return (p3.linearTilingFeatures & needs) == needs;
+}
+
 bool mvk_format_fetched(VkFormat f) {
     VkFormatProperties2 p = {VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2};
     format_properties(pd, f, &p);

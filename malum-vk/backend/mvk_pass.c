@@ -182,6 +182,10 @@ static bool begin_segment(struct mfrp_pass *p, char *err, size_t err_size) {
                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT,
                                   (a->load == 1 && !p->boxed_color[i]) || !whole, err, err_size);
             if (!p->color[i]) return false;
+            struct mvk_drawn *drawn = &p->textures.drawn[p->textures.ndrawn++];
+            drawn->buffer = p->color[i]->buffer;
+            drawn->lo = p->color[i]->base + a->offset;
+            drawn->hi = drawn->lo + (uint64_t)a->pitch * a->height;
             p->view[i] = mvk_image_view(&p->use, p->color[i], MF_AIR_TEX_2D, 0);
             if (!p->view[i]) return mvk_fail(err, err_size, "no memory for colour attachment %u", i);
         }

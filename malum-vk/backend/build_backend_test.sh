@@ -13,7 +13,7 @@ mkdir -p "$O"
 T="$REPO/malum-vk/turnip"
 python3 -I "$T/link_lavapipe.py" "$WORK/build-lvp" "$O/backend_test" "$("$LLVM_CONFIG" --includedir)" \
     -DMF_GPU_VA64 -I "$REPO/malum-metal/compositor" -I "$HERE" -I "$T" -I "$REPO/malum-air2v3d/runtime" -I "$REPO/malum-metal/v3d" \
-    $(ls "$HERE"/mvk_*.c | grep -v mvk_surface.c) "$HERE/test/surface_host.c" "$HERE/test/main.c" "$HERE/test/checks.c" "$HERE/test/checks_batch.c" "$HERE/test/checks_frame.c" "$HERE/test/scenes.c" "$HERE/test/metal.m" \
+    $(ls "$HERE"/mvk_*.c | grep -v mvk_surface.c) "$HERE/test/surface_host.c" "$HERE/test/main.c" "$HERE/test/checks.c" "$HERE/test/checks_batch.c" "$HERE/test/checks_frame.c" "$HERE/test/checks_direct.c" "$HERE/test/scenes.c" "$HERE/test/metal.m" \
     "$T/air_vk.c" "$T/air_vk_compute.c" "$T/air_vk_options_lvp.c" "$REPO/malum-air2v3d/runtime/air2nir.c" "$PASSES"
 R="$REPO/malum-air2v3d/runtime"
 SHADERS="$HERE/test/shaders.metal:$R/mfcs_copy_bytes.metal:$R/mfcs_fill_buffer.metal:$R/mfcs_mip.metal"

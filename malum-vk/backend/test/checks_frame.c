@@ -105,9 +105,15 @@ static void picture(struct frame *f, unsigned n) {
 #undef BOX
     f->ok = mfrp_finish(&f->ticket) && f->ok; /* -commit */
 }
+/* A texture of the picture as the plug-in has it: an IOSurface. 0: the system does not make one of this size. */
+static uint32_t made(unsigned t) {
+    const uint32_t surface = test_surface(size[t][0], size[t][1]);
+    return surface ? mvk_bo_import(surface) : 0;
+}
 void checks_frame(void) {
     static struct frame f;
-    uint8_t *seen[2] = {0};
+    uint8_t *seen[4] = {0};
+    uint64_t copied[2] = {0}; /* into textures, batched: without and with direct surfaces */
     uint64_t total = 0;
     for (unsigned i = 0; i < TEXTURES; i++)
         total += bytes(i);
@@ -119,13 +125,17 @@ void checks_frame(void) {
     const float colours[4][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}, {1, 1, 0}};
     for (unsigned i = 0; i < 4; i++)
         f.colour[i] = colour(colours[i][0], colours[i][1], colours[i][2]);
-    for (unsigned on = 0; on < 2; on++) {
+    for (unsigned config = 0; config < 4; config++) {
+        const unsigned on = config & 1, direct = config >> 1;
         mvk_batch_force((int)on);
+        mvk_direct_force((int)direct);
         f.ok = f.quad && f.copy && f.half;
         for (unsigned i = 0; i < TEXTURES; i++) {
             struct mvk_bo bo;
-            f.texture[i] = mvk_bo_create(bytes(i));
-            if (mvk_bo_get(f.texture[i], &bo))
+            f.texture[i] = made(i);
+            const bool have = mvk_bo_get(f.texture[i], &bo);
+            expect(have, "a surface for the picture");
+            if (have)
                 for (uint64_t k = 0; k < bytes(i); k++)
                     ((uint8_t *)bo.map)[k] = (uint8_t)(k * 13 + k / 997 + i * 31);
         }
@@ -134,6 +144,7 @@ void checks_frame(void) {
             picture(&f, n);
             if (!f.ok) printf("  %s\n", f.why);
             expect(f.ok, "a picture");
+            if (on) copied[direct] += mvk_stats.texture_in - before.texture_in;
             if (!on) continue;
             const uint64_t jobs = mvk_stats.jobs - before.jobs, in = mvk_stats.target_in - before.target_in,
                            out = mvk_stats.target_out - before.target_out;
@@ -141,6 +152,12 @@ void checks_frame(void) {
             uint64_t all = 0;
             for (unsigned i = OUT; i <= TIP; i++)
                 all += bytes(i);
+            if (direct) { /* every target is a surface with rows the GPU can use as they are */
+                if (in || out)
+                    printf("  picture %u, direct: %llu KB in, %llu KB out\n", n, (unsigned long long)(in >> 10),
+                           (unsigned long long)(out >> 10));
+                expect(!in && !out, "a surface as a target is not copied");
+            }
             if (jobs > 3 || out > all || in > all - bytes(BLUR) - bytes(SMALL) - bytes(FOOT))
                 printf("  picture %u: %llu submissions, %llu KB in, %llu KB out of %llu\n", n,
                        (unsigned long long)jobs, (unsigned long long)(in >> 10),
@@ -150,24 +167,32 @@ void checks_frame(void) {
             expect(in <= all - bytes(BLUR) - bytes(SMALL) - bytes(FOOT),
                    "no target loaded twice, or after a clear");
         }
-        seen[on] = malloc(total);
+        seen[config] = malloc(total);
         uint64_t at = 0;
         for (unsigned i = 0; i < TEXTURES; i++) {
             struct mvk_bo bo;
-            if (seen[on] && mvk_bo_get(f.texture[i], &bo)) memcpy(seen[on] + at, bo.map, bytes(i));
+            if (seen[config] && mvk_bo_get(f.texture[i], &bo)) memcpy(seen[config] + at, bo.map, bytes(i));
             at += bytes(i);
             mvk_bo_release(f.texture[i]);
         }
     }
     mvk_batch_force(-1);
-    uint64_t at = 0;
-    for (unsigned i = 0; i < TEXTURES; i++) {
-        const bool same = seen[0] && seen[1] && !memcmp(seen[0] + at, seen[1] + at, bytes(i));
-        if (!same) printf("  texture %u differs\n", i);
-        expect(same, "a picture is the same batched and not");
-        at += bytes(i);
+    mvk_direct_force(-1);
+    for (unsigned config = 1; config < 4; config++) {
+        uint64_t at = 0;
+        for (unsigned i = 0; i < TEXTURES; i++) {
+            const bool same = seen[0] && seen[config] && !memcmp(seen[0] + at, seen[config] + at, bytes(i));
+            if (!same) printf("  texture %u differs (batched %u, direct %u)\n", i, config & 1, config >> 1);
+            expect(same, "a picture is the same batched and not, direct and not");
+            at += bytes(i);
+        }
     }
-    free(seen[0]), free(seen[1]);
+    if (copied[1] >= copied[0])
+        printf("  textures copied: %llu KB, direct %llu KB\n", (unsigned long long)(copied[0] >> 10),
+               (unsigned long long)(copied[1] >> 10));
+    expect(copied[1] < copied[0], "fewer textures are copied");
+    for (unsigned config = 0; config < 4; config++)
+        free(seen[config]);
     for (unsigned i = 0; i < 4; i++)
         mvk_bo_release(f.colour[i]);
     mfrp_pipeline_destroy(f.quad);

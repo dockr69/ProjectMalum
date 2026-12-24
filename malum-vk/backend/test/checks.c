@@ -600,6 +600,7 @@ unsigned checks(void) {
     pointer_file();
     checks_batch();
     checks_frame();
+    checks_direct();
     switch_file();
     copied();
     pools_reused();

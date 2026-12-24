@@ -7,6 +7,7 @@
 
 const char *const mvk_surface_extensions[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
 const unsigned mvk_surface_extension_count = 2;
+const VkExternalMemoryHandleTypeFlagBits mvk_surface_handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 
 void mvk_surface_close(void *surface) {
     CFRelease(surface);
@@ -14,7 +15,7 @@ void mvk_surface_close(void *surface) {
 bool mvk_surface_open(uint32_t id, VkBufferUsageFlags usage, struct mvk_bo *bo) {
     IOSurfaceRef surface = IOSurfaceLookup(id);
     if (!surface) return false;
-    *bo = (struct mvk_bo){.size = IOSurfaceGetAllocSize(surface), .surface = surface};
+    *bo = (struct mvk_bo){.size = IOSurfaceGetAllocSize(surface), .surface = surface, .id = id};
     const VkExternalMemoryBufferCreateInfo from = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, NULL,
                                                    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT};
     const VkBufferCreateInfo ci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &from, .size = bo->size,
