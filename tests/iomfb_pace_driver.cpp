@@ -1,6 +1,7 @@
 #include "iomfb_pace.hpp"
 
 #include <cstdio>
+#include <initializer_list>
 
 using namespace malum::display::iomfb;
 
@@ -36,6 +37,20 @@ int main() {
     expect(next_tick(0, 16667, 50) == 0, "the first swap is shown at once");
     expect(next_tick(1000, 16667, 5000) == 17667, "an early swap waits for the tick");
     expect(next_tick(1000, 16667, 17667) == 0 && next_tick(1000, 16667, 90000) == 0, "a late one does not");
+
+    /* a picture a tick and a cursor movement in between, as WindowServer sends them while the mouse moves a window */
+    expect(takes_tick(1) && takes_tick(3) && takes_tick(0), "a picture takes a tick, with or without the cursor");
+    expect(!takes_tick(2), "the cursor alone does not");
+    uint64_t last = 1000;
+    unsigned pictures = 0;
+    for (uint64_t now = 1000; now < 1000 + 60 * 16667ull;) {
+        for (const uint8_t updates : {uint8_t{2}, uint8_t{1}}) {
+            const uint64_t at = takes_tick(updates) ? next_tick(last, 16667, now) : 0;
+            if (at) last = now = at;
+            pictures += updates & 1;
+        }
+    }
+    expect(pictures == 60, "a moving cursor leaves the pictures every tick");
 
     SwapTimer<FakeOs> t;
     t.os.timer = &t;

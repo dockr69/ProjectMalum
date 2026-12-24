@@ -99,7 +99,7 @@ class TestSwapPace(unittest.TestCase):
                             "-I", KEXT, TESTS / "iomfb_pace_driver.cpp", "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 7, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 10, r.stdout)
 
 
 class TestA690Queue(unittest.TestCase):

@@ -13,6 +13,12 @@ constexpr uint64_t next_tick(uint64_t last_us, uint64_t period_us, uint64_t now_
     return last_us != 0u && now_us < next ? next : 0u;
 }
 
+/* Whether a swap (its layer updates: bit 0 the picture, bit 1 the cursor) is shown at a tick of its own. A display
+ * controller takes a new cursor position into the tick that comes anyway. */
+constexpr bool takes_tick(uint8_t updates) noexcept {
+    return (updates & 3u) != 2u;
+}
+
 template <typename Os> struct SwapTimer {
     Os os;
     void *swap = nullptr;

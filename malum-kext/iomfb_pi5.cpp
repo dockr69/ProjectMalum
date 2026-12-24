@@ -777,6 +777,15 @@ struct TimerOs {
 SwapTimer<TimerOs> g_timer{};
 bool g_timer_runs;
 
+/* The cursor alone, which the client draws too: there is nothing to do or to wait for. With a tick of its own it took
+ * the next picture's, and WindowServer showed a third of its pictures while the mouse moved. */
+bool cursor_only(void *req) noexcept {
+    const uint8_t updates = at<uint8_t>(req, off::kLayerUpdates);
+    if (takes_tick(updates) || !__atomic_load_n(&g_client_draws, __ATOMIC_RELAXED)) return false;
+    set_cursor(at<IOSurface *>(req, off::kCursorSurface), read_s32(req, off::kCursorX), read_s32(req, off::kCursorY));
+    ++g_swaps;
+    return true;
+}
 /* The client has drawn the picture itself, there is only its tick to wait for: SwapEnd does not wait with the gate
  * held, which kept WindowServer from beginning the next picture. */
 bool show_later(void *req) noexcept {
@@ -816,6 +825,10 @@ void mfb_swap_begin_gated(void *self) noexcept {
 
         if ((at<uint32_t>(req, off::kSwapStatus) & ~8u) == 0u) {
 #ifdef MALUM_Q8B
+            if (cursor_only(req)) {
+                vcall<void>(self, kpi::kSlotMfbSwapCompleteGated);
+                continue;
+            }
             if (show_later(req)) return; /* it stays the current swap until swap_shown_gated */
 #endif
             program_swap(self, req);
