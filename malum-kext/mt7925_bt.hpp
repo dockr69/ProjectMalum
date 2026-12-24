@@ -144,6 +144,15 @@ using LogFn = void (*)(void *ctx, const char *fmt, uint32_t a, uint32_t b);
 /* log (may be null) gets every interface, altsetting and endpoint of the descriptor. */
 Layout find_layout(const uint8_t *cfg, uint32_t len, LogFn log, void *ctx) noexcept;
 
+/* /chosen/malum-bt-fw as malum-xlate/q8b/q8b_dt.py writes it: `reg` <physical address, size>, both LE64, and
+ * `file`, the image's name in 64 zero-padded bytes. */
+inline constexpr uint32_t kMaxFirmwareSize = 4u << 20;
+inline constexpr uint32_t kFileNameSize = 64u;
+/* False for an empty, unaligned or oversized range, or one that wraps. */
+bool parse_fw_place(const uint8_t reg[16], uint64_t &pa, size_t &size) noexcept;
+/* The file is the last component of the path the driver asks for. */
+bool file_is(const char file[kFileNameSize], const char *path) noexcept;
+
 /* MediaTek's own vendor id, or a third-party id that Linux lists for the MT7925. */
 bool known_device(uint16_t vid, uint16_t pid) noexcept;
 

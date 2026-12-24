@@ -8,6 +8,7 @@
 #include "eth_q8b.hpp"
 #include "eth_tc956x.hpp"
 #include "gpu_a690_spike.hpp"
+#include "mt7925_bt_usb.hpp"
 #ifdef MALUM_ETH_CROSSOVER
 #include "eth_crossover.hpp"
 #endif
@@ -65,9 +66,11 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             const bool usb = malum::usb_q8b::start_gadget(); /* silent without /chosen/malum-usb */
 #endif
             /* USB host on the multiport DWC3 (USB-A ports): board only with malum_usb_host=1 for now */
+            malum::bt_usb::prepare(); /* before the host: the chip may enumerate at once */
             const bool usb_host = malum::usb_host_q8b::start();
-            /* Bluetooth: the controller half calls malum::bt::q8b::connect() (bt_port_q8b.hpp) from here on;
-             * until then there is no port and nothing is hidden from bluetoothd. */
+            /* Bluetooth, only over a running USB host: without one there is no port and nothing is hidden from
+             * bluetoothd. Early, so that the port and the answer to bluetoothd are there before userland. */
+            if (usb_host) malum::bt_usb::start();
             (void)malum::q8b_audio::start_if_requested(display); /* silent without malum_q8b_audio=1 */
             /* NVMe write cache and xHCI DMA stopped before PSCI off/reset (halt/restart action) */
             (void)malum::shutdown_q8b::register_quiesce();

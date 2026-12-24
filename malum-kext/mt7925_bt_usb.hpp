@@ -14,10 +14,10 @@ void transfer_event_locked(uint8_t hc, uint8_t slot, uint8_t dci, uint32_t code,
 /* The slot was torn down. disabled false: the controller may still use its memory. */
 void slot_gone_locked(uint8_t hc, uint8_t slot, bool disabled) noexcept;
 
-/* Supplied by other parts; the weak defaults in mt7925_bt_usb.cpp have neither firmware nor port. */
-/* The image `name` (mediatek/mt7925/BT_RAM_CODE_MT7925_1_1_hdr.bin); the bytes must stay valid. */
-mt7925bt::Firmware firmware(const char *name) noexcept;
-/* Called once, before the first bring-up: hands the port its controller and returns the port's side. */
-bt::Host port_attach(const bt::Controller &controller) noexcept;
+/* On the bsd_init thread. prepare() before the USB host starts, so that an early enumeration finds the driver;
+ * start() once the host runs: it connects the serial port (bt_port_q8b.hpp) and starts the driver's thread.
+ * Both do nothing without malum_bt=1. */
+void prepare() noexcept;
+void start() noexcept;
 
 } // namespace malum::bt_usb

@@ -402,6 +402,29 @@ Layout find_layout(const uint8_t *cfg, uint32_t len, LogFn log, void *ctx) noexc
     return out;
 }
 
+bool parse_fw_place(const uint8_t reg[16], uint64_t &pa, size_t &size) noexcept {
+    uint64_t a = 0u, n = 0u;
+    for (int i = 7; i >= 0; --i) {
+        a = a << 8 | reg[i];
+        n = n << 8 | reg[8 + i];
+    }
+    if (!a || (a & 0x3fffu) || !n || n > kMaxFirmwareSize || a + n < a) return false;
+    pa = a;
+    size = size_t(n);
+    return true;
+}
+
+bool file_is(const char file[kFileNameSize], const char *path) noexcept {
+    const char *name = path;
+    for (const char *p = path; *p; ++p)
+        if (*p == '/') name = p + 1;
+    for (uint32_t i = 0u; i < kFileNameSize; ++i) {
+        if (file[i] != name[i]) return false;
+        if (!file[i]) return true;
+    }
+    return false;
+}
+
 bool known_device(uint16_t vid, uint16_t pid) noexcept {
     if (vid == 0x0e8d) return true;
     static constexpr uint32_t kIds[] = {

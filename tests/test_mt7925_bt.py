@@ -63,6 +63,10 @@ class TestMt7925Bt(unittest.TestCase):
         """Interrupt IN and the bulk pair of the e0/01/01 interface, from a descriptor that may be cut anywhere."""
         self.scenario("finds_the_interface")
 
+    def test_reads_the_bundle_node(self) -> None:
+        """/chosen/malum-bt-fw: place and file name as make_bundle.py --bt-fw writes them."""
+        self.scenario("reads_the_bundle_node")
+
     def test_real_firmware(self) -> None:
         path = os.environ.get("MALUM_MT7925_BT_FW", "")
         if not path or not Path(path).is_file():

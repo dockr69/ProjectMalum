@@ -170,7 +170,8 @@ void publish(Service *s) noexcept {
     }
     kpi_IOService_registerService(svc, 0u);
     g_published = true;
-    klog("[Q8B-BT] BLTH registered -> /dev/cu.BLTH\n");
+    klog("[Q8B-BT] BLTH registered -> /dev/cu.BLTH at %u ms uptime\n",
+         static_cast<uint32_t>(now_usec() / 1000u));
 }
 
 void worker(void *arg) {
@@ -279,6 +280,16 @@ extern "C" int malum_hv_vmm_present_hook(void *oidp, void *arg1, int arg2, void 
         uint32_t value = 0u;
         (void)kpi_PE_get_default("vmm-present", &value, sizeof(value));
         present = value != 0u ? 1 : 0;
+    }
+    static bool s_asked = false; /* when bluetoothd first looked, to compare with the registration */
+    if (malum::bt::q8b::g_service && !s_asked) {
+        char name[32];
+        malum::mem_zero(name, sizeof(name));
+        kpi_proc_selfname(name, static_cast<int>(sizeof(name)));
+        if (malum::bt::q8b::str_eq(name, "bluetoothd") &&
+            !__atomic_exchange_n(&s_asked, true, __ATOMIC_RELAXED))
+            malum::klog("[Q8B-BT] bluetoothd asked for hv_vmm_present at %u ms uptime, answered %u\n",
+                        static_cast<uint32_t>(malum::now_usec() / 1000u), static_cast<uint32_t>(present));
     }
     return kpi_sysctl_handle_int(oidp, &present, 0, req);
 }

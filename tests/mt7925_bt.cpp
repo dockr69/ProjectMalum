@@ -266,6 +266,26 @@ void finds_the_interface() {
     CHECK(!known_device(0x13d3, 0x3563) && !known_device(0x1a86, 0x8091));
 }
 
+void reads_the_bundle_node() {
+    uint8_t reg[16] = {0, 0x40, 0x12, 0x80, 0, 0, 0, 0, 0x2f, 0xd8, 0x06, 0, 0, 0, 0, 0};
+    uint64_t pa = 0;
+    size_t size = 0;
+    CHECK(parse_fw_place(reg, pa, size) && pa == 0x80124000 && size == 448559);
+    uint8_t bad[16];
+    auto with = [&](uint64_t a, uint64_t n) {
+        for (int i = 0; i < 8; ++i) bad[i] = uint8_t(a >> (8 * i)), bad[8 + i] = uint8_t(n >> (8 * i));
+        return parse_fw_place(bad, pa, size);
+    };
+    CHECK(!with(0, 100) && !with(0x80124000, 0) && !with(0x80124000, (4u << 20) + 1));
+    CHECK(!with(0xffffffffffffc000, 0x8000) && !with(0x80124001, 100));
+    char file[64] = "BT_RAM_CODE_MT7925_1_1_hdr.bin";
+    CHECK(file_is(file, "mediatek/mt7925/BT_RAM_CODE_MT7925_1_1_hdr.bin"));
+    CHECK(!file_is(file, "mediatek/mt7925/BT_RAM_CODE_MT7925_1_2_hdr.bin"));
+    CHECK(!file_is(file, "BT_RAM_CODE_MT7925_1_1_hdr.bin.old"));
+    for (char &ch : file) ch = 'x';  // not terminated
+    CHECK(!file_is(file, "mediatek/mt7925/xxxx"));
+}
+
 void real_firmware(const char *path) {
     Rig r;
     FILE *f = std::fopen(path, "rb");
@@ -300,7 +320,7 @@ int main(int argc, char **argv) {
         S(brings_up_in_order), S(skips_loaded_and_waits_for_busy), S(no_answer_is_bounded),
         S(failure_status_is_named), S(short_and_oversized_answers), S(unplug_in_the_middle),
         S(reassembles_split_and_joined_packets), S(drops_what_cannot_be_delivered), S(sends_commands_and_acl),
-        S(finds_the_interface),
+        S(finds_the_interface), S(reads_the_bundle_node),
     };
     bool ran = false;
     if (name == "real_firmware" && argc > 2) real_firmware(argv[2]), ran = true;
