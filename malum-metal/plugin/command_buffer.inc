@@ -116,6 +116,39 @@ static void malum_hold_unfinished(MalumV3DCommandBuffer *cb, const void *ra) {
     held = nil;
 }
 
+#ifdef MALUM_GPU_VULKAN
+/* WindowServer's load-clear while passes are batched: a pass without draws, queued with the command buffer, so
+ * that the CPU does not write the target between the frame's passes. NO: the CPU clears, as without batching. */
+static BOOL rv_vk_clear(MalumV3DCommandBuffer *cb, MalumV3DTexture *tex, MTLClearColor c) {
+    if (!gIsWindowServer || !mvk_plugin_batching() || !cb || !tex || tex->_viewOf || tex->_parentBuf ||
+        tex->_ioLockOpts == 1u || tex->_rvLevels > 1)
+        return NO;
+    struct rv_mirror_set mir = {0};
+    struct mfcs_texture mt;
+    rv_app_tex(&mt, tex, &mir);
+    rv_mirror_free(&mir);
+    if (!mt.handle) return NO;
+    struct mfrp_pass_desc pd = {.width = mt.width, .height = mt.height};
+    pd.color[0] = (struct mfrp_attachment){.pixel_format = mt.pixel_format,
+                                           .handle = mt.handle,
+                                           .va = mt.va,
+                                           .offset = mt.offset,
+                                           .width = mt.width,
+                                           .height = mt.height,
+                                           .pitch = mt.pitch,
+                                           .load = 2 /* MTLLoadActionClear */,
+                                           .store = 1,
+                                           .clear = {c.red, c.green, c.blue, c.alpha}};
+    char err[200];
+    struct mfrp_pass *pass = mfrp_pass_begin(&pd, err, sizeof(err));
+    if (!pass) return NO;
+    mfrp_enqueue(pass, &cb->_renderTicket);
+    if (!mfrp_pass_end(pass, NULL, err, sizeof(err))) return NO;
+    rv_tex_mark_gpu_wrote(tex, 1);
+    return YES;
+}
+#endif
+
 @implementation MalumV3DCommandBuffer
 MALUM_COMMAND_ERRORS("command buffer")
 - (void)rvUnsupported:(const char *)m {
@@ -330,8 +363,12 @@ static int gMalumCommitLog = 0;
                     MALUM_SHELL_LOG("renderEnc clear %lux%lu(p%lu,io=%p) bgra=0x%08x",
                                     (unsigned long)tex->_width, (unsigned long)tex->_height,
                                     (unsigned long)tex->_pixelFormat, tex->_iosurface, bgra);
-                    if (gIsWindowServer &&
-                        rv_gpu_clear(tex, (float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha)) {
+                    BOOL cleared = gIsWindowServer && rv_gpu_clear(tex, (float)cc.red, (float)cc.green,
+                                                                   (float)cc.blue, (float)cc.alpha);
+#ifdef MALUM_GPU_VULKAN
+                    if (!cleared) cleared = rv_vk_clear(self, tex, cc);
+#endif
+                    if (cleared) {
                         rv_cs_mark(tex->_contents, 0);
                     } else {
                         if (queuedClear) mfrp_desktop_barrier();

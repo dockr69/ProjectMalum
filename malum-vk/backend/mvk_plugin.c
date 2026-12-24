@@ -79,6 +79,9 @@ bool mvk_plugin_copy(const struct mvk_plugin_copy *c) {
     return ok;
 }
 
+bool mvk_plugin_batching(void) {
+    return mvk_batch_on();
+}
 uint64_t mvk_plugin_clock(void) {
     return mvk_stats_on() ? mvk_now() : 0;
 }
