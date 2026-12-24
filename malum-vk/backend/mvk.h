@@ -340,6 +340,8 @@ void mvk_batch_settle(uint32_t handle);
 /* The surface goes to the screen now: from the next batch on its image stays. Returns the one that has the picture, held
  * by 'u'; NULL: read memory, after mvk_batch_settle */
 struct mvk_kept *mvk_batch_shown(uint32_t handle, struct mvk_use *u, struct mvk_image *out);
+/* Copies the box of the surface's image to memory now, if it stays and memory is behind. false: could not */
+bool mvk_batch_read(uint32_t handle, const uint32_t *box);
 void mvk_batch_failed(void);     /* the job of a picture in flight has failed; takes no lock */
 void mvk_stays_force(int on);    /* for the tests: surfaces of any size; -1: as the switches say */
 unsigned mvk_stays_count(void);

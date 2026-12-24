@@ -51,6 +51,10 @@ bool mvk_plugin_screen_on(void);
 /* false: nothing was written; the caller shows the picture itself */
 bool mvk_plugin_screen_present(const struct mvk_screen_picture *picture);
 
+/* The CPU is about to read these pixels (x0, y0, x1, y1) of a picture that is, or was, on the screen: its memory has them
+ * then. The rest of it may be older (mvk_batch.c, "What stays"). */
+void mvk_plugin_screen_read(uint32_t handle, const uint32_t box[4]);
+
 /* What the plug-in does on the CPU, counted with the back end's work (mvk_stats.c). The time in ns, or 0 while the
  * counters are off: then there is nothing to measure. */
 uint64_t mvk_plugin_clock(void);

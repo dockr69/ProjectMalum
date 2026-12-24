@@ -230,6 +230,7 @@ static size_t present_texture(MalumBitmap target, MalumV3DTexture *texture, Malu
         return 0;
     }
     if (gScreen.valid) malum_screen_forget();
+    rv_tex_sync_for_cpu(texture);
 #endif
     const ptrdiff_t written =
         malum_present(&shown, target, source, alpha, layer, bounds, generation, whole, malum_apply);

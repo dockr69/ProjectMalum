@@ -19,6 +19,26 @@ static void malum_screen_forget(void) {
     gScreen.texture = nil;
 }
 
+static inline void rv_tex_sync_for_cpu(MalumV3DTexture *t);
+/* The texture's memory as the back end names it (app_encoder.inc). */
+static bool malum_screen_source(MalumV3DTexture *texture, struct mfcs_texture *mt);
+
+/* The CPU is about to read what of the picture is under this rectangle of the screen: memory may lack it. */
+static void malum_screen_under(MalumV3DTexture *texture, MalumLayer layer, MalumClip r) {
+    struct mfcs_texture mt;
+    if (!layer.width || !layer.height || !malum_screen_source(texture, &mt)) return;
+    const size_t from[2] = {layer.x, layer.y}, size[2] = {layer.width, layer.height},
+                 pixels[2] = {mt.width, mt.height}, lo[2] = {r.left, r.top}, hi[2] = {r.right, r.bottom};
+    uint32_t box[4];
+    for (unsigned i = 0; i < 2; ++i) {
+        const size_t a = lo[i] > from[i] ? (lo[i] - from[i]) * pixels[i] / size[i] : 0;
+        const size_t z = hi[i] > from[i] ? (hi[i] - from[i]) * pixels[i] / size[i] + 2 : 0; /* its neighbours, scaled */
+        box[i] = (uint32_t)(a ? a - 1 : 0);
+        box[i + 2] = (uint32_t)(z < pixels[i] ? z : pixels[i]);
+    }
+    if (box[0] < box[2] && box[1] < box[3]) mvk_plugin_screen_read(mt.handle, box);
+}
+
 static MalumOverlay malum_screen_pointer(const MalumV3DTexture *texture, MalumLayer layer) {
     const MalumPresentKey key = {.src = {.width = texture->_width, .height = texture->_height}, .layer = layer};
     return malum_pointer_overlay(&gPointer, gPointerImage, &key, gPointerScaled);
@@ -35,6 +55,7 @@ static void malum_screen_move(void) {
         const MalumClip r = rects[i];
         if (r.right <= r.left || r.bottom <= r.top) continue;
         const size_t width = r.right - r.left;
+        malum_screen_under(gScreen.texture, gScreen.layer, r);
         malum_screen_compose(gScreenPatch, r, source, gScreen.layer, over);
         for (size_t row = r.top; row < r.bottom; ++row)
             malum_copy_to_slow(gScreen.cpu + gScreen.pitch * row + 4 * r.left, gScreenPatch + (row - r.top) * width,
@@ -42,9 +63,6 @@ static void malum_screen_move(void) {
     }
     gScreen.drawn = now;
 }
-
-/* The texture's memory as the back end names it (app_encoder.inc). */
-static bool malum_screen_source(MalumV3DTexture *texture, struct mfcs_texture *mt);
 
 /* false: not done, the CPU presents */
 static bool malum_screen_present(MalumBitmap target, MalumV3DTexture *texture, MalumLayer layer, uint64_t generation) {
@@ -69,6 +87,7 @@ static bool malum_screen_present(MalumBitmap target, MalumV3DTexture *texture, M
     const MalumClip rect = malum_screen_overlay_rect(&over, target.width, target.height);
     if (rect.right > rect.left && rect.bottom > rect.top) {
         /* in the same job as the picture, so that the pointer is never missing */
+        malum_screen_under(texture, layer, rect);
         malum_screen_compose(gScreenPatch, rect, texture_bitmap(texture), layer, over);
         p.patch.x = (int32_t)rect.left, p.patch.y = (int32_t)rect.top;
         p.patch.w = (uint32_t)(rect.right - rect.left), p.patch.h = (uint32_t)(rect.bottom - rect.top);

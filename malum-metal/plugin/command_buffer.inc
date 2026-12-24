@@ -1386,7 +1386,11 @@ static int malum_present_timing_fd(void) {
             cf[2] = fitW;
             cf[3] = fitH;
             cpuPresented = 1;
-            rv_tex_sync_for_cpu(_presentTex);
+#ifdef MALUM_GPU_VULKAN
+            /* a picture whose passes have run goes to the screen without the CPU (present_texture, else it syncs) */
+            if (!t_rvPicture)
+#endif
+                rv_tex_sync_for_cpu(_presentTex);
             const MalumBitmap target = {
                 scanCpu, gDisplay.mode.pitch, gDisplay.mode.size, gDisplay.mode.width, gDisplay.mode.height,
                 80};

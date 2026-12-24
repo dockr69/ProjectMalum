@@ -68,6 +68,7 @@ static struct {
     uint32_t shown[SHOWN], next_shown; /* ids of surfaces that were on the screen */
 } batch = {.once = PTHREAD_ONCE_INIT, .forced = -1, .stays_forced = -1};
 
+static void *asked_from; /* who asked for the submission, for the pass log */
 static bool written(const struct mvk_bo *bo);
 static void lost(void);
 static bool failed; /* the picture in flight, which another thread may run without the lock */
@@ -153,10 +154,26 @@ static bool stay(struct mvk_kept *k, struct mvk_use *u, uint32_t handle) {
     k->used = batch.number;
     return k->stays;
 }
+/* The picture in flight has run after this, and what that means for the images is known. With the lock. */
+static void land(void) {
+    mvk_flight_run();
+    if (__atomic_exchange_n(&failed, false, __ATOMIC_ACQ_REL)) lost();
+}
 /* No more of it: its image lives until the use has run that is encoded now. */
 static void leave(struct mvk_kept *k, struct mvk_use *u) {
     if (k->stays) mvk_use_merge(u, &k->own);
     k->live = k->stays = false;
+}
+static void log_stay(const struct mvk_kept *k, const char *what) {
+    if (!mvk_passlog()) return;
+    Dl_info from = {0};
+    const bool named = asked_from && dladdr(asked_from, &from) && from.dli_sname;
+    char line[300];
+    snprintf(line, sizeof line, "surface %u %s %s: valid %u,%u-%u,%u dirty %u,%u-%u,%u behind %u,%u-%u,%u%s", k->surface,
+             what, named ? from.dli_sname : "a reader", k->valid[0], k->valid[1], k->valid[2], k->valid[3], k->dirty[0],
+             k->dirty[1], k->dirty[2], k->dirty[3], k->behind[0], k->behind[1], k->behind[2], k->behind[3],
+             k->open ? ", open" : "");
+    mvk_log(line);
 }
 /* Memory is needed of what stays: all of it, or a buffer's. True: a submission has to bring it up to date. */
 static bool wants(const struct mvk_bo *bo) {
@@ -220,7 +237,6 @@ static void write_back(VkCommandBuffer cb, const struct mvk_kept *k) {
 
 /* --- submitting ---------------------------------------------------------- */
 static struct mfrp_ticket *finishing; /* the ticket mfrp_finish asks about */
-static void *asked_from;              /* who asked for the submission, for the pass log */
 
 static void drop_images(void) {
     batch.number++;
@@ -304,9 +320,12 @@ static void gather(struct mvk_use *tail, bool dirty, bool *have_tail, struct mvk
             to_store(k, box);
             if (empty(box)) continue;
             struct mvk_bo bo;
-            if (k->stays)
-                mvk_use_holding(tail, &k->own), MVK_COUNT(stays_out, 1);
-            else if (!batch.count)
+            if (k->stays) {
+                /* it may leave before the job has run */
+                if (!mvk_use_share(tail, k->own.objects) || !mvk_use_holding(tail, &k->own)) continue;
+                MVK_COUNT(stays_out, 1);
+                log_stay(k, "written back for");
+            } else if (!batch.count)
                 mvk_use_memory(tail, k->img.t.handle, &bo);
             store(last, k, box);
             memset(k->dirty, 0, sizeof k->dirty);
@@ -327,8 +346,8 @@ static void gather(struct mvk_use *tail, bool dirty, bool *have_tail, struct mvk
 /* With the lock. then: runs when the job has, before its objects go. */
 static bool submit(unsigned cause, void (*then)(void *), void *arg) {
     bool ok = true;
+    land(); /* the picture before comes first, and its caller waits for all */
     const bool dirty = is_dirty();
-    mvk_flight_run(); /* the picture before comes first, and its caller waits for all */
     if (batch.count || dirty) {
         announce(cause);
         struct mvk_use tail;
@@ -405,7 +424,7 @@ bool mvk_batch_hand_over(void) {
         j.use = calloc(batch.count + 1, sizeof *j.use), j.cb = calloc(cbs, sizeof *j.cb);
         j.pass = calloc(batch.count, sizeof *j.pass), j.wrote = calloc(writes, sizeof *j.wrote);
         ok = j.use && j.cb && j.pass && j.wrote;
-        if (ok) mvk_flight_run(); /* one at a time */
+        if (ok) land(); /* one at a time */
     }
     if (ok) {
         announce(MVK_END_BARRIER);
@@ -441,7 +460,7 @@ bool mvk_batch_hand_over(void) {
         j.number = mvk_lasting_next();
         MVK_COUNT(handed, 1);
         mvk_flight_hand_over(&j);
-        if (!known) mvk_flight_run(); /* nobody could tell what it uses */
+        if (!known) land(); /* nobody could tell what it uses */
     } else
         mvk_job_free(&j);
     asked_from = NULL;
@@ -455,9 +474,39 @@ void mvk_batch_settle(uint32_t handle) {
         if (wants(&bo) || written(&bo))
             submit(MVK_END_WAIT, NULL, NULL);
         else if (mvk_flight_uses(&bo, true))
-            mvk_flight_run();
+            land();
     }
     unlock();
+}
+bool mvk_batch_read(uint32_t handle, const uint32_t *box) {
+    struct mvk_bo bo;
+    struct mvk_use u = {0};
+    struct mvk_kept *k = NULL;
+    bool ok = true;
+    lock();
+    if (mvk_bo_get(handle, &bo) && bo.id) {
+        if (mvk_flight_uses(&bo, true)) land();
+        for (unsigned i = 0; i < IMAGES && !k; i++)
+            if (batch.image[i].live && batch.image[i].stays && batch.image[i].surface == bo.id) k = &batch.image[i];
+    }
+    /* what the next picture draws is not in the image yet, and is not meant */
+    if (k && !empty(k->behind)) {
+        ok = mvk_use_begin(&u, NULL, 0) && mvk_use_share(&u, k->own.objects) && mvk_use_holding(&u, &k->own);
+        VkCommandBuffer cb = ok ? mvk_use_commands(&u) : VK_NULL_HANDLE;
+        ok = cb != VK_NULL_HANDLE;
+        if (ok) {
+            mvk_barrier(cb);
+            mvk_image_store(cb, &k->img, box);
+            mvk_barrier(cb);
+            mvk_use_rows(&u, &k->img, box, true);
+        }
+        unlock();
+        ok = ok && mvk_run(&u, &cb, 1, NULL, 0);
+        if (u.commands) mvk_use_end(&u);
+        return ok;
+    }
+    unlock();
+    return ok;
 }
 struct mvk_kept *mvk_batch_shown(uint32_t handle, struct mvk_use *u, struct mvk_image *out) {
     struct mvk_bo bo;
@@ -468,7 +517,7 @@ struct mvk_kept *mvk_batch_shown(uint32_t handle, struct mvk_use *u, struct mvk_
         for (unsigned i = 0; i < SHOWN; i++)
             known |= batch.shown[i] == bo.id;
         if (!known) batch.shown[batch.next_shown++ % SHOWN] = bo.id;
-        if (mvk_flight_uses(&bo, true)) mvk_flight_run();
+        if (mvk_flight_uses(&bo, true)) land();
         for (unsigned i = 0; i < IMAGES && !found; i++) {
             struct mvk_kept *k = &batch.image[i];
             const uint32_t *v = k->valid;
@@ -476,6 +525,8 @@ struct mvk_kept *mvk_batch_shown(uint32_t handle, struct mvk_use *u, struct mvk_
             if (k->live && k->stays && k->surface == bo.id && empty(k->dirty) && !k->open && !v[0] && !v[1] &&
                 v[2] == k->img.t.width && v[3] == k->img.t.height)
                 found = k;
+            else if (k->live && k->stays)
+                log_stay(k, k->surface == bo.id ? "is not shown from its image" : "is another than is shown");
         }
         if (found && (!mvk_use_share(u, found->own.objects) || !mvk_use_holding(u, &found->own))) found = NULL;
         if (found) *out = found->img, found->used = batch.number;
@@ -510,7 +561,7 @@ void mvk_batch_wait_writes(uint32_t handle, void *asker) {
         if (wants(&bo) || written(&bo))
             submit(MVK_END_WAIT, NULL, NULL);
         else if (mvk_flight_uses(&bo, true))
-            mvk_flight_run();
+            land();
         mvk_lasting_touched(&bo);
     }
     asked_from = NULL;
@@ -529,7 +580,7 @@ void mvk_batch_wait(uint32_t handle, void *asker) {
     if (used)
         submit(MVK_END_WAIT, NULL, NULL);
     else if (mvk_bo_get(handle, &bo) && mvk_flight_uses(&bo, false))
-        mvk_flight_run();
+        land();
     if (handle && mvk_bo_get(handle, &bo)) mvk_lasting_touched(&bo);
     forget(named ? &bo : NULL);
     asked_from = NULL;
@@ -584,7 +635,7 @@ static struct mvk_kept *target_locked(struct mvk_images *list, struct mvk_use *u
             continue;
         }
         /* the new image may load, or leave, what this one holds: memory first */
-        if (!empty(k->dirty)) {
+        if (!empty(k->dirty) || !empty(k->behind)) {
             k->want = true;
             submit(MVK_END_OTHER, NULL, NULL);
         }
@@ -787,11 +838,18 @@ void mvk_batch_abort(void) {
     batch.open = 0;
     batch.current = NULL;
     mvk_lasting_drop();
+    wants(NULL); /* what the pass was to load into images that stay is missing there */
     for (unsigned i = 0; i < IMAGES; i++) {
         memset(batch.image[i].open_dirty, 0, sizeof batch.image[i].open_dirty);
         batch.image[i].open = false;
     }
     submit(MVK_END_OTHER, NULL, NULL);
+    /* every job has run; an image that the failed pass took into use never was */
+    for (unsigned i = 0; i < IMAGES; i++) {
+        struct mvk_kept *k = &batch.image[i];
+        if (k->stays) mvk_use_end(&k->own);
+        if (k->stays) k->live = k->stays = false;
+    }
     unlock();
 }
 
@@ -807,7 +865,7 @@ int mfrp_finish(struct mfrp_ticket *ticket) {
         submit(MVK_END_BARRIER, NULL, NULL);
         finishing = NULL;
     } else if (mvk_flight_has(ticket))
-        mvk_flight_run();
+        land();
     const int ok = !ticket->failed;
     ticket->failed = 0;
     unlock();
