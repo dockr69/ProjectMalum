@@ -101,6 +101,9 @@ extern struct mvk_stats mvk_stats;
 uint64_t mvk_now(void); /* ns */
 void mvk_stats_report(void);
 bool mvk_stats_on(void); /* the word 'stats' is set */
+/* True for the next PASSLOG_LINES lines after the word 'passlog' appears: what a picture is made of */
+bool mvk_passlog(void);
+void mvk_log(const char *line);
 /* A stage this long is logged by itself. gap: the time from one picture on the screen to the next, which is also long
  * when nothing changes. */
 static inline bool mvk_stalled(uint64_t ns, bool gap) {

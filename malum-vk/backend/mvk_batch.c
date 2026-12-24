@@ -11,6 +11,7 @@
  * memory, IOSurfaces included, and whatever they write is read again by the next batch. Textures that only are sampled
  * stay for the batch as well, until a pass in it draws over their memory. */
 #include "mvk.h"
+#include <dlfcn.h>
 
 enum { PENDING = 16, IMAGES = 64, DONE = 4 * PENDING };
 
@@ -119,6 +120,7 @@ static void write_back(VkCommandBuffer cb, const struct mvk_kept *k) {
 
 /* --- submitting ---------------------------------------------------------- */
 static struct mfrp_ticket *finishing; /* the ticket mfrp_finish asks about */
+static void *asked_from;              /* the barrier's caller, for the pass log */
 
 static void drop_images(void) {
     for (unsigned i = 0; i < IMAGES; i++)
@@ -131,6 +133,17 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
         dirty |= batch.image[i].live && !empty(batch.image[i].dirty);
     if (batch.count || dirty) {
         MVK_COUNT(ended[cause], 1);
+        if (mvk_passlog()) {
+            static const char *const why_ended[] = {"a barrier", "a buffer wait", "a pass not queued",
+                                                    "other"};
+            Dl_info from = {0};
+            const bool named =
+                cause == MVK_END_BARRIER && asked_from && dladdr(asked_from, &from) && from.dli_sname;
+            char line[240];
+            snprintf(line, sizeof line, "submit of %u passes: %s%s%s", batch.count, why_ended[cause],
+                     named ? " from " : "", named ? from.dli_sname : "");
+            mvk_log(line);
+        }
         struct mvk_use tail;
         static struct mvk_use *uses[PENDING + 1];
         static VkCommandBuffer cb[PENDING * MVK_PASS_CBS + 1];
@@ -401,6 +414,7 @@ void mvk_batch_abort(void) {
 /* --- what the caller waits with (mfcs.h) --------------------------------- */
 int mfrp_finish(struct mfrp_ticket *ticket) {
     lock();
+    asked_from = __builtin_return_address(0);
     finishing = ticket;
     submit(MVK_END_BARRIER, NULL, NULL);
     finishing = NULL;
@@ -437,8 +451,10 @@ int mfrp_range_busy(uint32_t handle, uint64_t lo, uint64_t hi) {
     return 0;
 }
 void mfrp_draw_barrier(void) {
+    asked_from = __builtin_return_address(0);
     mvk_batch_flush(MVK_END_BARRIER);
 }
 void mfrp_desktop_barrier(void) {
+    asked_from = __builtin_return_address(0);
     mvk_batch_flush(MVK_END_BARRIER);
 }

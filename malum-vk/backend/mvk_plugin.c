@@ -49,6 +49,11 @@ static bool place(struct mvk_use *u, uint64_t address, uint32_t row, const struc
 }
 bool mvk_plugin_copy(const struct mvk_plugin_copy *c) {
     if (!c->width || !c->height || !mvk_open(NULL, 0)) return false;
+    if (mvk_passlog()) {
+        char line[80];
+        snprintf(line, sizeof line, "copy of %ux%u, a job of its own", c->width, c->height);
+        mvk_log(line);
+    }
     mvk_batch_flush(MVK_END_OTHER);
     struct mvk_use u;
     if (!mvk_use_begin(&u, NULL, 0)) return false;

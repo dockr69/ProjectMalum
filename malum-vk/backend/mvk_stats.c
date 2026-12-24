@@ -4,6 +4,7 @@
  *   whole   loaded targets are copied whole again, not only where the scissors reach (to compare)
  *   batch   in WindowServer, queued passes share a submission and keep their images for it (mvk_batch.c)
  *   noappgpu   applications that start get no Metal device, as when the GPU refuses them: they draw on the CPU
+ *   passlog  the next 600 passes and batch submissions, one line each; set it anew for more
  *   flushwhole  the CPU's caches of all of a surface are flushed around each job, not only the bytes it uses */
 #include "mvk.h"
 #include "../../malum-metal/switch_file.h"
@@ -13,11 +14,13 @@
 #include <time.h>
 #include <unistd.h>
 
+enum { PASSLOG_LINES = 600 };
 struct mvk_stats mvk_stats;
 static struct {
     pthread_mutex_t lock;
     uint64_t looked, logged; /* ns */
-    bool stats;
+    bool stats, passlog;
+    unsigned left; /* lines of the pass log */
     char text[MALUM_SWITCH_BYTES];
     struct mvk_stats last;
 } state = {.lock = PTHREAD_MUTEX_INITIALIZER};
@@ -50,6 +53,9 @@ static void look(uint64_t now) {
     pthread_mutex_lock(&state.lock);
     if (stats && !state.stats) state.logged = now, state.last = mvk_stats;
     state.stats = stats;
+    const bool passlog = malum_switch_word(text, "passlog");
+    if (passlog && !state.passlog) state.left = PASSLOG_LINES;
+    state.passlog = passlog;
     memcpy(state.text, text, sizeof state.text);
     pthread_mutex_unlock(&state.lock);
 }
@@ -59,6 +65,17 @@ bool mvk_stats_on(void) {
     const bool stats = state.stats;
     pthread_mutex_unlock(&state.lock);
     return stats;
+}
+bool mvk_passlog(void) {
+    look(mvk_now());
+    pthread_mutex_lock(&state.lock);
+    const bool log = state.passlog && state.left;
+    if (log) state.left--;
+    pthread_mutex_unlock(&state.lock);
+    return log;
+}
+void mvk_log(const char *line) {
+    os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s: %{public}s", getprogname(), line);
 }
 void mvk_stall(const char *what, uint64_t ns, bool gap) {
     if (mvk_stalled(ns, gap) && mvk_stats_on())

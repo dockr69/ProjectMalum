@@ -36,6 +36,8 @@ struct mfrp_pass {
     uint64_t began; /* ns */
     /* mvk_batch.c */
     bool batched, queued, stored_textures;
+    uint32_t draws; /* for the pass log, with the first draw's functions */
+    char first_drawn[48];
     struct mfrp_ticket *ticket;
     struct mvk_kept *kept[MFRP_MAX_RTS];
     bool open;  /* the segment is rendering */
@@ -116,6 +118,24 @@ struct reading {
     size_t err_size;
     bool ok;
 };
+/* "picture 7: 1920x1080 c0 fmt 80 load 1 store 1 surface, 12 draws of v+f, batched" */
+static void log_pass(const struct mfrp_pass *p) {
+    char line[320];
+    int n = snprintf(line, sizeof line, "picture %llu: %ux%u", (unsigned long long)mvk_stats.presents,
+                     p->width, p->height);
+    for (unsigned i = 0; i < MFRP_MAX_RTS && n < (int)sizeof line; i++) {
+        const struct mfrp_attachment *a = &p->d.color[i];
+        if (!p->color[i]) continue;
+        struct mvk_bo bo;
+        n += snprintf(line + n, sizeof line - n, " c%u fmt %u load %u store %u%s", i, a->pixel_format,
+                      a->load, a->store, mvk_bo_get(a->handle, &bo) && bo.surface ? " surface" : "");
+    }
+    if (n < (int)sizeof line)
+        snprintf(line + n, sizeof line - n, "%s, box %u,%u-%u,%u, %u draws, first %s%s%s",
+                 p->d.depth.handle ? " depth" : "", p->box[0], p->box[1], p->box[2], p->box[3], p->draws,
+                 p->first_drawn, p->batched ? ", batched" : "", p->output.mark ? ", output" : "");
+    mvk_log(line);
+}
 static void count_after(void *arg) {
     struct reading *r = arg;
     r->ok = read_counts(r->p, r->err, r->err_size);
@@ -323,6 +343,7 @@ int mfrp_pass_end(struct mfrp_pass *p, uint64_t *gpu_us, char *err, size_t err_s
     if (ok) end_segment(p, true);
     if (joining && mvk_batch_test_point) mvk_batch_test_point();
     MVK_COUNT(passes, 1);
+    if (mvk_passlog()) log_pass(p);
     const uint64_t encoded = mvk_now() - p->began;
     MVK_COUNT(encode_ns, encoded);
     mvk_stall("a pass, from its beginning to its submission", encoded, false);
@@ -570,6 +591,7 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
     p->drawn = true;
     grow_box(p, scissor_of(p, st));
     MVK_COUNT(draws, 1);
+    if (!p->draws++) snprintf(p->first_drawn, sizeof p->first_drawn, "%s", pl->name);
     p->wrote |= mfrp_pipeline_writes_memory(pl);
     return 1;
 }
