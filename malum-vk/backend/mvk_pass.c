@@ -272,7 +272,9 @@ int mfrp_pass_end(struct mfrp_pass *p, uint64_t *gpu_us, char *err, size_t err_s
     bool ok = p->open || mvk_fail(err, err_size, "the pass has failed before");
     if (ok) end_segment(p, true);
     MVK_COUNT(passes, 1);
-    MVK_COUNT(encode_ns, mvk_now() - p->began);
+    const uint64_t encoded = mvk_now() - p->began;
+    MVK_COUNT(encode_ns, encoded);
+    mvk_stall("a pass, from its beginning to its submission", encoded, false);
     ok = ok && mvk_run(&p->use, p->cb, 2 * p->segments, err, err_size) && read_counts(p, err, err_size);
     clock_gettime(CLOCK_MONOTONIC, &b);
     if (gpu_us) *gpu_us = (uint64_t)((b.tv_sec - a.tv_sec) * 1000000 + (b.tv_nsec - a.tv_nsec) / 1000);

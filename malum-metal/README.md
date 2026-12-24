@@ -118,7 +118,8 @@ a Mac and compares the display after each. Times on a Mac do not carry over to a
 
 The word `stats` in `/private/tmp/malum_vk` (root's or the process's own file) makes the Vulkan build log two
 `[malum:vk]` lines every 5 s: the GPU jobs, and the time spent encoding passes, clearing on the CPU and presenting
-(reading the picture, scaling and writing it).
+(reading the picture, scaling and writing it). A stage of 50 ms or more, and a gap of 50 to 300 ms between two
+presents, gets a `stall:` line of its own.
 
 ### The pointer on the Q8B
 

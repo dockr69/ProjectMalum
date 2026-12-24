@@ -472,7 +472,9 @@ bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, 
     pthread_mutex_unlock(&gpu.lock);
     /* The driver ends a job that hangs, so there is an answer in the end. */
     if (r == VK_SUCCESS) r = vk.WaitForFences(gpu.dev, 1, &done, VK_TRUE, UINT64_MAX);
-    MVK_COUNT(run_ns, mvk_now() - start);
+    const uint64_t ran = mvk_now() - start;
+    MVK_COUNT(run_ns, ran);
+    mvk_stall("GPU job, from submission to its end", ran, false);
     MVK_COUNT(jobs, 1);
     vk.DestroyFence(gpu.dev, done, NULL);
     sync_held(u); /* what the CPU read ahead meanwhile is old */

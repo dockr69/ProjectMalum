@@ -78,6 +78,7 @@ void mvk_plugin_count(unsigned stage, uint64_t ns, uint64_t bytes) {
         MVK_COUNT(clears, 1);
         MVK_COUNT(clear_ns, ns);
         MVK_COUNT(cleared, bytes);
+        mvk_stall("CPU clear", ns, false);
         break;
     case MVK_STAGE_READ: MVK_COUNT(read_ns, ns); break;
     case MVK_STAGE_WRITE: MVK_COUNT(write_ns, ns); break;
@@ -85,6 +86,11 @@ void mvk_plugin_count(unsigned stage, uint64_t ns, uint64_t bytes) {
         MVK_COUNT(presents, 1);
         MVK_COUNT(present_ns, ns);
         MVK_COUNT(written, bytes);
+        mvk_stall("present", ns, false);
+        static uint64_t shown; /* presents come one at a time */
+        const uint64_t now = mvk_now();
+        if (shown) mvk_stall("since the picture before", now - shown, true);
+        shown = now;
         mvk_stats_report(); /* also when no job runs: the screen alone changes */
         break;
     }

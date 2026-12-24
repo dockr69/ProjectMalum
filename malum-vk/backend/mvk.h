@@ -96,6 +96,12 @@ extern struct mvk_stats mvk_stats;
 uint64_t mvk_now(void); /* ns */
 void mvk_stats_report(void);
 bool mvk_stats_on(void); /* the word 'stats' is set */
+/* A stage this long is logged by itself. gap: the time from one picture on the screen to the next, which is also long
+ * when nothing changes. */
+static inline bool mvk_stalled(uint64_t ns, bool gap) {
+    return ns >= 50000000u && (!gap || ns < 300000000u);
+}
+void mvk_stall(const char *what, uint64_t ns, bool gap); /* logs it if it is one and 'stats' is set */
 bool mvk_copies_whole(void);
 /* 'text': what is in the switch file at 'path', empty unless it is a regular file of root or of this user */
 void mvk_switch_read(const char *path, char *text, size_t size);

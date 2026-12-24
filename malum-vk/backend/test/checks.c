@@ -376,6 +376,14 @@ static void stages(void) {
     expect(mvk_stats.encode_ns, "passes were timed");
     expect(!mvk_plugin_clock(), "no clock while the counters are off");
 }
+/* What counts as a stall: a long stage, and a long but not idle wait for the next picture. */
+static void stalls(void) {
+    const uint64_t ms = 1000000;
+    expect(!mvk_stalled(49 * ms, false) && mvk_stalled(110 * ms, false) && mvk_stalled(5000 * ms, false),
+           "a stage of 50 ms or more is a stall");
+    expect(!mvk_stalled(33 * ms, true) && mvk_stalled(110 * ms, true) && !mvk_stalled(500 * ms, true),
+           "a gap between pictures is one unless the screen was just still");
+}
 /* The file of compiled pipelines: only what was written whole, by this program, and by its user comes back. */
 static void pipeline_file(void) {
     char dir[] = "/tmp/mvk-cache-XXXXXX", path[64];
@@ -597,6 +605,7 @@ unsigned checks(void) {
     device_layer();
     measurements();
     stages();
+    stalls();
     argument_buffers();
     stencil_rows();
     heaps();

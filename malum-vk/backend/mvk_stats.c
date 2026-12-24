@@ -56,6 +56,11 @@ bool mvk_stats_on(void) {
     pthread_mutex_unlock(&state.lock);
     return stats;
 }
+void mvk_stall(const char *what, uint64_t ns, bool gap) {
+    if (mvk_stalled(ns, gap) && mvk_stats_on())
+        os_log(OS_LOG_DEFAULT, "[malum:vk] %{public}s: stall: %{public}s %.0f ms", getprogname(), what,
+               (double)ns / 1e6);
+}
 bool mvk_copies_whole(void) {
     look(mvk_now());
     pthread_mutex_lock(&state.lock);
