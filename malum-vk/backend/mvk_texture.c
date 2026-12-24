@@ -176,7 +176,7 @@ static bool direct(const struct mvk_images *list, const struct mfcs_texture *t, 
                    VkImageUsageFlags usage, const struct mvk_bo *bo, uint64_t base, struct mvk_object *o) {
     const VkImageUsageFlags target = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                             served = target | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if (direct_forced == 0 || (direct_forced < 0 && !mvk_switched("direct"))) return false;
+    if (direct_forced == 0 || (direct_forced < 0 && mvk_switched("nodirect"))) return false;
     if (!bo->surface || (usage & ~served) || t->kind != MFCS_TEX_2D || t->levels > 1 || t->layers > 1 ||
         f->block != 1 || f->aspect != VK_IMAGE_ASPECT_COLOR_BIT)
         return false;

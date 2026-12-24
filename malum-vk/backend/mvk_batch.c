@@ -1,5 +1,5 @@
-/* Passes that may run later share a submission (mvk.h). Off unless the word 'batch' is in the switch file, and then
- * only in WindowServer (mvk_batch_on).
+/* Passes that may run later share a submission (mvk.h). Only in WindowServer (mvk_batch_on), and not with the word
+ * 'nobatch' in the switch file.
  *
  * Which passes: those the caller queued (mfrp_enqueue). It already waits for them before the CPU touches their memory
  * (mfrp_finish, mfrp_wait_*, the barriers, all before -commit returns), as it must on the V3D, whose passes run later.
@@ -75,7 +75,7 @@ void mvk_batch_force(int on) {
 bool mvk_batch_on(void) {
     if (batch.forced >= 0) return batch.forced;
     if (getenv("MALUM_VK_BATCH")) return true; /* runs of the finished plug-in on a Mac */
-    return mvk_switched("batch") && !strcmp(getprogname(), "WindowServer");
+    return !mvk_switched("nobatch") && !strcmp(getprogname(), "WindowServer");
 }
 
 /* --- boxes --------------------------------------------------------------- */

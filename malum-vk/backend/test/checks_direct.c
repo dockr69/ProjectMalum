@@ -1,4 +1,4 @@
-/* Surfaces as linear images (the switch 'direct'): the same pixels as with copies, and no copies of targets. */
+/* Surfaces as linear images (off: 'nodirect'): the same pixels as with copies, and no copies of targets. */
 #include "checks.h"
 
 /* Draws into a target that the same pass reads: what was there before the pass is read, as with copies. */

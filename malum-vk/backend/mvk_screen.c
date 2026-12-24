@@ -12,7 +12,7 @@ static struct {
 } screen = {.lock = PTHREAD_MUTEX_INITIALIZER};
 
 bool mvk_plugin_screen_on(void) {
-    return mvk_switched("gpuscreen");
+    return !mvk_switched("nogpuscreen");
 }
 
 /* A linear image on the screen's memory; VK_NULL_HANDLE when its rows would not be the display's. */

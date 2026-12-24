@@ -19,7 +19,7 @@
  * Buffers are the memory everything lives in, as on the V3D: a texture is rows of pixels in a buffer (or in an
  * IOSurface). The GPU's own images are copies of it, made for one pass: filled before the pass and, if the pass
  * wrote them, copied back after it. A pass runs when it ends, and mfrp_pass_end returns when it has run; with the
- * switch 'batch', a queued one runs later, together with its neighbours (mvk_batch.c). */
+ * batching (off: 'nobatch'), a queued one runs later, together with its neighbours (mvk_batch.c). */
 #ifndef MVK_H
 #define MVK_H
 #include <pthread.h>
@@ -284,7 +284,7 @@ VkSampler mvk_sampler(const struct mfcs_sampler *s, bool compare); /* compare: f
 struct mfcs_sampler mvk_inline_sampler(uint64_t bits);             /* AIR's packed constexpr sampler */
 
 /* A surface whose rows the GPU can use as they are is not copied: the image is a linear one on the surface's own
- * memory (the switch 'direct'). */
+ * memory (off: 'nodirect'). */
 void mvk_direct_force(int on); /* for the tests; -1: as the switch says */
 
 /* --- mvk_batch.c ---------------------------------------------------------- */

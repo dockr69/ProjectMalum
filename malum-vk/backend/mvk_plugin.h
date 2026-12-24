@@ -9,7 +9,7 @@
 bool mvk_plugin_open(void);
 /* Whether an application gets the GPU: not one that cannot open it, nor any with the switch 'noappgpu' */
 bool mvk_plugin_apps(void);
-/* Whether queued passes share submissions (the switch 'batch', in WindowServer) */
+/* Whether queued passes share submissions (in WindowServer; off: 'nobatch') */
 bool mvk_plugin_batching(void);
 /* A buffer, or an IOSurface's memory as one. false: refused */
 bool mvk_plugin_create(uint64_t size, uint32_t *handle, uint64_t *address);
@@ -26,7 +26,7 @@ struct mvk_plugin_copy {
 };
 bool mvk_plugin_copy(const struct mvk_plugin_copy *copy);
 
-/* The screen (the switch 'gpuscreen'): the finished picture is put there by the GPU, which needs the display's memory
+/* The screen (off with the switch 'nogpuscreen'): the finished picture is put there by the GPU, which needs the display's memory
  * from the kernel (boot-arg malum_gpu_screen). */
 struct mvk_screen_picture {
     uint32_t width, height, pitch; /* the screen's, BGRX */
