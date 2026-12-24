@@ -31,6 +31,7 @@ const char *g_case = "";
 constexpr uint32_t kTrbSetup = 2u, kTrbData = 3u, kTrbStatus = 4u, kTrbXferEvt = 32u, kTrbCmdCompEvt = 33u;
 constexpr uint32_t kMaxSlotsPerHc = 16u, kMaxHidDevs = 2u, kMaxBulkDevs = 2u;
 constexpr uint64_t kNever = ~0ULL;
+constexpr uint32_t kHostPageSize = 16384u;
 
 struct Trb {
     uint32_t p0, p1, status, ctrl;
@@ -96,6 +97,9 @@ Trb g_pushed;
 uint64_t g_pushed_at;
 int g_pages_freed, g_buffers_freed;
 uint8_t g_next_slot = 5u;
+/* How the device in slot 3 answers a control IN: not at all, with all bytes, with fewer, or with a STALL. */
+enum class Answer { None, Full, Short, ShortTwice, Stall };
+Answer g_answer = Answer::None;
 
 uint64_t now_usec() {
     return g_now += 10u;
@@ -111,8 +115,20 @@ uint64_t ring_push(Trb *, uint64_t dma, uint32_t &enq, uint8_t &, uint32_t p0, u
     g_pushed = {p0, p1, status, ctrl};
     return g_pushed_at = dma + 16u * enq++;
 }
+void answer_control_in() {
+    const auto status_trb = static_cast<uint32_t>(g_pushed_at);
+    auto event = [](uint32_t trb, uint32_t cc, uint32_t residual) {
+        g_events.push_back({g_now + 100u, {trb, 0u, cc << 24 | residual, (kTrbXferEvt << 10) | (3u << 24) | (1u << 16)}});
+    };
+    if (g_answer == Answer::Stall) return event(status_trb - 16u, 6u, 64u);
+    if (g_answer == Answer::Short || g_answer == Answer::ShortTwice) event(status_trb - 16u, 13u, 57u);
+    event(status_trb, g_answer == Answer::ShortTwice ? 13u : 1u, 0u);
+}
 void ring_db(XhciController &, uint32_t slot, uint32_t) {
-    if (slot != 0u) return; /* a device that never answers */
+    if (slot != 0u) {
+        if (g_answer != Answer::None) answer_control_in();
+        return;
+    }
     g_commands.push_back(g_pushed);
     if (g_delay == kNever) return;
     const uint32_t type = (g_pushed.ctrl >> 10) & 0x3Fu;
@@ -249,6 +265,35 @@ void control_timeout() {
     CHECK(g_commands.size() == 1u);
 }
 
+/* A short answer must be seen as one: the data stage reports it, the status stage follows. */
+void control_in_length() {
+    const struct {
+        const char *name;
+        Answer answer;
+        bool ok;
+        uint32_t got;
+    } cases[] = {{"control in, full", Answer::Full, true, 64u},
+                 {"control in, short", Answer::Short, true, 7u},
+                 {"control in, short and said twice", Answer::ShortTwice, true, 7u},
+                 {"control in, stall", Answer::Stall, false, 99u}};
+    for (const auto &c : cases) {
+        reset(c.name, 100u);
+        g_answer = c.answer;
+        uint8_t data[64];
+        uint32_t got = 99u;
+        CHECK(control_in(g_hc, 3u, 0xC0u, 1u, 0x30u, 0u, 64u, data, &got) == c.ok);
+        CHECK(got == c.got);
+        CHECK(g_events.empty());
+        CHECK(g_commands.size() == (c.ok ? 0u : 2u)); /* a halted endpoint is reset */
+    }
+    reset("control in, no answer", 100u);
+    g_answer = Answer::None;
+    uint8_t data[64];
+    uint32_t got = 99u;
+    CHECK(!control_in(g_hc, 3u, 0xC0u, 1u, 0x30u, 0u, 64u, data, &got));
+    CHECK(g_commands.size() == 3u && type_of(g_commands[0]) == usb::kTrbStopEp);
+}
+
 } // namespace
 
 int main() {
@@ -259,6 +304,7 @@ int main() {
     give_up_bulk("give up a disk", 100u, true);
     give_up_bulk("give up a disk, no answer", kNever, false);
     control_timeout();
+    control_in_length();
     if (g_failures) return 1;
     std::puts("xhci commands: OK");
     return 0;
