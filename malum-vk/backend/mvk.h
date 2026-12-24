@@ -224,6 +224,7 @@ void mvk_barrier(VkCommandBuffer cb);
 /* --- mvk_surface.c (test/surface_host.c in the host's test) --------------- */
 extern const char *const mvk_surface_extensions[];
 extern const unsigned mvk_surface_extension_count;
+extern const bool mvk_surface_pitch; /* a linear image can be given its rows' length */
 extern const VkExternalMemoryHandleTypeFlagBits mvk_surface_handle; /* what the surface's memory was imported as */
 /* Fills in buffer, memory, size and surface, which it retains. false: not possible, and nothing is left behind */
 bool mvk_surface_open(uint32_t id, VkBufferUsageFlags usage, struct mvk_bo *bo);

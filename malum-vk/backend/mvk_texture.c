@@ -170,6 +170,33 @@ static void transition(VkCommandBuffer cb, VkImage image, VkImageAspectFlags asp
     vk.CmdPipelineBarrier2(cb, &(VkDependencyInfo){VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
                                                    .imageMemoryBarrierCount = 1, .pImageMemoryBarriers = &b});
 }
+static bool bind_rows(const struct mfcs_texture *t, const VkImageCreateInfo *ci, VkImageAspectFlags aspect,
+                      const struct mvk_bo *bo, uint64_t at, struct mvk_object *o) {
+    if (vk.CreateImage(gpu.dev, ci, NULL, &o->image) != VK_SUCCESS) {
+        o->image = VK_NULL_HANDLE;
+        return false;
+    }
+    VkSubresourceLayout l;
+    vk.GetImageSubresourceLayout(gpu.dev, o->image, &(VkImageSubresource){aspect, 0, 0}, &l);
+    VkMemoryRequirements r;
+    vk.GetImageMemoryRequirements(gpu.dev, o->image, &r);
+    /* the last page is the surface's to its end, and is mapped to it */
+    const uint64_t mapped = (bo->size + 4095) & ~4095ull;
+    const bool fits_here = l.rowPitch == t->pitch && !l.offset && !(at % r.alignment) && at + r.size <= mapped &&
+                           r.memoryTypeBits >> gpu.surface_type & 1;
+    if (fits_here && vk.BindImageMemory(gpu.dev, o->image, bo->memory, at) == VK_SUCCESS) return true;
+    if (mvk_passlog()) {
+        char line[200];
+        snprintf(line, sizeof line,
+                 "surface %ux%u: rows of %u bytes, the GPU's image has %llu, needs %llu of %llu at %llu", t->width,
+                 t->height, t->pitch, (unsigned long long)l.rowPitch, (unsigned long long)r.size,
+                 (unsigned long long)bo->size, (unsigned long long)at);
+        mvk_log(line);
+    }
+    vk.DestroyImage(gpu.dev, o->image, NULL);
+    o->image = VK_NULL_HANDLE;
+    return false;
+}
 /* A linear image on the surface's memory, when it can be one that has the texture's rows. false: copy. A linear image
  * keeps its bytes through the change from UNDEFINED in Lavapipe and Turnip, the two drivers this runs on. */
 static bool direct(const struct mvk_images *list, const struct mfcs_texture *t, const struct mvk_format *f,
@@ -204,27 +231,15 @@ static bool direct(const struct mvk_images *list, const struct mfcs_texture *t, 
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .tiling = VK_IMAGE_TILING_LINEAR,
         .usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
-    if (vk.CreateImage(gpu.dev, &ci, NULL, &o->image) != VK_SUCCESS) return false;
-    VkSubresourceLayout l;
-    vk.GetImageSubresourceLayout(gpu.dev, o->image, &(VkImageSubresource){f->aspect, 0, 0}, &l);
-    VkMemoryRequirements r;
-    vk.GetImageMemoryRequirements(gpu.dev, o->image, &r);
-    /* the last page is the surface's to its end, and is mapped to it */
-    const uint64_t mapped = (bo->size + 4095) & ~4095ull;
-    const bool fits_here = l.rowPitch == t->pitch && !l.offset && !(at % r.alignment) && at + r.size <= mapped &&
-                           r.memoryTypeBits >> gpu.surface_type & 1;
-    if (fits_here && vk.BindImageMemory(gpu.dev, o->image, bo->memory, at) == VK_SUCCESS) return true;
-    if (mvk_passlog()) {
-        char line[200];
-        snprintf(line, sizeof line,
-                 "surface %ux%u copied: rows of %u bytes, the GPU's image has %llu, needs %llu of %llu at %llu", t->width,
-                 t->height, t->pitch, (unsigned long long)l.rowPitch, (unsigned long long)r.size,
-                 (unsigned long long)bo->size, (unsigned long long)at);
-        mvk_log(line);
-    }
-    vk.DestroyImage(gpu.dev, o->image, NULL);
-    o->image = VK_NULL_HANDLE;
-    return false;
+    /* the bytes of the surface's rows are not always those the driver would choose */
+    const VkSubresourceLayout rows = {.rowPitch = t->pitch};
+    const VkImageDrmFormatModifierExplicitCreateInfoEXT given = {
+        VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, &from, 0 /* linear */, 1, &rows};
+    VkImageCreateInfo longer = ci;
+    longer.pNext = &given;
+    longer.tiling = VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;
+    if (bind_rows(t, &ci, f->aspect, bo, at, o)) return true;
+    return mvk_surface_pitch && bind_rows(t, &longer, VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, bo, at, o);
 }
 struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCommandBuffer copy,
                                 const struct mfcs_texture *t, VkImageUsageFlags usage, bool fill, char *err,

@@ -3,6 +3,10 @@
 #include "scene.h"
 
 static IOSurfaceRef made;
+const bool test_has_screen = false;
+const uint32_t *test_screen_memory(void) {
+    return NULL;
+}
 uint32_t test_surface(uint32_t width, uint32_t height) {
     int32_t v[] = {(int32_t)width, (int32_t)height, 4, (int32_t)width * 4};
     const void *keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,

@@ -30,6 +30,7 @@ static uint32_t source(uint32_t w, uint32_t h, struct mvk_screen_picture *p) {
 }
 
 void checks_screen(void) {
+    if (!test_has_screen) return; /* on the board it is the one somebody looks at */
     struct mvk_screen_picture p;
     for (unsigned direct = 0; direct < 2; direct++) {
         mvk_direct_force((int)direct);

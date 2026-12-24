@@ -5,8 +5,10 @@
 #include <unistd.h>
 #include "libdrm_malum.h"
 
-const char *const mvk_surface_extensions[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf"};
-const unsigned mvk_surface_extension_count = 2;
+const char *const mvk_surface_extensions[] = {"VK_KHR_external_memory_fd", "VK_EXT_external_memory_dma_buf",
+                                              "VK_EXT_image_drm_format_modifier"};
+const unsigned mvk_surface_extension_count = 3;
+const bool mvk_surface_pitch = true;
 const VkExternalMemoryHandleTypeFlagBits mvk_surface_handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT;
 
 void mvk_surface_close(void *surface) {

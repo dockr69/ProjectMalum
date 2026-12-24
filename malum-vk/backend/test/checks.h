@@ -16,6 +16,7 @@ void checks_batch(void);
 void checks_frame(void); /* checks_frame.c */
 void checks_direct(void); /* checks_direct.c */
 void checks_lasting(void); /* checks_lasting.c */
+extern const bool test_has_screen; /* a surface stands for the screen (surface_host.c) */
 void checks_flight(void);  /* checks_flight.c */
 void checks_screen(void); /* checks_screen.c */
 const uint32_t *test_screen_memory(void); /* surface_host.c */

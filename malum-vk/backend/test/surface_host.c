@@ -5,6 +5,7 @@
 
 const char *const mvk_surface_extensions[] = {"VK_EXT_external_memory_host"};
 const unsigned mvk_surface_extension_count = 1;
+const bool mvk_surface_pitch = false;
 const VkExternalMemoryHandleTypeFlagBits mvk_surface_handle = VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT;
 
 void mvk_surface_close(void *surface) {
@@ -35,6 +36,7 @@ bool mvk_surface_open(uint32_t id, VkBufferUsageFlags usage, struct mvk_bo *bo) 
 
 static IOSurfaceRef made;
 static const uint32_t *screen;
+const bool test_has_screen = true;
 const uint32_t *test_screen_memory(void) {
     return screen;
 }
