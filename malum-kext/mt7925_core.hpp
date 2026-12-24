@@ -21,6 +21,17 @@ enum class Err : uint8_t {
     kRamShort,
     kRamRegionCount,
     kRamRegionRange,
+    kBadPool,         /* DMA memory missing, unaligned, too small or not below 4 GiB */
+    kResetTimeout,    /* the subsystem did not come back from its reset */
+    kDmaBusy,         /* the DMA engine did not go idle */
+    kRingRefused,     /* a ring register did not take its value */
+    kTxTimeout,       /* the card did not take a buffer */
+    kEventTimeout,    /* no answer from the MCU */
+    kTooLong,
+    kPatchSemaphore,
+    kPatchRefused,
+    kNotReady,        /* the firmware did not report itself running */
+    kNoCapability,
 };
 const char *err_name(Err e) noexcept;
 

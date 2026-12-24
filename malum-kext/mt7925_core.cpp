@@ -116,6 +116,17 @@ const char *err_name(Err e) noexcept {
     case Err::kRamShort: return "RAM code file too short";
     case Err::kRamRegionCount: return "RAM code region count";
     case Err::kRamRegionRange: return "RAM code region outside the file";
+    case Err::kBadPool: return "unusable DMA memory";
+    case Err::kResetTimeout: return "subsystem reset timed out";
+    case Err::kDmaBusy: return "DMA engine stayed busy";
+    case Err::kRingRefused: return "ring register did not take its value";
+    case Err::kTxTimeout: return "card did not take the buffer";
+    case Err::kEventTimeout: return "no answer from the MCU";
+    case Err::kTooLong: return "message too long";
+    case Err::kPatchSemaphore: return "patch semaphore not granted";
+    case Err::kPatchRefused: return "patch refused";
+    case Err::kNotReady: return "firmware not running";
+    case Err::kNoCapability: return "no capability data";
     }
     return "unknown";
 }
