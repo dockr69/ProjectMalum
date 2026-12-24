@@ -240,6 +240,8 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
         }
         return false;
     }
+    /* Order the phase bit before the rest of the entry and before the data the command returned. */
+    platform::dsb_ld();
 
     const uint32_t dw0 = cq[q.cq_head].dw0;
     const uint16_t cqe_cid = cq[q.cq_head].cid;

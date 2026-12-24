@@ -23,6 +23,7 @@ int g_failures = 0;
 
 struct NvmeSqe {
     uint16_t cid;
+    uint8_t opc;
 };
 constexpr uint32_t kDepth = 4u;
 
@@ -58,7 +59,11 @@ struct QueuePair {
 struct NvmeDriver {
     uint32_t io_errors;
     bool needs_reset;
+    QueuePair admin_q{};
+    const char *tag = "[TEST]";
 };
+
+template <typename... A> void klog(const char *, A...) {}
 
 void mem_copy(void *to, const void *from, size_t n) {
     std::memcpy(to, from, n);
