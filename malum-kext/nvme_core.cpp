@@ -831,6 +831,11 @@ bool start(const Hw &hw, const Identity &id) noexcept {
         return false;
     }
 
+    nvme_diag::power_features<NvmeSqe>(
+        drv->tag, drv->to_dma(drv->scratch_dma.phys), drv->scratch_dma.as<const void>(),
+        [drv](const NvmeSqe &c, uint32_t *dw0) noexcept { return submit_sync_cmd(*drv, drv->admin_q, c, 1000000ULL, dw0); },
+        kLog);
+
     drv->online = true;
     drv->info.online = true;
     g_nvme = drv;

@@ -94,4 +94,33 @@ void answer(const Driver &d, const Queue &q, const Sqe &cmd, uint16_t got_cid, u
     if (got_cid != cmd.cid) detail::compare_issued(d, q, cmd, cached, log);
 }
 
+/* Logs the current Autonomous Power State Transition (0Ch) and Host Memory Buffer (0Dh) features, and changes
+ * neither. data: a 4 KiB page for the feature's data, as the CPU reads it. Submit: (sqe, dw0) -> answered.
+ * A Controller Level Reset disables the buffer (NVMe 1.4, 5.21.2.4), so "on" would be the drive's fault. */
+template <typename Sqe, typename Submit, typename Log>
+void power_features(const char *tag, uint64_t data_dma, const void *data, Submit &&submit, Log &&log) noexcept {
+    Sqe get{};
+    get.opc = 0x0Au;
+    get.prp1 = data_dma;
+    get.cdw10 = 0x0Cu;
+    uint32_t dw0 = 0u;
+    if (submit(get, &dw0)) {
+        /* 32 entries of 8 bytes, one per power state: ITPS in bits 7:3, idle time in ms in bits 31:8. */
+        const auto *entry = static_cast<const volatile uint32_t *>(data);
+        uint32_t set = 0u;
+        for (uint32_t i = 0; i < 32u; ++i)
+            set += entry[2u * i] != 0u ? 1u : 0u;
+        const uint32_t first = entry[0];
+        log("%s APST %s, %u transitions set, from state 0 to %u after %u ms\n", tag, (dw0 & 1u) ? "on" : "off",
+            set, (first >> 3) & 0x1Fu, first >> 8);
+    } else {
+        log("%s APST not read\n", tag);
+    }
+    get.cdw10 = 0x0Du;
+    if (submit(get, &dw0))
+        log("%s HMB %s after our reset\n", tag, (dw0 & 1u) ? "on" : "off");
+    else
+        log("%s HMB not read\n", tag);
+}
+
 } // namespace malum::nvme_diag

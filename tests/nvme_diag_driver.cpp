@@ -71,9 +71,39 @@ bool logged(size_t i, const char *text) {
     return found;
 }
 
+/* Get Features at start: what is asked, and what is logged for the answers. */
+void features() {
+    static uint32_t data[1024];
+    std::vector<uint32_t> asked;
+    bool answers = true;
+    auto submit = [&](const Sqe &cmd, uint32_t *dw0) {
+        CHECK(cmd.opc == 0x0Au && cmd.prp1 == 0xD000u); /* Get Features, never Set */
+        asked.push_back(cmd.cdw10);
+        std::memset(data, 0, sizeof(data));
+        if (cmd.cdw10 == 0x0Cu) {
+            data[0] = (100u << 8) | (3u << 3); /* PS0: to state 3 after 100 ms */
+            data[2] = (2000u << 8) | (4u << 3);
+        }
+        *dw0 = cmd.cdw10 == 0x0Cu ? 1u : 0u;
+        return answers;
+    };
+    g_lines.clear();
+    malum::nvme_diag::power_features<Sqe>("[T]", 0xD000u, data, submit, log_line);
+    CHECK(asked.size() == 2u && asked[0] == 0x0Cu && asked[1] == 0x0Du);
+    CHECK(g_lines.size() == 2u);
+    CHECK(logged(0, "APST on, 2 transitions set, from state 0 to 3 after 100 ms"));
+    CHECK(logged(1, "HMB off after our reset"));
+    g_lines.clear();
+    answers = false;
+    malum::nvme_diag::power_features<Sqe>("[T]", 0xD000u, data, submit, log_line);
+    CHECK(logged(0, "APST not read") && logged(1, "HMB not read"));
+    g_lines.clear();
+}
+
 } // namespace
 
 int main() {
+    features();
     namespace diag = malum::nvme_diag;
     Driver d;
     d.prp_list_dma = {g_prp, g_prp_cached};
