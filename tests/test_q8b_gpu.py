@@ -112,6 +112,21 @@ class TestA690Queue(unittest.TestCase):
                         "-Werror", "-fsyntax-only", "-I", KEXT, KEXT / "gpu_a690_queue.cpp"], check=True)
 
 
+class TestA690Screen(unittest.TestCase):
+    """The screen as a GPU buffer: who may import it, and its size."""
+
+    def test_rules(self) -> None:
+        cxx = shutil.which("clang++") or shutil.which("g++")
+        if not cxx:
+            self.skipTest("no host C++ compiler")
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "q8b_gpu_screen"
+            subprocess.run([cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsanitize=address,undefined",
+                            "-I", KEXT, TESTS / "q8b_gpu_screen_driver.cpp", "-o", exe], check=True)
+            r = subprocess.run([exe], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
 class TestA690Service(unittest.TestCase):
     """P3: the service core (clients, msm-style params and flags, deferred close, retirement, hangs)."""
 
@@ -129,7 +144,7 @@ class TestA690Service(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 15, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 16, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")

@@ -81,6 +81,9 @@ struct State {
     bool dead;
 };
 
+/* In place of an IOSurface id: the screen (gpu_a690_screen.hpp). MemEnv::open_surface gets it and decides. */
+inline constexpr uint32_t kScreenSurface = 0xffffffffu;
+
 class Service {
 public:
     Service(a690queue::Queue &queue, const gpu_smmu::Env &smmu, const a690vm::MemEnv &mem,
