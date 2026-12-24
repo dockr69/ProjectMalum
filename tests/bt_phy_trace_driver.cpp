@@ -61,7 +61,15 @@ static int trace() {
     };
     CHECK(len(Packet::kEvent, {0x3e, 40, 0x02}, 42) == 0 && len(Packet::kEvent, {0x3e, 40, 0x0d}, 42) == 0);
     CHECK(len(Packet::kCommand, {0x42, 0x20, 6}, 9) == 0 && len(Packet::kEvent, {0x0e, 4, 1, 0x42, 0x20}, 6) == 0);
-    CHECK(len(Packet::kEvent, {0x3e, 0x0c, 0x04}, 14) == 14 && len(Packet::kAcl, {0, 2, 60, 0, 56, 0, 4, 0}, 64) == 32);
+    CHECK(len(Packet::kEvent, {0x3e, 0x0c, 0x04}, 14) == 14);
+    /* ACL: headers and the first byte above them, never what a keyboard types; a continuation has no such header */
+    CHECK(len(Packet::kAcl, {0, 2, 60, 0, 56, 0, 4, 0}, 64) == 9);
+    CHECK(len(Packet::kAcl, {0, 0x20, 14, 0, 10, 0, 0x41, 0, 0xa1, 1}, 18) == 9);
+    CHECK(len(Packet::kAcl, {0, 0x12, 60, 0, 4, 5, 6, 7}, 64) == 4);
+    CHECK(len(Packet::kAcl, {0, 2, 3, 0, 9, 0, 4}, 7) == 7);
+    CHECK(len(Packet::kCommand, {0x2e, 0x04, 10}, 13) == 3 && len(Packet::kCommand, {0x30, 0x04, 38}, 41) == 3);
+    CHECK(len(Packet::kEvent, {0x3b, 10, 1}, 12) == 2 && len(Packet::kEvent, {0x15, 23, 1}, 25) == 2);
+    CHECK(len(Packet::kEvent, {0x0e, 36, 1, 0x57, 0x0c, 0}, 38) == 6);
     /* keys */
     CHECK(len(Packet::kCommand, {0x19, 0x20, 28}, 31) == 3 && len(Packet::kCommand, {0x0b, 0x04, 22}, 25) == 3);
     CHECK(len(Packet::kEvent, {0x18, 23}, 25) == 2 && len(Packet::kEvent, {0x3e, 34, 0x09}, 36) == 4);

@@ -1,5 +1,5 @@
 /* Which HCI packets malum_bt_trace=1 logs, and how much of each: advertising and inquiry traffic would hide the rest,
- * and keys stay out of the log. */
+ * and keys and the contents of connections (what a keyboard types) stay out of the log. */
 #pragma once
 #include "bt_link.hpp"
 
@@ -18,9 +18,11 @@ inline uint32_t trace_length(Packet type, const uint8_t *d, size_t len) noexcept
     if (type == Packet::kCommand && len >= 3u) {
         const uint32_t opcode = word(0u);
         if (noise(opcode)) return 0u;
-        /* link key and PIN replies, LE Encrypt, Start Encryption, Long Term Key reply, resolving list */
+        /* link key, PIN, passkey and out-of-band replies, stored link keys, LE Encrypt, Start Encryption,
+         * Long Term Key reply, resolving list */
         const bool key = opcode == 0x040bu || opcode == 0x040du || opcode == 0x0411u || opcode == 0x2017u ||
-                         opcode == 0x2019u || opcode == 0x201au || opcode == 0x2027u;
+                         opcode == 0x2019u || opcode == 0x201au || opcode == 0x2027u || opcode == 0x042eu ||
+                         opcode == 0x0430u || opcode == 0x0445u || opcode == 0x0c11u;
         return key ? 3u : all;
     }
     if (type == Packet::kEvent && len >= 3u) {
@@ -28,16 +30,19 @@ inline uint32_t trace_length(Packet type, const uint8_t *d, size_t len) noexcept
         if (d[0] == 0x01u || d[0] == 0x02u || d[0] == 0x22u || d[0] == 0x2fu) return 0u;   /* inquiry */
         if (d[0] == 0x0eu && len >= 5u) {
             if (noise(word(3u))) return 0u;
-            if (word(3u) == 0x2017u || word(3u) == 0x2018u) return 6u; /* LE Encrypt, LE Rand */
+            const uint32_t opcode = word(3u); /* LE Encrypt, LE Rand, local out-of-band data */
+            if (opcode == 0x2017u || opcode == 0x2018u || opcode == 0x0c57u || opcode == 0x0c7du)
+                return all < 6u ? all : 6u;
         }
         if (d[0] == 0x0fu && len >= 6u && noise(word(4u))) return 0u;
-        if (d[0] == 0x18u) return 2u;                      /* link key notification */
+        if (d[0] == 0x18u || d[0] == 0x15u || d[0] == 0x3bu) return 2u; /* link keys, passkey */
         if (d[0] == 0x3eu && (d[2] == 0x08u || d[2] == 0x09u)) return 4u; /* public key, DH key */
         return all;
     }
     if (type == Packet::kAcl && len >= 4u) {
-        if (len >= 9u && word(6u) == 0x0006u) return 9u; /* pairing: only what kind of message */
-        return all;
+        /* ACL and L2CAP headers and the kind of message; a continuation carries contents right after the ACL header */
+        const uint32_t header = ((d[1] >> 4) & 3u) == 1u ? 4u : 9u;
+        return all < header ? all : header;
     }
     return all < 4u ? all : 4u;
 }
