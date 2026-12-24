@@ -23,6 +23,7 @@ class TestNvmeCoreStop(unittest.TestCase):
         if not cxx:
             raise unittest.SkipTest("no host C++ compiler")
         nvme = (KEXT / "nvme_core.cpp").read_text()
+        internal = (KEXT / "nvme_core_internal.hpp").read_text()
         functions = [
             "bool wait_csts_ready(",
             "bool stop_controller(",
@@ -32,10 +33,10 @@ class TestNvmeCoreStop(unittest.TestCase):
             "bool submit_io_cmd_locked(",
             "void discard_driver(",
         ]
-        constants = re.findall(r"^inline constexpr uint\d+_t k(?:Reg|Admin|Io)\w+ = .*\n", nvme, re.M)
+        constants = re.findall(r"^inline constexpr uint\d+_t k(?:Reg|Admin|Io)\w+ = .*\n", internal, re.M)
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "nvme_core_stop_consts.inc").write_text("".join(constants))
-            (Path(tmp) / "nvme_core_stop_types.inc").write_text(cut(nvme, "struct alignas(64) NvmeSqe {", "\n};\n"))
+            (Path(tmp) / "nvme_core_stop_types.inc").write_text(cut(internal, "struct alignas(64) NvmeSqe {", "\n};\n"))
             (Path(tmp) / "nvme_core_stop.inc").write_text("".join(cut(nvme, f) for f in functions))
             exe = Path(tmp) / "nvme_core_stop_driver"
             subprocess.run(

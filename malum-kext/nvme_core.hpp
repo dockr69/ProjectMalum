@@ -46,6 +46,7 @@ struct Hw {
     MmioRegion bar0; /* mapped by the binding, at least the registers and the first two doorbell pairs */
     platform::dma_addr_t (*to_dma)(platform::phys_addr_t phys) noexcept; /* CPU physical -> bus address */
     bool cache_maintenance;      /* clean+invalidate block buffers around DMA: the device does not snoop */
+    bool coherent_dma;           /* the drive snoops the CPU caches: rings and scratch page cacheable */
     const char *tag;             /* log prefix, e.g. "[PI5-NVME]" */
     void (*activity)() noexcept; /* per-request activity hook (an LED), or nullptr */
 };
@@ -78,9 +79,11 @@ bool register_block_classes(const BlockNames &names) noexcept;
 bool read_block(uint64_t lba, uint8_t *out, uint32_t out_bytes) noexcept;
 
 #ifdef MALUM_Q8B
-/* Does the drive's DMA see the CPU caches? Reads LBA 1 into cached memory whose lines are dirty and compares it with
- * the uncached scratch page. If it does not, turns cache maintenance on and tries again. False (nothing may use the
- * drive then) if the data is still wrong. Before register_block_device. */
+/* Is the drive's DMA coherent with the CPU caches? Reads LBA 1 into cached memory whose lines are dirty and compares
+ * it with the scratch page; if that fails, turns cache maintenance on and tries again. With Hw::coherent_dma it then
+ * has the drive read an SQ entry and a PRP list that were only written to the caches, and on any failure goes back
+ * to uncached memory. False (nothing may use the drive then) if the data is still wrong. Before
+ * register_block_device. */
 bool check_dma_coherency() noexcept;
 #endif
 

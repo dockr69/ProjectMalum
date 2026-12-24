@@ -46,6 +46,7 @@ struct Queue {
 };
 struct Driver {
     const char *tag = "[T]";
+    bool coherent_dma = false;
     Region prp_list_dma;
     struct {
         uint32_t sector_bytes = 512u;
@@ -174,6 +175,15 @@ int main() {
     diag::after_reset<Cqe, Sqe>(d, q, false, cached, drop, log_line);
     CHECK(g_lines.size() == 1u && logged(0, "CC.EN=0 did not take: cqe posted (st 0x0001 cid 9)"));
     CHECK(g_alias.empty());
+
+    /* Cacheable rings have one mapping: there is nothing to compare and nothing to drop. */
+    g_lines.clear();
+    g_alias.clear();
+    d.coherent_dma = true;
+    diag::after_reset<Cqe, Sqe>(d, q, true, cached, drop, log_line);
+    CHECK(g_lines.size() == 1u && logged(0, "after CC.EN=0: cqe posted (st 0x0001 cid 9)"));
+    CHECK(g_alias.empty() && g_lines[0].find("cached") == std::string::npos);
+    d.coherent_dma = false;
 
     /* Another command's answer. */
     g_lines.clear();

@@ -3,8 +3,9 @@
 /* What nvme_core.cpp logs about a command that was not answered as it should be: one short line each, no user
  * data and no buffer addresses. Free of kernel calls (tests/nvme_diag_driver.cpp).
  *
- * The driver maps the rings and the PRP list uncached; the same pages also have a cached mapping, and the
- * drive's DMA is coherent: it reads and writes what the caches hold. A difference between the two mappings
+ * With d.coherent_dma the rings have one cacheable mapping and there is nothing to compare. Otherwise the driver
+ * maps the rings and the PRP list uncached; the same pages also have a cached mapping, and the
+ * drive's DMA may be coherent: it reads and writes what the caches hold. A difference between the two mappings
  * names a stale line (a completion the CPU did not see, or a command or PRP list the drive may have fetched
  * old). But reading through the cached mapping leaves lines that a later fetch of the drive would hit, so
  * only after_reset() does it, on a stopped controller, and drops them again before the rings are reused.
@@ -86,6 +87,10 @@ void after_reset(const Driver &d, const Queue &q, bool stopped, Cached &&cached,
     const char *posted = (cqe.status & 1u) == q.cq_phase ? "posted" : "not posted";
     if (!stopped) {
         log("%s  CC.EN=0 did not take: cqe %s (st 0x%04x cid %u)\n", d.tag, posted, cqe.status, cqe.cid);
+        return;
+    }
+    if (d.coherent_dma) {
+        log("%s  after CC.EN=0: cqe %s (st 0x%04x cid %u)\n", d.tag, posted, cqe.status, cqe.cid);
         return;
     }
     const detail::Entry other = detail::read<Cqe>(cached(q.cq_dma), q.cq_head);
