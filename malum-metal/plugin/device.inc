@@ -458,6 +458,9 @@ static BOOL rv_pf_known(NSUInteger pf, BOOL iosurface) {
     /* 2-plane formats: only over an IOSurface, whose planes they read */
     if (malum_block_side(pf) > 1) return !iosurface;
     if (pf == 505u) return iosurface && gIsWindowServer;
+#ifdef MALUM_GPU_VULKAN
+    if (pf == 550u || pf == 551u) return YES; /* see newTextureWithDescriptor: */
+#endif
     if (pf == 500u || pf == 502u || pf == 503u || pf == 550u || pf == 551u) return iosurface;
     switch (pf) {
     case 1:
@@ -626,6 +629,12 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
         h = [desc height];
         pf = [desc pixelFormat];
     }
+#ifdef MALUM_GPU_VULKAN
+    /* BGR10A8_2P_XR10 without a surface: Core Animation's cache of flattened layers. Refused, it tried again for every
+     * picture and drew all the layers each time. Nobody else reads this memory, so it may be RGBA16Float, which holds
+     * the same values and more. */
+    if (pf == 550u || pf == 551u) pf = 115u;
+#endif
     if (!w) w = 1;
     if (!h) h = 1;
     /* the texture's type and images (a descriptor still refused - kept as 2D in a verified
@@ -1095,6 +1104,9 @@ static void rv_rp_desc_state(struct mfrp_pipeline_desc *d, id desc) {
         if (!a) continue;
         struct mfrp_color_desc *c = &d->color[i];
         c->pixel_format = (uint32_t)rv_msg_u(a, @selector(pixelFormat), 0);
+#ifdef MALUM_GPU_VULKAN
+        if (c->pixel_format == 550u || c->pixel_format == 551u) c->pixel_format = 115u; /* as in newTexture... */
+#endif
         c->blend = rv_msg_u(a, @selector(isBlendingEnabled), 0) ? 1 : 0;
         c->src_rgb = (uint8_t)rv_msg_u(a, @selector(sourceRGBBlendFactor), 1);
         c->dst_rgb = (uint8_t)rv_msg_u(a, @selector(destinationRGBBlendFactor), 0);
