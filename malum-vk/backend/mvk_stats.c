@@ -9,6 +9,7 @@
  *           in applications
  *   nooverlap   each picture is waited for before the next one is encoded (mvk_flight.c)
  *   passlog  the next 600 passes and batch submissions, one line each; set it anew for more
+ *   drawtime  with passlog: the GPU's time for each draw of the batched passes (mvk_draw_times.c)
  *   flushwhole  the CPU's caches of all of a surface are flushed around each job, not only the bytes it uses */
 #include "mvk.h"
 #include "../../malum-metal/switch_file.h"

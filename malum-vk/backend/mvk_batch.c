@@ -220,6 +220,8 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
             /* where it drew is not known: everywhere; after a failure nothing is known */
             if (o->mark) o->mark(o->sid, o->width, o->height, 0, 0, ok ? o->width : 0, ok ? o->height : 0);
         }
+        for (uint32_t i = 0; ok && i < batch.count; i++)
+            mvk_draw_times_report(&batch.pending[i].use, i);
         if (ok && then) then(arg);
         if (!ok) {
             mvk_lasting_drop(); /* what was to fill them has not run */
@@ -260,7 +262,8 @@ bool mvk_batch_flush(unsigned cause) {
     return ok;
 }
 static bool overlapping(void) {
-    return mvk_batch_on() && !mvk_switched("nooverlap") && !mvk_switched("passtime");
+    return mvk_batch_on() && !mvk_switched("nooverlap") && !mvk_switched("passtime") &&
+           !mvk_draw_times_on();
 }
 bool mvk_batch_hand_over(void) {
     struct mvk_job j = {0};

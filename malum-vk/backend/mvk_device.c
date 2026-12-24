@@ -47,6 +47,7 @@ static bool open_locked(char *err, size_t err_size) {
     GetPhysicalDeviceProperties(pd, &p);
     gpu.uniform_align = p.limits.minUniformBufferOffsetAlignment;
     gpu.uniform_range = p.limits.maxUniformBufferRange;
+    gpu.tick_ns = p.limits.timestampPeriod;
     gpu.threads =
         p.limits.maxComputeWorkGroupInvocations < 1024 ? p.limits.maxComputeWorkGroupInvocations : 1024;
     gpu.shared_size = p.limits.maxComputeSharedMemorySize;
@@ -453,6 +454,7 @@ void mvk_use_end(struct mvk_use *u) {
         n = b->next;
         block_put(b);
     }
+    mvk_draw_times_free(u);
     mvk_commands_put(u->commands);
     mvk_pipelines_release(u);
     for (struct mvk_hold *h = u->holds, *n; h; h = n) {

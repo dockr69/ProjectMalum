@@ -82,6 +82,28 @@ static void reported(void) {
     expect(marks == 1 && pixels(a, 0xffffffffu), "is reported when the picture has run");
     mvk_bo_release(a);
 }
+/* The word 'drawtime': a line for each draw, once its job has run */
+static char told[4][400];
+static unsigned lines;
+static void tell(const char *line) {
+    if (lines < 4) snprintf(told[lines], sizeof told[lines], "%s", line);
+    lines++;
+}
+static void draws_timed(uint32_t red, uint32_t blue) {
+    const uint32_t a = filled(32 * 128, 0), b = filled(32 * 128, 0);
+    struct mfrp_ticket t = {0};
+    mvk_draw_times_force(tell);
+    expect(step(quad, a, red, 0, left, &t) && step(copy, b, 0, a, all32, &t), "two timed passes");
+    expect(!mvk_plugin_hand_over() && !lines, "are not handed over, and say nothing yet");
+    expect(mfrp_finish(&t) && lines == 2, "then a line for each draw");
+    expect(strstr(told[0], "pass 0 draw 0:") && strstr(told[0], " ms") && strstr(told[0], "0,0 16x32") &&
+               strstr(told[1], "pass 1 draw 0:") && strstr(told[1], "t0 32x32 fmt 80"),
+           "with its place, its time, its scissor and its textures");
+    mvk_draw_times_force(NULL);
+    expect(step(quad, a, blue, 0, all32, &t) && mfrp_finish(&t) && lines == 2 && pixels(a, 0xff0000ffu),
+           "without the word none");
+    mvk_bo_release(a), mvk_bo_release(b);
+}
 /* As WindowServer does it: every picture is run by a thread, and copies the one before */
 static void many(uint32_t red, uint32_t blue) {
     uint32_t target[3];
@@ -113,6 +135,7 @@ void checks_flight(void) {
     who_waits(red, blue);
     in_order(red, blue);
     reported();
+    draws_timed(red, blue);
     many(red, blue);
     mvk_bo_release(red), mvk_bo_release(blue);
     mfrp_pipeline_destroy(quad), mfrp_pipeline_destroy(copy);

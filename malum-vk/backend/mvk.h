@@ -45,7 +45,7 @@
     F(CmdSetDepthBoundsTestEnable) F(CmdSetDepthCompareOp) F(CmdSetDepthTestEnable)                         \
     F(CmdSetDepthWriteEnable) F(CmdSetFrontFace) F(CmdSetPrimitiveRestartEnable)                            \
     F(CmdSetPrimitiveTopology) F(CmdSetScissor) F(CmdSetStencilCompareMask) F(CmdSetStencilOp)              \
-    F(CmdSetStencilReference) F(CmdSetStencilTestEnable) F(CmdSetStencilWriteMask) F(CmdSetViewport)        \
+    F(CmdSetStencilReference) F(CmdSetStencilTestEnable) F(CmdSetStencilWriteMask) F(CmdSetViewport) F(CmdWriteTimestamp) \
     F(CreateBuffer) F(CreateCommandPool) F(CreateComputePipelines) F(CreateDescriptorPool)                  \
     F(CreateDescriptorSetLayout) F(CreateFence) F(CreateGraphicsPipelines) F(CreateImage)                   \
     F(CreateImageView) F(CreatePipelineCache) F(CreatePipelineLayout) F(CreateQueryPool) F(CreateSampler) F(DestroyBuffer)         \
@@ -66,6 +66,7 @@ struct mvk_gpu {
     VkQueue queue;
     uint32_t uniform_align, uniform_range;
     uint32_t threads, shared_size; /* of a threadgroup */
+    float tick_ns;                 /* of the GPU's clock */
     uint32_t group[3], groups[3];  /* the largest threadgroup and dispatch, per dimension */
     uint32_t memory_type;          /* seen by the CPU, coherent */
     uint32_t surface_type;         /* seen by the CPU and cached, for memory that is not ours */
@@ -175,6 +176,7 @@ struct mvk_use {
         void *to;
         uint64_t size;
     } *late; /* copies by the CPU when the job starts: the plug-in fills buffers until then */
+    struct mvk_draw_times *times; /* mvk_draw_times.c */
 };
 bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size);
 void mvk_use_end(struct mvk_use *u);
@@ -328,6 +330,16 @@ bool mvk_batch_flush(unsigned cause); /* runs what is pending */
 bool mvk_batch_hand_over(void);
 /* The CPU is about to read the buffer for a picture that has run: runs what still writes it */
 void mvk_batch_settle(uint32_t handle);
+
+/* --- mvk_draw_times.c ----------------------------------------------------- */
+bool mvk_draw_times_on(void);
+void mvk_draw_times_force(void (*tell)(const char *line)); /* for the tests: on, and where lines go; NULL: as the switches say */
+/* Around each draw of a pass. copy: runs before 'draw', outside of rendering. number: the draw's in its pass */
+void mvk_draw_times_before(struct mvk_use *u, VkCommandBuffer copy, VkCommandBuffer draw, uint32_t number);
+void mvk_draw_times_after(struct mvk_use *u, VkCommandBuffer draw, const struct mfrp_pipeline *pl,
+                          const struct mfrp_draw_state *st, uint32_t vertices, VkRect2D r, bool reads);
+void mvk_draw_times_report(const struct mvk_use *u, uint32_t pass); /* the job has run */
+void mvk_draw_times_free(struct mvk_use *u);
 
 /* --- mvk_flight.c --------------------------------------------------------- */
 struct mvk_job {
