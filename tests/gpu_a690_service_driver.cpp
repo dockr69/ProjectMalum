@@ -442,13 +442,37 @@ bool a_waiter_that_leaves() {
     return true;
 }
 
+/* A hang is the fault of who ran it and the loss of whose work the reset drops: everybody else (the desktop with
+ * nothing queued) keeps its fault count, and so its VkDevice. */
+bool faults_are_per_client() {
+    Fixture f;
+    uint32_t bad = 0, queued = 0, idle = 0, hb = 0, hq = 0, hi = 0, fence = 0;
+    uint64_t iova = 0, v = 0;
+    CHECK(f.svc->open(bad) == kOk && f.svc->gem_new(bad, kPage, 0, hb, iova) == kOk);
+    CHECK(f.svc->open(queued) == kOk && f.svc->gem_new(queued, kPage, 0, hq, iova) == kOk);
+    CHECK(f.svc->open(idle) == kOk && f.svc->gem_new(idle, kPage, 0, hi, iova) == kOk);
+    const aq::IbRef ri{hi, 4, 0}, rb{hb, 4, 0}, rq{hq, 4, 0};
+    CHECK(f.svc->submit(idle, aq::SubmitReq{&ri, 1, nullptr, 0}, fence) == kOk); /* done at once */
+    g_hung = true;
+    CHECK(f.svc->submit(bad, aq::SubmitReq{&rb, 1, nullptr, 0}, fence) == kOk);
+    CHECK(f.svc->submit(queued, aq::SubmitReq{&rq, 1, nullptr, 0}, fence) == kOk);
+    f.svc->hang();
+    f.svc->reset_begin();
+    CHECK(f.svc->get_param(bad, kParamFaults, v) == kOk && v == 1);
+    CHECK(f.svc->get_param(queued, kParamFaults, v) == kOk && v == 1);
+    CHECK(f.svc->get_param(idle, kParamFaults, v) == kOk && v == 0);
+    f.svc->shutdown();
+    std::printf("PASS faults_are_per_client\n");
+    return true;
+}
+
 } // namespace
 
 int main() {
     const bool ok = params() && buffer_flags() && submit_wait_and_isolation() && close_is_deferred() &&
                     client_close_retires() && hang_stops_and_counts() && runs_out_cleanly() &&
                     retire_retried_until_idle() && watchdog_declares_hang() && reset_after_hang() &&
-                    one_process_cannot_take_all_slots() && clients_share_the_queue() && a_waiter_that_leaves();
+                    one_process_cannot_take_all_slots() && clients_share_the_queue() && a_waiter_that_leaves() && faults_are_per_client();
     if (!ok) return 1;
     std::printf("PASS gpu_a690_service\n");
     return 0;

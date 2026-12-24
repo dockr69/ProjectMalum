@@ -76,7 +76,7 @@ int Service::open(uint32_t &client, uint64_t owner) noexcept {
     }
     Client &c = clients_[idx];
     const uint16_t gen = static_cast<uint16_t>(c.gen + 1 == 0x10000 ? 1 : c.gen + 1);
-    c = Client{vm, 0, 0, false, false, gen, true, false, false, owner, 0, 0, {}, 0};
+    c = Client{vm, 0, 0, false, false, gen, true, false, false, owner, 0, 0, {}, 0, 0};
     client = make_id(idx, gen);
     return kOk;
 }
@@ -104,7 +104,7 @@ int Service::get_param(uint32_t client, uint32_t param, uint64_t &value) noexcep
     case kParamChipId: value = kChipId; return kOk;
     case kParamGmemBase: value = kGmemBase; return kOk;
     case kParamPriorities: value = 1; return kOk;
-    case kParamFaults: value = faults_; return kOk;
+    case kParamFaults: value = find(client)->faults; return kOk;
     case kParamVaStart: value = a690vm::kVaBase; return kOk;
     case kParamVaSize: value = a690vm::kVaSize; return kOk;
     default: return kInval;
@@ -229,6 +229,8 @@ uint32_t Service::reset_begin() noexcept {
         }
         lost_[nlost_++] = l;
     }
+    for (Client &c : clients_) /* the culprit was counted when the hang was declared */
+        if (c.live && !c.banned && c.submitted && !gpu_ring::fence_passed(l.from, c.last_seqno)) ++c.faults;
     return l.to;
 }
 
@@ -242,12 +244,14 @@ void Service::reset_done() noexcept {
 }
 
 void Service::hang() noexcept {
-    ++faults_;
     hang_us_[nhangs_++ % (kMaxRevives + 1)] = now_us_;
     const uint32_t done = q_.completed();
     culprit_ = done != q_.last() ? owner_[(done + 1) % kOwnerSlots] : 0;
     q_.fail();
-    if (Client *c = find(culprit_)) c->banned = true;
+    if (Client *c = find(culprit_)) {
+        c->banned = true;
+        ++c->faults;
+    }
 }
 
 int Service::retire(a690vm::Vm &vm, uint32_t &seqno) noexcept {

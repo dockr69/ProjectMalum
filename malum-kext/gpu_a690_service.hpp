@@ -15,7 +15,9 @@
  * switch found the GPU busy) every later call retries it. After hang() every submission fails with kIo; zombies
  * then wait for the GPU reset, which the glue runs between reset_begin() and reset_done() (the hardware side is
  * gpu_spike's recover). Policy as Linux's recover_worker minus the replay: the reset kills all outstanding work,
- * its fences report kIo for good, and the fault counter (MSM_PARAM_FAULTS) tells Turnip its device is lost. */
+ * its fences report kIo for good, and the fault counter (MSM_PARAM_FAULTS) tells Turnip its device is lost. The
+ * counter is each client's own: it moves for the culprit and for those whose work the reset dropped, so another
+ * program's hang does not take away the desktop's device. */
 
 #include <stddef.h>
 #include <stdint.h>
@@ -147,6 +149,7 @@ private:
         uint64_t ticket, seen_us;    /* refused and waiting: its place in line (0: not waiting), last try */
         uint32_t sent[kMaxInFlight]; /* the newest fences, sent[nsent % kMaxInFlight] the oldest */
         uint32_t nsent;
+        uint32_t faults; /* hangs it caused or lost work to: MSM_PARAM_FAULTS */
     };
     bool behind(const Client &c, uint64_t now) const noexcept; /* another one is ahead in line */
     Client *find(uint32_t client) noexcept;
@@ -160,7 +163,6 @@ private:
     a690vm::MemEnv mem_;
     ObjEnv obj_;
     Client clients_[kMaxClients]{};
-    uint32_t faults_ = 0;
     uint32_t culprit_ = 0;
     uint32_t owner_[kOwnerSlots]{}; /* client handle by seqno % kOwnerSlots, 0 for the service's own */
     uint64_t now_us_ = 0;           /* the watchdog's last time */
