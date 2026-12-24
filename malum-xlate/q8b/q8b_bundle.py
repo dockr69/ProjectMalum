@@ -34,6 +34,10 @@ BtFwPlace = tuple[int, int, str]
 DtFactory = Callable[..., tuple[bytes, list[tuple[int, int, int, int]]]]
 BT_FW_NAME = re.compile(r"BT_RAM_CODE_MT7925_1_[0-9a-f]{1,2}_hdr\.bin")
 BT_FW_MAX = 4 << 20  # mt7925_bt.hpp kMaxFirmwareSize
+# MT7925 Wi-Fi: patch and RAM code (linux-firmware mediatek/mt7925/), placed as (offset, size, offset, size)
+WifiFwPlace = tuple[int, int, int, int]
+WIFI_FW_FILES = ("WIFI_MT7925_PATCH_MCU_1_1_hdr.bin", "WIFI_RAM_CODE_MT7925_1_1.bin")
+WIFI_FW_MAX = 4 << 20
 
 ABI_VERSION = 10
 BUNDLE_MAGIC = 0x4238514D
@@ -56,9 +60,14 @@ FIX_FB_PRESENT = 9
 FIX_NVME_BAR0 = 10
 FIX_NVME_BAR0_SIZE = 11
 FIX_USB_DMA = 12
+FIX_AUDIO_BUF = 22  # memory for the audio DSP below 4 GiB
+AUDIO_BUF_BYTES = 0x4000  # q8b_layout.h MQ8B_AUDIO_BUF_BYTES
 FIX_ETH0_BAR0, FIX_ETH0_BAR0_SIZE, FIX_ETH0_BAR4, FIX_ETH0_BAR4_SIZE = 13, 14, 15, 16  # TC956x function 0 (G10)
 FIX_ETH1_BAR0, FIX_ETH1_BAR0_SIZE, FIX_ETH1_BAR4, FIX_ETH1_BAR4_SIZE = 17, 18, 19, 20  # TC956x function 1
 FIX_UNIX_TIME = 21
+FIX_WIFI_BAR0, FIX_WIFI_BAR0_SIZE = 23, 24  # MT7925 (G10); in bundles with the Wi-Fi probe only
+FIX_WIFI_DMA = 25  # its DMA memory below 4 GiB, from probe level 4 on
+WIFI_DMA_BYTES = 0x40000  # q8b_layout.h MQ8B_WIFI_DMA_BYTES
 
 
 @dataclass(frozen=True)
@@ -263,6 +272,13 @@ def check_gpu_fw(sqe: bytes, gmu: bytes) -> None:
         raise ValueError(f"GMU firmware is {len(gmu)} bytes; it has to hold at least one 16-byte block header")
 
 
+def check_wifi_fw(patch: bytes, ram: bytes) -> None:
+    """Size checks only (the kext parses both)."""
+    for name, image, least in zip(WIFI_FW_FILES, (patch, ram), (96, 36)):
+        if not least <= len(image) <= WIFI_FW_MAX:
+            raise ValueError(f"{name} is {len(image)} bytes; expected {least} to {WIFI_FW_MAX}")
+
+
 def check_bt_fw(name: str, image: bytes) -> None:
     """The kext asks for the image by its linux-firmware name; header, section maps and payloads must be whole."""
     if not BT_FW_NAME.fullmatch(name):
@@ -295,7 +311,7 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
           console_page: bool = False, watchdog: str = "none", cpu_aff_shift: int = 0,
           gic_relay: str = "off", pcie_smmu: str = "none", usb_gadget: UsbGadget | None = None,
           gpu_fw: tuple[bytes, bytes] | None = None, rtc_time: int | None = None,
-          bt_fw: tuple[str, bytes] | None = None) -> bytes:
+          bt_fw: tuple[str, bytes] | None = None, wifi_fw: tuple[bytes, bytes] | None = None) -> bytes:
     """rtc_time: put a PL031 stand-in into the console page; this time counts if the firmware's clock is earlier."""
     file_bytes, mem_bytes = elf_load_extent(el2_elf)
     psmmu_mode, psmmu_base = parse_pcie_smmu(pcie_smmu)
@@ -326,8 +342,13 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
         check_bt_fw(*bt_fw)
         bt_place = (fw_end, len(bt_fw[1]), bt_fw[0])
         fw_end = align_up(fw_end + len(bt_fw[1]), page)
+    extra: dict = {"bt_fw": bt_place} if bt_place else {}
+    if wifi_fw is not None:
+        check_wifi_fw(*wifi_fw)
+        ram_offset = align_up(fw_end + len(wifi_fw[0]), page)
+        extra["wifi_fw"] = (fw_end, len(wifi_fw[0]), ram_offset, len(wifi_fw[1]))
+        fw_end = align_up(ram_offset + len(wifi_fw[1]), page)
     dt_offset = fw_end
-    extra = {"bt_fw": bt_place} if bt_place else {}
     dt_blob, dt_fixups = (devicetree(0, len(trustcache), rd_offset, len(ramdisk), fw_place, **extra) if devicetree
                           else (b"", []))
     top = align_up(dt_offset + len(dt_blob) + 0x10000, 0x400000)
@@ -353,6 +374,10 @@ def build(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, entry_offset: int, c
         segments.append(Segment(SEG_MANAGED, gpu_fw[1], align_up(len(gpu_fw[1]), page), fw_place[2]))
     if bt_fw is not None and bt_place is not None:
         segments.append(Segment(SEG_MANAGED, bt_fw[1], align_up(len(bt_fw[1]), page), bt_place[0]))
+    if wifi_fw is not None:
+        place = extra["wifi_fw"]
+        segments.append(Segment(SEG_MANAGED, wifi_fw[0], align_up(len(wifi_fw[0]), page), place[0]))
+        segments.append(Segment(SEG_MANAGED, wifi_fw[1], align_up(len(wifi_fw[1]), page), place[2]))
     if dt_blob:
         segments.append(Segment(SEG_MANAGED, dt_blob, align_up(len(dt_blob), page), dt_offset))
         fixups += [Fixup(kind, len(segments) - 1, width, off, addend) for kind, width, off, addend in dt_fixups]

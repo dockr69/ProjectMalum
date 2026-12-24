@@ -49,8 +49,8 @@ video.
 
 - **Lane count:** read from the controller (`CONFIGURATION_CTRL` 0x008, bits 5:4 = lanes - 1).
 - **Link rate:** a parameter. No register in `dp_reg.h` states it; MVID/NVID (0x010/0x018) is the pixel clock divided
-  by the link clock, so it gives the rate only once the pixel clock is known. `rate_at_60hz()` takes the rate at which the
-  running mode has 60 Hz. That is an inference: 30 Hz at 2700 looks like 60 Hz at 5400. The log shows the result and
+  by the link clock, so it gives the rate only once the pixel clock is known. `rate_at()` takes the rate at which the
+  running mode has the refresh rate measured with the DPU's frame counter, or 60 Hz without one. The log shows the result and
   the registers; boot-arg `malum_q8b_dp_rate=1620|2700|5400|8100` overrides it.
 - **Differs from Linux:** `MAINLINK_LEVELS` keeps its bits 31:12, which Linux clears; an unknown rate or three lanes
   is refused, where Linux falls back to a default.
@@ -63,9 +63,9 @@ the registers in question.
 
 Open before the first sound:
 
-1. **SMMU route of the audio stream.** The DSP reads the ring as `apps_smmu` stream `0xc01`. The EL2 stub only
-   opens the USB gadget's stream. The loader now logs the route of `0xc01` in its G9 lines; if it says `translate`
-   or `fault`, the stub needs a bypass for it as well. Do not start the graph before that is known.
+1. **SMMU route of the audio stream.** The DSP reads the ring as `apps_smmu` stream `0xc01`. The kext reads and opens
+   the route itself; the loader cannot, because this board's firmware runs it at EL1. First board logs and the test
+   sequence: `2026-12-23-q8b-hdmi-sound-board-test.md`.
 2. **Layer 7**, the DP controller's audio packets: written and connected, never run on a board. If the link rate
    is inferred wrongly (above) or the packets are refused, the DSP plays and the TV stays silent.
 3. **Layer 8** on the board; written, see below.
@@ -87,7 +87,7 @@ offset and the manufacturer's name, both behind `MALUM_Q8B`; the Pi 5 kernelcach
 - `q8b_dp_play` now maps the ring rounded up to 4 KiB as Linux does: Linux keeps to steps of 480 frames, which never
   fill whole pages in a queue this short.
 
-Boot-args: `malum_adsp_probe=1 malum_adsp_link=1 malum_q8b_audio=1`, **not before point 1 is answered `bypass`**.
+Boot-args: `malum_adsp_probe=1 malum_adsp_link=1 malum_q8b_audio=1`, after a run with `malum_q8b_audio=2`, which only checks.
 Layer 7 is called from `dp_controller_audio()` in `q8b_audio_kext.cpp`.
 
 Only the board can tell: whether the DSP accepts the short graph and 10 ms periods, when it returns a period relative

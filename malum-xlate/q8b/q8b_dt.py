@@ -140,8 +140,8 @@ ROOT_MATCH_SYSTEM = (b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</
 def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offset: int, tc_size: int,
              cpus: int = 1, rd_offset: int = 0, rd_size: int = 0, random_seed: bytes | None = None,
              usb_gadget: qb.UsbGadget | None = None, root_matching: bool = False,
-             gpu_fw: qb.GpuFwPlace | None = None,
-             bt_fw: qb.BtFwPlace | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
+             gpu_fw: qb.GpuFwPlace | None = None, wifi: int = 0, audio_buffer: bool = False,
+             bt_fw: qb.BtFwPlace | None = None, wifi_fw: qb.WifiFwPlace | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
     """Returns the serialized DT and its fixups as (kind, width, offset_in_blob, addend). root_matching: boot
     from the APFS System-role volume (ROOT_MATCH_SYSTEM)."""
     p = PROFILES[profile]
@@ -193,6 +193,18 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
     # did not enumerate), for the kext's MalumQ8BEthernet instances.
     eth = _add_node(dt, "/device-tree/chosen", "malum-eth")
     dt.set(eth, "reg", b"".join(struct.pack("<Q", fx.u64(kind)) for kind in range(qb.FIX_ETH0_BAR0, qb.FIX_ETH1_BAR4_SIZE + 1)))
+    # Gate G10 Wi-Fi: the MT7925's BAR0 and size. The fixups make the loader touch the card, so only for the probe.
+    if wifi:
+        node = _add_node(dt, "/device-tree/chosen", "malum-wifi")
+        dt.set(node, "reg", struct.pack("<QQ", fx.u64(qb.FIX_WIFI_BAR0), fx.u64(qb.FIX_WIFI_BAR0_SIZE)))
+        if wifi >= 4:  # the probe levels with DMA
+            dt.set(node, "dma", struct.pack("<Q", fx.u64(qb.FIX_WIFI_DMA)))
+    # MT7925 Wi-Fi firmware, placed as the GPU's: <phys size> of the patch, then of the RAM code. Absent: none.
+    if wifi_fw is not None:
+        patch_offset, patch_size, ram_offset, ram_size = wifi_fw
+        node = _add_node(dt, "/device-tree/chosen", "malum-wifi-fw")
+        dt.set(node, "reg", struct.pack("<4Q", fx.u64(qb.FIX_PHYS, patch_offset), patch_size,
+                                        fx.u64(qb.FIX_PHYS, ram_offset), ram_size))
     # The GOP framebuffer as the loader read it (all 0 without GOP), for the kext's display (Stage 3a). The
     # kext checks it (32 bpp, stride >= width * 4) itself: it sees the mode, the loader's checks are for G6.
     fb = _add_node(dt, "/device-tree/chosen", "malum-fb")
@@ -224,6 +236,11 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
                                        qb.USB_QSCRATCH_SIZE))
         dt.set(usb, "sid", struct.pack("<I", usb_gadget.sid))
         dt.set(usb, "dma", struct.pack("<I", fx.u32(qb.FIX_USB_DMA)))
+
+    # Sample buffer of the HDMI audio (malum-kext/q8b_audio_kext.cpp): base 0 if the loader found none
+    if audio_buffer:
+        audio = _add_node(dt, "/device-tree/chosen", "malum-audio")
+        dt.set(audio, "reg", struct.pack("<2Q", fx.u64(qb.FIX_AUDIO_BUF), qb.AUDIO_BUF_BYTES))
 
     dt.set("/device-tree/product", "product-name", p.product.encode() + b"\0")
     dt.put("/device-tree/product", "product-soc-name", p.soc.encode() + b"\0")

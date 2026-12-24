@@ -214,13 +214,19 @@ def trial_run(esp: Path, work: Path, c: Checks) -> None:
     good, trial = esp / "malum" / "bundle.bin", esp / "malum" / "trial.bin"
     trial.write_bytes(good.read_bytes())
     good.write_bytes(b"not a bundle")
+    dsp = esp / "malum" / "trial-dsp.efi"
+    shutil.copyfile(work / "build" / "qebspil_standin.efi", dsp)
     out, _ = run_qemu(esp, work, expect_exit=True, writable_esp=True)
+    c.check("G1a qebspil resident" in out, "trial: \\malum\\trial-dsp.efi is started with it")
     c.check("trial bundle: started this once" in out, "trial: the trial bundle is taken first")
     c.check("ExitBootServices" in out or "payload" in out.lower(), "trial: it boots")
     left = subprocess.run(["mdir", "-b", "-i", str(work / "esp.img"), "::/malum"], capture_output=True, text=True).stdout
     c.check("bundle.bin" in left and "trial.bin" not in left, "trial: deleted, the next start takes bundle.bin")
     good.write_bytes(trial.read_bytes())
     trial.unlink()
+    out, _ = run_qemu(esp, work, expect_exit=True, writable_esp=True)
+    c.check("G1a skipped" in out and "qebspil resident" not in out, "trial: not with bundle.bin")
+    dsp.unlink()
 
 
 def eth64_run(esp: Path, work: Path, c: Checks) -> None:

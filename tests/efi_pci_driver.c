@@ -33,7 +33,8 @@ struct dev {
     uint32_t cfg[64];
     int stubborn; /* Attributes() reports success but leaves the command register alone */
 };
-static struct dev devs[6];
+static struct dev devs[7];
+static int ndevs = 6;
 
 static efi_status pci_read(efi_pci_io *io, uint32_t w, uint32_t off, uint64_t n, void *buf) {
     (void)w, (void)n;
@@ -70,9 +71,9 @@ static efi_status bar_attributes(efi_pci_io *io, uint8_t number, uint64_t *sup, 
 }
 static efi_status locate(uint32_t t, const efi_guid *g, void *k, uint64_t *n, efi_handle **h) {
     (void)t, (void)g, (void)k;
-    *n = 6;
-    *h = calloc(6, sizeof(**h));
-    for (int i = 0; i < 6; ++i) (*h)[i] = &devs[i];
+    *n = ndevs;
+    *h = calloc(ndevs, sizeof(**h));
+    for (int i = 0; i < ndevs; ++i) (*h)[i] = &devs[i];
     return 0;
 }
 static efi_status handle(efi_handle h, const efi_guid *g, void **i) {
@@ -116,5 +117,15 @@ int main(void) {
         for (int i = 0; i < 5; ++i) CHECK((devs[i].cfg[1] & 0xffffU) == (enable ? 6U : 2U));
         CHECK((devs[5].cfg[1] & 0xffffU) == 2U);
     }
+    /* The MT7925 behind domain 6: memory decode only, bus mastering stays as it was (no DMA yet) */
+    uint64_t bar = 1, size = 1;
+    g10_wifi_inventory(&bar, &size);
+    CHECK(bar == 0 && size == 0); /* none enumerated */
+    add(6, 0x792514c3, 0x02800000, 6, 1, 0, 0, 0);
+    ndevs = 7;
+    devs[6].cfg[1] = 1U << 20;
+    g10_wifi_inventory(&bar, &size);
+    CHECK(bar == 0x40500000ULL && size == 0x4000);
+    CHECK((devs[6].cfg[1] & 0xffffU) == 2U);
     return 0;
 }

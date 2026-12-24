@@ -8,11 +8,11 @@
 
 #include "hdmi_audio_internal.hpp"
 #include "q8b_adsp_probe.hpp"
+#include "q8b_audio_check.hpp"
 #include "q8b_audio_out.hpp"
+#include "q8b_devtree.hpp"
 #include "q8b_dp_audio.hpp"
 #include "vma2_kpi.hpp"
-
-extern malum::task_t kpi_kernel_task;
 
 namespace malum::q8b_audio {
 
@@ -33,13 +33,71 @@ uint64_t to_ns(uint64_t mach) noexcept {
     return ns;
 }
 
-/* The DSP reads memory, not the CPU's caches: it is no coherent master (no dma-coherent in sc8280xp.dtsi). */
-void clean(void *, const void *at, uint32_t bytes) noexcept { cpu_cache_clean_inv(const_cast<void *>(at), bytes); }
+/* The memory the DSP reads (/chosen/malum-audio). Mapped as device memory, where only aligned accesses of plain size
+ * are safe: q8b_audio_out works on a copy in normal memory, and this hands the finished part over, word by word. */
+MmioRegion g_buffer;
 
-MmioRegion g_dp;  // DP controller 2's link registers; valid only when the display block is clocked
+void hand_over(void *, const void *at, uint32_t bytes) noexcept {
+    const uint32_t from = static_cast<uint32_t>(static_cast<const uint8_t *>(at) -
+                                                reinterpret_cast<const uint8_t *>(g_out.pcm));
+    const auto *src = static_cast<const volatile uint32_t *>(at);
+    auto *dst = reinterpret_cast<volatile uint32_t *>(g_buffer.raw() + from);
+    for (uint32_t i = 0; i < bytes / 4; ++i) dst[i] = src[i];
+    __asm__ volatile("dsb sy" ::: "memory");
+}
+
+namespace check = malum::q8b_audio_check;
+
+MmioRegion g_dp;     // DP controller 2's link registers; mapped only when display_on() said so
+MmioRegion g_intf;   // INTF_6 of the DPU, which feeds that controller; likewise
+MmioRegion g_gcc, g_dispcc;
+uint32_t g_refresh_mhz = 0;  // measured; audio thread only
+
+constexpr uint64_t kGccDisp = check::kGcc + 0x27000, kIntf6 = 0x0ae3b000;
+constexpr uint32_t kCountEnable = 0x0a8, kFrameCount = 0x0ac, kIntfStatus = 0x26c;  // Linux dpu_hw_intf.c
+
+/* DP controller 2 has power and clocks. Logs each register right after its read: if the board stops here, the
+ * last line names the register before the one that did it. */
+bool display_on() noexcept {
+    if (!g_gcc.map(kGccDisp, 0x100) || !g_dispcc.map(check::kDispcc0, check::kDispccWindow)) {
+        klog("[Q8B-AUDIO] mapping the clock controllers failed\n");
+        return false;
+    }
+    const check::Bus bus{nullptr,
+                         [](void *, uint64_t phys) {
+                             return phys >= check::kDispcc0 ? g_dispcc.rd32(static_cast<uint32_t>(phys - check::kDispcc0))
+                                                            : g_gcc.rd32(static_cast<uint32_t>(phys - kGccDisp));
+                         },
+                         [](void *, const check::Power &p, uint32_t v, bool on) {
+                             klog("[Q8B-AUDIO] check: %s 0x%08x %s\n", p.name, v, on ? "on" : "OFF");
+                             kpi_IOSleep(20);  // let the line out before the next read
+                         }};
+    if (const check::Power *off = check::first_off(bus)) {
+        klog("[Q8B-AUDIO] check: display not usable, %s is off: the TV stays silent\n", off->name);
+        return false;
+    }
+    return true;
+}
 
 uint32_t dp_rd(void *, uint32_t off) { return g_dp.rd32(off); }
 void dp_wr(void *, uint32_t off, uint32_t v) { g_dp.wr32(off, v); }
+
+void measure_refresh() noexcept {
+    if (!g_intf.valid()) return;
+    const uint64_t t0 = to_ns(kpi_mach_absolute_time());
+    const uint32_t f0 = g_intf.rd32(kFrameCount);
+    kpi_IOSleep(500);
+    const uint32_t f1 = g_intf.rd32(kFrameCount);
+    g_refresh_mhz = check::refresh_mhz(f0, f1, to_ns(kpi_mach_absolute_time()) - t0);
+    klog("[Q8B-AUDIO] picture: %u.%u Hz measured (frames %u -> %u, counter enable 0x%x, status 0x%x)\n",
+         g_refresh_mhz / 1000, g_refresh_mhz % 1000 / 100, f0, f1, g_intf.rd32(kCountEnable), g_intf.rd32(kIntfStatus));
+}
+
+void log_dp() noexcept {
+    klog("[Q8B-AUDIO] dp2 ctrl %08x cfg %08x ready %08x mvid %08x nvid %08x total %08x levels %08x audio %08x\n",
+         g_dp.rd32(0x000), g_dp.rd32(0x008), g_dp.rd32(0x040), g_dp.rd32(0x010), g_dp.rd32(0x018), g_dp.rd32(0x01c),
+         g_dp.rd32(0x044), g_dp.rd32(0x200));
+}
 
 const char *text(q8b_dp_audio::Result r) noexcept {
     using R = q8b_dp_audio::Result;
@@ -57,7 +115,7 @@ const char *text(q8b_dp_audio::Result r) noexcept {
  * the audio thread. A refusal leaves the TV silent and the rest running. */
 void dp_controller_audio(void *, bool on) noexcept {
     if (!g_dp.valid()) {
-        if (on) klog("[Q8B-AUDIO] no firmware picture, so the display block may be off: the TV stays silent\n");
+        if (on) klog("[Q8B-AUDIO] the display is not usable: the TV stays silent\n");
         return;
     }
     const q8b_dp_audio::Bus bus{nullptr, dp_rd, dp_wr};
@@ -66,43 +124,32 @@ void dp_controller_audio(void *, bool on) noexcept {
         return;
     }
     int forced = 0;
-    const uint32_t seen = q8b_dp_audio::rate_at_60hz(bus);
+    const uint32_t seen = q8b_dp_audio::rate_at(bus, g_refresh_mhz ? g_refresh_mhz : 60000);
     if (!kpi_PE_parse_boot_argn("malum_q8b_dp_rate", &forced, sizeof(forced))) forced = 0;
     const uint32_t rate = forced ? static_cast<uint32_t>(forced) : seen;
     const auto r = q8b_dp_audio::enable(bus, 2, rate);
-    klog("[Q8B-AUDIO] DP audio packets %s (rate %u, from the video mode %u; ctrl %08x cfg %08x ready %08x mvid %08x "
-         "nvid %08x total %08x)\n",
-         text(r), rate, seen, g_dp.rd32(0x000), g_dp.rd32(0x008), g_dp.rd32(0x040), g_dp.rd32(0x010), g_dp.rd32(0x018),
-         g_dp.rd32(0x01c));
+    klog("[Q8B-AUDIO] DP audio packets %s (rate %u, from the video mode %u%s)\n", text(r), rate, seen,
+         g_refresh_mhz ? "" : " assuming 60 Hz");
+    log_dp();
 }
 
-/* Physically contiguous, page-aligned and below 4 GiB, where the DSP's stream index begins. */
-bool allocate() noexcept {
-    IOBufferMemoryDescriptor *md = kpi_IOBufferMemoryDescriptor_inTaskWithPhysicalMask(
-        kpi_kernel_task, kIODirectionInOut | 0x10u /* kIOMemoryPhysicallyContiguous */, kPcmAlloc, 0xfffff000ull);
-    if (!md) return false;
-    auto *general = reinterpret_cast<IOMemoryDescriptor *>(md);
-    if (kpi_IOGeneralMemoryDescriptor_prepare(general, kIODirectionInOut) == kIOReturnSuccess) {
-        IOByteCount bytes = 0;
-        const uint64_t phys = kpi_IOGeneralMemoryDescriptor_getPhysicalSegment(general, 0, &bytes, 0);
-        void *va = kpi_IOBufferMemoryDescriptor_getBytesNoCopy(md);
-        if (va && phys && !(phys & 0xfffu) && bytes >= kPcmAlloc && phys + kPcmAlloc <= 1ull << 32) {
-            g_out.pcm = static_cast<int16_t *>(va);
-            g_out.pcm_phys = phys;
-            void *ring = kpi_IOMallocData(hdmi_audio::ring_bytes_for(2));
-            if (ring) {
-                mem_zero(ring, hdmi_audio::ring_bytes_for(2));
-                g_out.ring = static_cast<volatile uint64_t *>(ring);
-                return true;
-            }
-        } else {
-            klog("[Q8B-AUDIO] buffer at 0x%llx, %llu bytes in one piece: not usable\n",
-                 static_cast<unsigned long long>(phys), static_cast<unsigned long long>(bytes));
-        }
-        kpi_IOGeneralMemoryDescriptor_complete(general, kIODirectionInOut);
-    }
-    kpi_OSObject_release(reinterpret_cast<const OSObject *>(md));  // the DSP has not heard of it
-    return false;
+/* The loader's buffer: below 4 GiB, where the DSP's stream index begins. XNU's own memory lies above that. */
+uint64_t buffer_phys() noexcept {
+    uint64_t reg[2] = {};
+    if (!q8b_devtree::read_property("/chosen/malum-audio", "reg", reg, sizeof(reg))) return 0;
+    return reg[0] && !(reg[0] & (kHostPageSize - 1u)) && reg[1] >= kPcmAlloc && reg[0] + reg[1] <= 1ull << 32 ? reg[0] : 0;
+}
+
+bool allocate(uint64_t phys) noexcept {
+    void *copy = kpi_IOMallocData(kPcmAlloc), *ring = kpi_IOMallocData(hdmi_audio::ring_bytes_for(2));
+    if (!copy || !ring || !g_buffer.map(phys, kPcmAlloc)) return false;
+    /* The firmware may have left lines of this memory in the caches; one written back later would be a click. */
+    cpu_cache_clean_inv(const_cast<uint8_t *>(g_buffer.raw()), kPcmAlloc);
+    mem_zero(ring, hdmi_audio::ring_bytes_for(2));
+    g_out.pcm = static_cast<int16_t *>(copy);
+    g_out.pcm_phys = phys;
+    g_out.ring = static_cast<volatile uint64_t *>(ring);
+    return true;
 }
 
 void report(State s) noexcept {
@@ -117,6 +164,7 @@ void report(State s) noexcept {
 void run(void *) noexcept {
     const int rt = make_current_thread_realtime(kStepMs * 1000u, 500u);
     if (rt != 0) klog("[Q8B-AUDIO] no real-time priority (%d): expect holes under load\n", rt);
+    measure_refresh();
     State last = State::kIdle;
     bool was_ready = false;
     for (;;) {
@@ -136,22 +184,51 @@ void run(void *) noexcept {
 
 bool start_if_requested(bool firmware_picture) noexcept {
     int on = 0;
-    if (!kpi_PE_parse_boot_argn("malum_q8b_audio", &on, sizeof(on)) || on != 1 || g_prepared) return false;
+    if (!kpi_PE_parse_boot_argn("malum_q8b_audio", &on, sizeof(on)) || (on != 1 && on != 2) || g_prepared) return false;
+    /* What 2 does, too: only reads. */
+    if (!firmware_picture) klog("[Q8B-AUDIO] check: no firmware picture, the display is left alone\n");
+    const bool display = firmware_picture && display_on() &&
+                         g_dp.map(q8b_dp_audio::kDp2LinkPhys, q8b_dp_audio::kDp2LinkSize) && g_intf.map(kIntf6, 0x280);
+    if (display) log_dp();
+    MmioRegion smmu;
+    if (!smmu.map(q8b_usb_host::kAppsSmmu, q8b_usb_host::kAppsSmmuGr0Size)) {
+        klog("[Q8B-AUDIO] off: mapping apps_smmu failed\n");
+        return false;
+    }
+    auto *gr0 = reinterpret_cast<volatile uint32_t *>(smmu.raw());
+    const uint64_t phys = buffer_phys();
+    klog("[Q8B-AUDIO] check: G9 stream 0x%x %s; sCR0 0x%08x, %u groups; buffer 0x%llx\n", uint32_t{check::kAudioSid},
+         check::route_text(check::route(gr0, check::kAudioSid)), smmu.rd32(0), smmu.rd32(0x20) & 0xffu,
+         static_cast<unsigned long long>(phys));
+    if (on == 2) {
+        measure_refresh();
+        klog("[Q8B-AUDIO] check done: display %s, buffer %s, DSP link %s; nothing written\n", display ? "on" : "NOT usable",
+             phys ? "present" : "MISSING", q8b_adsp_probe::ready_link() ? "ready" : "not ready");
+        return false;
+    }
+    if (!phys) {
+        klog("[Q8B-AUDIO] off: no sample buffer (make_bundle.py --hdmi-audio, and a loader that knows it)\n");
+        return false;
+    }
     g_out.link = q8b_adsp_probe::ready_link();
     if (!g_out.link) {
         klog("[Q8B-AUDIO] off: the audio DSP link is not ready (needs malum_adsp_probe=1 malum_adsp_link=1)\n");
         return false;
     }
-    if (!allocate()) {
-        klog("[Q8B-AUDIO] off: no memory the DSP can use\n");
+    int32_t group = -1;
+    const check::Dma dma = check::open_stream(gr0, check::kAudioSid, &group);
+    klog("[Q8B-AUDIO] G9 stream 0x%x now: %s (group %d)\n", uint32_t{check::kAudioSid},
+         check::route_text(check::route(gr0, check::kAudioSid)), group);
+    if (dma != check::Dma::Bypass && dma != check::Dma::Switched) {
+        klog("[Q8B-AUDIO] off: the DSP cannot reach the samples: %s\n", q8b_usb_host::dma_text(dma));
         return false;
     }
-    if (firmware_picture && !g_dp.map(q8b_dp_audio::kDp2LinkPhys, q8b_dp_audio::kDp2LinkSize))
-        klog("[Q8B-AUDIO] the DisplayPort controller could not be mapped\n");
-    g_out.env = {nullptr, clean, dp_controller_audio};
+    if (!allocate(phys)) {
+        klog("[Q8B-AUDIO] off: no memory, or the buffer could not be mapped\n");
+        return false;
+    }
+    g_out.env = {nullptr, hand_over, dp_controller_audio};
     g_prepared = true;
-    klog("[Q8B-AUDIO] buffer at 0x%llx, read by the DSP as apps_smmu stream 0xc01: G9 must have said bypass\n",
-         static_cast<unsigned long long>(g_out.pcm_phys));
     if (!hdmi_audio::engine_register_device("qcom,sc8280xp")) {
         klog("[Q8B-AUDIO] off: no audio device\n");
         return false;

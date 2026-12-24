@@ -68,13 +68,18 @@ FB = {qb.FIX_FB_BASE: 0x8C600000, qb.FIX_FB_SIZE: 7680 * 1200, qb.FIX_FB_STRIDE:
 # G10 Ethernet: BAR0, BAR0 size, BAR4, BAR4 size of TC956x function 0, then function 1 (fixup kinds 13..20)
 ETH = (0x40100000, 0x10000, 0x40200000, 0x80000, 0x40300000, 0x10000, 0x40400000, 0x80000)
 
+# G10 Wi-Fi: the MT7925's BAR0 and its size (fixup kinds 23, 24), and its DMA pool (25)
+WIFI = (0x420000000, 0x200000)
+WIFI_DMA = 0xC8600000
+
 
 def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.DeviceTree:
     out = bytearray(blob)
     for kind, width, off, addend in fixups:
         value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE, qb.FIX_NVME_BAR0: NVME_BAR0,
-                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, **FB,
-                 **{13 + i: v for i, v in enumerate(ETH)}}[kind]
+                 qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, qb.FIX_AUDIO_BUF: 0xF0000000, **FB,
+                 **{13 + i: v for i, v in enumerate(ETH)},
+                 qb.FIX_WIFI_BAR0: WIFI[0], qb.FIX_WIFI_BAR0_SIZE: WIFI[1], qb.FIX_WIFI_DMA: WIFI_DMA}[kind]
         out[off:off + width] = value.to_bytes(width, "little")
     return appledt.DeviceTree(bytes(out))
 
@@ -156,6 +161,15 @@ class TestDeviceTree(unittest.TestCase):
         blob, fixups = build()
         self.assertIsNone(apply(blob, fixups).nodes.get(node))
 
+    def test_dt_has_malum_audio_node(self) -> None:
+        """The audio DSP's sample buffer, only on request: a loader that does not know the fixup refuses the bundle."""
+        blob, fixups = build(audio_buffer=True)
+        node = "/device-tree/chosen/malum-audio"
+        self.assertEqual(struct.unpack("<2Q", apply(blob, fixups).get(node, "reg")), (0xF0000000, 0x4000))
+        blob, fixups = build()
+        self.assertNotIn(node, apply(blob, fixups).nodes)
+        self.assertNotIn(qb.FIX_AUDIO_BUF, {k for k, *_ in fixups})
+
     def test_dt_has_malum_usb_node(self) -> None:
         blob, fixups = build(usb_gadget=qb.parse_usb_gadget("usb0"))
         self.assertIn((qb.FIX_USB_DMA, 4), {(k, w) for k, w, *_ in fixups})
@@ -189,6 +203,61 @@ class TestDeviceTree(unittest.TestCase):
         self.assertEqual(seen["usb_gadget"], qb.UsbGadget(0xA800000, 0xA8F8800, 0x860))
         dt = apply(*seen["devicetree"](0, 0x5000, 0, 0))
         self.assertEqual(struct.unpack("<I", dt.get("/device-tree/chosen/malum-usb", "sid"))[0], 0x860)
+
+    def test_dt_has_malum_wifi_node_only_with_the_probe(self) -> None:
+        """Without the node the bundle has no Wi-Fi fixup and the loader leaves the card alone."""
+        node = "/device-tree/chosen/malum-wifi"
+        blob, fixups = build()
+        self.assertFalse({qb.FIX_WIFI_BAR0, qb.FIX_WIFI_BAR0_SIZE} & {k for k, *_ in fixups})
+        self.assertNotIn(node, apply(blob, fixups).nodes)
+        dt = apply(*build(wifi=True))
+        self.assertEqual(dt.get(node, "name"), b"malum-wifi\0")
+        self.assertEqual(struct.unpack("<QQ", dt.get(node, "reg")), WIFI)
+
+    def test_make_bundle_wifi_node_follows_the_boot_arg(self) -> None:
+        import make_bundle
+        for args, want in (("", False), ("-v malum_wifi_probe=0", False), ("malum_wifi_probe=1", True),
+                           ("-v malum_wifi_probe=2", True)):
+            with self.subTest(args):
+                self.assertEqual(make_bundle.wants_wifi(f"serial=3 {args}"), want)
+
+    def test_the_wifi_driver_switch_brings_everything_the_card_needs(self) -> None:
+        import make_bundle
+        for args, want in (("", 0), ("malum_q8b_wifi=0", 0), ("malum_q8b_wifi=1", 8),
+                           ("malum_q8b_wifi=1 malum_wifi_probe=2", 8), ("malum_wifi_probe=3", 3),
+                           ("malum_wifi=native", 0)):
+            with self.subTest(args):
+                self.assertEqual(make_bundle.wifi_level(f"serial=3 {args}"), want)
+                self.assertEqual(make_bundle.wants_wifi(f"serial=3 {args}"), want > 0)
+
+    def test_dt_has_wifi_dma_memory_from_probe_4(self) -> None:
+        node = "/device-tree/chosen/malum-wifi"
+        for level in (1, 3):
+            blob, fixups = build(wifi=level)
+            self.assertNotIn(qb.FIX_WIFI_DMA, [k for k, *_ in fixups])
+            self.assertNotIn("dma", apply(blob, fixups).nodes[node])
+        dt = apply(*build(wifi=4))
+        self.assertEqual(struct.unpack("<Q", dt.get(node, "dma")), (WIFI_DMA,))
+
+    def test_bundle_places_the_wifi_firmware_in_the_kernel_data(self) -> None:
+        dt = apply(*build(wifi=6, wifi_fw=(0x1000000, 188192, 0x1030000, 1391224)))
+        node = "/device-tree/chosen/malum-wifi-fw"
+        self.assertEqual(struct.unpack("<4Q", dt.get(node, "reg")),
+                         (PHYS + 0x1000000, 188192, PHYS + 0x1030000, 1391224))
+        self.assertNotIn(node, apply(*build(wifi=6)).nodes)
+
+    def test_wifi_firmware_is_checked(self) -> None:
+        qb.check_wifi_fw(bytes(96), bytes(36))
+        for patch, ram in ((bytes(95), bytes(36)), (bytes(96), bytes(35)), (bytes(qb.WIFI_FW_MAX + 1), bytes(36))):
+            with self.assertRaises(ValueError):
+                qb.check_wifi_fw(patch, ram)
+
+    def test_make_bundle_reads_the_probe_level(self) -> None:
+        import make_bundle
+        for args, want in (("", 0), ("malum_wifi_probe=0", 0), ("-v malum_wifi_probe=8", 8), ("malum_wifi_probe=x", 0),
+                           ("malum_wifi_probe=2 malum_wifi_probe=7", 2)):
+            with self.subTest(args):
+                self.assertEqual(make_bundle.wifi_probe_level(f"serial=3 {args}"), want)
 
     def test_dt_has_malum_fb_node(self) -> None:
         dt = apply(*build())

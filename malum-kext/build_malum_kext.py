@@ -141,13 +141,15 @@ SOURCES_Q8B = ["kext_runtime.cpp", "osmetaclass_lock.cpp", "nvme_core.cpp", "nvm
                "gpu_a690_accel.cpp", "gpu_a690_spike.cpp", "q8b_thermal.cpp", "q8b_thermal_kext.cpp",
                "q8b_fan.cpp", "q8b_fan_kext.cpp",
                "q8b_regdump.cpp", "q8b_disp_probe.cpp", "q8b_smem.cpp", "q8b_adsp_probe.cpp", "q8b_adsp_link.cpp", "q8b_dp_play.cpp", "q8b_dp_audio.cpp",
-               "q8b_audio_out.cpp", "q8b_audio_kext.cpp", "hdmi_audio_engine.cpp",
+               "q8b_audio_check.cpp", "q8b_audio_out.cpp", "q8b_audio_kext.cpp", "hdmi_audio_engine.cpp",
                "qcom_unixnu/QcomGlink.c", "qcom_unixnu/QcomSmem.c", "qcom_unixnu/ShengAudioReach.c", "qcom_unixnu/ShengGpr.c",
                "cpu_accel_proto.cpp", "q8b_cpu_accel.cpp",
                "q8b_usb_host.cpp", "usb_host_q8b.cpp", "xhci_rp1.cpp", "usb_storage_rp1.cpp",
                "mt7925_bt_fw.cpp", "mt7925_bt.cpp", "mt7925_bt_usb.cpp", "boot_device_q8b.cpp", "shutdown_q8b.cpp",
                "bt_port_q8b.cpp",
-               "malum_q8b_entry.cpp"]
+               "mt7925_core.cpp", "mt7925_dma.cpp", "mt7925_mcu.cpp", "q8b_wifi_probe.cpp",
+               "wlan_frames.cpp", "mt7925_rx.cpp", "mt7925_radio.cpp", "mt7925_sta.cpp", "mt7925_link.cpp", "mt7925_control.cpp",
+               "q8b_wifi_hw.cpp", "q8b_wifi_net.cpp", "q8b_wifi.cpp", "malum_q8b_entry.cpp"]
 TARGET_SOURCES = {"pi5": SOURCES, "q8b": SOURCES_Q8B}
 ENTRY_SYMBOL = {"pi5": "malum_pi5_before_find_bsd_root", "q8b": "malum_q8b_before_find_bsd_root"}
 
@@ -252,7 +254,8 @@ FAR_BSS_SOURCES: tuple[str, ...] = (
     "v3d71_hw.cpp",
 )
 # The same for the Q8B suite: the audio DSP link state (q8b_adsp_link, ~5.5 KiB) and the audio output's.
-FAR_BSS_SOURCES_Q8B: tuple[str, ...] = ("q8b_adsp_probe.cpp", "q8b_audio_kext.cpp")
+FAR_BSS_SOURCES_Q8B: tuple[str, ...] = ("q8b_adsp_probe.cpp", "q8b_audio_kext.cpp",
+                                          "mt7925_radio.cpp", "mt7925_sta.cpp", "mt7925_link.cpp", "q8b_wifi.cpp", "q8b_wifi_net.cpp")
 
 # name, address, size, kernelcache segment it must lie in, kext whose dead body it may cover (None: unowned)
 REGIONS: tuple[tuple[str, int, int, str, str | None], ...] = (

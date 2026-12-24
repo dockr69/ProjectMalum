@@ -124,7 +124,7 @@ const char *mq8b_validate(const uint8_t *bundle, uint64_t size) {
 
     for (uint32_t i = 0; i < h.fixup_count; ++i) {
         struct mq8b_fixup f = fixup_at(bundle, &h, i);
-        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_UNIX_TIME) return "unknown fixup kind";
+        if (f.kind < MQ8B_FIX_PHYS || f.kind > MQ8B_FIX_WIFI_DMA) return "unknown fixup kind";
         if (f.segment >= h.segment_count) return "fixup names a missing segment";
         if (f.width != 4 && f.width != 8) return "fixup width is not 4 or 8";
         if (f.reserved != 0) return "fixup reserved field is not zero";
@@ -202,6 +202,21 @@ int mq8b_place(const struct mq8b_region *regions, size_t count, uint64_t mem_siz
     return -1;
 }
 
+uint64_t mq8b_place_below(const struct mq8b_region *regions, size_t count, uint64_t size, uint64_t align,
+                          uint64_t limit) {
+    uint64_t best = 0;
+    if (!is_pow2(align) || size == 0) return 0;
+    for (size_t i = 0; i < count; ++i) {
+        uint64_t end;
+        if (!add_ok(regions[i].start, regions[i].size, &end)) continue;
+        if (end > limit) end = limit;
+        if (end < size) continue;
+        const uint64_t p = (end - size) & ~(align - 1);
+        if (p >= regions[i].start && p > best) best = p;
+    }
+    return best;
+}
+
 uint64_t mq8b_fixup_value(uint32_t kind, const struct mq8b_runtime *rt) {
     if (kind >= MQ8B_FIX_ETH0_BAR0 && kind <= MQ8B_FIX_ETH1_BAR4_SIZE)
         return rt->eth[(kind - MQ8B_FIX_ETH0_BAR0) / 4][(kind - MQ8B_FIX_ETH0_BAR0) % 4];
@@ -228,6 +243,14 @@ uint64_t mq8b_fixup_value(uint32_t kind, const struct mq8b_runtime *rt) {
         return rt->nvme_bar0_size;
     case MQ8B_FIX_USB_DMA:
         return rt->usb_dma;
+    case MQ8B_FIX_WIFI_BAR0:
+        return rt->wifi_bar0;
+    case MQ8B_FIX_WIFI_BAR0_SIZE:
+        return rt->wifi_bar0_size;
+    case MQ8B_FIX_WIFI_DMA:
+        return rt->wifi_dma;
+    case MQ8B_FIX_AUDIO_BUF:
+        return rt->audio_buf;
     default: /* MQ8B_FIX_FB_PRESENT; other kinds were rejected by mq8b_validate */
         return rt->fb_base != 0;
     }

@@ -67,13 +67,38 @@ def inject_q8b_kext(kernel: bytes, kc_ref: Path, usb_loopback: bool = False, eth
         return kc_out.read_bytes()
 
 
+def wifi_probe_level(cmdline: str) -> int:
+    """malum_wifi_probe as the kext reads it (the first one counts), 0 if absent or not a number."""
+    for a in cmdline.split():
+        if a.startswith("malum_wifi_probe="):
+            value = a.split("=", 1)[1]
+            return int(value) if value.isdigit() else 0
+    return 0
+
+
+def wifi_level(cmdline: str) -> int:
+    """How much the kext needs of the MT7925 hand-over: the probe's level, and everything for the driver."""
+    for a in cmdline.split():
+        if a.startswith("malum_q8b_wifi="):
+            if a == "malum_q8b_wifi=1":
+                return 8
+            break
+    return wifi_probe_level(cmdline)
+
+
+def wants_wifi(cmdline: str) -> bool:
+    """True if the boot-args ask for the MT7925: then the DT gets /chosen/malum-wifi and the loader the fixups."""
+    return wifi_level(cmdline) > 0
+
+
 def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: bytes, trustcache: bytes,
                 profile: str, console: str, mem_size: int = qb.DEFAULT_MEM_SIZE, cmdline: str = CMDLINE,
                 random_seed: bytes | None = None, pauth_off: bool = True, watchdog: str | None = None,
                 cpus: int = 1, gic_relay: str | None = None, pcie_smmu: str | None = None,
                 kext: Callable[[bytes], bytes] | None = None, usb_gadget: str = "none", root_dev: str = "",
                 extra_args: str = "", gpu_fw: tuple[bytes, bytes] | None = None,
-                bt_fw: tuple[str, bytes] | None = None) -> bytes:
+                hdmi_audio: bool = False, bt_fw: tuple[str, bytes] | None = None,
+                wifi_fw: tuple[bytes, bytes] | None = None) -> bytes:
     """console: "relay" (XNU serial_putc -> HVC -> stub console) or "pl011" (XNU drives QEMU's PL011).
     pauth_off: clear SCTLR_EL1.EnI*/EnD* (needed on PAuth cores such as the Q8B's; RES0 on Cortex-A76).
     cpus: CPUs in the DT and in boot-args cpus=; above 1 the stub relays PSCI CPU_ON (Stage 2).
@@ -86,7 +111,9 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
     root_dev: "" (XNU waits for a root device), "system" (the APFS System-role volume, /chosen/root-matching) or
     a BSD name such as disk0s3 (rd=). extra_args: more boot-args, e.g. -s for the first single-user boot.
     gpu_fw: (a660_sqe.fw, a660_gmu.bin) contents for /chosen/malum-gpu-fw (read_gpu_fw); never committed.
-    bt_fw: (file name, contents) of the MT7925 Bluetooth patch for /chosen/malum-bt-fw (read_bt_fw)."""
+    hdmi_audio: the loader sets memory aside for the audio DSP (/chosen/malum-audio); needs a loader that knows it.
+    bt_fw: (file name, contents) of the MT7925 Bluetooth patch for /chosen/malum-bt-fw (read_bt_fw).
+    wifi_fw: the MT7925 Wi-Fi patch and RAM code for /chosen/malum-wifi-fw (read_wifi_fw)."""
     gadget = qb.parse_usb_gadget(usb_gadget)
     relay = GIC_RELAY[profile] if gic_relay is None else gic_relay
     if relay != "off":
@@ -110,11 +137,12 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
         q8b_kernel.patch_console_relay(img)
 
     def dt(tc_offset: int, tc_size: int, rd_offset: int, rd_size: int, fw: qb.GpuFwPlace | None = None,
-           bt_fw: qb.BtFwPlace | None = None):
+           bt_fw: qb.BtFwPlace | None = None, wifi_fw: qb.WifiFwPlace | None = None):
         return q8b_dt.build_dt(stock_dt, profile, console=console, mem_size=mem_size, tc_offset=tc_offset,
                                tc_size=tc_size, cpus=cpus, rd_offset=rd_offset, rd_size=rd_size,
                                random_seed=random_seed, usb_gadget=gadget, root_matching=root_dev == "system",
-                               gpu_fw=fw, bt_fw=bt_fw)
+                               gpu_fw=fw, wifi=wifi_level(cmdline), audio_buffer=hdmi_audio, bt_fw=bt_fw,
+                               wifi_fw=wifi_fw)
 
     return qb.build(el2_elf=el2_elf, el2_bin=el2_bin, kernel=bytes(img), entry_offset=ENTRY_OFFSET,
                     console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=f"{cmdline} cpus={cpus}",
@@ -122,7 +150,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
                     devicetree=dt, console_page=console == "relay",
                     watchdog=STUB_WATCHDOG[profile] if watchdog is None else watchdog, gic_relay=relay,
                     pcie_smmu=STUB_PCIE_SMMU[profile] if pcie_smmu is None else pcie_smmu, usb_gadget=gadget,
-                    gpu_fw=gpu_fw, bt_fw=bt_fw, rtc_time=int(time.time()) if q8b_dt.PROFILES[profile].rtc_pa is None else None)
+                    gpu_fw=gpu_fw, bt_fw=bt_fw, wifi_fw=wifi_fw, rtc_time=int(time.time()) if q8b_dt.PROFILES[profile].rtc_pa is None else None)
 
 
 GPU_FW_FILES = ("a660_sqe.fw", "a660_gmu.bin")  # upstream's A690 entry (a6xx_catalog.c); linux-firmware qcom/
@@ -135,6 +163,16 @@ def read_gpu_fw(directory: Path) -> tuple[bytes, bytes]:
         raise SystemExit(f"--gpu-fw {directory}: missing {', '.join(missing)}")
     sqe, gmu = ((directory / n).read_bytes() for n in GPU_FW_FILES)
     return sqe, gmu
+
+
+def read_wifi_fw(directory: Path) -> tuple[bytes, bytes]:
+    """The user's copies of linux-firmware's mediatek/mt7925/ Wi-Fi files (MediaTek licence: never in the
+    repository)."""
+    paths = [directory / name for name in qb.WIFI_FW_FILES]
+    for path in paths:
+        if not path.is_file():
+            raise SystemExit(f"--wifi-fw: {path}: no such file")
+    return paths[0].read_bytes(), paths[1].read_bytes()
 
 
 def read_bt_fw(path: Path) -> tuple[str, bytes]:
@@ -182,8 +220,13 @@ def main() -> None:
     ap.add_argument("--kc-ref", type=Path, help="kernel for the kext's KPI addresses (default: --kernel)")
     ap.add_argument("--gpu-fw", type=Path, metavar="DIR",
                     help="directory with a660_sqe.fw and a660_gmu.bin for /chosen/malum-gpu-fw (not committed)")
+    ap.add_argument("--hdmi-audio", action="store_true",
+                    help="set memory aside for sound through the audio DSP (needs a loader built from this tree or "
+                         "later); the kext still needs its malum_q8b_audio boot-arg")
     ap.add_argument("--bt-fw", type=Path, metavar="FILE",
                     help="BT_RAM_CODE_MT7925_1_1_hdr.bin for /chosen/malum-bt-fw (not committed)")
+    ap.add_argument("--wifi-fw", type=Path, metavar="DIR",
+                    help="directory with the MT7925 Wi-Fi patch and RAM code for /chosen/malum-wifi-fw (not committed)")
     ap.add_argument("-o", "--output", type=Path, required=True)
     args = ap.parse_args()
     blob = make_bundle(el2_elf=args.el2_elf.read_bytes(), el2_bin=args.el2_bin.read_bytes(),
@@ -197,8 +240,9 @@ def main() -> None:
                        kext=(lambda k: inject_q8b_kext(k, args.kc_ref or args.kernel)) if args.kext else None,
                        watchdog=None if args.watchdog is None else
                        "none" if args.watchdog == "none" else f"{args.watchdog}:{APSS_WDT:#x}",
-                       gpu_fw=read_gpu_fw(args.gpu_fw) if args.gpu_fw else None,
-                       bt_fw=read_bt_fw(args.bt_fw) if args.bt_fw else None)
+                       gpu_fw=read_gpu_fw(args.gpu_fw) if args.gpu_fw else None, hdmi_audio=args.hdmi_audio,
+                       bt_fw=read_bt_fw(args.bt_fw) if args.bt_fw else None,
+                       wifi_fw=read_wifi_fw(args.wifi_fw) if args.wifi_fw else None)
     tmp = args.output.with_name(args.output.name + ".tmp")
     tmp.write_bytes(blob)
     tmp.replace(args.output)
