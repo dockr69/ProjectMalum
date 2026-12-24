@@ -27,6 +27,16 @@ void out_hexw(uint64_t v, int digits) { printf("%0*llx", digits, (unsigned long 
 void out_dec(uint64_t v) { printf("%llu", (unsigned long long)v); }
 void out_status(const char *what, efi_status st) { printf("%s %llx\n", what, (unsigned long long)st); }
 
+static int allocated, refuse_memory;
+static efi_status allocate_pages(uint32_t type, uint32_t memory_type, uint64_t pages, uint64_t *memory) {
+    (void)memory_type;
+    if (type != 1 /* AllocateMaxAddress */ || *memory != 0xffffffffULL || pages != MQ8B_WIFI_DMA_BYTES / 4096) return 2;
+    if (refuse_memory) return 9;
+    ++allocated;
+    *memory = 0xc8600000ULL;
+    return 0;
+}
+
 struct dev {
     efi_pci_io io;
     uint64_t seg, bus, dev, fn;
@@ -118,14 +128,20 @@ int main(void) {
         CHECK((devs[5].cfg[1] & 0xffffU) == 2U);
     }
     /* The MT7925 behind domain 6: memory decode only, bus mastering stays as it was (no DMA yet) */
-    uint64_t bar = 1, size = 1;
-    g10_wifi_inventory(&bar, &size);
-    CHECK(bar == 0 && size == 0); /* none enumerated */
+    uint64_t bar = 1, size = 1, dma = 1;
+    bs.allocate_pages = allocate_pages;
+    g10_wifi_inventory(&bar, &size, &dma);
+    CHECK(bar == 0 && size == 0 && dma == 0 && !allocated); /* none enumerated: no memory taken */
     add(6, 0x792514c3, 0x02800000, 6, 1, 0, 0, 0);
     ndevs = 7;
     devs[6].cfg[1] = 1U << 20;
-    g10_wifi_inventory(&bar, &size);
-    CHECK(bar == 0x40500000ULL && size == 0x4000);
+    g10_wifi_inventory(&bar, &size, 0);
+    CHECK(bar == 0x40500000ULL && size == 0x4000 && !allocated);
     CHECK((devs[6].cfg[1] & 0xffffU) == 2U);
+    g10_wifi_inventory(&bar, &size, &dma);
+    CHECK(allocated == 1 && dma == 0xc8600000ULL && bar == 0x40500000ULL);
+    refuse_memory = 1;
+    g10_wifi_inventory(&bar, &size, &dma);
+    CHECK(dma == 0 && bar == 0x40500000ULL);
     return 0;
 }

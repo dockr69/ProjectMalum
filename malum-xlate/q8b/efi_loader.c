@@ -839,7 +839,8 @@ static efi_status boot(efi_handle image, efi_file *root, const uint8_t *bundle, 
     uint32_t wifi_seg; /* only a bundle with the Wi-Fi probe makes the loader touch the card */
     uint64_t wifi_off;
     if (mq8b_fixup_find(bundle, MQ8B_FIX_WIFI_BAR0, &wifi_seg, &wifi_off))
-        g10_wifi_inventory(&rt.wifi_bar0, &rt.wifi_bar0_size);
+        g10_wifi_inventory(&rt.wifi_bar0, &rt.wifi_bar0_size,
+                           mq8b_fixup_find(bundle, MQ8B_FIX_WIFI_DMA, &audio_seg, &audio_off) ? &rt.wifi_dma : 0);
     uint64_t apps_smmu = 0;
     usb_gadget_route(h.usb_sid, &apps_smmu, &rt.usb_dma);
     err = mq8b_apply_fixups(bundle, seg_dest, &rt);

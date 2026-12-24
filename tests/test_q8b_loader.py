@@ -138,8 +138,10 @@ class TestAbi(HarnessTestCase):
         self.assertEqual((int(got["fix.wifi_bar0"]), int(got["fix.wifi_bar0_size"])),
                          (qb.FIX_WIFI_BAR0, qb.FIX_WIFI_BAR0_SIZE))
         self.assertEqual((qb.FIX_WIFI_BAR0, qb.FIX_WIFI_BAR0_SIZE), (23, 24))
-        out = self.run_harness("wifi", "0x420000000", "0x200000")
-        self.assertEqual([int(v, 16) for v in out.split()], [0x420000000, 0x200000])
+        self.assertEqual((int(got["fix.wifi_dma"]), int(got["wifi_dma_bytes"])), (qb.FIX_WIFI_DMA, qb.WIFI_DMA_BYTES))
+        self.assertEqual(qb.FIX_WIFI_DMA, 25)
+        out = self.run_harness("wifi", "0x420000000", "0x200000", "0xc8600000")
+        self.assertEqual([int(v, 16) for v in out.split()], [0xc8600000, 0x420000000, 0x200000])
 
     def test_eth_functions_reach_their_fixups(self) -> None:
         """G10 Ethernet: each TC956x function's BARs go to its own four fixup kinds; a function UEFI did not
@@ -665,7 +667,7 @@ class TestValidate(HarnessTestCase):
         off = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT)
         orig = struct.unpack_from(qb.FIXUP_FMT, good, off)
         cases = [
-            ((0, qb.FIX_WIFI_BAR0_SIZE + 1), "ERR unknown fixup kind"),
+            ((0, qb.FIX_WIFI_DMA + 1), "ERR unknown fixup kind"),
             ((1, 3), "ERR fixup names a missing segment"),
             ((2, 3), "ERR fixup width is not 4 or 8"),
             ((3, 1), "ERR fixup reserved field is not zero"),

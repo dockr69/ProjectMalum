@@ -52,6 +52,7 @@ enum {
     /* MT7925 Wi-Fi BAR0 (14c3:7925). A bundle with these asks the loader to prove and hand over the card; 0 without one */
     MQ8B_FIX_WIFI_BAR0 = 23,
     MQ8B_FIX_WIFI_BAR0_SIZE = 24,
+    MQ8B_FIX_WIFI_DMA = 25, /* base of MQ8B_WIFI_DMA_BYTES below 4 GiB, outside XNU's memory; 0 if none */
 };
 
 enum {

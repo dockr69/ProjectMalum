@@ -18,7 +18,8 @@ unsigned g10_eth_inventory(struct mq8b_eth eth[2], int enable);
 
 /* MT7925 Wi-Fi (14c3:7925): BAR0 as a CPU address and its size, both 0 if UEFI did not enumerate it or it is not
  * proven reachable. Turns on memory decode only: nothing drives its DMA yet. Call it only for a bundle that asks
- * (fixup MQ8B_FIX_WIFI_BAR0): it is the one access to that controller. */
-void g10_wifi_inventory(uint64_t *bar0, uint64_t *size);
+ * (fixup MQ8B_FIX_WIFI_BAR0): it is the one access to that controller. With `dma` (fixup MQ8B_FIX_WIFI_DMA) and a
+ * card handed over, also reserves MQ8B_WIFI_DMA_BYTES below 4 GiB for its rings; call it after XNU's memory is taken. */
+void g10_wifi_inventory(uint64_t *bar0, uint64_t *size, uint64_t *dma);
 
 #endif

@@ -431,8 +431,22 @@ static int wifi_config_proven(uint64_t seg, uint64_t bus, uint64_t dev, uint64_t
     return 0;
 }
 
-void g10_wifi_inventory(uint64_t *bar0, uint64_t *size) {
+/* Memory for the MT7925's rings. Firmware allocations are never inside XNU's range: that is taken already. */
+static uint64_t wifi_dma_memory(void) {
+    uint64_t at = 0xffffffffULL;
+    if (g_bs->allocate_pages(EFI_ALLOCATE_MAX_ADDRESS, EFI_LOADER_DATA, MQ8B_WIFI_DMA_BYTES >> 12, &at)) {
+        out("[Q8B] G10 Wi-Fi: no DMA memory below 4 GiB\n");
+        return 0;
+    }
+    out("[Q8B] G10 Wi-Fi DMA memory ");
+    out_hex(at);
+    out("\n");
+    return at;
+}
+
+void g10_wifi_inventory(uint64_t *bar0, uint64_t *size, uint64_t *dma) {
     *bar0 = *size = 0;
+    if (dma) *dma = 0;
     uint64_t count = 0;
     efi_handle *handles = pci_handles(&count);
     for (uint64_t i = 0; i < count && !*bar0; ++i) {
@@ -466,4 +480,5 @@ void g10_wifi_inventory(uint64_t *bar0, uint64_t *size) {
     }
     if (handles) g_bs->free_pool(handles);
     if (!*bar0) out("[Q8B] G10 Wi-Fi: no MT7925 handed over\n");
+    else if (dma) *dma = wifi_dma_memory();
 }
