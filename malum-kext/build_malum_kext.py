@@ -131,7 +131,7 @@ SOURCES = [
     "trap_census.cpp",
     "malum_pi5_entry.cpp",
 ]
-SOURCES_Q8B = ["kext_runtime.cpp", "osmetaclass_lock.cpp", "nvme_core.cpp", "nvme_block.cpp", "nvme_coherency.cpp", "nvme_q8b.cpp", "iomfb_pi5.cpp", "display_q8b.cpp",
+SOURCES_Q8B = ["kext_runtime.cpp", "osmetaclass_lock.cpp", "nvme_core.cpp", "nvme_core_parallel.cpp", "nvme_block.cpp", "nvme_coherency.cpp", "nvme_q8b.cpp", "iomfb_pi5.cpp", "display_q8b.cpp",
                "usbdev_q8b.cpp", "dwc3_proto.cpp", "dwc3_dev.cpp", "usb_q8b.cpp", "tc956x_common.cpp",
                "tc956x_mac.cpp", "tc956x_diag.cpp", "qep8121_phy.cpp", "eth_port.cpp", "eth_tc956x.cpp", "eth_q8b.cpp",
                "gpu_gpucc.cpp", "gpu_gmu.cpp", "gpu_gmu_boot.cpp", "gpu_smmu.cpp", "gpu_spike.cpp",

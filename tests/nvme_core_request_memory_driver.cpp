@@ -55,6 +55,7 @@ struct NvmeDriver {
     void (*activity)() = nullptr;
     uint64_t read_ops = 0u, write_ops = 0u;
     PrpList prp_list_dma;
+    bool parallel = false; /* that way is tested in nvme_parallel_driver.cpp */
     uint64_t to_dma(uint64_t pa) const { return pa + 0x1000000000ULL; }
 } g_drive;
 NvmeDriver *g_nvme = &g_drive;
@@ -67,6 +68,12 @@ struct ScopedIoLock {
 void dsb_st() {}
 } // namespace platform
 
+IOReturn parallel_rw(NvmeDriver &, IOMemoryDescriptor *, uint64_t, uint64_t, bool, uint64_t &) {
+    return kIOReturnIOError;
+}
+bool parallel_command(NvmeDriver &, NvmeSqe, const void *, void *, uint32_t) {
+    return false;
+}
 int g_recoveries;
 bool nvme_recover_controller_locked(NvmeDriver &d) {
     ++g_recoveries;

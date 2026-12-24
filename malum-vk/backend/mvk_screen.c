@@ -42,6 +42,27 @@ static VkImage screen_image(struct mvk_use *u, const struct mvk_bo *bo, const st
     return o->image;
 }
 
+/* Where the picture is written: its rectangle on the screen without the patch's, in up to four pieces (x0, y0, x1, y1).
+ * The display reads this memory all the time. Written under the patch first, the pointer was gone until the patch
+ * followed, and flickered. A scaled picture is one piece: its pieces would not begin at whole pixels. */
+unsigned mvk_screen_around(const struct mvk_screen_picture *p, uint32_t out[4][4]) {
+    const int64_t x0 = p->rect[0], y0 = p->rect[1], x1 = x0 + p->rect[2], y1 = y0 + p->rect[3];
+    int64_t l = p->patch.x, t = p->patch.y, r = l + p->patch.w, b = t + p->patch.h;
+    l = l > x0 ? l : x0, t = t > y0 ? t : y0, r = r < x1 ? r : x1, b = b < y1 ? b : y1;
+    const bool one = !p->patch.w || !p->patch.pixels || l >= r || t >= b || p->rect[2] != p->source_width ||
+                     p->rect[3] != p->source_height;
+    if (one) l = r = x1, t = b = y1;
+    const int64_t piece[4][4] = {{x0, y0, x1, t}, {x0, t, l, b}, {r, t, x1, b}, {x0, b, x1, y1}};
+    unsigned n = 0;
+    for (unsigned i = 0; i < 4; i++) {
+        if (piece[i][0] >= piece[i][2] || piece[i][1] >= piece[i][3]) continue;
+        for (unsigned k = 0; k < 4; k++)
+            out[n][k] = (uint32_t)piece[i][k];
+        n++;
+    }
+    return n;
+}
+
 /* The picture, scaled, into its place on the screen. */
 static bool blit(struct mvk_use *u, VkCommandBuffer cb, const struct mvk_bo *to, const struct mvk_image *from,
                  const struct mvk_screen_picture *p) {
@@ -72,14 +93,19 @@ static bool blit(struct mvk_use *u, VkCommandBuffer cb, const struct mvk_bo *to,
                                                    .pImageMemoryBarriers = &b});
     mvk_barrier(cb);
     const VkImageSubresourceLayers all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    const VkImageBlit r = {
-        all,
-        {{0, 0, 0}, {(int32_t)p->source_width, (int32_t)p->source_height, 1}},
-        all,
-        {{(int32_t)p->rect[0], (int32_t)p->rect[1], 0},
-         {(int32_t)(p->rect[0] + p->rect[2]), (int32_t)(p->rect[1] + p->rect[3]), 1}}};
-    vk.CmdBlitImage(cb, from->image, VK_IMAGE_LAYOUT_GENERAL, target, VK_IMAGE_LAYOUT_GENERAL, 1, &r,
-                    VK_FILTER_LINEAR);
+    const bool scaled = p->rect[2] != p->source_width || p->rect[3] != p->source_height;
+    uint32_t piece[4][4];
+    const unsigned n = mvk_screen_around(p, piece);
+    VkImageBlit r[4];
+    for (unsigned i = 0; i < n; i++) {
+        const int32_t x0 = (int32_t)piece[i][0], y0 = (int32_t)piece[i][1], x1 = (int32_t)piece[i][2],
+                      y1 = (int32_t)piece[i][3], x = (int32_t)p->rect[0], y = (int32_t)p->rect[1];
+        r[i] = (VkImageBlit){all, {{x0 - x, y0 - y, 0}, {x1 - x, y1 - y, 1}}, all, {{x0, y0, 0}, {x1, y1, 1}}};
+        if (scaled) r[i].srcOffsets[1] = (VkOffset3D){(int32_t)p->source_width, (int32_t)p->source_height, 1};
+    }
+    if (n)
+        vk.CmdBlitImage(cb, from->image, VK_IMAGE_LAYOUT_GENERAL, target, VK_IMAGE_LAYOUT_GENERAL, n, r,
+                        VK_FILTER_LINEAR);
     mvk_images_drop(&list);
     return true;
 }
@@ -87,16 +113,20 @@ static bool blit(struct mvk_use *u, VkCommandBuffer cb, const struct mvk_bo *to,
 /* The picture at its own size: rows of the buffer to rows of the screen. */
 static bool copy(VkCommandBuffer cb, struct mvk_use *u, const struct mvk_bo *from, uint64_t at,
                  const struct mvk_bo *to, const struct mvk_screen_picture *p) {
-    const bool whole = p->rect[2] == p->width && p->source_pitch == p->pitch; /* one run of memory */
-    const uint32_t n = whole ? 1 : p->rect[3];
-    VkBufferCopy *rows = malloc(n * sizeof *rows);
+    uint32_t piece[4][4], n = 0;
+    const unsigned pieces = mvk_screen_around(p, piece);
+    VkBufferCopy *rows = malloc(2ull * p->rect[3] * sizeof *rows); /* left and right of the patch */
     if (!rows) return false;
-    for (uint32_t i = 0; i < n; i++)
-        rows[i] = (VkBufferCopy){at + (uint64_t)p->source_pitch * i,
-                                 (uint64_t)p->pitch * (p->rect[1] + i) + 4ull * p->rect[0],
-                                 whole ? (uint64_t)p->pitch * p->rect[3] : 4ull * p->rect[2]};
+    for (unsigned i = 0; i < pieces; i++) {
+        const uint32_t *q = piece[i];
+        const bool whole = q[2] - q[0] == p->width && p->source_pitch == p->pitch; /* one run of memory */
+        for (uint32_t y = q[1]; y < q[3]; y = whole ? q[3] : y + 1)
+            rows[n++] = (VkBufferCopy){at + (uint64_t)p->source_pitch * (y - p->rect[1]) + 4ull * (q[0] - p->rect[0]),
+                                       (uint64_t)p->pitch * y + 4ull * q[0],
+                                       whole ? (uint64_t)p->pitch * (q[3] - y) : 4ull * (q[2] - q[0])};
+    }
     mvk_use_range(u, from->buffer, at, at + (uint64_t)p->source_pitch * p->source_height, false);
-    vk.CmdCopyBuffer(cb, from->buffer, to->buffer, n, rows);
+    if (n) vk.CmdCopyBuffer(cb, from->buffer, to->buffer, n, rows);
     free(rows);
     return true;
 }

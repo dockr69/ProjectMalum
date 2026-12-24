@@ -58,6 +58,24 @@ void checks_screen(void) {
                 same &= screen[y * W + x] == (under ? patch[(y - (H - 3)) * 8 + x - (W - 4)] : picture(x, y));
             }
         expect(same, "the patch lies over the picture, as far as the screen reaches");
+        /* in the middle: the display never sees the picture where the patch is */
+        p.patch.x = 20, p.patch.y = 10;
+        expect(mvk_plugin_screen_present(&p), "a picture with a patch in the middle");
+        uint32_t piece[4][4];
+        const unsigned n = mvk_screen_around(&p, piece);
+        bool once = n == 4;
+        same = true;
+        for (uint32_t y = 0; y < H; y++)
+            for (uint32_t x = 0; x < W; x++) {
+                const bool under = x >= 20 && x < 28 && y >= 10 && y < 18;
+                unsigned written = 0;
+                for (unsigned i = 0; i < n; i++)
+                    written += x >= piece[i][0] && y >= piece[i][1] && x < piece[i][2] && y < piece[i][3];
+                once &= written == !under;
+                same &= screen[y * W + x] == (under ? patch[(y - 10) * 8 + x - 20] : picture(x, y));
+            }
+        expect(same, "both are there");
+        expect(once, "the picture is written once everywhere but under the patch");
         mvk_bo_release(handle);
 
         /* half the size, into a part of the screen */
