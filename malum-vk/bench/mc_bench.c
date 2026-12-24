@@ -10,7 +10,11 @@
  *   --split                     a render pass per layer, to time each (costs more on a tiler)
  *   --check-every N             read back every Nth frame as well as the first and the last
  *   --verify                    the same frame with direct and with indirect draws must give the same picture
- *   --dump FILE                 the last read-back as PPM       --break-probes   make the checks fail on purpose */
+ *   --dump FILE                 the last read-back as PPM       --break-probes   make the checks fail on purpose
+ *   --hide-window               likewise for the check of the screen
+ *
+ * With a window the frame rate counts presents. Whether frames reach the screen is checked at the end with two plain
+ * colours, in the window's picture and, with the Screen Recording permission, in the display's. */
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
@@ -399,6 +403,83 @@ static void frame(unsigned number, int indirect, int read, int counted) {
     }
 }
 
+#ifdef __APPLE__
+/* one frame of a plain colour on the screen */
+static void present_colour(int colour) {
+    struct frame *f = &frames[0];
+    CHECK(WaitForFences(device, 1, &f->fence, VK_TRUE, 10000000000ull));
+    CHECK(ResetFences(device, 1, &f->fence));
+    uint32_t image = 0;
+    const VkResult r = acquire_image(device, swapchain, 1000000000ull, f->acquired, VK_NULL_HANDLE, &image);
+    if (r != VK_SUCCESS && r != VK_SUBOPTIMAL_KHR) FAIL("acquire: VkResult %d", r);
+    const VkCommandBuffer cb = f->commands;
+    const VkCommandBufferBeginInfo begin = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    CHECK(ResetCommandBuffer(cb, 0));
+    CHECK(BeginCommandBuffer(cb, &begin));
+    image_barrier(cb, swap[image].image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_UNDEFINED,
+                  VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, 0,
+                  VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT, VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT);
+    const VkRenderingAttachmentInfo c = {
+        VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = swap[image].view,
+        .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue.color.float32 = {colour ? 0 : 1, colour ? 1 : 0, colour ? 0 : 1, 1}};
+    const VkRenderingInfo info = {VK_STRUCTURE_TYPE_RENDERING_INFO,
+                                  .renderArea = {{0, 0}, {(uint32_t)opt.width, (uint32_t)opt.height}},
+                                  .layerCount = 1, .colorAttachmentCount = 1, .pColorAttachments = &c};
+    CmdBeginRendering(cb, &info);
+    CmdEndRendering(cb);
+    image_barrier(cb, swap[image].image, VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+                  VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
+                  VK_ACCESS_2_MEMORY_WRITE_BIT, 0, 0);
+    CHECK(EndCommandBuffer(cb));
+    const VkPipelineStageFlags output = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    const VkSubmitInfo submit = {VK_STRUCTURE_TYPE_SUBMIT_INFO, .waitSemaphoreCount = 1,
+                                 .pWaitSemaphores = &f->acquired, .pWaitDstStageMask = &output,
+                                 .commandBufferCount = 1, .pCommandBuffers = &cb,
+                                 .signalSemaphoreCount = 1, .pSignalSemaphores = &rendered[image]};
+    CHECK(QueueSubmit(queue, 1, &submit, f->fence));
+    const VkPresentInfoKHR present = {VK_STRUCTURE_TYPE_PRESENT_INFO_KHR, .waitSemaphoreCount = 1,
+                                      .pWaitSemaphores = &rendered[image], .swapchainCount = 1,
+                                      .pSwapchains = &swapchain, .pImageIndices = &image};
+    const VkResult p = queue_present(queue, &present);
+    if (p != VK_SUCCESS && p != VK_SUBOPTIMAL_KHR) FAIL("present: VkResult %d", p);
+    mc_window_events();
+}
+
+/* Do presented frames reach the screen? 0 when they were seen not to. */
+static int screen_check(void) {
+    int own = 1, shown = 1; /* over both colours: the second tells a new frame from an old one left standing */
+    if (opt.hidden) mc_window_hide();
+    for (int colour = 0; colour < 2; colour++) {
+        int o = 0, d = 0;
+        const double start = now();
+        do {
+            present_colour(colour);
+            usleep(50000);
+            o = mc_window_shows(0, colour);
+            d = mc_window_shows(1, colour);
+        } while ((o == 0 || d == 0) && now() - start < 1.5);
+        own = o < own ? o : own;
+        shown = d < shown ? d : shown;
+    }
+    const int listed = mc_window_describe();
+    printf("screen: window's own picture: %s\n",
+           own > 0 ? "shows the frames" : own ? "cannot be read" : "does NOT show the frames");
+    printf("screen: display's picture: %s\n",
+           shown > 0 ? "shows the frames"
+           : shown   ? "cannot be read (it needs the Screen Recording permission)"
+                     : "does NOT show the frames");
+    if (!listed || own == 0 || shown == 0) {
+        puts("screen: NOT ON SCREEN; the frame rate above counts presents nobody saw");
+        return 0;
+    }
+    puts(shown > 0 ? "screen: verified (the frame rate counts presents)"
+                   : "screen: not verified on screen (the frame rate counts presents)");
+    return 1;
+}
+#endif
+
 static int verify(void) {
     const size_t size = (size_t)opt.width * (size_t)opt.height * 4;
     uint8_t *first = malloc(size);
@@ -431,6 +512,7 @@ static void options(int argc, char **argv) {
         if (!strcmp(a, "--window")) opt.window = 1;
         else if (!strcmp(a, "--fullscreen")) opt.window = opt.fullscreen = 1;
         else if (!strcmp(a, "--split")) opt.split = 1;
+        else if (!strcmp(a, "--hide-window")) opt.hidden = 1;
         else if (!strcmp(a, "--verify")) opt.verify = 1;
         else if (!strcmp(a, "--break-probes")) opt.broken = 1;
         else if (!*v) FAIL("%s?", a);
@@ -539,6 +621,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < (opt.split ? 6 : 4); i++) line(opt.split ? each[i] : whole[i], gpu_samples[i], gpu_count);
     printf("checks: %u read-backs, %u wrong\n", checks, wrong);
     if (opt.dump) write_picture(opt.dump);
-    puts(wrong ? "FAIL" : "PASS");
-    return wrong != 0;
+    int unseen = 0;
+#ifdef __APPLE__
+    if (swapchain) unseen = !screen_check();
+#endif
+    puts(wrong || unseen ? "FAIL" : "PASS");
+    return wrong != 0 || unseen;
 }

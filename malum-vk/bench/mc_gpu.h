@@ -50,7 +50,7 @@ enum { CPU_WAIT, CPU_ACQUIRE, CPU_CULL, CPU_UPDATE, CPU_RECORD, CPU_SUBMIT, CPU_
 
 typedef struct {
     int distance, caves, rebuilds, particles, width, height, indirect, window, fullscreen, interval, frames,
-        split, check_every, verify, broken;
+        split, check_every, verify, broken, hidden;
     double seconds;
     const char *dump, *load;
 } mc_options;

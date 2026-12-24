@@ -58,3 +58,23 @@ def test_split_times_the_layers(bench):
 def test_a_broken_picture_is_noticed(bench):
     r = run(bench, "--frames", "4", "--break-probes")
     assert r.returncode == 1 and "wrong" in r.stdout, r.stdout + r.stderr
+
+
+windowed = pytest.mark.skipif(os.environ.get("MALUM_WINDOW_TESTS") != "1",
+                              reason="opens windows on this Mac's screen: MALUM_WINDOW_TESTS=1")
+
+
+@needs
+@windowed
+def test_a_window_is_checked_on_the_screen(bench):
+    r = run(bench, "--frames", "8", "--window")
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "window's own picture: shows the frames" in r.stdout, r.stdout
+    assert re.search(r"screen: (verified|not verified on screen)", r.stdout), r.stdout
+
+
+@needs
+@windowed
+def test_frames_that_never_reach_the_screen_fail(bench):
+    r = run(bench, "--frames", "8", "--window", "--hide-window")
+    assert r.returncode == 1 and "screen: NOT ON SCREEN" in r.stdout, r.stdout + r.stderr
