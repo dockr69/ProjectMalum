@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import struct
 import subprocess
 from pathlib import Path
@@ -636,6 +637,20 @@ CACHE_DEFSYMS: dict[str, int] = {
 }
 
 
+def binutils() -> dict:
+    """The GNU aarch64 binutils; without them (a Mac) LLVM's, from $LLVM_BIN or PATH."""
+    gnu = {name: shutil.which(f"aarch64-linux-gnu-{name}") for name in ("as", "ld", "objcopy", "nm")}
+    if all(gnu.values()):
+        return {**gnu, "as": [gnu["as"]]}
+    where = os.environ.get("LLVM_BIN")
+    llvm = {name: shutil.which(tool, path=where) or shutil.which(tool)
+            for name, tool in (("as", "clang"), ("ld", "ld.lld"), ("objcopy", "llvm-objcopy"), ("nm", "llvm-nm"))}
+    if not all(llvm.values()):
+        raise RuntimeError("no assembler: need aarch64-linux-gnu binutils, or clang, ld.lld, llvm-objcopy and "
+                           "llvm-nm (set LLVM_BIN)")
+    return {**llvm, "as": [llvm["as"], "--target=aarch64-linux-gnu", "-c"]}
+
+
 def link_slot(work: Path, name: str, va: int, slot: int, defsyms: dict[str, int]) -> tuple[bytes, dict[str, int]]:
     """Assemble and link <name>.S at va (at most slot bytes); return its code and its global symbols."""
     work.mkdir(parents=True, exist_ok=True)
@@ -651,15 +666,16 @@ SECTIONS {{
 ASSERT(SIZEOF(.extra) == 0, "{name}.S must be pure .text")
 """
     )
-    subprocess.run(["aarch64-linux-gnu-as", "-march=armv8.2-a", str(SRC / f"{name}.S"), "-o", str(obj)], check=True)
+    tools = binutils()
+    subprocess.run([*tools["as"], "-march=armv8.2-a", str(SRC / f"{name}.S"), "-o", str(obj)], check=True)
     subprocess.run(
-        ["aarch64-linux-gnu-ld", "--build-id=none", "-T", str(lds),
+        [tools["ld"], "--build-id=none", "-T", str(lds),
          *(f"--defsym={k}={v:#x}" for k, v in defsyms.items()), str(obj), "-o", str(elf)],
         check=True,
     )
-    subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", "-j", ".text", str(elf), str(binf)], check=True)
+    subprocess.run([tools["objcopy"], "-O", "binary", "-j", ".text", str(elf), str(binf)], check=True)
     nm_out = subprocess.run(
-        ["aarch64-linux-gnu-nm", "--defined-only", str(elf)], capture_output=True, text=True, check=True
+        [tools["nm"], "--defined-only", str(elf)], capture_output=True, text=True, check=True
     ).stdout
     syms = {p[2]: int(p[0], 16) for p in (line.split() for line in nm_out.splitlines()) if len(p) == 3 and p[1] == "T"}
     code = binf.read_bytes()

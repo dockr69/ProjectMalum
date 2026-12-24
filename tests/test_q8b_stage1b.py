@@ -179,6 +179,7 @@ class TestDeviceTree(unittest.TestCase):
         with mock.patch.object(make_bundle.qb, "build", fake_build), \
                 mock.patch.multiple(make_bundle.q8b_kernel, patch_pauth_off=mock.DEFAULT,
                                     patch_reset_mpidr=mock.DEFAULT, patch_avp_fixed_devices=mock.DEFAULT,
+                                    patch_cache_maintenance=mock.DEFAULT,
                                     patch_console_relay=mock.DEFAULT):
             common = dict(el2_elf=b"", el2_bin=b"", kernel=b"", stock_dt=stock_dt(), trustcache=b"",
                           profile="q8b", console="relay", mem_size=0xBC000000, random_seed=bytes(256))
@@ -516,6 +517,7 @@ class TestMakeBundleKext(unittest.TestCase):
             return b"KEXT" + kernel[4:]
 
         with mock.patch.object(mb.q8b_kernel, "patch_pauth_off", patch("pauth")), \
+                mock.patch.object(mb.q8b_kernel, "patch_cache_maintenance"), \
                 mock.patch.object(mb.q8b_kernel, "patch_reset_mpidr", patch("mpidr")), \
                 mock.patch.object(mb.q8b_kernel, "patch_avp_fixed_devices", patch("avp")), \
                 mock.patch.object(mb.q8b_kernel, "patch_console_relay", patch("relay")), \

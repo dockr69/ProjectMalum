@@ -27,6 +27,8 @@ traps whatever the firmware sets. The kernel never accesses the key registers (A
 from __future__ import annotations
 
 import struct
+import tempfile
+from pathlib import Path
 
 FILESET_ENTRY = 0x80000035  # LC_FILESET_ENTRY
 LC_SYMTAB = 0x2
@@ -212,6 +214,18 @@ def patch_pauth_off(img: bytearray, text_exec: tuple[int, int] = TEXT_EXEC) -> l
 MRS_MPIDR_X15 = 0xD53800AF  # mrs x15, mpidr_el1
 AND_X0_X15_FF = 0x92401DE0  # and x0, x15, #0xff
 AND_X0_X15_FFFF = 0x92403DE0  # and x0, x15, #0xffff
+
+
+def patch_cache_maintenance(img: bytearray) -> int:
+    """XNU as built cleans its D-cache in 128-byte steps and does not clean pages it zeroed or maps non-write-back:
+    on the Cortex-A78C/X1C (64-byte lines, no coherent fabric) stale zero lines get evicted over what was written
+    since. inject_el1_shim.py has the hooks, but an image injected before it had them lacks them, so the bundle
+    applies them itself. Returns the number of sites newly patched; refuses a kernel with unknown words there."""
+    import inject_el1_shim as shim  # here, so importing this module needs no parent directory on sys.path
+
+    with tempfile.TemporaryDirectory() as td:
+        code, syms = shim.link_cache_support(Path(td))
+    return shim.ensure_cache_support(img, code, syms, allow_already_patched=True)
 
 
 def patch_reset_mpidr(img: bytearray, text_exec: tuple[int, int] = TEXT_EXEC) -> int:

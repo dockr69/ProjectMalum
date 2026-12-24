@@ -2,7 +2,6 @@
 """Cortex-A76 cache-maintenance hooks in malum-xlate/inject_el1_shim.py (a76_cache.S)."""
 from __future__ import annotations
 
-import shutil
 import struct
 import subprocess
 import sys
@@ -12,8 +11,10 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT / "malum-xlate"))
+sys.path.insert(0, str(REPO_ROOT / "malum-xlate" / "q8b"))
 
 import inject_el1_shim as m  # noqa: E402
+import q8b_kernel  # noqa: E402
 
 NOP = 0xD503201F
 
@@ -95,8 +96,32 @@ class TestCacheSlot(unittest.TestCase):
             self.assertEqual(bytes(kc), before)
 
 
-@unittest.skipUnless(shutil.which("aarch64-linux-gnu-as") and shutil.which("aarch64-linux-gnu-ld"),
-                     "aarch64 binutils not installed")
+def assembles() -> bool:
+    try:
+        m.binutils()
+    except RuntimeError:
+        return False
+    return True
+
+
+@unittest.skipUnless(assembles(), "neither aarch64 binutils nor LLVM found (LLVM_BIN)")
+class TestQ8bBundle(unittest.TestCase):
+    def test_bundle_kernel_gets_the_hooks_whatever_its_age(self) -> None:
+        kc = image()
+        self.assertEqual(q8b_kernel.patch_cache_maintenance(kc), len(m.CACHE_HOOKS) + len(m.CACHE_PATCHES))
+        for va, orig, _ in m.CACHE_HOOKS:
+            target = m.branch_target(va, m.rd32(kc, va))
+            self.assertTrue(target is not None and m.CACHE_VA <= target < m.CACHE_VA + m.CACHE_SLOT)
+        once = bytes(kc)
+        self.assertEqual(q8b_kernel.patch_cache_maintenance(kc), 0)  # an image that has them already
+        self.assertEqual(bytes(kc), once)
+
+    def test_make_bundle_applies_them(self) -> None:
+        source = (REPO_ROOT / "malum-xlate" / "q8b" / "make_bundle.py").read_text()
+        self.assertIn("q8b_kernel.patch_cache_maintenance(img)", source)
+
+
+@unittest.skipUnless(assembles(), "neither aarch64 binutils nor LLVM found (LLVM_BIN)")
 class TestCacheLink(unittest.TestCase):
     def test_links_inside_the_slot(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -122,8 +147,9 @@ class TestCacheLink(unittest.TestCase):
             for va, lines in sources.items():
                 src, obj, bin_ = (Path(td) / f"{va:x}.{e}" for e in ("S", "o", "bin"))
                 src.write_text("\n".join(line or "nop" for line in lines) + "\n")
-                subprocess.run(["aarch64-linux-gnu-as", str(src), "-o", str(obj)], check=True)
-                subprocess.run(["aarch64-linux-gnu-objcopy", "-O", "binary", str(obj), str(bin_)], check=True)
+                tools = m.binutils()
+                subprocess.run([*tools["as"], str(src), "-o", str(obj)], check=True)
+                subprocess.run([tools["objcopy"], "-O", "binary", str(obj), str(bin_)], check=True)
                 words = struct.unpack(f"<{len(lines)}I", bin_.read_bytes())
                 for got, want, line in zip(words, patches[va], lines):
                     if line is not None:

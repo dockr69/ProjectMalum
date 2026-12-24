@@ -132,6 +132,7 @@ class TestRootSelection(unittest.TestCase):
         with mock.patch.object(make_bundle.qb, "build", fake_build), \
                 mock.patch.multiple(make_bundle.q8b_kernel, patch_pauth_off=mock.DEFAULT,
                                     patch_reset_mpidr=mock.DEFAULT, patch_avp_fixed_devices=mock.DEFAULT,
+                                    patch_cache_maintenance=mock.DEFAULT,
                                     patch_console_relay=mock.DEFAULT):
             make_bundle.make_bundle(el2_elf=b"", el2_bin=b"", kernel=b"", stock_dt=stock_dt(), trustcache=b"",
                                     profile="q8b", console="relay", mem_size=0xBC000000, random_seed=bytes(256), **kw)
