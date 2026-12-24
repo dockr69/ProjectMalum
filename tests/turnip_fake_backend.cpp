@@ -8,6 +8,7 @@
 #include "malum_msm.h"
 
 #include <cstdio>
+#include <cerrno>
 #include <cstdlib>
 #include <map>
 #include <time.h>
@@ -62,11 +63,19 @@ void need_fixture() {
         if (std::getenv("MALUM_FAKE_REPORT")) std::atexit(report);
     }
 }
+uint32_t g_opens;
+int g_refuse;
 malum_msm *open_conn(void *) {
     need_fixture();
+    if (g_refuse) {
+        errno = g_refuse;
+        return nullptr;
+    }
     auto *c = new Conn;
-    if (g_fx->svc->open(c->client) != kOk) {
+    ++g_opens;
+    if (const int rc = g_fx->svc->open(c->client); rc != kOk) {
         delete c;
+        errno = rc == kNoSpc ? ENOSPC : EIO;
         return nullptr;
     }
     malum_msm *d = malum_msm_create(&kOps, c);
@@ -94,6 +103,10 @@ extern "C" void malum_fake_surface(uint64_t bytes) {
     need_fixture();
     g_surface_bytes = int64_t(bytes);
 }
+extern "C" uint32_t malum_fake_opens(void) { return g_opens; }
+extern "C" void malum_fake_refuse(int err) { g_refuse = err; } /* connections fail with this errno */
+extern "C" void malum_fake_stall(void) { g_hung = true; }        /* the CP stops */
+extern "C" void malum_fake_hang(void) { g_fx->svc->hang(); }     /* and the hang is declared */
 extern "C" void malum_fake_surface_id(uint32_t id) { g_surface_id = id; } /* in place of 7 */
 extern "C" int malum_fake_surface_refs(void) { return g_surface_refs; }
 extern "C" uint64_t malum_fake_surface_iova(void) { return g_surface_iova; }

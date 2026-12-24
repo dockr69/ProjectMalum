@@ -44,7 +44,11 @@ enum : uint32_t {
     kMsmBoUncached = 0x00040000, kMsmBoCacheMask = 0x000f0000,
 };
 
-inline constexpr uint32_t kMaxClients = 32;
+/* A client costs one a690vm::Vm (its object table,  170 KB from ObjEnv) and at least one page table: all taken,
+ * 128 are ~23 MB. A process needs one, two with a second copy of the user space (the Metal plug-in's beside
+ * Mesa's); 8 leaves room, and one program cannot take the others' slots. */
+inline constexpr uint32_t kMaxClients = 128;
+inline constexpr uint32_t kMaxClientsPerProcess = 8;
 /* No fence progress for this long with work outstanding: the watchdog declares a hang (msm's hangcheck looks
  * at CP progress every 500 ms; with only the fence to go by, a generous window keeps long jobs alive). */
 inline constexpr uint32_t kHangUs = 5u * 1000u * 1000u;
@@ -72,7 +76,7 @@ public:
         : q_(queue), smmu_(smmu), mem_(mem), obj_(obj) {}
 
     /* kNoSpc without a client slot, kNoMem without storage or a root table. */
-    int open(uint32_t &client) noexcept;
+    int open(uint32_t &client, uint64_t owner = 0) noexcept; /* owner: the process, 0 for none */
     /* kNoEnt for an unknown client; kAgain / kIo when the table switch could not be queued (the client is
      * gone either way and becomes a zombie). */
     int close(uint32_t client) noexcept;
@@ -132,6 +136,7 @@ private:
         bool submitted, banned;
         uint16_t gen;
         bool live, zombie, retiring; /* retiring: the switch off its table is on the ring */
+        uint64_t owner;
     };
     Client *find(uint32_t client) noexcept;
     bool may_revive() const noexcept;

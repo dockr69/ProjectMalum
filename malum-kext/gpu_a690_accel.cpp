@@ -391,7 +391,7 @@ IOReturn svc_newUserClient5(void *self, task_t task, void *security, uint32_t ty
         uint32_t client = 0;
         const uint64_t proc = caller_proc();
         /* no new client on a GPU whose reset failed (it stays stopped until a reboot) */
-        const int orc = proc_banned(proc) || g_reset_failed ? a690svc::kIo : g_svc->open(client);
+        const int orc = proc_banned(proc) || g_reset_failed ? a690svc::kIo : g_svc->open(client, proc);
         if (orc == a690svc::kOk) {
             kpi_task_reference(task);
             uc_state(mem) = UcState{client, 1u, task};
