@@ -110,7 +110,7 @@ int main() {
     CHECK(submit_sync_cmd(d, g_q, {}, 1000u, &dw0));
     CHECK(dw0 == 0x1234u && !d.needs_reset && d.io_errors == 0u && g_q.cq_head == 1u);
     g_answers = false;
-    CHECK(!submit_sync_cmd(d, g_q, {}, 1000u) && d.needs_reset && d.io_errors == 1u);
+    CHECK(!submit_sync_cmd(d, g_q, {}, 1000u, nullptr) && d.needs_reset && d.io_errors == 1u);
     /* The core driver reports the one timeout; neither reports an answer that was as it should be. */
     CHECK(g_timeouts == kReports && g_bad_answers == 0);
     if (g_failures) return 1;
