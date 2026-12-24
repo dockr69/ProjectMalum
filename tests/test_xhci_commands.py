@@ -32,6 +32,7 @@ class TestXhciCommands(unittest.TestCase):
         ])
         code += "uint32_t g_last_ctrl_cc = 0u;\n"
         code += cut(source, "bool usb_control_xfer(") + cut(source, "void teardown_slot_locked(")
+        code += cut(source, "static bool control_in(")
         code = re.sub(r"__asm__ volatile\([^;]*\);", "", code)
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "xhci_commands.inc").write_text(code)
