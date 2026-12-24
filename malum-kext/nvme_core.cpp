@@ -5,6 +5,8 @@
  */
 
 #include "nvme_core.hpp"
+#include "nvme_diag.hpp"
+#include "nvme_diag_kernel.hpp"
 #include "quiesce_policy.hpp"
 #include "request_memory.hpp"
 #include "vma2_kpi.hpp"
@@ -45,6 +47,8 @@ inline constexpr uint32_t kPrpPageSize = 4096u;
 inline constexpr uint32_t kMaxPrpListEntries = 512u;
 inline constexpr uint32_t kBlkInstanceSize = 0x400u;
 inline constexpr uint32_t kProvInstanceSize = 0x200u;
+/* kIOReturnNotResponding, inside the driver only: the drive may still access this request's buffer. */
+inline constexpr IOReturn kBufferHeld = static_cast<IOReturn>(0xe00002edU);
 
 struct alignas(64) NvmeSqe {
     uint8_t opc;
@@ -95,6 +99,9 @@ struct QueuePair {
 struct NvmeDriver {
     bool online;
     bool needs_reset; /* a command timed out or completed out of order: queues are out of sync */
+    bool may_write;   /* CSTS.RDY did not clear: the controller may still access what it was given */
+    bool buffer_held; /* the last I/O command failed and may_write: its buffer must stay as it is */
+    QueuePair *late_q; /* a command on it was not answered: look at its rings again after the reset */
     IOLock *lock;
     MmioRegion bar0;
     platform::dma_addr_t (*to_dma)(platform::phys_addr_t) noexcept;
@@ -205,6 +212,27 @@ void cleanup_driver(NvmeDriver *drv) noexcept {
     kpi_IOFreeData(drv, sizeof(NvmeDriver));
 }
 
+/* A command that was not answered as it should be: nvme_diag.hpp says what is logged. */
+using nvme_diag::kLog;
+
+void report_timeout(NvmeDriver &d, QueuePair &q, const NvmeSqe &cmd, uint64_t since_us) noexcept {
+    const uint32_t waited_ms = static_cast<uint32_t>((now_usec() - since_us) / 1000ULL);
+    nvme_diag::timeout<NvmeCqe>(d, q, cmd, waited_ms, d.bar0.rd32(kRegCsts), kLog,
+                                [](uint32_t us) noexcept { kpi_IODelay(us); });
+    d.late_q = &q;
+}
+
+void report_answer(NvmeDriver &d, QueuePair &q, const NvmeSqe &cmd, uint16_t cid, uint16_t status) noexcept {
+    nvme_diag::answer(d, q, cmd, cid, status, d.bar0.rd32(kRegCsts), kLog);
+    if (cid != cmd.cid) d.late_q = &q; /* a reset follows: look again then */
+}
+
+void report_after_reset(NvmeDriver &d) noexcept {
+    if (d.late_q)
+        nvme_diag::after_reset<NvmeCqe, NvmeSqe>(d, *d.late_q, !d.may_write, nvme_diag::kCached, nvme_diag::kDrop, kLog);
+    d.late_q = nullptr;
+}
+
 bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_us,
                      uint32_t *dw0_out = nullptr) noexcept {
     auto *sq = q.sq_dma.as<volatile NvmeSqe>();
@@ -218,6 +246,7 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
     platform::dsb_st();
 
     q.sq_tail = static_cast<uint16_t>((q.sq_tail + 1u) % q.depth);
+    const uint64_t since_us = now_usec();
     ring_sq_doorbell(d, q);
 
     const bool got_cqe = platform::wait_us_until(timeout_us, 1u, [&]() noexcept {
@@ -229,6 +258,7 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
          * leaving every later completion off by one. Only a controller reset resynchronizes. */
         ++d.io_errors;
         d.needs_reset = true;
+        report_timeout(d, q, cmd, since_us);
         if (&q == &d.admin_q) {
             /* The admin queues and their completions travel by DMA: a blocked SMMU looks exactly like this */
             klog("%s admin command 0x%02x timed out after %u ms (DMA blocked?)\n", d.tag, cmd.opc,
@@ -236,6 +266,8 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
         }
         return false;
     }
+    /* Order the phase bit before the rest of the entry and before the data the command returned. */
+    platform::dsb_ld();
 
     const uint32_t dw0 = cq[q.cq_head].dw0;
     const uint16_t cqe_cid = cq[q.cq_head].cid;
@@ -252,6 +284,7 @@ bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe cmd, uint64_t timeout_
     if (cqe_cid != cid) d.needs_reset = true;
     if (cqe_cid != cid || status_code != 0u) {
         ++d.io_errors;
+        report_answer(d, q, cmd, cqe_cid, status_code);
         return false;
     }
     return true;
@@ -266,13 +299,27 @@ bool wait_csts_ready(NvmeDriver &d, bool expect_ready) noexcept {
     });
 }
 
+/* Controller reset. True once CSTS.RDY = 0: it has dropped its queues and writes no host memory any more. */
+bool stop_controller(NvmeDriver &d) noexcept {
+    d.bar0.wr32(kRegCc, 0u);
+    d.may_write = !wait_csts_ready(d, false);
+    if (d.may_write) klog("%s CSTS.RDY still set %u ms after CC.EN=0\n", d.tag, d.timeout_ms);
+    report_after_reset(d); /* before the rings are cleared */
+    return !d.may_write;
+}
+
+/* For a start that failed: frees the driver, unless the controller still has access to its rings. */
+void discard_driver(NvmeDriver *drv) noexcept {
+    if (!stop_controller(*drv)) {
+        klog("%s the controller cannot be stopped, keeping its memory\n", drv->tag);
+        return;
+    }
+    cleanup_driver(drv);
+}
+
 bool enable_controller_and_create_ioq(NvmeDriver &d) noexcept {
     d.bar0.wr32(kRegIntms, 0xFFFFFFFFu);
-    d.bar0.wr32(kRegCc, 0u);
-    if (!wait_csts_ready(d, false)) {
-        klog("%s CSTS.RDY still set %u ms after CC.EN=0\n", d.tag, d.timeout_ms);
-        return false;
-    }
+    if (!stop_controller(d)) return false;
 
     reset_queue_indices(d.admin_q);
     const uint64_t asq_dma = d.to_dma(d.admin_q.sq_dma.phys);
@@ -325,14 +372,22 @@ bool nvme_recover_controller_locked(NvmeDriver &d) noexcept {
     return ok;
 }
 
+/* Before anything the drive reads is rewritten (SQ, PRP list, scratch page): does a reset that is due, and is
+ * false if the drive is offline or was not stopped, so that an earlier command may still own them. */
+bool ready_for_io_locked(NvmeDriver &d) noexcept {
+    if (d.online && d.needs_reset) (void)nvme_recover_controller_locked(d);
+    return d.online && !d.may_write;
+}
+
 /* Run one I/O-queue command; if it leaves the queues out of sync (timeout, stray CQE, CFS),
  * reset the controller so later commands work. The failed command itself is never replayed. */
 bool submit_io_cmd_locked(NvmeDriver &d, const NvmeSqe &cmd, uint64_t timeout_us) noexcept {
-    if (!d.online) return false;
-    if (d.needs_reset && !nvme_recover_controller_locked(d)) return false;
+    d.buffer_held = false;
+    if (!ready_for_io_locked(d)) return false;
     const bool ok = submit_sync_cmd(d, d.io_q, cmd, timeout_us);
     if (!ok && (d.needs_reset || (d.bar0.rd32(kRegCsts) & (1u << 1)) != 0u)) {
         (void)nvme_recover_controller_locked(d);
+        d.buffer_held = !ok && d.may_write;
     }
     return ok;
 }
@@ -423,6 +478,7 @@ IOReturn nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md
     if (nblocks == 0u || lba >= d.info.total_blocks || nblocks > (d.info.total_blocks - lba)) return kIOReturnIOError;
     const uint64_t total_bytes = static_cast<uint64_t>(nblocks) * d.info.sector_bytes;
     if (total_bytes > d.info.max_transfer_bytes) return kIOReturnIOError;
+    if (!ready_for_io_locked(d)) return kIOReturnIOError; /* this request may have waited for the lock */
 
     /* Flush dirty CPU lines before DMA WRITE (or evict stale lines before DMA READ) */
     if (!cache_sync_md_slice(d, md, md_offset, total_bytes)) return kIOReturnNoMemory;
@@ -484,6 +540,8 @@ IOReturn nvme_rw_chunk_locked(NvmeDriver &d, IOMemoryDescriptor *md, uint64_t md
         /* Reads are idempotent: retry once (after any reset above). Failed writes are never replayed. */
         ok = submit_io_cmd_locked(d, io, 5000000ULL);
     }
+    /* A drive that was not stopped may still write a read's buffer and still read a write's. */
+    if (!ok && d.buffer_held) return kBufferHeld;
     if (!is_write && !cache_sync_md_slice(d, md, md_offset, total_bytes)) return kIOReturnNoMemory;
     if (ok) {
         if (is_write) {
@@ -636,6 +694,8 @@ IOReturn bounced_rw(NvmeDriver &d, IOMemoryDescriptor *buffer, uint64_t block, u
             }
             moved += part;
         }
+        /* The drive may still access this one. It never had the caller's buffer, which gets its error. */
+        if (st == kBufferHeld) return kIOReturnIOError;
         kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
     }
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(own));
@@ -655,6 +715,12 @@ IOReturn blk_doAsyncReadWrite(void *, IOMemoryDescriptor *buffer, uint64_t block
                                                        : kIOReturnNoMemory;
     if (st == kIOReturnNoMemory && nblks != 0u) st = bounced_rw(d, buffer, block, nblks, is_write, moved);
     if (st == kIOReturnNoMemory && moved == 0ULL) return st;
+    if (st == kBufferHeld) {
+        /* Completing it would free memory that the drive may still access. The request stays open for good. */
+        klog("%s %s not completed: the drive was not stopped and owns its buffer\n", d.tag,
+             is_write ? "write" : "read");
+        return kIOReturnSuccess;
+    }
     if (completion && completion->action) {
         completion->action(completion->target, completion->parameter, st, moved);
     }
@@ -707,6 +773,7 @@ bool trim_range(uint64_t start_lba, uint32_t block_count) noexcept {
         return false;
     }
     platform::ScopedIoLock guard(g_nvme->lock);
+    if (!ready_for_io_locked(*g_nvme)) return false;
     auto *rng = g_nvme->scratch_dma.as<NvmeDsmRange>();
     rng->cattr = 0u;
     rng->nlb = block_count;
@@ -760,9 +827,14 @@ bool start(const Hw &hw, const Identity &id) noexcept {
     if (drv->bar0.rd32(kRegCc) & 1u) klog("%s controller was enabled by firmware; reset\n", hw.tag);
     if (!enable_controller_and_create_ioq(*drv) || !nvme_identify_and_smart(*drv)) {
         klog("%s NVMe controller init/Identify failed\n", hw.tag);
-        cleanup_driver(drv);
+        discard_driver(drv);
         return false;
     }
+
+    nvme_diag::power_features<NvmeSqe>(
+        drv->tag, drv->to_dma(drv->scratch_dma.phys), drv->scratch_dma.as<const void>(),
+        [drv](const NvmeSqe &c, uint32_t *dw0) noexcept { return submit_sync_cmd(*drv, drv->admin_q, c, 1000000ULL, dw0); },
+        kLog);
 
     drv->online = true;
     drv->info.online = true;
@@ -826,7 +898,8 @@ bool check_dma_coherency() noexcept {
             g_nvme->cache_maintenance = true;
             result = cached_read_matches(md, bytes, want, size);
         }
-        kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
+        if (g_nvme->buffer_held) own = nullptr; /* the drive may still access it: never freed */
+        else kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
     }
     klog("%s cached read test: %s\n", g_nvme->tag,
          result == 1 ? "data correct" : result == 0 ? "WRONG DATA" : "could not run");

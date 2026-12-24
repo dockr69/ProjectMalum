@@ -21,16 +21,18 @@ class TestNvmeSync(unittest.TestCase):
         cxx = shutil.which("clang++") or shutil.which("g++")
         if not cxx:
             raise unittest.SkipTest("no host C++ compiler")
-        nvme = (KEXT / "nvme_bcm2712.cpp").read_text()
-        with tempfile.TemporaryDirectory() as tmp:
-            (Path(tmp) / "nvme_sync.inc").write_text(cut(nvme, "bool submit_sync_cmd("))
-            exe = Path(tmp) / "nvme_sync_driver"
-            subprocess.run(
-                [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", tmp,
-                 TESTS / "nvme_sync_driver.cpp", "-o", exe],
-                check=True,
-            )
-            subprocess.run([exe], check=True)
+        for name in ("nvme_bcm2712.cpp", "nvme_core.cpp"):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                nvme = (KEXT / name).read_text()
+                (Path(tmp) / "nvme_sync.inc").write_text(cut(nvme, "bool submit_sync_cmd("))
+                exe = Path(tmp) / "nvme_sync_driver"
+                subprocess.run(
+                    [cxx, "-std=c++20", "-O1", "-Wall", "-Wextra", "-Werror", "-I", tmp,
+                     f"-DkReports={int(name == 'nvme_core.cpp')}",
+                     TESTS / "nvme_sync_driver.cpp", "-o", exe],
+                    check=True,
+                )
+                subprocess.run([exe], check=True)
 
 
 if __name__ == "__main__":

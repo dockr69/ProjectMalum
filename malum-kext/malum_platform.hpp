@@ -145,7 +145,8 @@ inline bool wait_us_until(uint64_t timeout_us, uint32_t step_us, Pred &&pred) no
     const uint64_t start = now_usec();
     while (true) {
         if (pred()) return true;
-        if ((now_usec() - start) >= timeout_us) return false;
+        /* The thread may have been off the CPU since pred() ran: look once more before giving up. */
+        if ((now_usec() - start) >= timeout_us) return pred();
         if (step_us > 0u) {
             kpi_IODelay(step_us);
         } else {

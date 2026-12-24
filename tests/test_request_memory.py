@@ -56,10 +56,12 @@ class TestRequestMemory(unittest.TestCase):
         at = source.index("IOReturn direct_rw(") if "IOReturn direct_rw(" in source else source.index(
             "IOReturn blk_doAsyncReadWrite(")
         chunk = source.index("cache_sync_md_slice(const NvmeDriver")
+        ready = cut(source, "bool ready_for_io_locked(") if "bool ready_for_io_locked(" in source else ""
         self.run_driver("nvme_core_request_memory_driver", "nvme_request.inc",
-                        source[source.rindex("\n", 0, chunk):source.index("/* =====", chunk)]
+                        cut(source, "inline constexpr IOReturn kBufferHeld", "\n") + ready + source[source.rindex("\n", 0, chunk):source.index("/* =====", chunk)]
                         + source[at:source.index("IOReturn blk_doAsyncReadWrite(")]
-                        + cut(source, "IOReturn blk_doAsyncReadWrite("))
+                        + cut(source, "IOReturn blk_doAsyncReadWrite(")
+                        + cut(source, "bool trim_range("))
 
 
 if __name__ == "__main__":

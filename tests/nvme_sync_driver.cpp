@@ -23,6 +23,7 @@ int g_failures = 0;
 
 struct NvmeSqe {
     uint16_t cid;
+    uint8_t opc;
 };
 constexpr uint32_t kDepth = 4u;
 
@@ -58,7 +59,21 @@ struct QueuePair {
 struct NvmeDriver {
     uint32_t io_errors;
     bool needs_reset;
+    QueuePair admin_q{};
+    const char *tag = "[TEST]";
 };
+
+template <typename... A> void klog(const char *, A...) {}
+int g_timeouts, g_bad_answers;
+[[maybe_unused]] uint64_t now_usec() {
+    return 0u;
+}
+[[maybe_unused]] void report_timeout(NvmeDriver &, QueuePair &, const NvmeSqe &, uint64_t) {
+    ++g_timeouts;
+}
+[[maybe_unused]] void report_answer(NvmeDriver &, QueuePair &, const NvmeSqe &, uint16_t, uint16_t) {
+    ++g_bad_answers;
+}
 
 void mem_copy(void *to, const void *from, size_t n) {
     std::memcpy(to, from, n);
@@ -96,6 +111,8 @@ int main() {
     CHECK(dw0 == 0x1234u && !d.needs_reset && d.io_errors == 0u && g_q.cq_head == 1u);
     g_answers = false;
     CHECK(!submit_sync_cmd(d, g_q, {}, 1000u) && d.needs_reset && d.io_errors == 1u);
+    /* The core driver reports the one timeout; neither reports an answer that was as it should be. */
+    CHECK(g_timeouts == kReports && g_bad_answers == 0);
     if (g_failures) return 1;
     std::puts("nvme answer: OK");
     return 0;
