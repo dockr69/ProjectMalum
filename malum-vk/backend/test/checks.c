@@ -811,6 +811,70 @@ static void refused_on_request(void) {
     usleep(1100000);
     expect(mvk_plugin_apps(), "and get it again");
 }
+static void *destroy(void *pipeline) {
+    mfrp_pipeline_destroy(pipeline);
+    return NULL;
+}
+/* A pipeline destroyed by another thread while a batch still has to run its draws, pending or still being encoded,
+ * lives until they have run. */
+static void destroyed_while_pending(void) {
+    const uint32_t red = colour(1, 0, 0), a = filled(32 * 128, 0), all32[4] = {0, 0, 32, 32};
+    mvk_batch_force(1);
+    for (unsigned open = 0; open < 2; open++) {
+        struct mfrp_pipeline *quad = plain_pipeline("v_plain", "f_color");
+        struct mfrp_ticket t = {0};
+        char why[300] = "";
+        const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(a, 80, 128, 2)};
+        struct mfrp_pass *p = NULL;
+        const uint64_t gone = mvk_stats.destroyed;
+        if (open) {
+            p = mfrp_pass_begin(&d, why, sizeof why);
+            struct mfrp_draw_state st = {
+                .pipeline = quad, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7};
+            st.vs.buffers[1].handle = red;
+            const struct mfrp_draw dr = {.primitive = 4, .vertex_count = 4, .instance_count = 1};
+            expect(p && quad && mfrp_draw(p, &st, &dr, why, sizeof why), "a draw of an open pass");
+        } else
+            expect(quad && step(quad, a, red, 0, all32, &t), "a draw of a pending pass");
+        pthread_t other;
+        expect(!pthread_create(&other, NULL, destroy, quad) && !pthread_join(other, NULL), "destroyed");
+        expect(mvk_stats.destroyed == gone,
+               open ? "a pipeline of an open pass outlives its destruction" : "one of a pending pass does");
+        if (p) mfrp_enqueue(p, &t);
+        if (p) expect(mfrp_pass_end(p, NULL, why, sizeof why), "the open pass ends");
+        expect(mfrp_finish(&t) && mvk_stats.destroyed == gone + 1, "and goes when the job has run");
+        expect(pixels(a, 0xffff0000u), "having drawn");
+    }
+    mvk_batch_force(-1);
+    mvk_bo_release(a), mvk_bo_release(red);
+}
+static bool barrier_overtook;
+static pthread_t overtaking;
+static void overtake(void) {
+    mvk_batch_test_point = NULL;
+    barrier_done = 0;
+    if (pthread_create(&overtaking, NULL, barrier, NULL)) return;
+    for (unsigned i = 0; i < 200 && !barrier_done; i++)
+        usleep(1000);
+    barrier_overtook = barrier_done;
+}
+/* What a pass drew counts as to be written back only once the pass is in the batch: a barrier of another thread in
+ * between would write back an image whose commands have not run. */
+static void dirty_with_the_pass(void) {
+    struct mfrp_pipeline *quad = plain_pipeline("v_plain", "f_color");
+    const uint32_t red = colour(1, 0, 0), a = filled(32 * 128, 0), all32[4] = {0, 0, 32, 32};
+    mvk_batch_force(1);
+    struct mfrp_ticket t = {0};
+    barrier_overtook = true;
+    mvk_batch_test_point = overtake;
+    expect(quad && step(quad, a, red, 0, all32, &t), "a pass");
+    expect(!barrier_overtook, "a barrier of another thread waits until the pass is in the batch");
+    pthread_join(overtaking, NULL);
+    expect(mfrp_finish(&t) && pixels(a, 0xffff0000u), "and then its pixels are there");
+    mvk_batch_force(-1);
+    mvk_bo_release(a), mvk_bo_release(red);
+    mfrp_pipeline_destroy(quad);
+}
 /* The helper's pointer file: only a whole one of the right owner is believed, and only while it lives. */
 static void pointer_write(const char *path, uint32_t seq, int32_t x, uint32_t pixel, size_t cut) {
     struct {
@@ -856,6 +920,8 @@ unsigned checks(void) {
     batched();
     batched_reads();
     barrier_meanwhile();
+    destroyed_while_pending();
+    dirty_with_the_pass();
     refused_on_request();
     flushed_rows();
     switch_file();

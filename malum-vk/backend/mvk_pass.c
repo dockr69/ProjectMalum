@@ -317,7 +317,11 @@ int mfrp_pass_end(struct mfrp_pass *p, uint64_t *gpu_us, char *err, size_t err_s
     struct timespec a, b;
     clock_gettime(CLOCK_MONOTONIC, &a);
     bool ok = p->open || mvk_fail(err, err_size, "the pass has failed before");
+    /* batched: what the last segment says is drawn and the pass joining the batch are one step for other threads */
+    const bool joining = ok && p->batched;
+    if (joining) mvk_batch_hold(true);
     if (ok) end_segment(p, true);
+    if (joining && mvk_batch_test_point) mvk_batch_test_point();
     MVK_COUNT(passes, 1);
     const uint64_t encoded = mvk_now() - p->began;
     MVK_COUNT(encode_ns, encoded);
@@ -332,6 +336,7 @@ int mfrp_pass_end(struct mfrp_pass *p, uint64_t *gpu_us, char *err, size_t err_s
         struct reading r = {p, err, err_size, true};
         p->batched = false; /* the batch has it from here */
         ok = mvk_batch_end(&p->use, p->cb, 2 * p->segments, p->ticket, cause, count_after, &r) && r.ok;
+        mvk_batch_hold(false);
     } else
         ok = ok && mvk_run(&p->use, p->cb, 2 * p->segments, err, err_size) && read_counts(p, err, err_size);
     clock_gettime(CLOCK_MONOTONIC, &b);
@@ -512,6 +517,7 @@ int mfrp_draw(struct mfrp_pass *p, const struct mfrp_draw_state *st, const struc
         return mvk_fail(err, err_size, "%s: what its argument buffers point to is not bound", pl->name);
     const struct mvk_variant_key key = variant_key(st, dr->primitive, p->wrote);
     const struct mvk_variant *v = mvk_variant_get(pl, &key, err, err_size);
+    if (v && !mvk_use_pipeline(&p->use, pl)) return mvk_fail(err, err_size, "no memory to keep the pipeline");
     if (!v) return 0;
     VkCommandBuffer copy = p->cb[2 * p->segments - 2], cb = p->cb[2 * p->segments - 1];
     VkDescriptorSet sets[2];

@@ -94,6 +94,7 @@ struct mvk_stats {
     uint64_t pools; /* command and descriptor pools made: each is GPU memory of its own */
     /* mvk_batch.c: passes that joined a batch, why batches were submitted, and the copies that keeping images saved */
     uint64_t batched, ended[4], kept_in, kept_out, kept_textures;
+    uint64_t destroyed; /* pipelines */
 };
 extern struct mvk_stats mvk_stats;
 #define MVK_COUNT(field, n) __atomic_add_fetch(&mvk_stats.field, (n), __ATOMIC_RELAXED)
@@ -130,8 +131,13 @@ void mvk_bo_sync(const struct mvk_bo *bo);
 void mvk_flush(const void *memory, uint64_t size); /* writes the CPU's caches back and empties them */
 
 /* What a pass or a dispatch uses until it has run: command buffers, images, views, descriptor pools, uploads. */
+struct mfrp_pipeline;
 struct mvk_use {
     struct mvk_commands *commands;
+    struct mvk_drawn_with {
+        struct mvk_drawn_with *next;
+        struct mfrp_pipeline *pipeline;
+    } *pipelines; /* alive until the job has run, also when the caller destroys them */
     struct mvk_block {
         struct mvk_block *next;
         struct mvk_bo bo;
@@ -264,6 +270,9 @@ enum { MVK_MAX_SEGMENTS = 32, MVK_PASS_CBS = 2 * MVK_MAX_SEGMENTS };
 enum { MVK_END_BARRIER, MVK_END_WAIT, MVK_END_NOT_QUEUED, MVK_END_OTHER, MVK_END_NONE };
 struct mvk_kept; /* an image the batch keeps */
 bool mvk_batch_on(void);
+void mvk_batch_hold(bool on); /* the batch's lock, around the steps of the thread that encodes */
+extern void (*mvk_batch_test_point)(
+    void);                            /* tests: between a pass's last commands and its joining the batch */
 void mvk_batch_force(int on);         /* for the tests; -1: as the switch says */
 bool mvk_batch_flush(unsigned cause); /* runs what is pending */
 void mvk_batch_wait(uint32_t handle); /* runs it if it uses this buffer, or a surface is meant; 0: always */
@@ -351,9 +360,14 @@ struct mfrp_pipeline {
     struct air_vk_xr xr;         /* the render targets */
     struct mvk_variant *variants;
     unsigned building; /* compiles that still use it */
+    unsigned users;    /* uses (struct mvk_use) whose commands draw with it; under the compiler's lock */
+    bool destroyed;    /* by the caller: the last use frees it */
     uint64_t functions; /* a hash: the functions and their constants, without the state around them */
     char name[160];
 };
+/* The commands of 'u' are going to draw with 'p'; false: no memory. mvk_use_end lets go. */
+bool mvk_use_pipeline(struct mvk_use *u, struct mfrp_pipeline *p);
+void mvk_pipelines_release(struct mvk_use *u);
 /* waits for the compiler; NULL: failed */
 const struct mvk_variant *mvk_variant_get(struct mfrp_pipeline *p, const struct mvk_variant_key *key,
                                           char *err, size_t err_size);

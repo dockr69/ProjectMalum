@@ -55,6 +55,10 @@ static void unlock(void) {
     pthread_mutex_unlock(&batch.lock);
 }
 
+void mvk_batch_hold(bool on) {
+    on ? lock() : unlock();
+}
+void (*mvk_batch_test_point)(void);
 void mvk_batch_force(int on) {
     batch.forced = on;
 }

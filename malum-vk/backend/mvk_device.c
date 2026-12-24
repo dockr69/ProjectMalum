@@ -373,6 +373,7 @@ void mvk_use_end(struct mvk_use *u) {
         block_put(b);
     }
     mvk_commands_put(u->commands);
+    mvk_pipelines_release(u);
     for (struct mvk_hold *h = u->holds, *n; h; h = n) {
         n = h->next;
         unref(h->s);

@@ -115,12 +115,12 @@ static bool check(struct mfrp_pipeline *p, char *err, size_t err_size) {
     }
     return true;
 }
-void mfrp_pipeline_destroy(struct mfrp_pipeline *p) {
-    if (!p) return;
+static void destroy_now(struct mfrp_pipeline *p) {
     pthread_mutex_lock(&compiler.lock);
     while (p->building)
         pthread_cond_wait(&compiler.built, &compiler.lock);
     pthread_mutex_unlock(&compiler.lock);
+    MVK_COUNT(destroyed, 1);
     for (struct mvk_variant *v = p->variants, *n; v; v = n) {
         n = v->next;
         vk.DestroyPipeline(gpu.dev, v->pipeline, NULL);
@@ -133,6 +133,37 @@ void mfrp_pipeline_destroy(struct mfrp_pipeline *p) {
     ralloc_free(p->stage[0].nir);
     ralloc_free(p->stage[1].nir);
     free(p);
+}
+void mfrp_pipeline_destroy(struct mfrp_pipeline *p) {
+    if (!p) return;
+    pthread_mutex_lock(&compiler.lock);
+    p->destroyed = true;
+    const bool unused = !p->users;
+    pthread_mutex_unlock(&compiler.lock);
+    if (unused) destroy_now(p);
+}
+bool mvk_use_pipeline(struct mvk_use *u, struct mfrp_pipeline *p) {
+    for (const struct mvk_drawn_with *d = u->pipelines; d; d = d->next)
+        if (d->pipeline == p) return true;
+    struct mvk_drawn_with *d = malloc(sizeof *d);
+    if (!d) return false;
+    *d = (struct mvk_drawn_with){u->pipelines, p};
+    u->pipelines = d;
+    pthread_mutex_lock(&compiler.lock);
+    p->users++;
+    pthread_mutex_unlock(&compiler.lock);
+    return true;
+}
+void mvk_pipelines_release(struct mvk_use *u) {
+    for (struct mvk_drawn_with *d = u->pipelines, *n; d; d = n) {
+        n = d->next;
+        pthread_mutex_lock(&compiler.lock);
+        const bool last = !--d->pipeline->users && d->pipeline->destroyed;
+        pthread_mutex_unlock(&compiler.lock);
+        if (last) destroy_now(d->pipeline);
+        free(d);
+    }
+    u->pipelines = NULL;
 }
 static uint64_t hash(uint64_t h, const void *data, size_t size) { /* FNV-1a */
     for (const uint8_t *p = data; size--; p++)
