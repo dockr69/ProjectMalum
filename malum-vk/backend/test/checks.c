@@ -439,7 +439,71 @@ static void pipelines_in_threads(void) {
     }
     expect(!bad, "pipelines made in several threads");
 }
+/* What a loaded target costs in copies: the box around the scissors, in steps of 16 pixels across. */
+static void copied(void) {
+    char why[300] = "";
+    struct mfrp_pipeline_desc pd = {.vs_name = "v_full", .fs_name = "f_uniform", .rasterization_enabled = 1};
+    pd.vs_bitcode = metal_bitcode(pd.vs_name, &pd.vs_size);
+    pd.fs_bitcode = metal_bitcode(pd.fs_name, &pd.fs_size);
+    pd.color[0].pixel_format = 80;
+    pd.color[0].write_mask = 15;
+    pd.color[0].src_rgb = pd.color[0].src_a = 1;
+    struct mfrp_pipeline *pl = mfrp_pipeline_create(&pd, why, sizeof why);
+    static const struct {
+        const char *what;
+        uint8_t load, draws, scissored;
+        uint32_t in, out;
+    } k[] = {{"a scissored draw over a loaded target", 1, 1, 1, 16 * 14 * 4, 16 * 14 * 4},
+             {"a draw without scissor", 1, 1, 0, 32 * 32 * 4, 32 * 32 * 4},
+             {"a cleared target is stored whole", 2, 1, 1, 0, 32 * 32 * 4},
+             {"a loaded target nobody draws to", 1, 0, 0, 0, 0}};
+    const uint32_t target = filled(32 * 128, 0), uniform = filled(256, 0);
+    for (unsigned i = 0; pl && i < sizeof k / sizeof *k; i++) {
+        const struct mfrp_pass_desc d = {.width = 32, .height = 32, .color[0] = attachment(target, 80, 128, k[i].load)};
+        const struct mvk_stats before = mvk_stats;
+        struct mfrp_pass *p = mfrp_pass_begin(&d, why, sizeof why);
+        struct mfrp_draw_state st = {.pipeline = pl, .viewport = {0, 0, 32, 32, 0, 1}, .depth_compare = 7,
+                                     .has_scissor = k[i].scissored, .scissor = {3, 5, 11, 14}};
+        st.fs.buffers[0].handle = uniform;
+        const struct mfrp_draw dr = {.primitive = 3, .vertex_count = 3, .instance_count = 1};
+        expect(p && (!k[i].draws || mfrp_draw(p, &st, &dr, why, sizeof why)) &&
+                   mfrp_pass_end(p, NULL, why, sizeof why), k[i].what);
+        expect(mvk_stats.target_in - before.target_in == k[i].in &&
+                   mvk_stats.target_out - before.target_out == k[i].out, k[i].what);
+        expect(mvk_stats.passes - before.passes == 1 && mvk_stats.draws - before.draws == k[i].draws, "counted");
+    }
+    mvk_bo_release(uniform);
+    mvk_bo_release(target);
+    mfrp_pipeline_destroy(pl);
+    if (why[0]) printf("  %s\n", why);
+}
+/* Anyone can put something at the switch file's place in /private/tmp: nothing there may block or mislead. */
+static void switch_file(void) {
+    char dir[] = "/tmp/mvk_switch.XXXXXX", file[64], fifo[64], link[64], text[64];
+    if (!mkdtemp(dir)) return expect(false, "a directory");
+    snprintf(file, sizeof file, "%s/file", dir);
+    snprintf(fifo, sizeof fifo, "%s/fifo", dir);
+    snprintf(link, sizeof link, "%s/link", dir);
+    const int fd = open(file, O_WRONLY | O_CREAT, 0600);
+    expect(fd >= 0 && write(fd, "stats", 5) == 5, "a switch file");
+    close(fd);
+    mvk_switch_read(file, text, sizeof text);
+    expect(!strcmp(text, "stats"), "a regular file of ours is read");
+    expect(!mkfifo(fifo, 0600), "a FIFO");
+    alarm(5); /* an open that blocks ends the test */
+    mvk_switch_read(fifo, text, sizeof text);
+    alarm(0);
+    expect(!text[0], "a FIFO is not read");
+    expect(!symlink(file, link), "a link");
+    mvk_switch_read(link, text, sizeof text);
+    expect(!text[0], "a link is not followed");
+    mvk_switch_read(dir, text, sizeof text);
+    expect(!text[0], "a directory is not read");
+    unlink(file), unlink(fifo), unlink(link), rmdir(dir);
+}
 unsigned checks(void) {
+    switch_file();
+    copied();
     filled_late();
     pipelines_in_threads();
     pipeline_file();

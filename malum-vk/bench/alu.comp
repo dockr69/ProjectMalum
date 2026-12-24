@@ -1,0 +1,10 @@
+#version 450
+// 64 threads of a group each do ITERATIONS fused multiply-adds on a vec4: 8 flops an iteration.
+layout(local_size_x = 64) in;
+const uint ITERATIONS = 1024;
+layout(set = 0, binding = 0) buffer Out { vec4 result[]; };
+void main() {
+    vec4 a = vec4(gl_GlobalInvocationID.x) * 1e-6 + vec4(0.1, 0.2, 0.3, 0.4);
+    for (uint i = 0; i < ITERATIONS; i++) a = fma(a, vec4(0.999), vec4(0.001));
+    result[gl_GlobalInvocationID.x] = a;
+}

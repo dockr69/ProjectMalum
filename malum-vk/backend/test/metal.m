@@ -340,6 +340,8 @@ bool metal_run(struct memory *out, char *why, size_t why_size) {
             if (st->has_scissor)
                 [r setScissorRect:(MTLScissorRect){st->scissor[0], st->scissor[1], st->scissor[2],
                                                    st->scissor[3]}];
+            else /* Metal keeps an earlier draw's */
+                [r setScissorRect:(MTLScissorRect){0, 0, s.pass.width, s.pass.height}];
             [r setCullMode:st->cull_mode];
             [r setFrontFacingWinding:st->winding];
             [r setTriangleFillMode:st->fill_lines];

@@ -9,6 +9,7 @@
  *   mvk_pass.c      render passes and draws
  *   mvk_compute.c   kernels
  *   mvk_order.c     the functions of mfcs.h that have nothing to do while passes are not queued
+ *   mvk_stats.c     counters and the switches to measure on the board
  *   mvk_plugin.c    what the plug-in's device layer (malum-vk/plugin/gpu_device.h) is made of
  *   mvk_surface.c   an IOSurface's memory as a buffer, through Turnip
  *   mvk_ws.c        mfws.h, the V3D's own desktop compositor, as switched off
@@ -78,6 +79,20 @@ int mvk_fail(char *err, size_t err_size, const char *format, ...) __attribute__(
         const VkResult r_ = (call);                                                                          \
         if (r_ != VK_SUCCESS) return mvk_fail(err, size, "%s: VkResult %d", #call, r_);                      \
     } while (0)
+
+/* --- mvk_stats.c --------------------------------------------------------- */
+/* Since the process began. target_in, target_out: bytes copied between memory and the images of render targets;
+ * texture_in: into the images of textures; run_ns: from the submission to the fence. */
+struct mvk_stats {
+    uint64_t passes, draws, jobs, run_ns, flush_ns, flushed, target_in, target_out, texture_in;
+};
+extern struct mvk_stats mvk_stats;
+#define MVK_COUNT(field, n) __atomic_add_fetch(&mvk_stats.field, (n), __ATOMIC_RELAXED)
+uint64_t mvk_now(void); /* ns */
+void mvk_stats_report(void);
+bool mvk_copies_whole(void);
+/* 'text': what is in the switch file at 'path', empty unless it is a regular file of root or of this user */
+void mvk_switch_read(const char *path, char *text, size_t size);
 
 /* Buffers. The plug-in names one by its handle; 0 is none. */
 struct mvk_bo {
@@ -194,7 +209,10 @@ struct mvk_image *mvk_image_get(struct mvk_images *l, struct mvk_use *u, VkComma
                                 size_t err_size);
 /* dim: MF_AIR_TEX_*, the type the function declares. level: one level (to write), or -1 for all. */
 VkImageView mvk_image_view(struct mvk_use *u, const struct mvk_image *i, unsigned dim, int level);
-void mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i);
+/* box: x0, y0, x1, y1 of level 0, for a target of one level and layer; NULL: all of the image. An empty box copies
+ * nothing. Both return the bytes copied. */
+uint64_t mvk_image_load(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box);
+uint64_t mvk_image_store(VkCommandBuffer cb, const struct mvk_image *i, const uint32_t *box);
 void mvk_images_drop(struct mvk_images *l); /* forgets them; the objects are the mvk_use's */
 VkSampler mvk_sampler(const struct mfcs_sampler *s, bool compare); /* compare: for sample_compare */
 struct mfcs_sampler mvk_inline_sampler(uint64_t bits);             /* AIR's packed constexpr sampler */
