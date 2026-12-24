@@ -15,7 +15,6 @@ constexpr uint32_t kReadyTries = 1500;
 constexpr uint16_t kCapMac = 7, kCapPhy = 8, kCap6g = 0x18, kCapChip = 0x20;
 constexpr uint32_t kNeedResponse = 1u << 31, kModeEncrypt = 1u << 0, kModeResetIv = 1u << 3, kModeScramble = 1u << 6;
 
-uint8_t g_event[kRxBufBytes]; /* the probe is the only user */
 
 void put16(uint8_t *p, uint32_t v) noexcept {
     p[0] = static_cast<uint8_t>(v);
@@ -175,16 +174,16 @@ Err read_capability(Dev &dev, Capability &cap) noexcept {
     head[39] = seq;
     head[43] = kUniOption;
     uint32_t len = 0;
-    const Err e = transact(dev, head, sizeof(head), req, sizeof(req), seq, g_event, sizeof(g_event), len);
+    const Err e = transact(dev, head, sizeof(head), req, sizeof(req), seq, dev.work->event, sizeof(dev.work->event), len);
     if (e != Err::kOk) return e;
-    if (len > sizeof(g_event)) len = sizeof(g_event);
+    if (len > sizeof(dev.work->event)) len = sizeof(dev.work->event);
     if (len < kEventHeader + 4) return Err::kNoCapability;
 
     uint32_t at = kEventHeader + 4;
-    for (uint32_t n = get16(g_event + kEventHeader); n && at + 4 <= len; --n) {
-        const uint32_t tag = get16(g_event + at), size = get16(g_event + at + 2);
+    for (uint32_t n = get16(dev.work->event + kEventHeader); n && at + 4 <= len; --n) {
+        const uint32_t tag = get16(dev.work->event + at), size = get16(dev.work->event + at + 2);
         if (size < 4 || size > len - at) break;
-        const uint8_t *data = g_event + at + 4;
+        const uint8_t *data = dev.work->event + at + 4;
         const uint32_t bytes = size - 4;
         if (tag == kCapMac && bytes >= 6) {
             for (int i = 0; i < 6; ++i)

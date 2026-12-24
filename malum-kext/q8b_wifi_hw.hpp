@@ -15,6 +15,7 @@ bool open_card(mt7925::Io &io) noexcept;
 bool state_readable(const mt7925::Io &io) noexcept;
 
 bool pool_ready(mt7925::Pool &pool) noexcept;
+bool work_ready(mt7925::Dev &dev) noexcept; /* the buffers, on the heap */
 struct Firmware {
     const uint8_t *patch, *ram;
     size_t patch_size, ram_size;

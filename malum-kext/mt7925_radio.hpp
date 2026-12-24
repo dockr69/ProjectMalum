@@ -14,7 +14,6 @@ inline constexpr uint8_t kEventScanDone = 0x0e, kEventBeaconLoss = 0x0c;
 inline constexpr uint32_t kEventEid = 36;
 /* The one interface and its station entries, as Linux numbers them */
 inline constexpr uint8_t kBssIndex = 0, kWlanSelf = 19, kWlanPeer = 1;
-inline constexpr uint32_t kUniMax = 1600; /* payload of one command */
 
 /* A "uni" command: `payload` starts with its 4 fixed bytes. Waits for the answer, which lands in `event`;
  * commands about the device, BSS or station fail with kMcuRefused on a non-zero status. */

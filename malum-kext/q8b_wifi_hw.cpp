@@ -2,6 +2,7 @@
  * access, and each one checks what the next relies on. */
 #include "q8b_wifi_hw.hpp"
 
+#include "kheap.hpp"
 #include "q8b_pcie.hpp"
 #include "vma2_kpi.hpp"
 
@@ -190,6 +191,12 @@ bool state_readable(const mt::Io &io) noexcept {
     klog("[Q8B-WIFI] LPCTL 0x%08x (%s has the chip) CONN_ON_MISC 0x%08x: %s\n", lpctl,
          lpctl & mt::kOwnSync ? "firmware" : "host", misc, mt::err_name(e));
     return e == mt::Err::kOk;
+}
+
+bool work_ready(mt::Dev &dev) noexcept {
+    dev.work = kheap::array<mt::Work>(1);
+    if (!dev.work) klog("[Q8B-WIFI] no heap for the buffers\n");
+    return dev.work != nullptr;
 }
 
 void master_on() noexcept {

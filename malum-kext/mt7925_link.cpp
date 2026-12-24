@@ -7,8 +7,7 @@ namespace {
 
 constexpr uint16_t kReasonLeaving = 3;
 
-uint8_t g_rx[kRxBufBytes]; /* one link, one thread */
-uint8_t g_eth[wlan::kEthMax];
+static_assert(kEthBytes == wlan::kEthMax);
 
 void copy(uint8_t *to, const uint8_t *from, uint32_t n) noexcept {
     for (uint32_t i = 0; i < n; ++i)
@@ -110,31 +109,32 @@ void take(Link &l, const uint8_t *buf, uint32_t len, wlan::MgmtInfo *mgmt) noexc
         if (mgmt) *mgmt = m;
         return;
     }
-    if (const uint32_t n = wlan::to_ethernet(rx.data, rx.len, l.bss.bssid, g_eth, sizeof(g_eth)))
-        deliver(l, rx, g_eth, n);
+    if (const uint32_t n = wlan::to_ethernet(rx.data, rx.len, l.bss.bssid, l.dev->work->eth, kEthBytes))
+        deliver(l, rx, l.dev->work->eth, n);
 }
 
 bool drain(Link &l, wlan::MgmtInfo *mgmt, bool *roc_granted) noexcept {
     bool any = false;
+    uint8_t *const buf = l.dev->work->frame;
     Ring *const rings[] = {&l.dev->rx_mcu, &l.dev->rx_data};
     for (Ring *ring : rings)
         for (uint32_t i = 0; i < kRxEntries; ++i) {
             uint32_t len = 0;
-            if (ring_receive(*l.dev, *ring, g_rx, sizeof(g_rx), len, 0) != Err::kOk) break;
+            if (ring_receive(*l.dev, *ring, buf, kRxBufBytes, len, 0) != Err::kOk) break;
             any = true;
-            if (len > sizeof(g_rx)) len = sizeof(g_rx);
+            if (len > kRxBufBytes) len = kRxBufBytes;
             /* events of the firmware carry packet type 7 without the frame flag, which parse_rx refuses */
             RxFrame probe;
-            if (ring == &l.dev->rx_mcu && len >= kEventHeader && !parse_rx(g_rx, len, probe) && !(g_rx[3] >> 3 == 6)) {
-                if (g_rx[37] != 0) continue; /* a late answer to a command */
-                if (g_rx[kEventEid] == kEventBeaconLoss && l.state != LinkState::kDown) down(l, LinkFail::kLost);
+            if (ring == &l.dev->rx_mcu && len >= kEventHeader && !parse_rx(buf, len, probe) && !(buf[3] >> 3 == 6)) {
+                if (buf[37] != 0) continue; /* a late answer to a command */
+                if (buf[kEventEid] == kEventBeaconLoss && l.state != LinkState::kDown) down(l, LinkFail::kLost);
                 /* the grant: a tag, a length, BSS, token, status 0 */
-                if (g_rx[kEventEid] == kEventRoc && roc_granted && len >= kEventHeader + 11 &&
-                    g_rx[kEventHeader + 9] == kRocToken && g_rx[kEventHeader + 10] == 0)
+                if (buf[kEventEid] == kEventRoc && roc_granted && len >= kEventHeader + 11 &&
+                    buf[kEventHeader + 9] == kRocToken && buf[kEventHeader + 10] == 0)
                     *roc_granted = true;
                 continue;
             }
-            take(l, g_rx, len, mgmt);
+            take(l, buf, len, mgmt);
         }
     return any;
 }

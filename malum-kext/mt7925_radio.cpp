@@ -21,11 +21,6 @@ constexpr uint8_t kEnvIndoor = 1;
 
 constexpr uint32_t kScanTimeoutUs = 15000000u, kScanStepUs = 1000u;
 
-/* one command and one frame at a time: the driver has one thread */
-uint8_t g_cmd[kUniMax];
-uint8_t g_answer[256];
-uint8_t g_frame[kRxBufBytes];
-
 void put16(uint8_t *p, uint32_t v) noexcept {
     p[0] = static_cast<uint8_t>(v);
     p[1] = static_cast<uint8_t>(v >> 8);
@@ -105,18 +100,19 @@ Err send_clc(Dev &dev, const uint8_t *record, uint32_t record_len, uint32_t &sen
         const uint8_t *s = data + (seg - 1) * kClcSegment;
         const uint32_t offset = get32(s + 4), len = get32(s + 8);
         if (offset > size || len > size - offset || len > kUniMax - kClcCommand) return Err::kBadClc;
-        zero(g_cmd, kClcCommand);
-        put16(g_cmd + 4, 0x3);
-        put16(g_cmd + 6, kClcCommand - 4 + len);
-        g_cmd[8] = ver;
-        put16(g_cmd + 10, len);
-        g_cmd[12] = idx;
-        g_cmd[13] = kEnvIndoor;
-        g_cmd[16] = '0', g_cmd[17] = '0';
-        g_cmd[18] = rule[2], g_cmd[19] = rule[3];
+        uint8_t *const cmd = dev.work->cmd;
+        zero(cmd, kClcCommand);
+        put16(cmd + 4, 0x3);
+        put16(cmd + 6, kClcCommand - 4 + len);
+        cmd[8] = ver;
+        put16(cmd + 10, len);
+        cmd[12] = idx;
+        cmd[13] = kEnvIndoor;
+        cmd[16] = '0', cmd[17] = '0';
+        cmd[18] = rule[2], cmd[19] = rule[3];
         for (uint32_t i = 0; i < len; ++i)
-            g_cmd[kClcCommand + i] = data[offset + i];
-        const Err e = uni(dev, kUniPowerLimit, g_cmd, kClcCommand + len);
+            cmd[kClcCommand + i] = data[offset + i];
+        const Err e = uni(dev, kUniPowerLimit, cmd, kClcCommand + len);
         if (e != Err::kOk) return e;
         ++sent;
     }
@@ -150,10 +146,10 @@ bool drain_data(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats
     bool any = false;
     uint32_t len = 0;
     /* at most one ring's worth per turn: a busy channel must not keep the deadline from counting */
-    for (uint32_t i = 0; i < kRxEntries && ring_receive(dev, dev.rx_data, g_frame, sizeof(g_frame), len, 0) == Err::kOk;
+    for (uint32_t i = 0; i < kRxEntries && ring_receive(dev, dev.rx_data, dev.work->frame, sizeof(dev.work->frame), len, 0) == Err::kOk;
          ++i) {
         any = true;
-        take_frame(g_frame, len < sizeof(g_frame) ? len : sizeof(g_frame), band, table, stats, target);
+        take_frame(dev.work->frame, len < sizeof(dev.work->frame) ? len : sizeof(dev.work->frame), band, table, stats, target);
     }
     return any;
 }
@@ -200,10 +196,10 @@ Err uni(Dev &dev, uint16_t cid, const uint8_t *payload, uint32_t n, uint8_t *eve
 
 Err uni(Dev &dev, uint16_t cid, const uint8_t *payload, uint32_t n) noexcept {
     uint32_t len = 0;
-    const Err e = uni(dev, cid, payload, n, g_answer, sizeof(g_answer), len);
+    const Err e = uni(dev, cid, payload, n, dev.work->answer, sizeof(dev.work->answer), len);
     if (e != Err::kOk) return e;
     if (cid == kUniDevInfo || cid == kUniBssInfo || cid == kUniStaRec) {
-        if (len < kEventStatus + 4 || get32(g_answer + kEventStatus) != 0) return Err::kMcuRefused;
+        if (len < kEventStatus + 4 || get32(dev.work->answer + kEventStatus) != 0) return Err::kMcuRefused;
     }
     return Err::kOk;
 }
@@ -214,11 +210,11 @@ Err efuse_byte(Dev &dev, uint32_t offset, uint8_t &value) noexcept {
     put16(req + 6, sizeof(req) - 4);
     put32(req + 8, offset & ~15u);
     uint32_t len = 0;
-    const Err e = uni(dev, kUniEfuse, req, sizeof(req), g_answer, sizeof(g_answer), len, true);
+    const Err e = uni(dev, kUniEfuse, req, sizeof(req), dev.work->answer, sizeof(dev.work->answer), len, true);
     if (e != Err::kOk) return e;
     const uint32_t at = kPayload + 48 + (offset & 15u); /* reserved, tag, length, ten words, then the block */
     if (len <= at) return Err::kMcuRefused;
-    value = g_answer[at];
+    value = dev.work->answer[at];
     return Err::kOk;
 }
 
@@ -290,23 +286,24 @@ uint32_t band_channels(uint8_t band, Channel out[kMaxBandChannels]) noexcept {
 }
 
 Err set_domain(Dev &dev, uint32_t bands) noexcept {
-    zero(g_cmd, 16);
-    g_cmd[0] = '0', g_cmd[1] = '0';
-    g_cmd[5] = 3, g_cmd[6] = 3; /* up to 160 MHz on 5 and 6 GHz */
-    put16(g_cmd + 8, 2);
+    uint8_t *const cmd = dev.work->cmd;
+    zero(cmd, 16);
+    cmd[0] = '0', cmd[1] = '0';
+    cmd[5] = 3, cmd[6] = 3; /* up to 160 MHz on 5 and 6 GHz */
+    put16(cmd + 8, 2);
     uint32_t len = 16;
     for (uint8_t band = wlan::kBand2g; band <= wlan::kBand6g; ++band) {
         Channel ch[kMaxBandChannels];
         const uint32_t n = bands & (1u << band) ? band_channels(band, ch) : 0u;
-        g_cmd[12 + band - 1] = static_cast<uint8_t>(n);
+        cmd[12 + band - 1] = static_cast<uint8_t>(n);
         for (uint32_t i = 0; i < n && len + 8 <= kUniMax; ++i, len += 8) {
-            put16(g_cmd + len, ch[i].number);
-            put16(g_cmd + len + 2, 0);
-            put32(g_cmd + len + 4, ch[i].flags);
+            put16(cmd + len, ch[i].number);
+            put16(cmd + len + 2, 0);
+            put32(cmd + len + 4, ch[i].flags);
         }
     }
-    put16(g_cmd + 10, len - 8);
-    return uni(dev, kUniSetDomain, g_cmd, len);
+    put16(cmd + 10, len - 8);
+    return uni(dev, kUniSetDomain, cmd, len);
 }
 
 Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats, ScanTarget *target) noexcept {
@@ -314,10 +311,11 @@ Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats, ScanT
     const uint32_t n = band_channels(band, ch);
     if (!n) return Err::kTooLong;
     dev.scan_seq = (dev.scan_seq + 1) & 0x7f;
-    zero(g_cmd, 4);
-    g_cmd[0] = dev.scan_seq;
-    g_cmd[1] = kBssIndex;
-    Tlv t{g_cmd, kUniMax, 4, false};
+    uint8_t *const cmd = dev.work->cmd;
+    zero(cmd, 4);
+    cmd[0] = dev.scan_seq;
+    cmd[1] = kBssIndex;
+    Tlv t{cmd, kUniMax, 4, false};
     uint8_t *req = t.add(1, 16);             /* type 0: passive, no probe requests */
     if (req) req[2] = 1u << 5;               /* split scan */
     uint8_t *ssid = t.add(10, 364);          /* room for ten names */
@@ -335,14 +333,14 @@ Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats, ScanT
     }
     (void)t.add(14, 8); /* no random address */
     if (t.full) return Err::kTooLong;
-    Err e = uni(dev, kUniScan, g_cmd, t.len);
+    Err e = uni(dev, kUniScan, cmd, t.len);
     if (e != Err::kOk) return e;
 
     for (uint32_t waited = 0; waited < kScanTimeoutUs;) {
         const bool frames = drain_data(dev, band, table, stats, target);
         uint32_t len = 0;
-        if (ring_receive(dev, dev.rx_mcu, g_answer, sizeof(g_answer), len, 0) == Err::kOk) {
-            if (len >= kEventHeader && g_answer[kEventEid] == kEventScanDone) {
+        if (ring_receive(dev, dev.rx_mcu, dev.work->answer, sizeof(dev.work->answer), len, 0) == Err::kOk) {
+            if (len >= kEventHeader && dev.work->answer[kEventEid] == kEventScanDone) {
                 (void)drain_data(dev, band, table, stats, target);
                 return Err::kOk;
             }

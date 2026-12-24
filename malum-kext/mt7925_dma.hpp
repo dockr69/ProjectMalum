@@ -46,8 +46,16 @@ struct Ring {
     uint32_t regs, desc, bufs, buf_bytes, entries, index; /* offsets: regs in BAR0, desc and bufs in the pool */
 };
 
+/* Buffers for one command and one frame at a time: the card has one user. On the heap in the kext, whose static
+ * memory is small. */
+inline constexpr uint32_t kUniMax = 1600, kEthBytes = 1514; /* payload of one command; an Ethernet frame */
+struct Work {
+    uint8_t event[kRxBufBytes], cmd[kUniMax], answer[256], frame[kRxBufBytes], eth[kEthBytes];
+};
+
 struct Dev {
     Io io;
+    Work *work;
     Pool pool;
     Ring wm, fwdl, data_tx, rx_mcu, rx_data;
     uint8_t seq, scan_seq;

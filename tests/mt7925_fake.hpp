@@ -201,6 +201,8 @@ void sleep_us(void *ctx, uint32_t us) { static_cast<Fake *>(ctx)->slept += us; }
 
 [[maybe_unused]] Dev make(Fake &f) {
     Dev d{};
+    static Work work;
+    d.work = &work;
     d.io = {&f, rd, wr, sleep_us, nullptr, 0x200000};
     d.pool = {f.mem.data(), kPa, kPoolBytes};
     f.reg[0xf0140] = kWfsysResetB | kWfsysInitDone;

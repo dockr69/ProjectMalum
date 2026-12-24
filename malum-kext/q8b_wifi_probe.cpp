@@ -72,7 +72,7 @@ void bring_up(int mode, mt::Io io) noexcept {
 
     mt::Dev dev{};
     dev.io = io;
-    if (!hw::pool_ready(dev.pool)) return;
+    if (!hw::pool_ready(dev.pool) || !hw::work_ready(dev)) return;
     hw::master_on();
     dma_levels(mode, dev);
     hw::master_off(io); /* nothing polls after the probe */

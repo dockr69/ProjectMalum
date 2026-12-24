@@ -10,7 +10,7 @@ constexpr uint32_t kItcrWrite = 1u << 16, kItcrExec = 1u << 31, kSpeIdxSel = 1u 
 constexpr uint32_t kTxwi = 32, kTxp = 32, kQueueMgmt = 0x10, kQueueBestEffort = 1;
 constexpr uint32_t kTxTypeNotify = 6;
 
-uint8_t g_payload[384]; /* one command at a time */
+constexpr uint32_t kRecordBytes = 384;
 
 void put16(uint8_t *p, uint32_t v) noexcept {
     p[0] = static_cast<uint8_t>(v);
@@ -36,20 +36,22 @@ struct Record {
     }
     Err send(Dev &dev, uint16_t cid) noexcept { return t.full ? Err::kTooLong : uni(dev, cid, t.buf, t.len); }
 };
-Record bss_record() noexcept {
-    for (uint32_t i = 0; i < sizeof(g_payload); ++i)
-        g_payload[i] = 0;
-    g_payload[0] = kBssIndex;
-    return {{g_payload, sizeof(g_payload), 4, false}, 0};
+Record bss_record(Dev &dev) noexcept {
+    uint8_t *p = dev.work->cmd;
+    for (uint32_t i = 0; i < kRecordBytes; ++i)
+        p[i] = 0;
+    p[0] = kBssIndex;
+    return {{p, kRecordBytes, 4, false}, 0};
 }
-Record sta_record(uint8_t wlan, uint8_t muar) noexcept {
-    for (uint32_t i = 0; i < sizeof(g_payload); ++i)
-        g_payload[i] = 0;
-    g_payload[0] = kBssIndex;
-    g_payload[1] = wlan;
-    g_payload[4] = 1; /* append */
-    g_payload[5] = muar;
-    return {{g_payload, sizeof(g_payload), 8, false}, 0};
+Record sta_record(Dev &dev, uint8_t wlan, uint8_t muar) noexcept {
+    uint8_t *p = dev.work->cmd;
+    for (uint32_t i = 0; i < kRecordBytes; ++i)
+        p[i] = 0;
+    p[0] = kBssIndex;
+    p[1] = wlan;
+    p[4] = 1; /* append */
+    p[5] = muar;
+    return {{p, kRecordBytes, 8, false}, 0};
 }
 
 constexpr uint32_t kInfraStation = 1u | 1u << 16;
@@ -109,7 +111,7 @@ Err set_fixed_rates(const Io &io) noexcept {
 
 Err bss_update(Dev &dev, const wlan::Bss &bss, const uint8_t own[6], bool connected) noexcept {
     const bool g = bss.band == wlan::kBand2g;
-    Record r = bss_record();
+    Record r = bss_record(dev);
     if (uint8_t *p = r.add(0, 28)) { /* basic: must be first */
         p[0] = 1;                    /* active; own MAC, hardware BSS and band 0 */
         put32(p + 4, kInfraStation);
@@ -145,7 +147,7 @@ Err bss_update(Dev &dev, const wlan::Bss &bss, const uint8_t own[6], bool connec
 
 Err sta_update(Dev &dev, const wlan::Bss &bss, bool associated, uint16_t aid) noexcept {
     const bool g = bss.band == wlan::kBand2g;
-    Record r = sta_record(kWlanPeer, 0);
+    Record r = sta_record(dev, kWlanPeer, 0);
     if (uint8_t *p = r.add(0, 16)) {
         put32(p, kInfraStation);
         p[4] = 2; /* port secure, as Linux says it for every enabled station */
@@ -172,7 +174,7 @@ Err sta_update(Dev &dev, const wlan::Bss &bss, bool associated, uint16_t aid) no
 }
 
 Err sta_remove(Dev &dev) noexcept {
-    Record r = sta_record(kWlanPeer, 0);
+    Record r = sta_record(dev, kWlanPeer, 0);
     (void)r.add(0x25, 4);
     return r.send(dev, kUniStaRec);
 }
@@ -180,7 +182,7 @@ Err sta_remove(Dev &dev) noexcept {
 Err set_key(Dev &dev, const uint8_t bssid[6], bool pairwise, uint8_t index, const uint8_t key[16],
             const uint8_t rsc[6]) noexcept {
     const uint8_t wlan = pairwise ? kWlanPeer : kWlanSelf;
-    Record r = sta_record(wlan, pairwise ? 0 : 0xe);
+    Record r = sta_record(dev, wlan, pairwise ? 0 : 0xe);
     if (uint8_t *p = r.add(0x27, 64)) {
         p[0] = 1; /* add */
         p[1] = p[2] = pairwise ? 1 : 0;
@@ -195,13 +197,13 @@ Err set_key(Dev &dev, const uint8_t bssid[6], bool pairwise, uint8_t index, cons
         if (rsc) copy(p + 48, rsc, 6);
     }
     const Err e = r.send(dev, kUniStaRec);
-    for (uint32_t i = 0; i < sizeof(g_payload); ++i)
-        g_payload[i] = 0; /* no key stays behind */
+    for (uint32_t i = 0; i < kRecordBytes; ++i)
+        dev.work->cmd[i] = 0; /* no key stays behind */
     return e;
 }
 
 Err roc_acquire(Dev &dev, const wlan::Bss &bss, uint32_t duration_ms) noexcept {
-    Record r = bss_record();
+    Record r = bss_record(dev);
     r.t.buf[0] = 0; /* this command has no BSS header */
     if (uint8_t *p = r.t.add(0, 20)) {
         p[0] = kBssIndex;
@@ -216,7 +218,7 @@ Err roc_acquire(Dev &dev, const wlan::Bss &bss, uint32_t duration_ms) noexcept {
 }
 
 Err roc_abort(Dev &dev) noexcept {
-    Record r = bss_record();
+    Record r = bss_record(dev);
     r.t.buf[0] = 0;
     if (uint8_t *p = r.t.add(1, 8)) p[0] = kBssIndex, p[1] = kRocToken, p[2] = 0xff;
     return r.send(dev, kUniRoc);
