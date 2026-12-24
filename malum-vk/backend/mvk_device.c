@@ -455,8 +455,12 @@ void *mvk_use_upload(struct mvk_use *u, uint64_t size, VkBuffer *buffer, uint64_
     return (uint8_t *)b->bo.map + *offset;
 }
 static void sync_held(const struct mvk_use *u) {
-    for (const struct mvk_hold *h = u->holds; h; h = h->next)
+    const uint64_t start = mvk_now();
+    for (const struct mvk_hold *h = u->holds; h; h = h->next) {
         mvk_bo_sync(&h->s->bo);
+        if (h->s->bo.surface) MVK_COUNT(flushed, h->s->bo.size);
+    }
+    MVK_COUNT(flush_ns, mvk_now() - start);
 }
 bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, size_t err_size) {
     for (uint32_t i = 0; i < count; i++)
@@ -467,6 +471,7 @@ bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, 
     for (const struct mvk_late *l = u->late; l; l = l->next)
         memcpy(l->to, l->from, l->size);
     sync_held(u);
+    const uint64_t start = mvk_now();
     pthread_mutex_lock(&gpu.lock);
     VkResult r = vk.QueueSubmit(
         gpu.queue, 1,
@@ -475,8 +480,11 @@ bool mvk_run(struct mvk_use *u, VkCommandBuffer *cb, uint32_t count, char *err, 
     pthread_mutex_unlock(&gpu.lock);
     /* The driver ends a job that hangs, so there is an answer in the end. */
     if (r == VK_SUCCESS) r = vk.WaitForFences(gpu.dev, 1, &done, VK_TRUE, UINT64_MAX);
+    MVK_COUNT(run_ns, mvk_now() - start);
+    MVK_COUNT(jobs, 1);
     vk.DestroyFence(gpu.dev, done, NULL);
     sync_held(u); /* what the CPU read ahead meanwhile is old */
+    mvk_stats_report();
     return r == VK_SUCCESS || mvk_fail(err, err_size, "the GPU did not run the job: VkResult %d", r);
 }
 void mvk_barrier(VkCommandBuffer cb) {
