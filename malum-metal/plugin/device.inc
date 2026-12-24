@@ -712,14 +712,19 @@ static BOOL rv_tex_desc_ok(id desc, BOOL iosurface, const char *what) {
     tex->_rvLevels = levels > 1 ? levels : 1;
     tex->_allocationBytes = total;
     bytes = total; /* _bytesLen describes a single level-zero image */
+#ifdef MALUM_GPU_VULKAN
+    const NSUInteger large = 160u * 1024u * 1024u; /* a 4K desktop's are RGBA16Float: 66 MB, 88 MB with mip levels */
+#else
+    const NSUInteger large = 40u * 1024u * 1024u;
+#endif
     int wantHwBo =
         gDev.useHwBo || side > 1 || (imgs0 > 1 && bytes <= 64u * 1024u * 1024u) ||
         (gIsWindowServer &&
-         ((levels > 1 && bytes <= 40u * 1024u * 1024u) ||
+         ((levels > 1 && bytes <= large) ||
           ((pf == 80u || pf == 81u || pf == 70u || pf == 71u || pf == 554u || pf == 555u || pf == 115u) &&
-           w >= 64 && h >= 64 && bytes <= 40u * 1024u * 1024u) ||
+           w >= 64 && h >= 64 && bytes <= large) ||
           (pf == 63u /* RG16Uint render targets */ && w >= 8 && h >= 8 && bytes <= 16u * 1024u * 1024u) ||
-          ((pf == 1u || pf == 10u || pf == 11u) && w >= 8 && h >= 8 && bytes <= 4u * 1024u * 1024u)));
+          ((pf == 1u || pf == 10u || pf == 11u) && w >= 8 && h >= 8 && bytes <= large / 10u)));
     if (wantHwBo && gDev.conn) {
         uint64_t out3[3] = {0, 0, 0};
         if (rv_create_bo(gDev.conn, bytes, out3)) {

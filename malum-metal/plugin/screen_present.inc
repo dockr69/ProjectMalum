@@ -49,7 +49,7 @@ static bool malum_screen_source(MalumV3DTexture *texture, struct mfcs_texture *m
 /* false: not done, the CPU presents */
 static bool malum_screen_present(MalumBitmap target, MalumV3DTexture *texture, MalumLayer layer, uint64_t generation) {
     const NSUInteger format = texture->_pixelFormat;
-    if (!mvk_plugin_screen_on() || (format != 80 && format != 81) || !texture->_contents ||
+    if (!mvk_plugin_screen_on() || (format != 80 && format != 81 && format != 115) || !texture->_contents ||
         target.base != gDisplay.cpu[0])
         return false;
     struct mfcs_texture mt;

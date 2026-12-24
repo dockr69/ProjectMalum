@@ -168,7 +168,7 @@ These are the kext's defaults. Your packed image can already set some, like `mal
 | `malum_gpu_accel` | `0` | Q8B: `1` hands the GPU started by `malum_gpu_spike=9` to the A690 accelerator service. |
 | `malum_gpu_irqprobe` | `0` | Q8B: `1` runs the GPU interrupt line probe after spike step 9 (read-only on the GIC; not with `malum_gpu_accel=1`). |
 | `malum_gpu_cp_switch` | `0` | Q8B: `1` lets the CP switch client page tables on the ring (needs the SCM GPU SMMU aperture), else the CPU switches with the GPU idle. |
-| `malum_gpu_screen` | `0` | Q8B: `1` lets WindowServer (and root) import the firmware's framebuffer as a GPU buffer, so the plug-in can put the finished picture on the screen with the GPU (switch `gpuscreen` in `/private/tmp/malum_vk`). |
+| `malum_gpu_screen` | `0` | Q8B: with `1` the display driver copies no pictures while WindowServer has the framebuffer. `1` lets WindowServer (and root) import the firmware's framebuffer as a GPU buffer, so the plug-in can put the finished picture on the screen with the GPU (switch `gpuscreen` in `/private/tmp/malum_vk`). |
 | `malum_iomfb_blank` | `0` | Q8B IOMFB: `1` blanks the scanout when the framebuffer is powered off. |
 | `malum_iomfb_linear` | `0` | Q8B IOMFB: `1` builds the half-float LUT as linear instead of sRGB. |
 | `pi5_res` | Unset | Optional `WxH` override for the framebuffer resolution, e.g. `1920x1080` or `1280x720`. |

@@ -40,5 +40,10 @@ struct Scanout {
 /* Registers the MalumHDMIFramebuffer OSMetaClass once (mod_load_begin/end); start calls it too. */
 bool register_class() noexcept;
 IOService *start(IOService *provider, const Scanout &scanout) noexcept;
+#ifdef MALUM_Q8B
+/* WindowServer's plug-in has the scanout buffer as GPU memory and shows its pictures, with the pointer, itself: swaps are
+ * paced and reported, and nothing is copied. Without (it ended, or gave the buffer back) the copy is made again. */
+void set_client_draws(bool on) noexcept;
+#endif
 
 } // namespace malum::display::iomfb

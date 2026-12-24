@@ -7,6 +7,7 @@
 #include "gpu_a690_screen.hpp"
 #include "gpu_a690_service.hpp"
 #include "gpu_a690_uc.hpp"
+#include "iomfb_pi5.hpp"
 #include "malum_platform.hpp"
 #include "q8b_devtree.hpp"
 #include "q8b_thermal_kext.hpp"
@@ -142,8 +143,12 @@ uint64_t mem_alloc(void *, uint64_t bytes, bool cached) noexcept {
     return reinterpret_cast<uint64_t>(md);
 }
 
+IOMemoryDescriptor *g_screen; /* the firmware's framebuffer (open_screen) */
+uint32_t g_screen_users;      /* buffers that are it; under the service's lock, as all of these calls */
+
 void mem_free(void *, uint64_t cookie) noexcept {
     IOMemoryDescriptor *md = md_of(cookie);
+    if (md == g_screen && g_screen_users && --g_screen_users == 0u) display::iomfb::set_client_draws(false);
     kpi_IOGeneralMemoryDescriptor_complete(md, kIODirectionInOut);
     kpi_OSObject_release(reinterpret_cast<const OSObject *>(md)); /* a client mapping keeps its own reference */
 }
@@ -186,7 +191,7 @@ uint64_t open_screen(uint64_t *size) noexcept {
     kpi_proc_selfname(name, sizeof(name));
     if (!a690screen::may_import(g_screen_wanted, kpi_kauth_getuid(), name))
         return surface_refused(a690svc::kScreenSurface, "not for this process (boot-arg malum_gpu_screen)");
-    static IOMemoryDescriptor *md = nullptr;
+    IOMemoryDescriptor *&md = g_screen;
     static uint64_t md_bytes = 0;
     if (!md) {
         uint64_t reg[2] = {};
@@ -208,6 +213,7 @@ uint64_t open_screen(uint64_t *size) noexcept {
     if (kpi_IOGeneralMemoryDescriptor_prepare(md, kIODirectionInOut) != kIOReturnSuccess)
         return surface_refused(a690svc::kScreenSurface, "not wired");
     kpi_OSObject_retain(reinterpret_cast<const OSObject *>(md));
+    if (g_screen_users++ == 0u) display::iomfb::set_client_draws(true);
     *size = md_bytes;
     return reinterpret_cast<uint64_t>(md);
 }

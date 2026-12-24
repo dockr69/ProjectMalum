@@ -52,7 +52,7 @@ static bool blit(struct mvk_use *u, VkCommandBuffer cb, const struct mvk_bo *to,
                                    .width = p->source_width,
                                    .height = p->source_height,
                                    .pitch = p->source_pitch,
-                                   .pixel_format = 80};
+                                   .pixel_format = p->format == 115 ? 115 : 80};
     struct mvk_images list = {0};
     char err[200];
     const struct mvk_image *from = mvk_image_get(&list, u, cb, &t, VK_IMAGE_USAGE_SAMPLED_BIT, true, err, sizeof err);
@@ -125,8 +125,10 @@ static bool patch(VkCommandBuffer cb, struct mvk_use *u, const struct mvk_bo *to
 
 static bool present(const struct mvk_screen_picture *p) {
     const uint32_t *r = p->rect;
-    if ((p->format != 80 && p->format != 81) || !p->source_width || !p->source_height || p->pitch < 4ull * p->width ||
-        p->pitch % 4 || p->source_pitch % 4 || p->source_pitch < 4ull * p->source_width || !r[2] || !r[3] ||
+    const bool half = p->format == 115; /* RGBA16Float, a real display's desktop: its values are encoded for the screen */
+    const uint64_t row = (half ? 8ull : 4ull) * p->source_width;
+    if ((p->format != 80 && p->format != 81 && !half) || !p->source_width || !p->source_height || p->pitch < 4ull * p->width ||
+        p->pitch % 4 || p->source_pitch % 4 || p->source_pitch < row || !r[2] || !r[3] ||
         r[0] >= p->width || r[1] >= p->height || r[2] > p->width - r[0] || r[3] > p->height - r[1])
         return false;
     const uint64_t size = (uint64_t)p->pitch * p->height;
@@ -145,7 +147,7 @@ static bool present(const struct mvk_screen_picture *p) {
     VkCommandBuffer cb = mvk_use_commands(&u);
     bool ok = cb && mvk_use_bo(&u, screen.handle, &to) && mvk_use_memory(&u, p->handle, &from) &&
               mvk_bo_at(&from, p->source, &at) &&
-              at + (uint64_t)p->source_pitch * (p->source_height - 1) + 4ull * p->source_width <= from.size;
+              at + (uint64_t)p->source_pitch * (p->source_height - 1) + row <= from.size;
     if (ok) {
         mvk_barrier(cb);
         const bool all = r[2] == p->width && r[3] == p->height;
@@ -153,7 +155,7 @@ static bool present(const struct mvk_screen_picture *p) {
             vk.CmdFillBuffer(cb, to.buffer, 0, VK_WHOLE_SIZE, 0);
             mvk_barrier(cb);
         }
-        ok = r[2] == p->source_width && r[3] == p->source_height ? copy(cb, &u, &from, at, &to, p)
+        ok = !half && r[2] == p->source_width && r[3] == p->source_height ? copy(cb, &u, &from, at, &to, p)
                                                                  : blit(&u, cb, &to, p);
         ok = ok && patch(cb, &u, &to, p);
         mvk_barrier(cb);

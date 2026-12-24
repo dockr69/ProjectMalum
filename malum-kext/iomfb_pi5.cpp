@@ -549,6 +549,12 @@ void wait_frame() noexcept {
     }
 }
 
+#ifdef MALUM_Q8B
+bool g_client_draws;
+#else
+constexpr bool g_client_draws = false;
+#endif
+
 /* Put the current swap request on screen. Runs on the framebuffer's work loop with its command gate held. */
 void program_swap(void *self, void *req) noexcept {
     const uint8_t updates = at<uint8_t>(req, off::kLayerUpdates);
@@ -579,7 +585,7 @@ void program_swap(void *self, void *req) noexcept {
     const uint64_t t1 = now_usec();
     /* Drawn whatever the power state: AppleParavirtDisplay also programs every swap, and a power-off only
      * blanks the HDMI output. */
-    if (g_out.pixels && (full || cursor)) {
+    if (g_out.pixels && (full || cursor) && !g_client_draws) {
         if (g_out.double_buffered) {
             uint8_t *fb = g_out.pixels + static_cast<size_t>(g_back) * g_out.frame_bytes;
             compose(fb, Rect{0u, 0u, g_out.width, g_out.height});
@@ -1068,6 +1074,13 @@ bool register_class() noexcept {
     mod_load_end(mod);
     return ok;
 }
+
+#ifdef MALUM_Q8B
+void set_client_draws(bool on) noexcept {
+    __atomic_store_n(&g_client_draws, on, __ATOMIC_RELAXED);
+    klog("[MALUM-IOMFB] pictures are shown by %s\n", on ? "the client" : "the driver");
+}
+#endif
 
 IOService *start(IOService *provider, const Scanout &scanout) noexcept {
     if (g_self || !provider || !scanout.pixels || !scanout.width || !scanout.height) return nullptr;

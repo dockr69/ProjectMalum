@@ -14,7 +14,7 @@ static inline MalumClip malum_screen_overlay_rect(const MalumOverlay *over, size
     return r;
 }
 
-/* The pixels of 'rect' (display pixels): the picture 'src' (BGRA8) at 'layer', black around it, with 'over' blended
+/* The pixels of 'rect' (display pixels): the picture 'src' at 'layer', black around it, with 'over' blended
  * over both. out: (right - left) * (bottom - top) of them. Samples as malum_blit() does. */
 static inline void malum_screen_compose(uint32_t *out, MalumClip rect, MalumBitmap src, MalumLayer layer,
                                         MalumOverlay over) {
@@ -28,14 +28,14 @@ static inline void malum_screen_compose(uint32_t *out, MalumClip rect, MalumBitm
             if (row >= layer.y && row - layer.y < layer.height && col >= layer.x && col - layer.x < layer.width) {
                 const size_t x = col - layer.x, y = row - layer.y;
                 if (direct) {
-                    pixel = ((const uint32_t *)(src.base + src.pitch * y))[x];
+                    pixel = malum_read(src.base + src.pitch * y, x, src.format);
                 } else {
                     const MalumSample u = malum_sample_pair(x * du + du / 2, src.width);
                     const MalumSample v = malum_sample_pair(y * dv + dv / 2, src.height);
-                    const uint32_t *top = (const uint32_t *)(src.base + src.pitch * v.first);
-                    const uint32_t *bottom = (const uint32_t *)(src.base + src.pitch * v.second);
-                    pixel = malum_bilerp(top[u.first], top[u.second], bottom[u.first], bottom[u.second],
-                                         u.fraction, v.fraction);
+                    const uint8_t *top = src.base + src.pitch * v.first, *bottom = src.base + src.pitch * v.second;
+                    pixel = malum_bilerp(malum_read(top, u.first, src.format), malum_read(top, u.second, src.format),
+                                         malum_read(bottom, u.first, src.format),
+                                         malum_read(bottom, u.second, src.format), u.fraction, v.fraction);
                 }
             }
             if (covered && col >= a && col < b)

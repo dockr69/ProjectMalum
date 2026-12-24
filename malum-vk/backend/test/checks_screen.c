@@ -76,9 +76,31 @@ void checks_screen(void) {
         expect(same, "scaled into its place, the rest black");
         mvk_bo_release(handle);
     }
+    /* half float: 0, a half, 1 and more than 1 */
+    for (unsigned direct = 0; direct < 2; direct++) {
+        mvk_direct_force((int)direct);
+        uint32_t wide = source(W * 2, H, &p); /* W pixels of eight bytes */
+        struct mvk_bo bo;
+        static const uint16_t values[4] = {0, 0x3800, 0x3c00, 0x4000};
+        static const uint8_t bytes[4] = {0, 128, 255, 255};
+        if (mvk_bo_get(wide, &bo))
+            for (uint32_t i = 0; i < W * H; i++) {
+                const uint16_t px[4] = {values[i % 4], values[i / 4 % 4], values[i / W % 4], 0x3c00};
+                memcpy((uint8_t *)bo.map + 8 * i, px, 8);
+            }
+        p.source_width = W, p.format = 115;
+        expect(wide && mvk_plugin_screen_present(&p), "a half-float picture on the screen");
+        const uint8_t *screen = test_screen_memory();
+        bool near = screen != NULL;
+        for (uint32_t i = 0; near && i < W * H; i++)
+            near = abs(screen[4 * i] - bytes[i / W % 4]) <= 1 && abs(screen[4 * i + 1] - bytes[i / 4 % 4]) <= 1 &&
+                   abs(screen[4 * i + 2] - bytes[i % 4]) <= 1;
+        expect(near, "its values as bytes, blue first");
+        mvk_bo_release(wide);
+    }
     mvk_direct_force(-1);
     uint32_t handle = source(W, H, &p);
-    p.format = 115;
+    p.format = 70;
     expect(!mvk_plugin_screen_present(&p), "a picture of another format is the CPU's");
     p.format = 80, p.rect[2] = W + 1;
     expect(!mvk_plugin_screen_present(&p), "a picture that is larger than the screen is the CPU's");
