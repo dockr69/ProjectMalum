@@ -349,8 +349,11 @@ bool mvk_use_begin(struct mvk_use *u, char *err, size_t err_size) {
     return true;
 }
 /* The oldest is freed first. */
-enum { SPARES = 64, SPARE_BLOCKS = 32, BLOCK = 65536 };
-static const uint64_t spare_bytes = 256ull << 20;
+enum { SPARES = 256, SPARE_BLOCKS = 32, BLOCK = 65536 };
+/* WindowServer's half-float pictures of a 4K screen are 66 MB each, and a window that is dragged takes several. */
+static uint64_t spare_bytes(void) {
+    return (mvk_batch_on() ? 768ull : 256ull) << 20;
+}
 static struct {
     pthread_mutex_t lock;
     struct spare {
@@ -382,18 +385,20 @@ VkDeviceMemory mvk_memory_get(uint64_t *size, uint32_t type) {
         if (kept.spare[i].size == *size && kept.spare[i].type == type) m = take(i).memory;
     pthread_mutex_unlock(&kept.lock);
     const VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, NULL, *size, type};
+    if (!m) MVK_COUNT(memories, 1);
     return m || vk.AllocateMemory(gpu.dev, &ai, NULL, &m) == VK_SUCCESS ? m : VK_NULL_HANDLE;
 }
 void mvk_memory_put(VkDeviceMemory memory, uint64_t size, uint32_t type) {
     if (!memory) return;
-    if (size > spare_bytes / 4) {
+    const uint64_t most = spare_bytes();
+    if (size > most / 4) {
         vk.FreeMemory(gpu.dev, memory, NULL);
         return;
     }
     VkDeviceMemory old[SPARES];
     uint32_t n = 0;
     pthread_mutex_lock(&kept.lock);
-    while (kept.count == SPARES || kept.bytes + size > spare_bytes)
+    while (kept.count == SPARES || kept.bytes + size > most)
         old[n++] = take(0).memory;
     kept.spare[kept.count++] = (struct spare){memory, size, type};
     kept.bytes += size;

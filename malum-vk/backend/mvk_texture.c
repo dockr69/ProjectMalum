@@ -209,7 +209,9 @@ static bool direct(const struct mvk_images *list, const struct mfcs_texture *t, 
     vk.GetImageSubresourceLayout(gpu.dev, o->image, &(VkImageSubresource){f->aspect, 0, 0}, &l);
     VkMemoryRequirements r;
     vk.GetImageMemoryRequirements(gpu.dev, o->image, &r);
-    const bool fits_here = l.rowPitch == t->pitch && !l.offset && !(at % r.alignment) && at + r.size <= bo->size &&
+    /* the last page is the surface's to its end, and is mapped to it */
+    const uint64_t mapped = (bo->size + 4095) & ~4095ull;
+    const bool fits_here = l.rowPitch == t->pitch && !l.offset && !(at % r.alignment) && at + r.size <= mapped &&
                            r.memoryTypeBits >> gpu.surface_type & 1;
     if (fits_here && vk.BindImageMemory(gpu.dev, o->image, bo->memory, at) == VK_SUCCESS) return true;
     if (mvk_passlog()) {

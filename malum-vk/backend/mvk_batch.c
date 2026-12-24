@@ -13,7 +13,7 @@
 #include "mvk.h"
 #include <dlfcn.h>
 
-enum { PENDING = 64, IMAGES = 192, DONE = 4 * PENDING, WRITTEN = 4 };
+enum { PENDING = 160, IMAGES = 384, DONE = 4 * PENDING, WRITTEN = 4 };
 
 /* x0, y0, x1, y1; empty: x0 >= x1 */
 struct mvk_kept {

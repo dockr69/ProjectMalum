@@ -509,7 +509,21 @@ static void buffer_writes_seen(void) {
     }
     expect(!stores(NONE), "one that only reads");
 }
+/* The memory of a 4K half-float picture is used again for the next one. */
+static void keeps_memory(void) {
+    mvk_batch_force(1);
+    const uint32_t type = gpu.memory_type;
+    uint64_t size = 3840ull * 2160 * 8, again = size;
+    const VkDeviceMemory first = mvk_memory_get(&size, type);
+    const uint64_t before = mvk_stats.memories;
+    mvk_memory_put(first, size, type);
+    const VkDeviceMemory second = mvk_memory_get(&again, type);
+    expect(first && second == first && mvk_stats.memories == before, "a 4K picture's memory is kept");
+    mvk_memory_put(second, again, type);
+    mvk_batch_force(-1);
+}
 void checks_batch(void) {
+    keeps_memory();
     buffer_writes_seen();
     kernel_destroyed_while_pending();
     keeps_imports();
