@@ -57,7 +57,7 @@ class TestRequestMemory(unittest.TestCase):
             "IOReturn blk_doAsyncReadWrite(")
         chunk = source.index("cache_sync_md_slice(const NvmeDriver")
         self.run_driver("nvme_core_request_memory_driver", "nvme_request.inc",
-                        source[source.rindex("\n", 0, chunk):source.index("/* =====", chunk)]
+                        cut(source, "inline constexpr IOReturn kBufferHeld", "\n") + source[source.rindex("\n", 0, chunk):source.index("/* =====", chunk)]
                         + source[at:source.index("IOReturn blk_doAsyncReadWrite(")]
                         + cut(source, "IOReturn blk_doAsyncReadWrite("))
 

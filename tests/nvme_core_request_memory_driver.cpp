@@ -34,6 +34,8 @@ struct NvmeDriver {
         uint64_t total_blocks = kDiskBytes / 512u;
     } info;
     bool online = true;
+    bool buffer_held = false;
+    const char *tag = "[TEST]";
     bool cache_maintenance = true;
     int lock = 0;
     void (*activity)() = nullptr;
@@ -51,8 +53,19 @@ struct ScopedIoLock {
 void dsb_st() {}
 } // namespace platform
 
-/* The drive: walks the PRPs, page by page. */
+/* The drive: walks the PRPs, page by page. It can fail a command, or fail it and not be stopped. */
+enum class Drive { works, fails, held };
+Drive g_behaves = Drive::works;
 bool submit_io_cmd_locked(NvmeDriver &d, const NvmeSqe &cmd, uint64_t) {
+    d.buffer_held = false;
+    if (!d.online) return false;
+    if (g_behaves != Drive::works) {
+        if (g_behaves == Drive::held) {
+            d.buffer_held = true;
+            d.online = false;
+        }
+        return false;
+    }
     uint8_t *medium = g_disk + cmd.cdw10 * 512ULL;
     uint64_t left = (cmd.cdw12 + 1ULL) * 512u, page = cmd.prp1 - 0x1000000000ULL;
     const uint64_t pages = (left + page % kPrpPageSize + kPrpPageSize - 1u) / kPrpPageSize;
@@ -77,6 +90,34 @@ void completed(void *, void *, IOReturn status, uint64_t bytes) {
 
 #include "nvme_request.inc"
 
+int g_completions;
+IOReturn g_status;
+void failed(void *, void *, IOReturn status, uint64_t bytes) {
+    ++g_completions;
+    g_status = status;
+    g_moved = bytes;
+}
+
+/* A request that the drive does not carry out. completions: how often the caller hears of it. */
+void refused(const char *name, fake::Type type, IODirection dir, Drive drive, int completions, int kept) {
+    g_case = name;
+    fake::Descriptor whole = fake::general(dir, 4096u, fake::kPhysBase, 4096u);
+    fake::Descriptor wrapped = fake::wrap(type, {&whole}, 0u, 4096u);
+    g_drive.online = true;
+    g_behaves = drive;
+    g_completions = 0;
+    g_status = kIOReturnSuccess;
+    fake::g_buffers = 0;
+    IOStorageCompletion done{};
+    done.action = failed;
+    CHECK(blk_doAsyncReadWrite(nullptr, type == fake::Type::General ? whole.md() : wrapped.md(), 8u, 8u,
+                               nullptr, &done) == kIOReturnSuccess);
+    CHECK(g_completions == completions);
+    if (completions) CHECK(g_status == kIOReturnIOError && g_moved == 0u);
+    CHECK(fake::g_buffers == kept);
+    g_behaves = Drive::works;
+}
+
 } // namespace malum
 
 int main() {
@@ -90,6 +131,15 @@ int main() {
             direct = !g_own_buffer;
             return g_moved;
         });
+    using fake::Type;
+    refused("write fails", Type::General, kIODirectionOut, Drive::fails, 1, 0);
+    refused("read fails", Type::General, kIODirectionIn, Drive::fails, 1, 0);
+    /* The drive only reads a write's buffer. A read's buffer it may still write: the request stays open. */
+    refused("write, drive not stopped", Type::General, kIODirectionOut, Drive::held, 1, 0);
+    refused("read, drive not stopped", Type::General, kIODirectionIn, Drive::held, 0, 0);
+    /* Through a buffer of the driver's own, that one is kept and the caller gets its error. */
+    refused("bounced read fails", Type::Deblocker, kIODirectionIn, Drive::fails, 1, 0);
+    refused("bounced read, drive not stopped", Type::Deblocker, kIODirectionIn, Drive::held, 1, 1);
     if (g_failures) return 1;
     std::puts("nvme core request memory: OK");
     return 0;
