@@ -72,6 +72,50 @@ static void rv_cb_send_signals(MalumV3DCommandBuffer *cb) {
     cb->_sigCount = 0;
 }
 
+#include "frame_end.h"
+/* 'ra' lies in QuartzCore: the return address of -commit, which QuartzCore and SkyLight both call. */
+static BOOL malum_from_quartzcore(const void *ra) {
+    static const void *known[8]; /* few places commit; WindowServer composes on one thread */
+    static BOOL answer[8];
+    static unsigned count;
+    for (unsigned i = 0; i < count; ++i)
+        if (known[i] == ra) return answer[i];
+    MalumDlInfo di;
+    if (!ra || !dladdr(ra, &di) || !di.dli_fname) return NO;
+    const char *name = strrchr(di.dli_fname, '/');
+    const BOOL yes = strcmp(name ? name + 1 : di.dli_fname, "QuartzCore") == 0;
+    if (count < 8) {
+        known[count] = ra;
+        answer[count++] = yes;
+    }
+    return yes;
+}
+
+/* WindowServer: takes the screen's picture out of a command buffer that ends in the middle of a frame, and gives it to
+ * the one that finishes the frame if that does not draw to the screen itself (frame_end.h). */
+static void malum_hold_unfinished(MalumV3DCommandBuffer *cb, const void *ra) {
+    static MalumFrameEnd state;
+    static MalumV3DTexture *held;
+    static int heldRank;
+    if (!malum_frame_finished(&state, malum_from_quartzcore(ra))) {
+        if (!cb->_presentTex) return;
+        if (held) [held release];
+        held = cb->_presentTex; /* with its reference */
+        heldRank = cb->_presentRank;
+        cb->_presentTex = nil;
+        cb->_presentRank = 0;
+        return;
+    }
+    if (!held) return;
+    if (cb->_presentTex) {
+        [held release];
+    } else {
+        cb->_presentTex = held;
+        cb->_presentRank = heldRank;
+    }
+    held = nil;
+}
+
 @implementation MalumV3DCommandBuffer
 MALUM_COMMAND_ERRORS("command buffer")
 - (void)rvUnsupported:(const char *)m {
@@ -1062,6 +1106,7 @@ static int malum_present_timing_fd(void) {
 }
 
 - (void)commit {
+    if (gIsWindowServer && !gDev.displayDirectedSwaps) malum_hold_unfinished(self, __builtin_return_address(0));
     /* The scanout converter may read another import of the same IOSurface. It joins the compositor's open
      * job, so the passes folded into that job are finished after it is queued. */
     const BOOL queue = rv_ws_commit_queue() && gDev.displayDirectedSwaps && _presentTex && !_cpuWrotePresent;
