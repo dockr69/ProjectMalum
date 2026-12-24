@@ -306,6 +306,15 @@ void Service::reap() noexcept {
     }
 }
 
+State Service::state(uint32_t client) noexcept {
+    State st{q_.completed(), q_.last(), q_.ring_space(), 0, 0, q_.dead()};
+    for (const Client &c : clients_) st.waiting += c.live && c.ticket;
+    if (const Client *c = find(client))
+        for (uint32_t i = 0; i < kMaxInFlight && i < c->nsent; ++i)
+            st.outstanding += !gpu_ring::fence_passed(st.completed, c->sent[i]);
+    return st;
+}
+
 bool Service::banned(uint32_t client) const noexcept {
     const uint32_t idx = (client & 0xffffu) - 1u, gen = client >> 16;
     if ((client & 0xffffu) == 0 || idx >= kMaxClients || gen == 0) return false;

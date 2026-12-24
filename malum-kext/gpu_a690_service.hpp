@@ -75,6 +75,12 @@ struct ObjEnv {
     void (*free)(void *ctx, void *p, size_t bytes);
 };
 
+/* The ring as a log line tells it. */
+struct State {
+    uint32_t completed, issued, space, outstanding, waiting; /* outstanding: the client's; waiting: clients in line */
+    bool dead;
+};
+
 class Service {
 public:
     Service(a690queue::Queue &queue, const gpu_smmu::Env &smmu, const a690vm::MemEnv &mem,
@@ -128,6 +134,7 @@ public:
     /* Frees closed buffers and zombie clients whose fences passed. */
     void reap() noexcept;
 
+    State state(uint32_t client) noexcept;
     /* True for a live client a declared hang shut out (unknown handles: false). */
     bool banned(uint32_t client) const noexcept;
     /* The client handle whose submission was at the head of the queue at the last declared hang (0: none). It

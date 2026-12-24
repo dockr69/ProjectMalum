@@ -45,6 +45,26 @@ int submit(a690svc::Service &svc, uint32_t client, const Call &c) noexcept {
 
 } // namespace
 
+bool worth_logging(uint32_t selector, int rc, uint64_t timeout_us) noexcept {
+    if (rc == a690svc::kOk || (selector != kSubmit && selector != kWait)) return false;
+    return selector == kSubmit || rc != a690svc::kTimeout || timeout_us >= 1000000u;
+}
+
+bool LogLimit::allow(uint64_t now_us, uint32_t &dropped) noexcept {
+    if (!used || now_us - start >= kWindowUs) {
+        start = now_us;
+        used = 0;
+    }
+    if (used == kBurst) {
+        ++lost;
+        return false;
+    }
+    ++used;
+    dropped = lost;
+    lost = 0;
+    return true;
+}
+
 int dispatch(a690svc::Service &svc, uint32_t client, Call &c) noexcept {
     if (c.selector >= kSelectors) return a690svc::kInval;
     const Shape &s = kShape[c.selector];

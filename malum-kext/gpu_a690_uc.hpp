@@ -64,6 +64,19 @@ constexpr uint32_t to_ioreturn(int rc) noexcept {
     }
 }
 
+/* Whether an answer goes to the kernel log: every refused SUBMIT and failed WAIT (without one nobody learns why a
+ * program lost its device). A wait that merely timed out counts from one second on, shorter ones are polls. */
+bool worth_logging(uint32_t selector, int rc, uint64_t timeout_us) noexcept;
+
+/* At most kBurst lines per kWindowUs; `dropped` gets the number suppressed since the last allowed one. */
+struct LogLimit {
+    static constexpr uint32_t kBurst = 8;
+    static constexpr uint64_t kWindowUs = 5u * 1000u * 1000u;
+    uint64_t start = 0;
+    uint32_t used = 0, lost = 0;
+    bool allow(uint64_t now_us, uint32_t &dropped) noexcept;
+};
+
 /* a690svc error codes; kInval for an unknown selector or a malformed call. */
 int dispatch(a690svc::Service &svc, uint32_t client, Call &call) noexcept;
 
