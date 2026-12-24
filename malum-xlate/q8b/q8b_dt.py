@@ -140,7 +140,7 @@ ROOT_MATCH_SYSTEM = (b"<dict><key>IOProviderClass</key><string>AppleAPFSVolume</
 def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offset: int, tc_size: int,
              cpus: int = 1, rd_offset: int = 0, rd_size: int = 0, random_seed: bytes | None = None,
              usb_gadget: qb.UsbGadget | None = None, root_matching: bool = False,
-             gpu_fw: qb.GpuFwPlace | None = None) -> tuple[bytes, list[tuple[int, int, int, int]]]:
+             gpu_fw: qb.GpuFwPlace | None = None, wifi: bool = False) -> tuple[bytes, list[tuple[int, int, int, int]]]:
     """Returns the serialized DT and its fixups as (kind, width, offset_in_blob, addend). root_matching: boot
     from the APFS System-role volume (ROOT_MATCH_SYSTEM)."""
     p = PROFILES[profile]
@@ -192,6 +192,10 @@ def build_dt(stock: bytes, profile: str, *, console: str, mem_size: int, tc_offs
     # did not enumerate), for the kext's MalumQ8BEthernet instances.
     eth = _add_node(dt, "/device-tree/chosen", "malum-eth")
     dt.set(eth, "reg", b"".join(struct.pack("<Q", fx.u64(kind)) for kind in range(qb.FIX_ETH0_BAR0, qb.FIX_ETH1_BAR4_SIZE + 1)))
+    # Gate G10 Wi-Fi: the MT7925's BAR0 and size. The fixups make the loader touch the card, so only for the probe.
+    if wifi:
+        node = _add_node(dt, "/device-tree/chosen", "malum-wifi")
+        dt.set(node, "reg", struct.pack("<QQ", fx.u64(qb.FIX_WIFI_BAR0), fx.u64(qb.FIX_WIFI_BAR0_SIZE)))
     # The GOP framebuffer as the loader read it (all 0 without GOP), for the kext's display (Stage 3a). The
     # kext checks it (32 bpp, stride >= width * 4) itself: it sees the mode, the loader's checks are for G6.
     fb = _add_node(dt, "/device-tree/chosen", "malum-fb")

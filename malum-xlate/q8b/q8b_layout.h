@@ -34,6 +34,7 @@ struct mq8b_runtime {
     uint64_t usb_dma; /* MQ8B_FIX_USB_DMA: 1 when the gadget's stream will bypass apps_smmu */
     uint64_t unix_time; /* UEFI GetTime in UTC seconds, 0 if it has none */
     uint64_t eth[2][4]; /* per TC956x function: BAR0, BAR0 size, BAR4, BAR4 size (mq8b_rt_set_eth) */
+    uint64_t wifi_bar0, wifi_bar0_size; /* MT7925 (g10_wifi_inventory) */
 };
 
 /* UTC seconds since 1970 for a UEFI EFI_TIME (16 bytes, little-endian; an unspecified time zone counts as UTC), 0 if

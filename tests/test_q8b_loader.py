@@ -132,6 +132,15 @@ class TestAbi(HarnessTestCase):
         for bad in ((0, 0, 0, 0, 0, 0), (1969, 1, 1, 0, 0, 0), (2026, 13, 1, 0, 0, 0), (2026, 1, 1, 24, 0, 0)):
             self.assertEqual(seconds(*bad), [0, 1798000000])
 
+    def test_wifi_bar_reaches_its_fixups(self) -> None:
+        """G10 Wi-Fi (kinds 22, 23): only bundles with the Wi-Fi probe carry them, so the ABI stays 10."""
+        got = dict(line.split() for line in self.run_harness("abi").splitlines())
+        self.assertEqual((int(got["fix.wifi_bar0"]), int(got["fix.wifi_bar0_size"])),
+                         (qb.FIX_WIFI_BAR0, qb.FIX_WIFI_BAR0_SIZE))
+        self.assertEqual((qb.FIX_WIFI_BAR0, qb.FIX_WIFI_BAR0_SIZE), (22, 23))
+        out = self.run_harness("wifi", "0x420000000", "0x200000")
+        self.assertEqual([int(v, 16) for v in out.split()], [0x420000000, 0x200000])
+
     def test_eth_functions_reach_their_fixups(self) -> None:
         """G10 Ethernet: each TC956x function's BARs go to its own four fixup kinds; a function UEFI did not
         enumerate gives zeros (the kext then creates no instance for it)."""
@@ -656,7 +665,7 @@ class TestValidate(HarnessTestCase):
         off = struct.calcsize(qb.HEADER_FMT) + 3 * struct.calcsize(qb.SEGMENT_FMT)
         orig = struct.unpack_from(qb.FIXUP_FMT, good, off)
         cases = [
-            ((0, qb.FIX_UNIX_TIME + 1), "ERR unknown fixup kind"),
+            ((0, qb.FIX_WIFI_BAR0_SIZE + 1), "ERR unknown fixup kind"),
             ((1, 3), "ERR fixup names a missing segment"),
             ((2, 3), "ERR fixup width is not 4 or 8"),
             ((3, 1), "ERR fixup reserved field is not zero"),

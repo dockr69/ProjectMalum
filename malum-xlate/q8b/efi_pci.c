@@ -76,6 +76,7 @@ static const struct pci_controller {
 } kControllers[] = {
     {2, 0x0019d000, 0x500000000, 0x510000000}, /* pcie@1c20000, 2A: M.2 */
     {4, 0x001a0000, 0x480000000, 0x490000000}, /* pcie@1c10000, 3A: QPS615 Ethernet */
+    {6, 0x0016b000, 0x400000000, 0x410000000}, /* pcie@1c00000, 4: E-key Wi-Fi */
 };
 
 static uint32_t mmio32(uint64_t at) { return *(volatile const uint32_t *)(uintptr_t)at; }
@@ -112,8 +113,10 @@ static int pci_is_sc8280xp(uint64_t want) {
 /* Radxa's UEFI reports bus addresses with translation 0, but the CPU reaches them elsewhere (the M.2 slot: bus
  * 0x40000000 is CPU 0x510000000), and an access to the bus address itself stops the SoC. Takes the controller's
  * window, and only if it is proven: the BAR's first register reads the same there as through UEFI. `number` is the
- * BAR as EFI_PCI_IO counts. 0 if *cpu is right or was corrected, -1 with the reason printed if not. */
-static int pci_bus_to_cpu(efi_pci_io *io, uint8_t number, uint64_t *cpu, uint64_t size) {
+ * BAR as EFI_PCI_IO counts, `proof` the offset of the register compared (one that is safe to read and stable).
+ * pcie4 also has a prefetchable window after the memory window, at the same address on bus and CPU.
+ * 0 if *cpu is right or was corrected, -1 with the reason printed if not. */
+static int pci_bus_to_cpu(efi_pci_io *io, uint8_t number, uint64_t *cpu, uint64_t size, uint32_t proof) {
     uint64_t seg, bus, dev, fn;
     if (io->get_location(io, &seg, &bus, &dev, &fn)) return -1;
     if (!pci_is_sc8280xp(seg)) return 0;
@@ -124,18 +127,23 @@ static int pci_bus_to_cpu(efi_pci_io *io, uint8_t number, uint64_t *cpu, uint64_
         out(c ? " [controller without power or clocks]" : " [unknown controller]");
         return -1;
     }
-    if (*cpu < PCI_WINDOW_BUS || size > PCI_WINDOW_SIZE || *cpu - PCI_WINDOW_BUS > PCI_WINDOW_SIZE - size) {
+    const uint64_t prefetch = c->window + PCI_WINDOW_SIZE;
+    const int in_prefetch = seg == 6U && *cpu >= prefetch && size <= 2U * PCI_WINDOW_SIZE &&
+                            *cpu - prefetch <= 2U * PCI_WINDOW_SIZE - size;
+    if ((!in_prefetch && (*cpu < PCI_WINDOW_BUS || size > PCI_WINDOW_SIZE ||
+                          *cpu - PCI_WINDOW_BUS > PCI_WINDOW_SIZE - size)) || size < 4U || proof > size - 4U) {
         out(" [outside the controller's window]");
         return -1;
     }
-    const uint64_t at = c->window + (*cpu - PCI_WINDOW_BUS);
+    const uint64_t at = in_prefetch ? *cpu : c->window + (*cpu - PCI_WINDOW_BUS);
     uint32_t firmware = 0;
     if (io->attributes(io, EFI_PCI_IO_ATTRIBUTE_OPERATION_ENABLE, EFI_PCI_IO_ATTRIBUTE_MEMORY, 0) ||
-        io->mem_read(io, EFI_PCI_IO_WIDTH_UINT32, number, 0, 1, &firmware) || firmware == 0xffffffffU) {
+        io->mem_read(io, EFI_PCI_IO_WIDTH_UINT32, number, proof, 1, &firmware) || firmware == 0xffffffffU) {
         out(" [UEFI cannot read it]");
         return -1;
     }
-    out_kv(" [first register ", firmware);
+    out_kv(" [register ", proof);
+    out_kv(" reads ", firmware);
     out_kv(" through UEFI; config space at ", c->ecam);
     g_bs->stall(100000); /* let the UART drain: a wrong address ends here */
     const uint32_t root = mmio32(c->ecam);
@@ -146,7 +154,7 @@ static int pci_bus_to_cpu(efi_pci_io *io, uint8_t number, uint64_t *cpu, uint64_
     }
     out_kv("; at ", at);
     g_bs->stall(100000);
-    const uint32_t direct = mmio32(at);
+    const uint32_t direct = mmio32(at + proof);
     out_kv(" reads ", direct);
     out("]");
     if (direct != firmware) return -1;
@@ -156,7 +164,7 @@ static int pci_bus_to_cpu(efi_pci_io *io, uint8_t number, uint64_t *cpu, uint64_
 
 /* Memory BAR `index` as a CPU address, checked against config space; prints " BARn=… size=… xlat=…" or why it
  * is unusable (then returns -1 and the caller skips the function). */
-static int pci_mem_bar(efi_pci_io *io, uint8_t index, uint64_t *cpu, uint64_t *size) {
+static int pci_mem_bar(efi_pci_io *io, uint8_t index, uint64_t *cpu, uint64_t *size, uint32_t proof) {
     uint64_t reported = 0, xlat = 0;
     uint32_t cfg_lo = 0, cfg_hi = 0;
     const uint32_t cfg = 0x10U + 4U * index;
@@ -184,7 +192,7 @@ static int pci_mem_bar(efi_pci_io *io, uint8_t index, uint64_t *cpu, uint64_t *s
         return -1;
     }
     if (bar == MQ8B_BAR_CORRECTED) out(" (AddrRangeMin was the device address: corrected)");
-    if (pci_bus_to_cpu(io, (uint8_t)number, cpu, *size)) {
+    if (pci_bus_to_cpu(io, (uint8_t)number, cpu, *size, proof)) {
         out(name);
         out_kv(" bus ", *cpu);
         out(": not proven reachable: skipped\n");
@@ -316,7 +324,7 @@ void g10_pci_census(void) {
         out(" class ");
         out_hexw(class_rev >> 8, 6);
         out_pcie_link(io);
-        if (id == 0x792514c3U) out(" (MediaTek MT7925 Wi-Fi: not driven yet)");
+        if (id == 0x792514c3U) out(" (MediaTek MT7925 Wi-Fi)");
         out("\n");
     }
     if (handles) g_bs->free_pool(handles);
@@ -346,7 +354,7 @@ size_t g10_nvme_inventory(struct mq8b_nvme *list, size_t cap, int enable_first) 
                               .vendor = (uint16_t)id,
                               .device = (uint16_t)(id >> 16)};
         out_pci_function("NVMe", seg, bus, dev, fn, id);
-        if (pci_mem_bar(io, 0, &c.bar0, &c.bar0_size)) continue;
+        if (pci_mem_bar(io, 0, &c.bar0, &c.bar0_size, 0)) continue;
         if (enable_first && n == 0 && pci_enable(io)) continue;
         out("\n");
         if (n < cap) list[n++] = c;
@@ -389,7 +397,7 @@ unsigned g10_eth_inventory(struct mq8b_eth eth[2], int enable) {
         }
         struct mq8b_eth e = {
             .seg = (uint32_t)seg, .bus = (uint32_t)bus, .dev = (uint32_t)dev, .fn = (uint32_t)fn};
-        if (pci_mem_bar(io, ETH_BAR0, &e.bar0, &e.bar0_size) || pci_mem_bar(io, 4, &e.bar4, &e.bar4_size))
+        if (pci_mem_bar(io, ETH_BAR0, &e.bar0, &e.bar0_size, 0) || pci_mem_bar(io, 4, &e.bar4, &e.bar4_size, 0))
             continue;
         if (enable && pci_enable(io)) continue;
         out("\n");
@@ -400,4 +408,62 @@ unsigned g10_eth_inventory(struct mq8b_eth eth[2], int enable) {
     if (enable && present) pci_open_path(eth[present & 1U ? 0 : 1].seg, eth[present & 1U ? 0 : 1].bus);
     if (!present) out("[Q8B] G10 no TC956x Ethernet enumerated by UEFI\n");
     return present;
+}
+
+/* The MT7925's proof register: LPCTL (chip 0x7c060010), the first one Linux touches. Offset 0 maps elsewhere in
+ * the chip and may belong to a block that is off. */
+#define MT7925_ID 0x792514c3U
+#define MT7925_PROOF 0x0e0010U
+
+/* 1 unless this is the board and the endpoint's config space, as the kext will read it, is not there. */
+static int wifi_config_proven(uint64_t seg, uint64_t bus, uint64_t dev, uint64_t fn) {
+    if (!pci_is_sc8280xp(seg)) return 1;
+    for (size_t i = 0; i < sizeof(kControllers) / sizeof(kControllers[0]); ++i) {
+        if (kControllers[i].seg != seg) continue;
+        const uint64_t at = kControllers[i].ecam + (bus << 20 | dev << 15 | fn << 12);
+        out_kv(" [config space at ", at);
+        g_bs->stall(100000);
+        const uint32_t id = mmio32(at);
+        out_kv(" reads ", id);
+        out("]");
+        return id == MT7925_ID;
+    }
+    return 0;
+}
+
+void g10_wifi_inventory(uint64_t *bar0, uint64_t *size) {
+    *bar0 = *size = 0;
+    uint64_t count = 0;
+    efi_handle *handles = pci_handles(&count);
+    for (uint64_t i = 0; i < count && !*bar0; ++i) {
+        efi_pci_io *io;
+        uint32_t id, before = 0, after = 0;
+        uint64_t seg, bus, dev, fn, cpu, bytes;
+        if (g_bs->handle_protocol(handles[i], &kPciIoGuid, (void **)&io) ||
+            io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x00, 1, &id) || id != MT7925_ID ||
+            io->get_location(io, &seg, &bus, &dev, &fn))
+            continue;
+        out_pci_function("Wi-Fi", seg, bus, dev, fn, id);
+        io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &before);
+        out(" command 0x");
+        out_hexw(before & 0xffffU, 4);
+        if (pci_mem_bar(io, 0, &cpu, &bytes, pci_is_sc8280xp(seg) ? MT7925_PROOF : 0)) continue;
+        if (!wifi_config_proven(seg, bus, dev, fn)) {
+            out(" not handed to XNU\n");
+            continue;
+        }
+        const efi_status st = io->attributes(io, EFI_PCI_IO_ATTRIBUTE_OPERATION_ENABLE, EFI_PCI_IO_ATTRIBUTE_MEMORY, 0);
+        io->pci_read(io, EFI_PCI_IO_WIDTH_UINT32, 0x04, 1, &after);
+        out(" -> command 0x");
+        out_hexw(after & 0xffffU, 4);
+        if (st || !(after & 2U)) {
+            out(": memory decode stayed off: not handed to XNU\n");
+            continue;
+        }
+        out(", handed to XNU\n");
+        *bar0 = cpu;
+        *size = bytes;
+    }
+    if (handles) g_bs->free_pool(handles);
+    if (!*bar0) out("[Q8B] G10 Wi-Fi: no MT7925 handed over\n");
 }

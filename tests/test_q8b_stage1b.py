@@ -68,13 +68,17 @@ FB = {qb.FIX_FB_BASE: 0x8C600000, qb.FIX_FB_SIZE: 7680 * 1200, qb.FIX_FB_STRIDE:
 # G10 Ethernet: BAR0, BAR0 size, BAR4, BAR4 size of TC956x function 0, then function 1 (fixup kinds 13..20)
 ETH = (0x40100000, 0x10000, 0x40200000, 0x80000, 0x40300000, 0x10000, 0x40400000, 0x80000)
 
+# G10 Wi-Fi: the MT7925's BAR0 and its size (fixup kinds 22, 23)
+WIFI = (0x420000000, 0x200000)
+
 
 def apply(blob: bytes, fixups: list[tuple[int, int, int, int]]) -> appledt.DeviceTree:
     out = bytearray(blob)
     for kind, width, off, addend in fixups:
         value = {qb.FIX_PHYS: PHYS + addend, qb.FIX_TIMEBASE: TIMEBASE, qb.FIX_NVME_BAR0: NVME_BAR0,
                  qb.FIX_NVME_BAR0_SIZE: NVME_SIZE, qb.FIX_USB_DMA: 1, **FB,
-                 **{13 + i: v for i, v in enumerate(ETH)}}[kind]
+                 **{13 + i: v for i, v in enumerate(ETH)},
+                 qb.FIX_WIFI_BAR0: WIFI[0], qb.FIX_WIFI_BAR0_SIZE: WIFI[1]}[kind]
         out[off:off + width] = value.to_bytes(width, "little")
     return appledt.DeviceTree(bytes(out))
 
@@ -179,6 +183,23 @@ class TestDeviceTree(unittest.TestCase):
         self.assertEqual(seen["usb_gadget"], qb.UsbGadget(0xA800000, 0xA8F8800, 0x860))
         dt = apply(*seen["devicetree"](0, 0x5000, 0, 0))
         self.assertEqual(struct.unpack("<I", dt.get("/device-tree/chosen/malum-usb", "sid"))[0], 0x860)
+
+    def test_dt_has_malum_wifi_node_only_with_the_probe(self) -> None:
+        """Without the node the bundle has no Wi-Fi fixup and the loader leaves the card alone."""
+        node = "/device-tree/chosen/malum-wifi"
+        blob, fixups = build()
+        self.assertFalse({qb.FIX_WIFI_BAR0, qb.FIX_WIFI_BAR0_SIZE} & {k for k, *_ in fixups})
+        self.assertNotIn(node, apply(blob, fixups).nodes)
+        dt = apply(*build(wifi=True))
+        self.assertEqual(dt.get(node, "name"), b"malum-wifi\0")
+        self.assertEqual(struct.unpack("<QQ", dt.get(node, "reg")), WIFI)
+
+    def test_make_bundle_wifi_node_follows_the_boot_arg(self) -> None:
+        import make_bundle
+        for args, want in (("", False), ("-v malum_wifi_probe=0", False), ("malum_wifi_probe=1", True),
+                           ("-v malum_wifi_probe=2", True)):
+            with self.subTest(args):
+                self.assertEqual(make_bundle.wants_wifi(f"serial=3 {args}"), want)
 
     def test_dt_has_malum_fb_node(self) -> None:
         dt = apply(*build())

@@ -107,6 +107,7 @@ int main(int argc, char **argv) {
                MQ8B_FIX_ETH0_BAR0_SIZE, MQ8B_FIX_ETH0_BAR4, MQ8B_FIX_ETH0_BAR4_SIZE);
         printf("fix.eth1_bar0 %d\nfix.eth1_bar0_size %d\nfix.eth1_bar4 %d\nfix.eth1_bar4_size %d\n", MQ8B_FIX_ETH1_BAR0,
                MQ8B_FIX_ETH1_BAR0_SIZE, MQ8B_FIX_ETH1_BAR4, MQ8B_FIX_ETH1_BAR4_SIZE);
+        printf("fix.wifi_bar0 %d\nfix.wifi_bar0_size %d\n", MQ8B_FIX_WIFI_BAR0, MQ8B_FIX_WIFI_BAR0_SIZE);
         return 0;
     }
     if (argc == 3 && !strcmp(argv[1], "gic")) {
@@ -342,7 +343,7 @@ int main(int argc, char **argv) {
             memcpy(dest[i], b + s.file_offset, s.file_size);
         }
         struct mq8b_runtime rt = {num(argv[3]), num(argv[4]), num(argv[5]), num(argv[6]),
-                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10]), 0, 0, 0, 0, {{0}}};
+                                  num(argv[7]), num(argv[8]), num(argv[9]), num(argv[10]), 0, 0, 0, 0, {{0}}, 0, 0};
         if (argc == 13) {
             struct mq8b_nvme n = {.bar0 = num(argv[11]), .bar0_size = num(argv[12])};
             rt.nvme_bar0 = rt.nvme_bar0_size = 0x5a5a5a5a5a5a5a5aULL; /* must be overwritten either way */
@@ -385,6 +386,12 @@ int main(int argc, char **argv) {
         for (uint32_t k = MQ8B_FIX_ETH0_BAR0; k <= MQ8B_FIX_ETH1_BAR4_SIZE; ++k)
             printf("%llx ", (unsigned long long)mq8b_fixup_value(k, &rt));
         printf("\n");
+        return 0;
+    }
+    if (argc == 4 && !strcmp(argv[1], "wifi")) {
+        struct mq8b_runtime rt = {.wifi_bar0 = num(argv[2]), .wifi_bar0_size = num(argv[3])};
+        printf("%llx %llx\n", (unsigned long long)mq8b_fixup_value(MQ8B_FIX_WIFI_BAR0, &rt),
+               (unsigned long long)mq8b_fixup_value(MQ8B_FIX_WIFI_BAR0_SIZE, &rt));
         return 0;
     }
     if (argc == 12 && !strcmp(argv[1], "fb")) {

@@ -67,6 +67,11 @@ def inject_q8b_kext(kernel: bytes, kc_ref: Path, usb_loopback: bool = False, eth
         return kc_out.read_bytes()
 
 
+def wants_wifi(cmdline: str) -> bool:
+    """True if the boot-args ask for the MT7925 probe: then the DT gets /chosen/malum-wifi and the loader the fixups."""
+    return any(a.startswith("malum_wifi_probe=") and a != "malum_wifi_probe=0" for a in cmdline.split())
+
+
 def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: bytes, trustcache: bytes,
                 profile: str, console: str, mem_size: int = qb.DEFAULT_MEM_SIZE, cmdline: str = CMDLINE,
                 random_seed: bytes | None = None, pauth_off: bool = True, watchdog: str | None = None,
@@ -110,7 +115,7 @@ def make_bundle(*, el2_elf: bytes, el2_bin: bytes, kernel: bytes, stock_dt: byte
         return q8b_dt.build_dt(stock_dt, profile, console=console, mem_size=mem_size, tc_offset=tc_offset,
                                tc_size=tc_size, cpus=cpus, rd_offset=rd_offset, rd_size=rd_size,
                                random_seed=random_seed, usb_gadget=gadget, root_matching=root_dev == "system",
-                               gpu_fw=fw)
+                               gpu_fw=fw, wifi=wants_wifi(cmdline))
 
     return qb.build(el2_elf=el2_elf, el2_bin=el2_bin, kernel=bytes(img), entry_offset=ENTRY_OFFSET,
                     console=STUB_CONSOLE[profile], mem_size=mem_size, cmdline=f"{cmdline} cpus={cpus}",

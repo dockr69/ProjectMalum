@@ -18,6 +18,7 @@ inline constexpr uint64_t kWindowSize = 0x40000000;
 inline constexpr Controller kControllers[] = {
     {"pcie2a (M.2)", 0x0019d000, 0x500000000, 0x500000000},
     {"pcie3a (Ethernet)", 0x001a0000, 0x480000000, 0x480000000},
+    {"pcie4 (Wi-Fi)", 0x0016b000, 0x400000000, 0x400000000},
 };
 inline constexpr uint32_t kGdscr = 0x04, kSlaveQ2aCbcr = 0x10, kSlaveCbcr = 0x14, kCfgCbcr = 0x24, kAuxCbcr = 0x28;
 inline constexpr uint32_t kRootPortId = 0x010e17cb;
@@ -48,7 +49,16 @@ constexpr uint64_t config_address(const Controller &c, const PathFunction &f) no
     return c.ecam + ((uint64_t(f.bus) << 20) | (f.dev << 15) | (f.fn << 12));
 }
 
-/* nullptr for an address outside both windows. */
+/* The MT7925 behind pcie4's root port (loader line "G10 PCI 0006:01:00.0"). */
+inline constexpr PathFunction kWifi = {"01:00.0", 1, 0, 0, 0x792514c3};
+
+/* The bus address a BAR must hold for the CPU address the loader handed over: pcie4's memory window is bus
+ * 0x40000000 at CPU 0x410000000, its prefetchable window (from 0x420000000) is the same on both (board DTB). */
+constexpr uint64_t pcie4_bus_address(uint64_t cpu) noexcept {
+    return cpu >= 0x410000000 && cpu < 0x420000000 ? cpu - 0x410000000 + 0x40000000 : cpu;
+}
+
+/* nullptr for an address outside every window. */
 constexpr const Controller *controller_of(uint64_t cpu) noexcept {
     for (const Controller &c : kControllers)
         if (cpu >= c.window && cpu - c.window < kWindowSize) return &c;
