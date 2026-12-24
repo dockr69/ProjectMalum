@@ -32,6 +32,8 @@ grep -q drmMalumBoSize "$M/src/freedreno/vulkan/tu_knl_drm_msm.cc" ||
     patch -s -d "$M" -p1 < "$HERE/0003-turnip-import-iosurfaces.patch"
 grep -q "starting over for each deleted block" "$M/src/freedreno/ir3/ir3_legalize.c" ||
     patch -s -d "$M" -p1 < "$HERE/0004-ir3-jumps-in-one-pass.patch"
+grep -q "What is never a number" "$M/src/compiler/nir/nir_search_helpers.h" ||
+    patch -s -d "$M" -p1 < "$REPO/malum-metal/mesa/patches/nan-clamp.patch"
 if [ ! -f "$B/build.ninja" ]; then
     PKG_CONFIG_PATH="$TURNIP/prefix/lib/pkgconfig" "$MESON" setup "$B" "$M" -Dbuildtype=release \
         -Dvulkan-drivers=freedreno -Dfreedreno-kmds=msm -Dgallium-drivers= -Dplatforms= -Dglx=disabled \
