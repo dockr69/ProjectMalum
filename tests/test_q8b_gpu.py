@@ -129,7 +129,7 @@ class TestA690Service(unittest.TestCase):
                             "-o", exe], check=True)
             r = subprocess.run([exe], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 11, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 12, r.stdout)
 
     def test_freestanding(self) -> None:
         cxx = shutil.which("clang++")
@@ -474,10 +474,11 @@ class TestLibdrmMalum(unittest.TestCase):
                            check=True)
             subprocess.run([cxx, "-std=c++20", *flags, "-I", KEXT, "-I", TESTS, "-I", self.VK,
                             TESTS / "libdrm_malum_driver.cpp", TESTS / "turnip_fake_backend.cpp", t / "a.o", t / "b.o",
+                            "-framework", "IOSurface", "-framework", "CoreFoundation",
                             *(KEXT / s for s in TestA690UserClient.SOURCES), "-o", t / "x"], check=True)
             r = subprocess.run([t / "x"], capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(r.stdout.count("PASS "), 4, r.stdout)
+        self.assertEqual(r.stdout.count("PASS "), 6, r.stdout)
 
     def test_turnip_smoke(self) -> None:
         out = TURNIP_WORK / "out-fake"

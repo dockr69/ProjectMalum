@@ -1,7 +1,7 @@
 #!/bin/bash
 # Builds Turnip (Mesa's Vulkan driver for Adreno) for macOS on the Malum A690 accelerator:
 #   libdrm.dylib            the libdrm subset (malum-vk/libdrm_malum.c) over IOKit, or over the host fakes (--fake)
-#   libvulkan_freedreno.dylib  Turnip from the Mesa pin with patches 0001, 0003 and 0004
+#   libvulkan_freedreno.dylib  Turnip from the Mesa pin with patches 0001, 0003, 0004 and 0005
 #   malum_icd.json, turnip_smoke, turnip_surface   ICD manifest, the smoke test and the IOSurface test (load the ICD directly, no Vulkan loader needed)
 #
 # Usage: build_turnip_macos.sh [--fake]     (--fake: host build against the fake CP, then runs both tests)
@@ -61,6 +61,7 @@ grep -q drmMalumBoSize "$MESA/src/freedreno/vulkan/tu_knl_drm_msm.cc" ||
     patch -s -d "$MESA" -p1 < "$HERE/0003-turnip-import-iosurfaces.patch"
 grep -q "starting over for each deleted block" "$MESA/src/freedreno/ir3/ir3_legalize.c" ||
     patch -s -d "$MESA" -p1 < "$HERE/0004-ir3-jumps-in-one-pass.patch"
+    patch -s -d "$MESA" -p1 < "$HERE/0005-turnip-no-sync-payload-copy.patch"
 BUILD="$WORK/build"
 if [ ! -f "$BUILD/build.ninja" ]; then
     PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" "$MESON" setup "$BUILD" "$MESA" -Dbuildtype=release \
@@ -88,7 +89,8 @@ if [ $FAKE = 1 ]; then
     clang++ -std=c++20 -arch arm64 -O1 -Wall -Wextra -Werror -dynamiclib -install_name @rpath/libdrm.dylib \
         -I "$K" -I "$REPO/tests" -I "$VK" "$REPO/tests/turnip_fake_backend.cpp" "$WORK/libdrm_malum.o" \
         "$WORK/malum_msm.o" "$K/gpu_a690_uc.cpp" "$K/gpu_a690_service.cpp" "$K/gpu_a690_queue.cpp" \
-        "$K/gpu_a690_vm.cpp" "$K/gpu_smmu.cpp" "$K/gpu_ring.cpp" -o "$OUT/libdrm.dylib"
+        "$K/gpu_a690_vm.cpp" "$K/gpu_smmu.cpp" "$K/gpu_ring.cpp" -framework IOSurface -framework CoreFoundation \
+        -o "$OUT/libdrm.dylib"
 else
     cp "$PREFIX/lib/libdrm.dylib" "$OUT/"
 fi

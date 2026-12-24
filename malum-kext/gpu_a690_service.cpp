@@ -55,7 +55,7 @@ void Service::destroy(Client &c) noexcept {
     c.gen = gen;
 }
 
-int Service::open(uint32_t &client) noexcept {
+int Service::open(uint32_t &client, uint64_t owner) noexcept {
     reap();
     uint32_t idx = kMaxClients;
     for (uint32_t i = 0; i < kMaxClients; ++i)
@@ -63,7 +63,9 @@ int Service::open(uint32_t &client) noexcept {
             idx = i;
             break;
         }
-    if (idx == kMaxClients) return kNoSpc;
+    uint32_t held = 0; /* zombies count: their slots and tables are not free yet */
+    for (const Client &o : clients_) held += owner && o.owner == owner && (o.live || o.zombie);
+    if (idx == kMaxClients || held >= kMaxClientsPerProcess) return kNoSpc;
     void *mem = obj_.alloc(obj_.ctx, sizeof(a690vm::Vm));
     if (!mem) return kNoMem;
     auto *vm = new (mem) a690vm::Vm();
@@ -74,7 +76,7 @@ int Service::open(uint32_t &client) noexcept {
     }
     Client &c = clients_[idx];
     const uint16_t gen = static_cast<uint16_t>(c.gen + 1 == 0x10000 ? 1 : c.gen + 1);
-    c = Client{vm, 0, 0, false, false, gen, true, false, false};
+    c = Client{vm, 0, 0, false, false, gen, true, false, false, owner};
     client = make_id(idx, gen);
     return kOk;
 }

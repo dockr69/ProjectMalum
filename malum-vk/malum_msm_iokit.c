@@ -3,7 +3,9 @@
 #include "libdrm_malum.h"
 
 #include <IOKit/IOKitLib.h>
+#include <errno.h>
 #include <mach/mach.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
 #include <unistd.h>
@@ -48,7 +50,10 @@ static const struct malum_conn_ops kIoOps = {io_call, io_map, io_unmap, io_now_n
 struct malum_msm *malum_msm_open_iokit(void) {
     io_service_t svc =
         IOServiceGetMatchingService(kIOMainPortDefault, IOServiceNameMatching("MalumA690Accelerator"));
-    if (!svc) return NULL;
+    if (!svc) {
+        errno = ENODEV;
+        return NULL;
+    }
     struct iokit_ctx *c = calloc(1, sizeof *c);
     if (!c) {
         IOObjectRelease(svc);
@@ -63,12 +68,22 @@ struct malum_msm *malum_msm_open_iokit(void) {
         kr = IOServiceOpen(accel, mach_task_self(), 0x41363930u /* 'A690' */, &c->conn);
         IOObjectRelease(accel);
     }
-    if (kr != KERN_SUCCESS) kr = IOServiceOpen(svc, mach_task_self(), 0, &c->conn);
+    /* a full or a stopped GPU answers the same on both ways: keep that answer */
+    if (kr != KERN_SUCCESS && kr != kIOReturnNoResources && kr != kIOReturnIOError)
+        kr = IOServiceOpen(svc, mach_task_self(), 0, &c->conn);
     IOObjectRelease(svc);
     struct malum_msm *d = kr == KERN_SUCCESS ? malum_msm_create(&kIoOps, c) : NULL;
     if (!d) {
         if (kr == KERN_SUCCESS) IOServiceClose(c->conn);
         free(c);
+        int why = ENOMEM;
+        const char *text = "no memory";
+        if (kr == kIOReturnNoResources) why = ENOSPC, text = "no free client slot, system-wide or for this process";
+        else if (kr == kIOReturnIOError) why = EIO, text = "the GPU is stopped, or this process hung it before";
+        else if (kr == kIOReturnNotPrivileged) why = EPERM, text = "only root may open it (boot-arg malum_gpu_root)";
+        else if (kr != KERN_SUCCESS && kr != kIOReturnNoMemory) why = ENODEV, text = "the kernel refused";
+        fprintf(stderr, "malum: cannot open the GPU: %s (IOReturn 0x%x)\n", text, (unsigned)kr);
+        errno = why;
     }
     return d;
 }
