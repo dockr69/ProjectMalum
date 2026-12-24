@@ -34,6 +34,7 @@ enum class Err : uint8_t {
     kNoCapability,
     kMcuRefused,      /* the MCU answered a command with an error status */
     kBadClc,          /* the CLC tables of the RAM code file do not hold together */
+    kNoBuffer,        /* every transmit buffer is still with the card */
 };
 const char *err_name(Err e) noexcept;
 

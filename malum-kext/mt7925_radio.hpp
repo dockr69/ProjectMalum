@@ -54,7 +54,14 @@ Err set_domain(Dev &dev, uint32_t bands) noexcept;
 struct ScanStats {
     uint32_t frames, beacons, other;
 };
+/* The network a join looks for: the strongest joinable access point with this name. */
+struct ScanTarget {
+    uint8_t ssid[32];
+    uint8_t ssid_len;
+    bool found;
+    wlan::Bss best;
+};
 /* A passive scan of one band: nothing is transmitted. Ends with the card's "scan done" or a timeout. */
-Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats) noexcept;
+Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats, ScanTarget *target = nullptr) noexcept;
 
 } // namespace malum::mt7925

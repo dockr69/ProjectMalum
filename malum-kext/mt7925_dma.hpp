@@ -19,6 +19,9 @@ inline constexpr uint32_t kDescBytes = 16, kRingSpacing = 0x400;
 inline constexpr uint32_t kWmBufBytes = 0x800, kFwdlBufBytes = 0x1000, kRxBufBytes = 0x800;
 inline constexpr uint32_t kWmBufs = 0x4000, kFwdlBufs = 0x10000, kRxMcuBufs = 0x20000, kRxDataBufs = 0x30000;
 inline constexpr uint32_t kPoolBytes = 0x40000; /* q8b_layout.h MQ8B_WIFI_DMA_BYTES */
+/* The data ring holds only descriptors of frames; the frames wait in the download ring's buffers, which are idle
+ * once the firmware runs, until the card says it is done with them. */
+inline constexpr uint32_t kTxdBufs = 0xc000, kTxdBufBytes = 0x100, kTxFrames = 32, kTxFrameBytes = 0x800;
 
 /* WFDMA0 and friends, as BAR0 offsets */
 inline constexpr uint32_t kWfsysReset = 0x7c000140u, kWfsysResetB = 1u << 0, kWfsysInitDone = 1u << 4;

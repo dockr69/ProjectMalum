@@ -111,7 +111,7 @@ Err dma_start(Dev &dev) noexcept {
     wr(io, kTxExtCtrl + 0x3c, 0x500u << 16 | 4u);
     wr(io, kTxExtCtrl + 0x40, 0x540u << 16 | 4u);
 
-    if (!setup_ring(dev, dev.data_tx, kTxRingBase, kTxqBand0, 0, kTxEntries, kWmBufs, kWmBufBytes, false) ||
+    if (!setup_ring(dev, dev.data_tx, kTxRingBase, kTxqBand0, 0, kTxEntries, kTxdBufs, kTxdBufBytes, false) ||
         !setup_ring(dev, dev.wm, kTxRingBase, kTxqMcuWm, 1, kTxEntries, kWmBufs, kWmBufBytes, false) ||
         !setup_ring(dev, dev.fwdl, kTxRingBase, kTxqFwdl, 2, kTxEntries, kFwdlBufs, kFwdlBufBytes, false) ||
         !setup_ring(dev, dev.rx_mcu, kRxRingBase, kRxqMcu, 3, kRxEntries, kRxMcuBufs, kRxBufBytes, true) ||

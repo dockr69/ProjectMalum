@@ -28,6 +28,7 @@ bool parse_rsn(const uint8_t *body, uint32_t len, Rsn &rsn) noexcept;
 enum class Security : uint8_t { kOpen, kWep, kWpa, kWpa2Psk, kWpa3Sae, kWpa2Wpa3, k8021x, kOwe, kOther };
 const char *security_name(Security s) noexcept;
 
+inline constexpr uint32_t kRsnMax = 64;
 struct Bss {
     uint8_t bssid[6];
     uint8_t ssid[32];
@@ -38,9 +39,37 @@ struct Bss {
     uint16_t capability, interval;
     Security security;
     Rsn rsn;
+    uint8_t rsn_element[kRsnMax]; /* as sent: the handshake compares it (a longer one is not kept) */
+    uint8_t rsn_len;
 };
 /* A beacon or probe response, from the frame control field on. */
 bool parse_beacon(const uint8_t *frame, uint32_t len, Bss &bss) noexcept;
+
+/* The RSN element of our association request: CCMP, pre-shared key, no management frame protection. */
+inline constexpr uint32_t kRsnElement = 22;
+void build_rsn(uint8_t out[kRsnElement]) noexcept;
+/* Whether this driver can join: WPA2-PSK (or the WPA2 half of a mixed network) with CCMP for both ciphers and
+ * no required management frame protection. WPA3-SAE comes later: it needs more authentication frames and MFP. */
+bool joinable(const Bss &bss) noexcept;
+
+/* Management frames of the join, from the frame control on; `out` needs kMgmtMax bytes; returns the length. */
+inline constexpr uint32_t kMgmtMax = 160;
+uint32_t build_auth(uint8_t *out, const uint8_t own[6], const uint8_t bssid[6]) noexcept;
+uint32_t build_assoc(uint8_t *out, const uint8_t own[6], const Bss &bss) noexcept;
+uint32_t build_deauth(uint8_t *out, const uint8_t own[6], const uint8_t bssid[6], uint16_t reason) noexcept;
+
+enum class Mgmt : uint8_t { kNone, kAuth, kAssoc, kDeauth, kDisassoc };
+struct MgmtInfo {
+    Mgmt kind;
+    uint16_t status, aid, reason, algorithm, sequence;
+};
+/* What a frame from our access point to us (or to all) says; kNone for everything else. */
+MgmtInfo parse_mgmt(const uint8_t *frame, uint32_t len, const uint8_t own[6], const uint8_t bssid[6]) noexcept;
+
+inline constexpr uint32_t kEthHeader = 14, kEthMax = 1514;
+inline constexpr uint16_t kEtherEapol = 0x888e;
+/* A data frame from the access point as an Ethernet frame; 0 if it is none, not ours, or does not fit. */
+uint32_t to_ethernet(const uint8_t *frame, uint32_t len, const uint8_t bssid[6], uint8_t *out, uint32_t cap) noexcept;
 
 /* The element `id` in `ies`, null if absent; `len` its body's length. */
 const uint8_t *find_element(const uint8_t *ies, uint32_t size, uint8_t id, uint32_t &len) noexcept;

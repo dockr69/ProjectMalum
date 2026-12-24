@@ -124,6 +124,10 @@ bool parse_beacon(const uint8_t *frame, uint32_t len, Bss &bss) noexcept {
         const uint32_t id = ies[at], bytes = ies[at + 1];
         if (bytes > size - at - 2) break;
         const uint8_t *body = ies + at + 2;
+        if (id == kIeRsn && !bss.rsn_len && bytes + 2 <= kRsnMax) {
+            copy(bss.rsn_element, ies + at, bytes + 2);
+            bss.rsn_len = static_cast<uint8_t>(bytes + 2);
+        }
         if (id == kIeRsn && !bss.rsn.present && !parse_rsn(body, bytes, bss.rsn)) bad_rsn = true;
         if (id == kIeVendor && bytes >= 4 && body[0] == 0x00 && body[1] == 0x50 && body[2] == 0xf2 && body[3] == 1)
             wpa1 = true;
@@ -138,6 +142,126 @@ bool parse_beacon(const uint8_t *frame, uint32_t len, Bss &bss) noexcept {
     bss.security = bad_rsn && !bss.rsn.present ? Security::kOther : classify(bss, wpa1);
     if (bad_rsn) bss.rsn = {};
     return true;
+}
+
+void build_rsn(uint8_t out[kRsnElement]) noexcept {
+    static constexpr uint8_t kElement[kRsnElement] = {
+        48,   20,   1,    0,    /* RSN version 1 */
+        0x00, 0x0f, 0xac, 4,    /* group CCMP */
+        1,    0,    0x00, 0x0f, 0xac, 4, /* pairwise CCMP */
+        1,    0,    0x00, 0x0f, 0xac, 2, /* pre-shared key */
+        0,    0};
+    copy(out, kElement, kRsnElement);
+}
+
+bool joinable(const Bss &b) noexcept {
+    return (b.security == Security::kWpa2Psk || b.security == Security::kWpa2Wpa3) && (b.rsn.akm & kAkmPsk) &&
+           b.rsn.group == kCipherCcmp && (b.rsn.pairwise & (1u << kCipherCcmp)) &&
+           !(b.rsn.capabilities & kMfpRequired);
+}
+
+namespace {
+
+void put16(uint8_t *p, uint32_t v) noexcept {
+    p[0] = static_cast<uint8_t>(v);
+    p[1] = static_cast<uint8_t>(v >> 8);
+}
+uint32_t header(uint8_t *out, uint8_t fc, const uint8_t own[6], const uint8_t bssid[6]) noexcept {
+    for (uint32_t i = 0; i < kMacHeader; ++i)
+        out[i] = 0;
+    out[0] = fc;
+    copy(out + 4, bssid, 6);
+    copy(out + 10, own, 6);
+    copy(out + 16, bssid, 6);
+    return kMacHeader;
+}
+bool same(const uint8_t *a, const uint8_t *b) noexcept {
+    for (int i = 0; i < 6; ++i)
+        if (a[i] != b[i]) return false;
+    return true;
+}
+
+} // namespace
+
+uint32_t build_auth(uint8_t *out, const uint8_t own[6], const uint8_t bssid[6]) noexcept {
+    uint32_t at = header(out, 0xb0, own, bssid);
+    put16(out + at, 0), put16(out + at + 2, 1), put16(out + at + 4, 0); /* open system, first of two */
+    return at + 6;
+}
+
+uint32_t build_assoc(uint8_t *out, const uint8_t own[6], const Bss &b) noexcept {
+    /* no HT, VHT or HE elements: a legacy station, so no aggregation and no block-ack sessions to keep */
+    static constexpr uint8_t k2g[] = {0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24};
+    static constexpr uint8_t k2gMore[] = {0x30, 0x48, 0x60, 0x6c};
+    static constexpr uint8_t k5g[] = {0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c};
+    uint32_t at = header(out, 0x00, own, b.bssid);
+    put16(out + at, b.band == kBand2g ? 0x0431 : 0x0011), put16(out + at + 2, 10); /* capability, listen interval */
+    at += 4;
+    out[at++] = 0, out[at++] = b.ssid_len;
+    copy(out + at, b.ssid, b.ssid_len);
+    at += b.ssid_len;
+    out[at++] = 1, out[at++] = 8;
+    copy(out + at, b.band == kBand2g ? k2g : k5g, 8);
+    at += 8;
+    if (b.band == kBand2g) {
+        out[at++] = 50, out[at++] = sizeof(k2gMore);
+        copy(out + at, k2gMore, sizeof(k2gMore));
+        at += sizeof(k2gMore);
+    }
+    build_rsn(out + at);
+    return at + kRsnElement;
+}
+
+uint32_t build_deauth(uint8_t *out, const uint8_t own[6], const uint8_t bssid[6], uint16_t reason) noexcept {
+    uint32_t at = header(out, 0xc0, own, bssid);
+    put16(out + at, reason);
+    return at + 2;
+}
+
+MgmtInfo parse_mgmt(const uint8_t *frame, uint32_t len, const uint8_t own[6], const uint8_t bssid[6]) noexcept {
+    MgmtInfo m{};
+    if (len < kMacHeader + 2 || (frame[1] & 0x40)) return m; /* protected frames are the card's business */
+    static constexpr uint8_t kAll[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    const bool to_us = same(frame + 4, own), to_all = same(frame + 4, kAll);
+    if (!same(frame + 10, bssid) || !(to_us || to_all)) return m;
+    const uint8_t *body = frame + kMacHeader;
+    const uint32_t n = len - kMacHeader;
+    if (frame[0] == 0xb0 && to_us && n >= 6) {
+        m.kind = Mgmt::kAuth;
+        m.algorithm = static_cast<uint16_t>(le16(body));
+        m.sequence = static_cast<uint16_t>(le16(body + 2));
+        m.status = static_cast<uint16_t>(le16(body + 4));
+    } else if (frame[0] == 0x10 && to_us && n >= 6) {
+        m.kind = Mgmt::kAssoc;
+        m.status = static_cast<uint16_t>(le16(body + 2));
+        m.aid = static_cast<uint16_t>(le16(body + 4) & 0x3fffu);
+    } else if (frame[0] == 0xc0 || frame[0] == 0xa0) {
+        m.kind = frame[0] == 0xc0 ? Mgmt::kDeauth : Mgmt::kDisassoc;
+        m.reason = static_cast<uint16_t>(le16(body));
+    }
+    return m;
+}
+
+uint32_t to_ethernet(const uint8_t *frame, uint32_t len, const uint8_t bssid[6], uint8_t *out, uint32_t cap) noexcept {
+    static constexpr uint8_t kSnap[6] = {0xaa, 0xaa, 0x03, 0x00, 0x00, 0x00};
+    if (len < kMacHeader || (frame[0] & 0x0c) != 0x08 || (frame[0] & 0x40)) return 0; /* data with a body */
+    if ((frame[1] & 0x03) != 0x02 || (frame[1] & 0x04) || (frame[22] & 0x0f) || !same(frame + 10, bssid))
+        return 0; /* from the access point, whole */
+    uint32_t at = kMacHeader;
+    if (frame[0] & 0x80) { /* QoS control; an A-MSDU is not expected without aggregation */
+        if (len - at < 2 || (frame[at] & 0x80)) return 0;
+        at += 2;
+        if (frame[1] & 0x80) at += 4; /* HT control */
+    }
+    if (frame[1] & 0x40) at += 8; /* a CCMP header the card left in */
+    if (len < at || len - at < 8 || !same(frame + at, kSnap)) return 0;
+    const uint32_t body = len - at - 8;
+    if (cap < kEthHeader || body > cap - kEthHeader) return 0;
+    copy(out, frame + 4, 6);       /* to */
+    copy(out + 6, frame + 16, 6);  /* from */
+    copy(out + 12, frame + at + 6, 2);
+    copy(out + kEthHeader, frame + at + 8, body);
+    return kEthHeader + body;
 }
 
 void scan_add(ScanTable &t, const Bss &bss) noexcept {

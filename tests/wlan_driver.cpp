@@ -101,6 +101,61 @@ void descriptor() {
     CHECK(!mt7925::parse_rx(v.data(), static_cast<uint32_t>(v.size()) - 1, r)); /* shorter than its own length */
 }
 
+void join_frames() {
+    const uint8_t own[6] = {2, 0, 0, 0, 0, 1}, ap[6] = {2, 0x11, 0x22, 0x33, 0x44, 1};
+    wlan::Bss b = parse(beacon(1, "net", 6, true, element(48, rsn_body({2, 8}, wlan::kMfpCapable))));
+    b.band = 1;
+    CHECK(wlan::joinable(b));
+    CHECK(!wlan::joinable(parse(beacon(1, "net", 6, true, element(48, rsn_body({8}))))));
+    CHECK(!wlan::joinable(parse(beacon(1, "net", 6, true, element(48, rsn_body({2}, wlan::kMfpRequired))))));
+    CHECK(!wlan::joinable(parse(beacon(1, "net", 6, true, element(48, rsn_body({2}, 0, 2))))));
+    uint8_t f[wlan::kMgmtMax];
+    uint32_t n = wlan::build_auth(f, own, ap);
+    CHECK(n == 30 && f[0] == 0xb0 && !memcmp(f + 4, ap, 6) && !memcmp(f + 10, own, 6) && f[26] == 1);
+    n = wlan::build_assoc(f, own, b);
+    uint32_t len = 0;
+    const uint8_t *rsn = wlan::find_element(f + 28, n - 28, 48, len);
+    CHECK(n <= wlan::kMgmtMax && f[0] == 0 && rsn && len == 20);
+    wlan::Rsn r{};
+    CHECK(wlan::parse_rsn(rsn, len, r) && r.akm == wlan::kAkmPsk && r.group == 4 && r.pairwise == 16);
+    b.ssid_len = 32;
+    CHECK(wlan::build_assoc(f, own, b) <= wlan::kMgmtMax);
+
+    Bytes m = {0xb0, 0, 0, 0};
+    m.insert(m.end(), own, own + 6), m.insert(m.end(), ap, ap + 6), m.insert(m.end(), ap, ap + 6);
+    m.insert(m.end(), {0, 0, 0, 0, 2, 0, 0, 0});
+    wlan::MgmtInfo i = wlan::parse_mgmt(m.data(), static_cast<uint32_t>(m.size()), own, ap);
+    CHECK(i.kind == wlan::Mgmt::kAuth && i.sequence == 2 && i.status == 0);
+    CHECK(wlan::parse_mgmt(m.data(), 29, own, ap).kind == wlan::Mgmt::kNone);
+    CHECK(wlan::parse_mgmt(m.data(), 30, ap, own).kind == wlan::Mgmt::kNone); /* somebody else's */
+    m[0] = 0x10;
+    m.resize(24), m.insert(m.end(), {0x11, 0, 0, 0, 0x05, 0xc0});
+    i = wlan::parse_mgmt(m.data(), 30, own, ap);
+    CHECK(i.kind == wlan::Mgmt::kAssoc && i.aid == 5 && i.status == 0);
+    n = wlan::build_deauth(f, ap, own, 7); /* from the access point: its own address first */
+    memcpy(f + 4, own, 6), memcpy(f + 10, ap, 6);
+    i = wlan::parse_mgmt(f, n, own, ap);
+    CHECK(i.kind == wlan::Mgmt::kDeauth && i.reason == 7);
+}
+
+void ethernet() {
+    const uint8_t ap[6] = {2, 0x11, 0x22, 0x33, 0x44, 1};
+    for (const bool qos : {false, true}) {
+        Bytes f = {static_cast<uint8_t>(qos ? 0x88 : 0x08), 0x02, 0, 0, 2, 0, 0, 0, 0, 1};
+        f.insert(f.end(), ap, ap + 6);
+        f.insert(f.end(), {2, 9, 9, 9, 9, 9, 0x10, 0});
+        if (qos) f.insert(f.end(), {0, 0});
+        f.insert(f.end(), {0xaa, 0xaa, 3, 0, 0, 0, 0x88, 0x8e, 1, 2, 3});
+        uint8_t out[32];
+        const uint32_t n = wlan::to_ethernet(f.data(), static_cast<uint32_t>(f.size()), ap, out, sizeof(out));
+        CHECK(n == 17 && out[5] == 1 && out[6] == 2 && out[11] == 9 && out[12] == 0x88 && out[13] == 0x8e);
+        CHECK(out[16] == 3 && !wlan::to_ethernet(f.data(), static_cast<uint32_t>(f.size()), ap, out, 16));
+        CHECK(!wlan::to_ethernet(f.data(), 30, ap, out, sizeof(out)));
+        f[1] = 0x01; /* towards the access point */
+        CHECK(!wlan::to_ethernet(f.data(), static_cast<uint32_t>(f.size()), ap, out, sizeof(out)));
+    }
+}
+
 /* Mutated and random input; ASan sees any read past the end of the exactly sized copy. */
 void fuzz() {
     uint64_t x = 0x9e3779b97f4a7c15ull;
@@ -127,6 +182,10 @@ void fuzz() {
         mt7925::RxFrame rx{};
         (void)wlan::parse_beacon(p, n, b);
         (void)wlan::parse_rsn(p, n, r);
+        const uint8_t own[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, ap[6] = {2, 0x11, 0x22, 0x33, 0x44, 1};
+        uint8_t eth[128];
+        (void)wlan::parse_mgmt(p, n, own, ap);
+        (void)wlan::to_ethernet(p, n, ap, eth, sizeof(eth));
         if (mt7925::parse_rx(p, n, rx)) {
             CHECK(rx.data >= p && rx.data + rx.len <= p + n);
             (void)wlan::parse_beacon(rx.data, rx.len, b);
@@ -141,6 +200,8 @@ int main(int argc, char **argv) {
     const std::string s = argc > 1 ? argv[1] : "";
     if (s == "beacons") beacons();
     else if (s == "table") table();
+    else if (s == "join") join_frames();
+    else if (s == "ethernet") ethernet();
     else if (s == "descriptor") descriptor();
     else if (s == "fuzz") fuzz();
     else return 2;

@@ -124,7 +124,8 @@ Err send_clc(Dev &dev, const uint8_t *record, uint32_t record_len, uint32_t &sen
 }
 
 /* What a scan makes of one received buffer. */
-void take_frame(const uint8_t *buf, uint32_t len, uint8_t band, wlan::ScanTable &table, ScanStats &stats) noexcept {
+void take_frame(const uint8_t *buf, uint32_t len, uint8_t band, wlan::ScanTable &table, ScanStats &stats,
+                ScanTarget *target) noexcept {
     RxFrame rx;
     if (!parse_rx(buf, len, rx) || rx.header_translated || rx.fcs_error) return;
     ++stats.frames;
@@ -138,16 +139,21 @@ void take_frame(const uint8_t *buf, uint32_t len, uint8_t band, wlan::ScanTable 
     if (rx.band != band || !bss.channel) bss.channel = rx.channel;
     bss.signal = rx.has_signal ? rx.signal : -127;
     wlan::scan_add(table, bss);
+    if (!target || bss.ssid_len != target->ssid_len || !wlan::joinable(bss) || bss.band == wlan::kBand6g) return;
+    for (uint32_t i = 0; i < bss.ssid_len; ++i)
+        if (bss.ssid[i] != target->ssid[i]) return;
+    if (!target->found || bss.signal > target->best.signal) target->best = bss;
+    target->found = true;
 }
 
-bool drain_data(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats) noexcept {
+bool drain_data(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats, ScanTarget *target) noexcept {
     bool any = false;
     uint32_t len = 0;
     /* at most one ring's worth per turn: a busy channel must not keep the deadline from counting */
     for (uint32_t i = 0; i < kRxEntries && ring_receive(dev, dev.rx_data, g_frame, sizeof(g_frame), len, 0) == Err::kOk;
          ++i) {
         any = true;
-        take_frame(g_frame, len < sizeof(g_frame) ? len : sizeof(g_frame), band, table, stats);
+        take_frame(g_frame, len < sizeof(g_frame) ? len : sizeof(g_frame), band, table, stats, target);
     }
     return any;
 }
@@ -303,7 +309,7 @@ Err set_domain(Dev &dev, uint32_t bands) noexcept {
     return uni(dev, kUniSetDomain, g_cmd, len);
 }
 
-Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats) noexcept {
+Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats, ScanTarget *target) noexcept {
     Channel ch[kMaxBandChannels];
     const uint32_t n = band_channels(band, ch);
     if (!n) return Err::kTooLong;
@@ -333,11 +339,11 @@ Err scan(Dev &dev, uint8_t band, wlan::ScanTable &table, ScanStats &stats) noexc
     if (e != Err::kOk) return e;
 
     for (uint32_t waited = 0; waited < kScanTimeoutUs;) {
-        const bool frames = drain_data(dev, band, table, stats);
+        const bool frames = drain_data(dev, band, table, stats, target);
         uint32_t len = 0;
         if (ring_receive(dev, dev.rx_mcu, g_answer, sizeof(g_answer), len, 0) == Err::kOk) {
             if (len >= kEventHeader && g_answer[kEventEid] == kEventScanDone) {
-                (void)drain_data(dev, band, table, stats);
+                (void)drain_data(dev, band, table, stats, target);
                 return Err::kOk;
             }
         }

@@ -129,6 +129,7 @@ const char *err_name(Err e) noexcept {
     case Err::kNoCapability: return "no capability data";
     case Err::kMcuRefused: return "the MCU refused the command";
     case Err::kBadClc: return "bad CLC table";
+    case Err::kNoBuffer: return "no free transmit buffer";
     }
     return "unknown";
 }
