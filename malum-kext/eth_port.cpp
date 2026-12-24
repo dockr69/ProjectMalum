@@ -86,7 +86,11 @@ void Port::poll() noexcept {
     fam_.unlock(fam_.ctx, port_);
     /* every tick while stalled: a signal before the family armed its wakeup would otherwise be lost */
     if (stalled_ && room) fam_.signal(fam_.ctx, port_);
-    if (hw_.rx(hw_.ctx, port_, deliver, this, kRxBudget)) fam_.flush(fam_.ctx, port_);
+    for (uint32_t i = 0; i < kRxRounds; ++i) {
+        const uint32_t got = hw_.rx(hw_.ctx, port_, deliver, this, kRxBudget);
+        if (got) fam_.flush(fam_.ctx, port_);
+        if (got < kRxBudget) break;
+    }
     if (++ticks_ < kLinkPollTicks) return;
     ticks_ = 0;
     const Link l = hw_.link(hw_.ctx, port_);

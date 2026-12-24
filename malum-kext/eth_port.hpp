@@ -7,6 +7,7 @@
 namespace malum::eth {
 
 inline constexpr uint32_t kRxBudget = 64, kLinkPollTicks = 500;
+inline constexpr uint32_t kRxRounds = 8; /* batches of kRxBudget frames one poll takes at most */
 inline constexpr int kOutputDone = 0, kOutputNoResources = 1;
 
 class Port {
