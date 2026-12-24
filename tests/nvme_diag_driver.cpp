@@ -63,7 +63,31 @@ auto log_line = [](const char *fmt, auto... args) {
     std::snprintf(line, sizeof(line), fmt, args...);
     g_lines.emplace_back(line);
 };
-auto cached = [](const Region &r) { return static_cast<const void *>(r.cached); };
+/* The cached mapping: every use of it, and every clean+invalidate, in order. A line read through it stays in
+ * the cache, where the drive's coherent DMA would find it later: each one has to be dropped again. */
+std::vector<std::string> g_alias;
+const Region *g_rings[3];
+std::string name(const Region &r) {
+    return &r == g_rings[0] ? "sq" : &r == g_rings[1] ? "cq" : "prp";
+}
+auto cached = [](const Region &r) {
+    g_alias.push_back("read " + name(r));
+    return static_cast<const void *>(r.cached);
+};
+auto drop = [](const Region &r) { g_alias.push_back("drop " + name(r)); };
+
+/* Every read through the cached mapping comes before the drop of its region, and all three are dropped. */
+bool all_dropped() {
+    bool sq = false, cq = false, prp = false;
+    for (const auto &e : g_alias) {
+        bool &dropped = e.ends_with("sq") ? sq : e.ends_with("cq") ? cq : prp;
+        if (e.starts_with("drop"))
+            dropped = true;
+        else if (dropped)
+            return false;
+    }
+    return sq && cq && prp;
+}
 
 bool logged(size_t i, const char *text) {
     const bool found = i < g_lines.size() && g_lines[i].find(text) != std::string::npos;
@@ -118,34 +142,53 @@ int main() {
         g_cq[2].status = 1u; /* arrives in the millisecond after the timeout */
         g_cq[2].cid = 9u;
     };
-    diag::timeout<Cqe>(d, q, read, 5000u, 1u, cached, log_line, delay);
-    CHECK(g_slept == 1000u && g_lines.size() == 3u);
+    g_rings[0] = &q.sq_dma;
+    g_rings[1] = &q.cq_dma;
+    g_rings[2] = &d.prp_list_dma;
+    /* While the controller runs, only the uncached mapping is read: timeout() and answer() get no other. */
+    diag::timeout<Cqe>(d, q, read, 5000u, 1u, log_line, delay);
+    CHECK(g_slept == 1000u && g_lines.size() == 2u);
     CHECK(logged(0, "timeout q1 opc 0x02 cid 9 lba 4294967312 n 32 after 5000 ms: CSTS 0x1 sqt 0 cqh 2 ph 1"));
-    CHECK(logged(1, "cqe st 0x0000 cid 0, 1 ms later st 0x0001 cid 9, cached st 0x0000 cid 0"));
-    CHECK(logged(2, "cached mapping: sqe same, prp list same"));
+    CHECK(logged(1, "cqe st 0x0000 cid 0, 1 ms later st 0x0001 cid 9"));
 
     g_lines.clear();
     g_cq_cached[2] = {0u, 9u, 1u};
-    diag::after_reset<Cqe>(d, q, cached, log_line);
-    CHECK(g_lines.size() == 1u && logged(0, "after CC.EN=0: cqe posted (st 0x0001 cid 9), cached st 0x0001 cid 9"));
+    diag::after_reset<Cqe, Sqe>(d, q, true, cached, drop, log_line);
+    CHECK(g_lines.size() == 2u && logged(0, "after CC.EN=0: cqe posted (st 0x0001 cid 9), cached st 0x0001 cid 9"));
+    CHECK(logged(1, "cached mapping: sqe same, prp list same"));
+    CHECK(all_dropped());
 
-    /* Another command's answer, and a ring that reads differently through the two mappings. */
+    /* A ring that reads differently through the two mappings. */
     g_lines.clear();
+    g_alias.clear();
     g_sq_cached[3].cid = 5u;
     g_prp_cached[1] = 1u; /* beyond what the command uses: 4 pages take 3 entries */
     g_prp_cached[2] = 1u;
-    diag::answer(d, q, read, 5u, 0u, 1u, cached, log_line);
-    CHECK(g_lines.size() == 2u);
-    CHECK(logged(0, "answer q1 opc 0x02 cid 9 lba 4294967312 n 32: got cid 5 status 0x0 CSTS 0x1"));
-    CHECK(logged(1, "cached mapping: sqe DIFFERS, prp list DIFFERS"));
+    diag::after_reset<Cqe, Sqe>(d, q, true, cached, drop, log_line);
+    CHECK(g_lines.size() == 2u && logged(1, "cached mapping: sqe DIFFERS, prp list DIFFERS"));
+    CHECK(all_dropped());
 
-    /* An error status for the right command: one line. An admin command has no LBA and no list. */
+    /* A controller that did not stop may still fetch: no line of the cached mapping is touched. */
+    g_lines.clear();
+    g_alias.clear();
+    diag::after_reset<Cqe, Sqe>(d, q, false, cached, drop, log_line);
+    CHECK(g_lines.size() == 1u && logged(0, "CC.EN=0 did not take: cqe posted (st 0x0001 cid 9)"));
+    CHECK(g_alias.empty());
+
+    /* Another command's answer. */
+    g_lines.clear();
+    diag::answer(d, q, read, 5u, 0u, 1u, log_line);
+    CHECK(g_lines.size() == 1u);
+    CHECK(logged(0, "answer q1 opc 0x02 cid 9 lba 4294967312 n 32: got cid 5 status 0x0 CSTS 0x1"));
+
+    /* An error status for the right command. An admin command has no block count. */
     g_lines.clear();
     Queue admin = q;
     admin.qid = 0u;
     const Sqe identify{6u, 0u, 2u, 0x1000u, 0u, 1u, 0u, 0u};
-    diag::answer(d, admin, identify, 2u, 0x4002u, 1u, cached, log_line);
+    diag::answer(d, admin, identify, 2u, 0x4002u, 1u, log_line);
     CHECK(g_lines.size() == 1u && logged(0, "q0 opc 0x06 cid 2 lba 1 n 0: got cid 2 status 0x4002 CSTS 0x1"));
+    CHECK(g_alias.empty());
 
     if (g_failures) return 1;
     std::puts("nvme diagnostics: OK");

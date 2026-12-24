@@ -69,15 +69,21 @@ struct NvmeDriver {
 
 #include "nvme_core_stop_types.inc"
 
-void reset_queue_indices(QueuePair &) {}
+/* The diagnostics after a reset may use the cached mapping only of a stopped controller, and before the rings
+ * are written again. */
+int g_reports_after_reset, g_rings_cleared;
+void reset_queue_indices(QueuePair &) {
+    ++g_rings_cleared;
+}
 bool submit_sync_cmd(NvmeDriver &d, QueuePair &q, NvmeSqe, uint64_t) {
     if (&q == &d.admin_q) return true;
     if (g_hw.command_times_out) d.needs_reset = true;
     return !g_hw.command_times_out && !g_hw.command_fails;
 }
-int g_reports_after_reset;
-void report_after_reset(NvmeDriver &) {
+void report_after_reset(NvmeDriver &d) {
     ++g_reports_after_reset;
+    CHECK((g_hw.cc & 1u) == 0u && d.may_write == g_hw.stuck);
+    CHECK(g_rings_cleared == 0);
 }
 void cleanup_driver(NvmeDriver *) {
     ++g_hw.freed;
@@ -90,6 +96,7 @@ void command(const char *name, Model hw, bool works, bool held, bool online) {
     g_case = name;
     g_hw = hw;
     NvmeDriver d{};
+    g_rings_cleared = 0;
     CHECK(submit_io_cmd_locked(d, {}, 5000000u) == works);
     CHECK(d.buffer_held == held);
     CHECK(d.online == online);
@@ -103,6 +110,7 @@ void discard(const char *name, Model hw, int freed) {
     g_case = name;
     g_hw = hw;
     NvmeDriver d{};
+    g_rings_cleared = 0;
     discard_driver(&d);
     CHECK(g_hw.freed == freed && (g_hw.cc & 1u) == 0u);
 }

@@ -6,6 +6,7 @@
 
 #include "nvme_core.hpp"
 #include "nvme_diag.hpp"
+#include "nvme_diag_kernel.hpp"
 #include "quiesce_policy.hpp"
 #include "request_memory.hpp"
 #include "vma2_kpi.hpp"
@@ -100,7 +101,7 @@ struct NvmeDriver {
     bool needs_reset; /* a command timed out or completed out of order: queues are out of sync */
     bool may_write;   /* CSTS.RDY did not clear: the controller may still access what it was given */
     bool buffer_held; /* the last I/O command failed and may_write: its buffer must stay as it is */
-    QueuePair *late_q; /* a command timed out on it: look for its completion again after the reset */
+    QueuePair *late_q; /* a command on it was not answered: look at its rings again after the reset */
     IOLock *lock;
     MmioRegion bar0;
     platform::dma_addr_t (*to_dma)(platform::phys_addr_t) noexcept;
@@ -211,25 +212,24 @@ void cleanup_driver(NvmeDriver *drv) noexcept {
     kpi_IOFreeData(drv, sizeof(NvmeDriver));
 }
 
-/* For nvme_diag.hpp, which describes a command that was not answered as it should be. */
-constexpr auto kLog = [](const char *fmt, auto... args) noexcept { klog(fmt, args...); };
-constexpr auto kCached = [](const platform::UncachedDmaRegion &r) noexcept -> const void * {
-    return kpi_IOBufferMemoryDescriptor_getBytesNoCopy(r.desc);
-};
+/* A command that was not answered as it should be: nvme_diag.hpp says what is logged. */
+using nvme_diag::kLog;
 
 void report_timeout(NvmeDriver &d, QueuePair &q, const NvmeSqe &cmd, uint64_t since_us) noexcept {
     const uint32_t waited_ms = static_cast<uint32_t>((now_usec() - since_us) / 1000ULL);
-    nvme_diag::timeout<NvmeCqe>(d, q, cmd, waited_ms, d.bar0.rd32(kRegCsts), kCached, kLog,
+    nvme_diag::timeout<NvmeCqe>(d, q, cmd, waited_ms, d.bar0.rd32(kRegCsts), kLog,
                                 [](uint32_t us) noexcept { kpi_IODelay(us); });
     d.late_q = &q;
 }
 
 void report_answer(NvmeDriver &d, QueuePair &q, const NvmeSqe &cmd, uint16_t cid, uint16_t status) noexcept {
-    nvme_diag::answer(d, q, cmd, cid, status, d.bar0.rd32(kRegCsts), kCached, kLog);
+    nvme_diag::answer(d, q, cmd, cid, status, d.bar0.rd32(kRegCsts), kLog);
+    if (cid != cmd.cid) d.late_q = &q; /* a reset follows: look again then */
 }
 
 void report_after_reset(NvmeDriver &d) noexcept {
-    if (d.late_q) nvme_diag::after_reset<NvmeCqe>(d, *d.late_q, kCached, kLog);
+    if (d.late_q)
+        nvme_diag::after_reset<NvmeCqe, NvmeSqe>(d, *d.late_q, !d.may_write, nvme_diag::kCached, nvme_diag::kDrop, kLog);
     d.late_q = nullptr;
 }
 
