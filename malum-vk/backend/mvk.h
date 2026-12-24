@@ -278,7 +278,9 @@ extern void (*mvk_batch_test_point)(
     void);                            /* tests: between a pass's last commands and its joining the batch */
 void mvk_batch_force(int on);         /* for the tests; -1: as the switch says */
 bool mvk_batch_flush(unsigned cause); /* runs what is pending */
-void mvk_batch_wait(uint32_t handle); /* runs it if it uses this buffer, or a surface is meant; 0: always */
+/* 'asker': named in the pass log. 0 as a handle: always runs what is pending */
+void mvk_batch_wait(uint32_t handle, void *asker);        /* if it uses this buffer, or a surface is meant */
+void mvk_batch_wait_writes(uint32_t handle, void *asker); /* if it writes it */
 /* One pass at a time is encoded into the batch: false, another one is. True: end with _end or _abort */
 bool mvk_batch_begin(struct mvk_use *u);
 void mvk_batch_abort(void);

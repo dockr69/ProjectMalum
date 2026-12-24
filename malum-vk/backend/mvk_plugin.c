@@ -34,7 +34,7 @@ void *mvk_plugin_map(uint32_t handle, uint64_t *size) {
 }
 void mvk_plugin_sync(uint32_t handle) {
     struct mvk_bo bo;
-    mvk_batch_wait(handle);
+    mvk_batch_wait_writes(handle, __builtin_return_address(0));
     if (mvk_bo_get(handle, &bo)) mvk_bo_sync(&bo);
 }
 

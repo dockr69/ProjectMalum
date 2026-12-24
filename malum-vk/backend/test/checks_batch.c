@@ -353,7 +353,35 @@ static void tracked_output(void) {
     mvk_batch_force(-1);
     mvk_bo_release(a);
 }
+/* The CPU's cache maintenance, and its reads, wait for what writes the memory: not for what only reads it, as the
+ * passes before the next one read the buffers it fills. */
+static void waits_for_writers(void) {
+    struct mfrp_pipeline *quad = plain_pipeline("v_plain", "f_color");
+    const uint32_t red = colour(1, 0, 0), a = filled(32 * 128, 0), all32[4] = {0, 0, 32, 32};
+    mvk_batch_force(1);
+    struct mfrp_ticket t = {0};
+    const uint64_t jobs = mvk_stats.jobs;
+    expect(quad && step(quad, a, red, 0, all32, &t), "a pass that reads a vertex buffer");
+    mvk_plugin_sync(red);
+    mfrp_wait_cpu(red, 1);
+    mfrp_wait_queued_access(red, 0, 1);
+    mfrp_wait_queued_access(a, 0, 1);
+    expect(mvk_stats.jobs == jobs, "what only reads a buffer does not run for its cache maintenance");
+    mvk_plugin_sync(a);
+    expect(mvk_stats.jobs == jobs + 1 && pixels(a, 0xffff0000u), "what writes it does");
+    expect(step(quad, a, red, 0, all32, &t), "another pass");
+    mfrp_wait_cpu(a, 1);
+    expect(mvk_stats.jobs == jobs + 2, "and for a read by the CPU");
+    expect(step(quad, a, red, 0, all32, &t), "another");
+    mfrp_wait_cpu(red, 0);
+    expect(mvk_stats.jobs == jobs + 3, "a write by the CPU waits for readers too");
+    expect(mfrp_finish(&t), "nothing failed");
+    mvk_batch_force(-1);
+    mvk_bo_release(a), mvk_bo_release(red);
+    mfrp_pipeline_destroy(quad);
+}
 void checks_batch(void) {
+    waits_for_writers();
     batched();
     batched_reads();
     barrier_meanwhile();

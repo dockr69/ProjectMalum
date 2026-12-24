@@ -120,7 +120,7 @@ static void write_back(VkCommandBuffer cb, const struct mvk_kept *k) {
 
 /* --- submitting ---------------------------------------------------------- */
 static struct mfrp_ticket *finishing; /* the ticket mfrp_finish asks about */
-static void *asked_from;              /* the barrier's caller, for the pass log */
+static void *asked_from;              /* who asked for the submission, for the pass log */
 
 static void drop_images(void) {
     for (unsigned i = 0; i < IMAGES; i++)
@@ -137,8 +137,7 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
             static const char *const why_ended[] = {"a barrier", "a buffer wait", "a pass not queued",
                                                     "other"};
             Dl_info from = {0};
-            const bool named =
-                cause == MVK_END_BARRIER && asked_from && dladdr(asked_from, &from) && from.dli_sname;
+            const bool named = asked_from && dladdr(asked_from, &from) && from.dli_sname;
             char line[240];
             snprintf(line, sizeof line, "submit of %u passes: %s%s%s", batch.count, why_ended[cause],
                      named ? " from " : "", named ? from.dli_sname : "");
@@ -192,6 +191,7 @@ static bool submit(unsigned cause, void (*then)(void *), void *arg) {
         batch.count = 0;
         if (have) mvk_use_end(&tail);
     }
+    asked_from = NULL;
     if (!batch.open) {
         for (uint32_t i = 0; i < batch.ndone; i++)
             mvk_use_end(&batch.done[i]);
@@ -212,14 +212,37 @@ bool mvk_batch_flush(unsigned cause) {
     unlock();
     return ok;
 }
-/* The CPU is about to use the buffer: submits only if something pending does. 0: whatever it is */
-void mvk_batch_wait(uint32_t handle) {
+/* Something pending writes the buffer: a target of a pass, which memory has not got yet. Buffers that only are read,
+ * vertices and constants, are not. With the lock. */
+static bool written(const struct mvk_bo *bo) {
+    for (unsigned i = 0; i < IMAGES; i++) {
+        const struct mvk_kept *k = &batch.image[i];
+        if (k->live && k->target && (!empty(k->dirty) || !empty(k->open_dirty)) &&
+            overlaps(k, bo->buffer, bo->surface, bo->size, 0, bo->size))
+            return true;
+    }
+    return false;
+}
+/* The CPU reads the buffer, or has written it and cleans its caches: what only reads it may run later, its copies
+ * are made then. 0: whatever it is */
+void mvk_batch_wait_writes(uint32_t handle, void *asker) {
     lock();
+    struct mvk_bo bo;
+    asked_from = asker;
+    if (!handle || (mvk_bo_get(handle, &bo) && written(&bo))) submit(MVK_END_WAIT, NULL, NULL);
+    asked_from = NULL;
+    unlock();
+}
+/* The CPU is about to write the buffer: submits only if something pending uses it. 0: whatever it is */
+void mvk_batch_wait(uint32_t handle, void *asker) {
+    lock();
+    asked_from = asker;
     struct mvk_bo bo;
     bool used = !handle || (mvk_bo_get(handle, &bo) && bo.surface);
     for (uint32_t i = 0; !used && i < batch.count; i++)
         used = mvk_use_holds(&batch.pending[i].use, handle);
     if (used) submit(MVK_END_WAIT, NULL, NULL);
+    asked_from = NULL;
     unlock();
 }
 
@@ -424,30 +447,33 @@ int mfrp_finish(struct mfrp_ticket *ticket) {
     return ok;
 }
 void mfrp_wait_resource(uint32_t handle) {
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
 }
 void mfrp_wait_cpu(uint32_t handle, int reads_stay) {
-    (void)reads_stay;
-    mvk_batch_wait(handle);
+    if (reads_stay)
+        mvk_batch_wait_writes(handle, __builtin_return_address(0));
+    else
+        mvk_batch_wait(handle, __builtin_return_address(0));
 }
 void mfrp_wait_range(uint32_t handle, uint64_t lo, uint64_t hi) {
     (void)lo, (void)hi;
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
 }
 void mfrp_wait_draw(uint32_t handle) {
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
 }
+/* Before a kernel is queued behind the passes, so that its CPU cache maintenance does not race theirs: here the
+ * back end does that, around the submission, and a kernel runs after what is pending (mvk_compute.c). */
 void mfrp_wait_queued_access(uint32_t handle, uint32_t sid, int presync) {
     (void)handle, (void)sid, (void)presync;
-    mvk_batch_flush(MVK_END_BARRIER);
 }
 int mfrp_resource_busy(uint32_t handle) {
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
     return 0;
 }
 int mfrp_range_busy(uint32_t handle, uint64_t lo, uint64_t hi) {
     (void)lo, (void)hi;
-    mvk_batch_wait(handle);
+    mvk_batch_wait(handle, __builtin_return_address(0));
     return 0;
 }
 void mfrp_draw_barrier(void) {
