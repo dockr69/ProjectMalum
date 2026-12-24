@@ -779,7 +779,7 @@ bool g_timer_runs;
 
 /* The client has drawn the picture itself, there is only its tick to wait for: SwapEnd does not wait with the gate
  * held, which kept WindowServer from beginning the next picture. */
-bool show_later(void *self, void *req) noexcept {
+bool show_later(void *req) noexcept {
     if (!g_timer_runs || !__atomic_load_n(&g_client_draws, __ATOMIC_RELAXED)) return false;
     const uint64_t at_us = next_tick(g_last_frame_us, g_period_us, now_usec());
     if (!at_us) return false;
@@ -816,7 +816,7 @@ void mfb_swap_begin_gated(void *self) noexcept {
 
         if ((at<uint32_t>(req, off::kSwapStatus) & ~8u) == 0u) {
 #ifdef MALUM_Q8B
-            if (show_later(self, req)) return; /* it stays the current swap until swap_shown_gated */
+            if (show_later(req)) return; /* it stays the current swap until swap_shown_gated */
 #endif
             program_swap(self, req);
             vcall<void>(self, kpi::kSlotMfbSwapCompleteGated);
