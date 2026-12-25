@@ -95,3 +95,21 @@ and with `malum_adsp_smp2p=1` it writes item 429 and rings the ADSP before it wa
 If step 2 does not get past ExitBootServices, remove `malum\qebspilaa64.efi`: the board then starts as before. On a
 volume with a `trial.bin`, name the driver `malum\trial-dsp.efi` instead: it then runs with the trial bundle only, and
 the next start is without it.
+
+## Steps 2a, 3 and 4 on the board (2026-12-25)
+
+qebspil was built with its SCM results printed. Each step started once as a trial; the next start was the usual one.
+
+- **SCM:** all three calls for both DSPs return `Success, results 0x1 0x0 0x0`. The ADSP runs after that, so a first
+  result of 1 is not a refusal here; the note on the diagnostic patch that any nonzero value is one is wrong.
+- **2a:** both DSPs speak SMP2P version 1, features 0x1, with no entry. After item 429 and the doorbell the ADSP had
+  `ready handover` (0x00000006) within 500 ms and three entries (`smp2p`, `rdbg`, `slave-kernel`). It was waiting for the
+  apps side. The CDSP, which got no item 432, stays without an entry.
+- `crash reason: SFR Init: wdog or kernel error suspected.` stands there for the running ADSP too: not a crash.
+- **3:** `link done: APM ready` after 200 ms, one query, one answer.
+- **4:** `start device graph` came back with status 1, three runs out of three, while the DisplayPort controller's audio
+  was only switched on once the graph played. Linux switches it on in prepare, before the start. In that order:
+  `DP audio packets on (rate 8100 ...)`, `playing`, `ready for macOS`; macOS lists HDMI as its default output at
+  48 kHz, and `afplay` returns 0.
+
+Open: who runs the fan while the ADSP is up, and how it is with the ADSP's fan service; sound over a longer time.

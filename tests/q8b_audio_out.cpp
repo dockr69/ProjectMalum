@@ -81,6 +81,9 @@ void dsp_packet(const uint8_t *data, uint32_t length) {
         return;
     }
     g.ops.push_back(q.opcode);
+    /* The sink does not start (status 1 on the board) unless the DisplayPort controller already takes audio. */
+    if (q.opcode == AR_OP_GRAPH_START && (g_dp.empty() || !g_dp.back()))
+        return answer(q, GPR_OP_BASIC_RESULT, {q.opcode, 1});
     if (q.opcode == g.silent) return;
     if (q.opcode == g.refuse) return answer(q, GPR_OP_BASIC_RESULT, {q.opcode, 9});
     if (q.opcode == AR_OP_GRAPH_STOP) g.queue.clear(), g.in_dsp = 0;
@@ -128,8 +131,12 @@ void clean(void *, const void *at, uint32_t bytes) {
 }
 void dp_audio(void *, bool on) {
     g_dp.push_back(on ? 1 : 0);
-    /* on once the graph runs; off before it is stopped, or when nothing can be asked any more */
-    CHECK(g_out.player.step == play::Step::kPlaying || (!on && play::finished(g_out.player.step)));
+    /* on while the graph is prepared; off before it is stopped, or when nothing can be asked any more */
+    const play::Step s = g_out.player.step;
+    if (on)
+        CHECK(s == play::Step::kPrepareDevice || s == play::Step::kPrepareStream);
+    else
+        CHECK(s < play::Step::kStop || play::finished(s));
 }
 
 /* ---- time: 0.5 ms steps; the driver's thread every 2 ms, now and then late ---- */

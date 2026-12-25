@@ -167,7 +167,6 @@ void watch_periods(Output &o, uint64_t now) noexcept {
     if (o.state == State::kStarting) {
         c.ref_ns = o.progress_ns = now;
         set_state(o, State::kPlaying);
-        set_dp_audio(o, true);
     }
     const uint64_t before = frames_at(c, now);
     if (const uint32_t back = p.played - o.seen; back) {
@@ -213,6 +212,10 @@ State step(Output &o, uint64_t now) noexcept {
         return o.state;
     }
     if (stop && o.state != State::kStopping) take_down(o, nullptr, now);
+    /* As in Linux (hdmi_codec_prepare before q6apm_lpass_dai_trigger): the DSP refuses to start the sink, status 1,
+     * while the DisplayPort controller takes no audio. The poll that brings the answer already sends the next command. */
+    if (o.state == State::kStarting && (o.player.step == Step::kPrepareDevice || o.player.step == Step::kPrepareStream))
+        set_dp_audio(o, true);
     const Step s = play::poll(o.player);
     if (play::finished(s))
         run_ended(o, now);

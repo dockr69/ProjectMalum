@@ -111,7 +111,7 @@ const char *text(q8b_dp_audio::Result r) noexcept {
     return "?";
 }
 
-/* The DisplayPort controller's audio packets: on when the DSP's graph has started, off before it is stopped. Called on
+/* The DisplayPort controller's audio packets: on before the DSP's graph starts, off before it is stopped. Called on
  * the audio thread. A refusal leaves the TV silent and the rest running. */
 void dp_controller_audio(void *, bool on) noexcept {
     if (!g_dp.valid()) {
