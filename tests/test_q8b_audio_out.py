@@ -41,6 +41,12 @@ class TestQ8bAudioOut(unittest.TestCase):
     def test_plays_every_frame(self) -> None:
         self.scenario("plays_every_frame")
 
+    def test_writes_in_buffers(self) -> None:
+        self.scenario("writes_in_buffers")
+
+    def test_fill_stats(self) -> None:
+        self.scenario("fill_stats")
+
     def test_joins_a_running_timeline(self) -> None:
         self.scenario("joins_a_running_timeline")
 

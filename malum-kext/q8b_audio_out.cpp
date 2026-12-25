@@ -77,8 +77,18 @@ void fill(void *ctx, uint32_t period) noexcept {
             o.ring[at] = 0;
             if (++at == kRingFrames) at = 0;
         }
-        to[2 * i] = static_cast<int16_t>(calc::slot_of(static_cast<uint32_t>(w)) >> 8);
-        to[2 * i + 1] = static_cast<int16_t>(calc::slot_of(static_cast<uint32_t>(w >> 32)) >> 8);
+        const int16_t l = static_cast<int16_t>(calc::slot_of(static_cast<uint32_t>(w)) >> 8);
+        const int16_t r = static_cast<int16_t>(calc::slot_of(static_cast<uint32_t>(w >> 32)) >> 8);
+        to[2 * i] = l;
+        to[2 * i + 1] = r;
+        /* what fill() hands the DSP, so the board can tell silence from sound. The peak is the largest absolute
+         * sample; a frame counts when either channel is non-zero. Silence (stream off, or the ring not yet written)
+         * is zero and lifts neither. */
+        const int32_t al = l < 0 ? -static_cast<int32_t>(l) : static_cast<int32_t>(l);
+        const int32_t ar = r < 0 ? -static_cast<int32_t>(r) : static_cast<int32_t>(r);
+        if (al > o.fill_peak) o.fill_peak = al;
+        if (ar > o.fill_peak) o.fill_peak = ar;
+        if (l != 0 || r != 0) ++o.fill_nonzero;
     }
     o.env.clean(o.env.ctx, to, kPeriodBytes);
     ++o.filled;
@@ -95,6 +105,8 @@ void begin(Output &o, uint64_t now) noexcept {
     o.env.clean(o.env.ctx, o.pcm, kPcmAlloc);
     o.filled = 0;
     o.seen = 0;
+    o.fill_peak = 0;
+    o.fill_nonzero = 0;
     o.out_of_order = false;
     const uint32_t run = o.clock.run + 1;
     o.clock = Clock{};

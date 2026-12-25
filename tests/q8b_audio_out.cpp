@@ -144,6 +144,9 @@ uint32_t g_rng = 12345;
 uint32_t rnd(uint32_t n) { return (g_rng = g_rng * 1103515245u + 12345u) / 65536u % n; }
 uint64_t g_next_step;
 bool g_late_steps;
+uint32_t g_buf = 0;             // the CoreAudio buffer size a clip call hands the engine (0 = no chunking)
+uint64_t g_max_lead = 0;        // largest (written - played) lead the engine reached, in frames
+uint32_t g_late_clips = 0;      // clip calls calc::clip_is_late would call late
 void (*g_engine)() = nullptr;
 
 void run_ms(uint32_t ms) {
@@ -195,11 +198,17 @@ int16_t sample(uint64_t frame, uint32_t ch) {
     const int16_t v = static_cast<int16_t>((frame * 2 + 1) & 0x7fff);
     return ch ? static_cast<int16_t>(-v) : v;
 }
+/* Writes frames up to `end`, in clips of g_buf frames the way CoreAudio hands them over (g_buf 0 = one clip).
+ * Every frame is written exactly once; the clip size only groups the writes. */
 void write_to(uint64_t end) {
-    for (; e.written < end; ++e.written) {
-        const auto f = static_cast<uint32_t>(e.written % audio::kRingFrames);
-        g_ring[f] = calc::subframe_word(sample(e.written, 0) * 256, f, 0, 2) |
-                    uint64_t{calc::subframe_word(sample(e.written, 1) * 256, f, 1, 2)} << 32;
+    while (e.written < end) {
+        uint64_t stop = end;
+        if (g_buf && stop > e.written + g_buf) stop = e.written + g_buf;
+        for (; e.written < stop; ++e.written) {
+            const auto f = static_cast<uint32_t>(e.written % audio::kRingFrames);
+            g_ring[f] = calc::subframe_word(sample(e.written, 0) * 256, f, 0, 2) |
+                        uint64_t{calc::subframe_word(sample(e.written, 1) * 256, f, 1, 2)} << 32;
+        }
     }
 }
 void engine_tick() {
@@ -213,7 +222,15 @@ void engine_tick() {
     if (cls == calc::normal_tick_class::reject || cls == calc::normal_tick_class::no_progress) return;
     e.pos += d;
     e.last = k;
-    if (e.writes) write_to(e.pos + audio::kOffsetFrames);  // what macOS keeps written
+    /* What macOS keeps written: up to kOffsetFrames ahead of the play position, in clips of g_buf frames.
+     * The lead the engine reaches is what calc::clip_is_late judges on the board. */
+    if (e.writes) {
+        write_to(e.pos + audio::kOffsetFrames);
+        const uint64_t lead = e.written - e.pos;
+        if (lead > g_max_lead) g_max_lead = lead;
+        if (calc::clip_is_late(k, static_cast<uint32_t>(e.written % audio::kRingFrames), audio::kRingFrames))
+            ++g_late_clips;
+    }
 }
 
 void join_at(uint32_t frame) {
@@ -271,6 +288,56 @@ void plays_every_frame() {
     std::printf("position ahead of the sound by %lld..%lld frames\n", static_cast<long long>(g.sync_lo),
                 static_cast<long long>(g.sync_hi));
     CHECK(g.synced > 200 && g.sync_lo >= -240 && g.sync_hi <= 240);
+}
+
+/* macOS hands the engine the samples in the buffer sizes CoreAudio uses (512, 2048, 4096 frames), and the
+ * engine writes them into the ring in clips of that size while keeping kOffsetFrames ahead of the play position.
+ * Even so every written frame reaches the DSP exactly once and in order: the queue stays full over the following
+ * ticks, and fill() empties the ring on the way out. The lead the engine reaches is what calc::clip_is_late judges
+ * on the board; with the 2400-frame offset it never comes near the half-ring "late" mark. */
+void writes_in_buffers() {
+    begin();
+    run_ms(200);
+    g.heard.clear();
+    g_max_lead = 0;
+    g_late_clips = 0;
+    join_at(0);
+    for (const uint32_t buf : {512u, 2048u, 4096u}) {
+        g_buf = buf;
+        run_ms(1200);
+    }
+    g_buf = 0;
+    CHECK(audio::joined(g_out) && e.rejects == 0);
+    uint64_t first = 0;
+    const uint64_t n = check_heard(first);
+    CHECK(n > 48000 * 3 / 10);
+    CHECK(g_late_clips == 0);                    // no clip call is "late" at offset 2400
+    CHECK(g_max_lead < audio::kRingFrames / 2);  // the model writes no buffer ahead of the offset, macOS does
+    std::printf("buffers 512/2048/4096: %llu frames heard exactly once, max lead %llu of ring %u frames\n",
+                static_cast<unsigned long long>(n), static_cast<unsigned long long>(g_max_lead),
+                audio::kRingFrames);
+}
+
+/* fill() measures what it hands the DSP, so the board can tell silence from sound. Before a stream joins the
+ * graph plays silence and both counters stay at zero; once the counter signal plays, the peak lifts off zero and the
+ * non-zero frames keep counting while sound is on. */
+void fill_stats() {
+    begin();
+    for (int i = 0; i < 100 && audio::state_of(g_out) != State::kPlaying; ++i) run_ms(1);
+    CHECK(audio::state_of(g_out) == State::kPlaying);
+    run_ms(200);
+    CHECK(g_out.fill_peak == 0);      // silence: no peak
+    CHECK(g_out.fill_nonzero == 0);   // silence: no non-zero frames
+    join_at(0);
+    run_ms(500);
+    CHECK(g_out.fill_peak > 0);       // sound: the peak lifts off zero
+    CHECK(g_out.fill_nonzero > 0);    // sound: non-zero frames are counted
+    const uint64_t nz = g_out.fill_nonzero;
+    run_ms(300);
+    CHECK(g_out.fill_nonzero > nz);   // and the count keeps going while sound plays
+    std::printf("fill stats: peak %d, %llu non-zero frames of %llu filled\n", g_out.fill_peak,
+                static_cast<unsigned long long>(g_out.fill_nonzero),
+                static_cast<unsigned long long>(g_out.filled * audio::kPeriodFrames));
 }
 
 /* A stream that ran on the software clock joins where it is, at any frame. */
@@ -560,7 +627,7 @@ int main(int argc, char **argv) {
     static const struct {
         const char *name;
         void (*run)();
-    } kAll[] = {S(idles_in_silence), S(plays_every_frame), S(joins_a_running_timeline), S(leave_is_silent),
+    } kAll[] = {S(idles_in_silence), S(plays_every_frame), S(writes_in_buffers), S(fill_stats), S(joins_a_running_timeline), S(leave_is_silent),
                 S(underrun_is_silent), S(position_follows_the_dsp), S(clock_bounds), S(hiccup_does_not_go_back), S(stall_restarts_the_graph),
                 S(gives_up_after_retries), S(long_play_forgets_faults), S(disorder_is_a_fault),
                 S(stuck_link_is_final), S(dead_link_at_start_is_final), S(dead_dsp_keeps_the_buffer), S(dead_link_keeps_the_buffer),

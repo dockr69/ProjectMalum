@@ -22,6 +22,8 @@ static_assert(kRingFrames == hdmi_audio::kRingFrames && kOffsetFrames == hdmi_au
 static_assert(kRingFrames >= 4 * kOffsetFrames);
 
 constexpr uint32_t kStepMs = 2, kIdleMs = 100;
+constexpr uint64_t kSecNs = 1000 * kMs;  // one second; the dp2 join line and the fill() stats publish at most this often
+static_assert(kSecNs == 1000000000ULL, "the observability period is one second");
 
 Output g_out;  // with callbacks, so static and not on the data heap (build_malum_kext.py: RW2)
 bool g_prepared = false;   // written before the engine or the thread exists
@@ -93,10 +95,30 @@ void measure_refresh() noexcept {
          g_refresh_mhz / 1000, g_refresh_mhz % 1000 / 100, f0, f1, g_intf.rd32(kCountEnable), g_intf.rd32(kIntfStatus));
 }
 
+/* the link state plus the audio registers q8b_dp_audio.cpp programs: SDP_CFG/SDP_CFG2 (which packets are sent,
+ * and whether their headers come from registers), ACR_CTRL (the audio clock rate) and the five packet headers (two
+ * words each). Every offset is inside the mapped link region (kDp2LinkSize is 0x600). */
 void log_dp() noexcept {
-    klog("[Q8B-AUDIO] dp2 ctrl %08x cfg %08x ready %08x mvid %08x nvid %08x total %08x levels %08x audio %08x\n",
+    klog("[Q8B-AUDIO] dp2 ctrl %08x cfg %08x ready %08x mvid %08x nvid %08x total %08x levels %08x audio %08x "
+         "sdp %08x sdp2 %08x acr %08x ts %08x %08x st %08x %08x cm %08x %08x isrc %08x %08x info %08x %08x\n",
          g_dp.rd32(0x000), g_dp.rd32(0x008), g_dp.rd32(0x040), g_dp.rd32(0x010), g_dp.rd32(0x018), g_dp.rd32(0x01c),
-         g_dp.rd32(0x044), g_dp.rd32(0x200));
+         g_dp.rd32(0x044), g_dp.rd32(0x200), g_dp.rd32(0x228), g_dp.rd32(0x22c), g_dp.rd32(0x210), g_dp.rd32(0x230),
+         g_dp.rd32(0x234), g_dp.rd32(0x240), g_dp.rd32(0x244), g_dp.rd32(0x278), g_dp.rd32(0x27c), g_dp.rd32(0x290),
+         g_dp.rd32(0x294), g_dp.rd32(0x2a8), g_dp.rd32(0x2ac));
+}
+
+/* the dp2 line again on each audio-stream join, at most once a second (joins can come faster). hw_start_stream
+ * calls this, reached from both the work loop and the stream-start path; the engine does not run the two at once, and
+ * an aligned 64-bit timestamp never tears on arm64, so at worst one line is missed or repeated. The block is mapped
+ * only when the display is on, so an unmapped read is skipped. The reads are plain 32-bit MMIO, safe against the
+ * audio thread's enable()/disable() writes. */
+uint64_t g_last_dp_log = 0;  // one join path at a time
+void log_dp_join() noexcept {
+    if (!g_dp.valid()) return;
+    const uint64_t now = to_ns(kpi_mach_absolute_time());
+    if (now - g_last_dp_log < kSecNs) return;
+    g_last_dp_log = now;
+    log_dp();
 }
 
 const char *text(q8b_dp_audio::Result r) noexcept {
@@ -159,6 +181,28 @@ void report(State s) noexcept {
          play::step_name(p.failed_step), p.status, p.ring_mapped ? ", buffer mapped" : "");
 }
 
+/* the fill() statistics, published on the engine's own entry so that one
+ * `ioreg -r -c MalumHdmiAudioEngine -l` shows them beside the engine's MalumAudio counters. The entry is found by
+ * class and the reference is held for the run; the run thread is the only user and gives it back when the run ends. */
+IOService *g_engine_entry = nullptr;
+
+IOService *engine_entry() noexcept {
+    if (g_engine_entry) return g_engine_entry;
+    OSDictionary *match = kpi_IOService_serviceMatching("MalumHdmiAudioEngine", nullptr);
+    if (match) {
+        g_engine_entry = kpi_IOService_copyMatchingService(match);
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(match));
+    }
+    return g_engine_entry;
+}
+
+void publish_fill_stats() noexcept {
+    IOService *svc = engine_entry();
+    if (!svc) return;
+    (void)kpi_IORegistryEntry_setPropU64(svc, "MalumAudioFillPeak", static_cast<uint64_t>(g_out.fill_peak), 64u);
+    (void)kpi_IORegistryEntry_setPropU64(svc, "MalumAudioFillNonzeroFrames", g_out.fill_nonzero, 64u);
+}
+
 /* Runs the link and the graph until they are done for good. The DSP's doorbell is not wired to an interrupt: the
  * thread polls, in real time, because the queue is 40 ms and a busy userspace can hold up others for longer. */
 void run(void *) noexcept {
@@ -167,15 +211,25 @@ void run(void *) noexcept {
     measure_refresh();
     State last = State::kIdle;
     bool was_ready = false;
+    uint64_t last_stats = 0;
     for (;;) {
-        const State s = step(g_out, to_ns(kpi_mach_absolute_time()));
+        const uint64_t now = to_ns(kpi_mach_absolute_time());
+        const State s = step(g_out, now);
         if (s != last) report(last = s);
         if (ready(g_out) != was_ready) {
             was_ready = !was_ready;
             if (was_ready) klog("[Q8B-AUDIO] the DSP takes and returns periods: ready for macOS\n");
         }
+        if (now - last_stats >= kSecNs) {  // the fill() statistics, at most once a second
+            last_stats = now;
+            publish_fill_stats();
+        }
         if (finished(s)) break;
         kpi_IOSleep(s == State::kWaiting ? kIdleMs : kStepMs);
+    }
+    if (g_engine_entry) {  // hand the engine's entry back
+        kpi_OSObject_release(reinterpret_cast<const OSObject *>(g_engine_entry));
+        g_engine_entry = nullptr;
     }
     kpi_IOExitThread();
 }
@@ -267,6 +321,7 @@ int32_t hw_start_stream(uint32_t rate_hz, resume_frame_fn resume, void *ctx) noe
     const uint64_t now = kpi_mach_absolute_time();
     if (!join(g_out, resume ? resume(ctx) : 0, to_ns(now))) return kOfflineReturn;
     g_joined_at = now;
+    log_dp_join();  // the DP state again on each join, at most once a second
     return kIOReturnSuccess;
 }
 

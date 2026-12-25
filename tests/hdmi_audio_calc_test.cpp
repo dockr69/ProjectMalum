@@ -1572,6 +1572,15 @@ void test_clip_stats() {
         calc::clip_note(edges, 1u, 0u, calc::kLeadBinFloor[i], N);
         report("r11 bin floor", 1u, edges.bins[i]);
     }
+    /* A 4096-frame buffer behind a 2400-frame offset is written up to 6496 frames ahead, which is more than half the
+     * ring (seen on the Q8B: 6194). Whoever writes that far ahead says so; what is late then still counts as late. */
+    calc::clip_stats deep = {};
+    calc::clip_note<true>(deep, 1u, 0u, 6194u, N);
+    report("r11 far ahead is in time", 0u, deep.late);
+    report("r11 far ahead is the lead", 6194u, deep.min_lead);
+    calc::clip_note<true>(deep, 2u, 3000u, 0u, N);
+    report("r11 behind is late all the same", 1u, deep.late);
+    report("r11 behind by", 3000u, deep.max_late_by);
     report("r11 offset default", 512u, calc::pick_offset(0u, 512u, N));
     report("r11 offset override", 1024u, calc::pick_offset(1024u, 512u, N));
     report("r11 offset too large", 512u, calc::pick_offset(3073u, 512u, N));

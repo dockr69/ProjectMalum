@@ -1319,7 +1319,7 @@ int32_t eng_clip(void *self, const void *mix_buf, void *sample_buf, uint32_t fir
     if (hw_is_up(es) && hw_dma_frame_index(dma_frame, dma_addr, dma_len)) {
         uint64_t since_ns = 0;
         kpi_absolutetime_to_nanoseconds(kpi_mach_absolute_time() - es->t_stream_start, &since_ns);
-        calc::clip_note(es->clips, static_cast<uint32_t>(since_ns / 1000000u), dma_frame, first_sample_frame,
+        calc::clip_note<kFarAhead>(es->clips, static_cast<uint32_t>(since_ns / 1000000u), dma_frame, first_sample_frame,
                         kRingFrames);
     }
 

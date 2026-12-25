@@ -973,9 +973,11 @@ inline constexpr uint32_t pick_port(uint32_t preferred, uint32_t word0, uint32_t
 }
 
 /* Distance from the live DMA position to the first frame a clip call writes. Half a ring or more means
- * the DMA had already passed the start of the range: those frames were played before they were written. */
+ * the DMA had already passed the start of the range: those frames were played before they were written.
+ * With kFarAhead, for an offset and buffers that reach beyond half the ring, it takes three quarters. */
+template <bool kFarAhead = false>
 inline constexpr bool clip_is_late(uint32_t dma_frame, uint32_t first, uint32_t ring) noexcept {
-    return forward_distance(dma_frame, first, ring) >= (ring >> 1);
+    return forward_distance(dma_frame, first, ring) >= (kFarAhead ? ring - (ring >> 2) : ring >> 1);
 }
 
 /* Statistics on how far ahead of the DMA the client's samples are written, to tell a late first write of a
@@ -1001,6 +1003,7 @@ struct clip_stats {
     uint32_t bins[kLeadBins]; /* writes in time, by lead: bins[i] from kLeadBinFloor[i] up */
 };
 
+template <bool kFarAhead = false>
 inline void clip_note(clip_stats &s, uint32_t now_ms, uint32_t dma_frame, uint32_t first,
                       uint32_t ring) noexcept {
     const auto set = [](uint32_t &field, uint32_t v) { __atomic_store_n(&field, v, __ATOMIC_RELAXED); };
@@ -1012,7 +1015,7 @@ inline void clip_note(clip_stats &s, uint32_t now_ms, uint32_t dma_frame, uint32
     set(s.last_ms, now_ms);
     set(s.calls, s.calls + 1u);
     const uint32_t lead = forward_distance(dma_frame, first, ring);
-    if (clip_is_late(dma_frame, first, ring)) {
+    if (clip_is_late<kFarAhead>(dma_frame, first, ring)) {
         if (s.late == 0u) {
             set(s.first_late_ms, now_ms);
             set(s.first_late_call, s.calls);

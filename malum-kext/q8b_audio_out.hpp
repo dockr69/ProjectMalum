@@ -81,6 +81,8 @@ struct Output {
     uint32_t faults = 0, attempts = 0; // attempts since it last played for kStableNs
     uint32_t seen = 0;                 // player.played at the last step
     uint64_t filled = 0;               // periods filled in this run
+    int32_t fill_peak = 0;             // largest absolute sample fill() handed the DSP, this run
+    uint64_t fill_nonzero = 0;         // frames fill() handed the DSP with a non-zero sample, this run
     play::Step last_step = play::Step::kIdle;
     bool last_waiting = false;
     uint64_t progress_ns = 0, due_ns = 0;

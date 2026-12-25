@@ -235,9 +235,14 @@ inline constexpr int32_t kNoResourcesReturn = static_cast<int32_t>(0xe00002beU);
 #if MALUM_Q8B
 /* There the audio DSP owns the next periods already: q8b_audio_out.hpp, kOffsetFrames. */
 inline constexpr uint32_t kSampleOffsetFrames = 2400u;
+/* macOS writes up to the offset and one of its buffers ahead, and those have up to 4096 frames: more than half the
+ * ring (calc::clip_is_late). */
+inline constexpr bool kFarAhead = true;
+static_assert(kRingFrames / 4u * 3u > kSampleOffsetFrames + 4096u);
 inline constexpr const char *kManufacturerName = "Qualcomm";
 #else
 inline constexpr uint32_t kSampleOffsetFrames = 512u;
+inline constexpr bool kFarAhead = false;
 inline constexpr const char *kManufacturerName = "Broadcom";
 #endif
 
