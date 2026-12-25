@@ -84,6 +84,9 @@ static void rv_app_tex(struct mfcs_texture *mt, id obj, struct rv_mirror_set *mi
     mt->swizzle = t->_rvSwizzle; /* reads and samples only (mfcs); attachments ignore it */
     mt->kind = t->_rvKind;       /* RV_TEX_* = MFCS_TEX_* */
     mt->layers = (uint32_t)rv_tex_imgs(t, 0);
+#ifdef MALUM_GPU_VULKAN
+    rv_bind_chroma(mt, t);
+#endif
     if (!t->_parentBuf) {
         mt->gen = rv_tex_gen(t);
         mt->owned_bo = rv_owned_texture(t);

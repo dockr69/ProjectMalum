@@ -16,7 +16,7 @@ INC=(-DMF_GPU_VA64 -I "$REPO/malum-metal/compositor" -I "$B" -I "$T" -I "$REPO/m
 clang -w -fobjc-arc -Dmetal_open=real_open -Dmetal_bitcode=real_bitcode -Dmetal_run=real_run "${INC[@]}" \
     -c "$HERE/metal.m" -o "$O/metal.o"
 python3 -I "$T/link_lavapipe.py" "$WORK/build-lvp" "$O/record" "$("$LLVM_CONFIG" --includedir)" -DRECORD "${INC[@]}" \
-    $(ls "$B"/mvk_*.c | grep -v mvk_surface.c) "$HERE"/{surface_host,main,checks,checks_batch,checks_frame,checks_direct,checks_lasting,checks_flight,checks_screen,checks_stays,scenes,recording}.c "$O/metal.o" \
+    $(ls "$B"/mvk_*.c | grep -v mvk_surface.c) "$HERE"/{surface_host,main,checks,checks_batch,checks_frame,checks_direct,checks_lasting,checks_flight,checks_screen,checks_stays,checks_ycc,scenes,recording}.c "$O/metal.o" \
     "$T/air_vk.c" "$T/air_vk_compute.c" "$T/air_vk_options_lvp.c" "$R/air2nir.c" "$G/out/obj/air2nir_passes.o"
 SHADERS="$HERE/shaders.metal:$R/mfcs_copy_bytes.metal:$R/mfcs_fill_buffer.metal:$R/mfcs_mip.metal"
 MALUM_RECORDING="$O/recording" "$O/record" "$SHADERS" "$@" | tail -1
@@ -37,10 +37,10 @@ for a in shlex.split(c["command"]):
 PY
 )
 for d in src/compiler/nir src/vulkan/util src/util include; do INC+=(-I "$M/$d" -I "$WORK/build/$d"); done
-for f in main checks checks_batch checks_frame checks_direct checks_lasting checks_flight checks_screen checks_stays scenes recording surface_board; do
+for f in main checks checks_batch checks_frame checks_direct checks_lasting checks_flight checks_screen checks_stays checks_ycc scenes recording surface_board; do
     clang -c -O1 -w -std=gnu11 "${INC[@]}" "$HERE/$f.c" -o "$O/$f.o"
 done
-clang++ -w -Wl,-dead_strip,-undefined,dynamic_lookup "$O"/{main,checks,checks_batch,checks_frame,checks_direct,checks_lasting,checks_flight,checks_screen,checks_stays,scenes,recording,surface_board}.o "${ARGS[@]}" \
+clang++ -w -Wl,-dead_strip,-undefined,dynamic_lookup "$O"/{main,checks,checks_batch,checks_frame,checks_direct,checks_lasting,checks_flight,checks_screen,checks_stays,checks_ycc,scenes,recording,surface_board}.o "${ARGS[@]}" \
     -L"$("$LLVM_CONFIG" --libdir)" $(cat "$G/out/llvm-static.libs") -lexpat -lz -framework IOKit -framework IOSurface \
     -framework CoreFoundation -o "$O/backend_board"
 codesign -s - -f "$O/backend_board" 2> /dev/null

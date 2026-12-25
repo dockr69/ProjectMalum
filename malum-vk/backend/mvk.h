@@ -302,6 +302,8 @@ struct mvk_images {
 struct mvk_image *mvk_image_get(struct mvk_images *l, struct mvk_use *u, VkCommandBuffer copy,
                                 const struct mfcs_texture *t, VkImageUsageFlags usage, bool fill, char *err,
                                 size_t err_size);
+/* An image of its own memory, which 'o' has from then on, ready to use in 'cb' */
+bool mvk_image_make(const VkImageCreateInfo *ci, VkImageAspectFlags aspect, VkCommandBuffer cb, struct mvk_object *o);
 /* dim: MF_AIR_TEX_*, the type the function declares. level: one level (to write), or -1 for all. */
 VkImageView mvk_image_view(struct mvk_use *u, const struct mvk_image *i, unsigned dim, int level);
 /* box: x0, y0, x1, y1 of level 0, for a target of one level and layer; NULL: all of the image. An empty box copies
@@ -321,6 +323,13 @@ struct mfcs_sampler mvk_inline_sampler(uint64_t bits);             /* AIR's pack
 /* A surface whose rows the GPU can use as they are is not copied: the image is a linear one on the surface's own
  * memory (off: 'nodirect'). */
 void mvk_direct_force(int on); /* for the tests; -1: as the switch says */
+
+/* --- mvk_ycc.c ------------------------------------------------------------ */
+bool mvk_ycc(const struct mfcs_texture *t); /* Y'CbCr in two planes */
+/* Its picture in RGB, for functions to read: made by a kernel in 'copy', anew in each pass */
+struct mvk_image *mvk_ycc_image(struct mvk_images *l, struct mvk_use *u, VkCommandBuffer copy,
+                                const struct mfcs_texture *t, const struct mvk_bo *bo, VkImageUsageFlags usage,
+                                char *err, size_t err_size);
 
 /* --- mvk_batch.c ---------------------------------------------------------- */
 enum { MVK_MAX_SEGMENTS = 32, MVK_PASS_CBS = 2 * MVK_MAX_SEGMENTS };
@@ -447,6 +456,8 @@ struct mvk_bindings {
     const struct mfcs_sampler *samplers;
     const VkImageView *color; /* attachments, for [[color(n)]] inputs */
 };
+/* A descriptor set of this layout; a new pool when the last one is full */
+VkDescriptorSet mvk_set_get(struct mvk_use *u, VkDescriptorSetLayout l);
 bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy, const struct mvk_set *set,
               const struct mvk_stage *stage, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
               size_t err_size);

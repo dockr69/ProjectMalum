@@ -105,6 +105,14 @@ struct mfcs_texture {
     uint8_t owned_bo;     /* texture or view backed by one owned allocation */
     uint32_t surface_id;  /* includes views of imported storage */
     uint32_t alias;       /* as in struct mfcs_buffer */
+#ifdef MF_GPU_VA64        /* the Vulkan back end; the V3D's converts video in the compositor (mfws.c) */
+    /* Y'CbCr in two planes (pixel formats 500, 502, 503, and 505 with 10 bits in 16): the Cb Cr plane in the same
+    * memory, and the rows R, G, B of the map from (Y', Cb, Cr, 1), codes as 0 .. 1, to RGB. width 0: none. */
+    struct mfcs_chroma {
+        uint32_t offset, pitch, width, height;
+        float rgb[12];
+    } chroma;
+#endif
 };
 
 #define MFCS_SWIZZLE_IDENTITY 0x05040302u

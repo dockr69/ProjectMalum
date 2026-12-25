@@ -434,6 +434,9 @@ MALUM_COMMAND_ERRORS("compute command encoder")
         mt->swizzle = t->_rvSwizzle;          /* what the kernel's reads and samples return */
         mt->kind = t->_rvKind;                /* RV_TEX_* = MFCS_TEX_* */
         mt->layers = (uint32_t)rv_tex_imgs(t, 0);
+#ifdef MALUM_GPU_VULKAN
+        rv_bind_chroma(mt, t);
+#endif
         if (!(texMir & (1u << i)) && !t->_parentBuf) {
             mt->gen = rv_tex_gen(t);
             mt->owned_bo = rv_owned_texture(t);

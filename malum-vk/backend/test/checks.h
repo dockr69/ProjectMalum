@@ -20,4 +20,5 @@ extern const bool test_has_screen; /* a surface stands for the screen (surface_h
 void checks_flight(void);  /* checks_flight.c */
 void checks_screen(void); /* checks_screen.c */
 void checks_stays(void); /* checks_stays.c */
+void checks_ycc(void); /* checks_ycc.c */
 const uint32_t *test_screen_memory(void); /* surface_host.c */

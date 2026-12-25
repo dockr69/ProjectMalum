@@ -256,6 +256,19 @@ static void rv_ycc_describe(id texObj) {
     }
     if (v) CFRelease((void *)v);
 }
+#ifdef MALUM_GPU_VULKAN
+#include "mfws.h"
+/* The second plane of a video for the back end, which converts it (malum-vk/backend/mvk_ycc.c) */
+static void rv_bind_chroma(struct mfcs_texture *mt, MalumV3DTexture *t) {
+    const uint8_t *base = t->_iosurface ? IOSurfaceGetBaseAddress(t->_iosurface) : NULL;
+    if (t->_rvYccOrder != 3 || !base || !t->_alphaContents) return;
+    mt->chroma = (struct mfcs_chroma){.offset = (uint32_t)((const uint8_t *)t->_alphaContents - base),
+                                      .pitch = (uint32_t)t->_alphaPitch,
+                                      .width = (uint32_t)t->_rvCw,
+                                      .height = (uint32_t)t->_rvCh};
+    mfws_ycc_matrix(mt->chroma.rgb, 0, t->_rvYccKr, t->_rvYccKb, t->_rvYccFull);
+}
+#endif
 static inline uint64_t rv_uptime_ns(void) {
     return clock_gettime_nsec_np(RV_CLOCK_UPTIME_RAW);
 }

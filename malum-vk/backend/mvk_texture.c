@@ -197,6 +197,18 @@ static bool bind_rows(const struct mfcs_texture *t, const VkImageCreateInfo *ci,
     o->image = VK_NULL_HANDLE;
     return false;
 }
+bool mvk_image_make(const VkImageCreateInfo *ci, VkImageAspectFlags aspect, VkCommandBuffer cb, struct mvk_object *o) {
+    if (vk.CreateImage(gpu.dev, ci, NULL, &o->image) != VK_SUCCESS) return false;
+    VkMemoryRequirements r;
+    vk.GetImageMemoryRequirements(gpu.dev, o->image, &r);
+    o->size = r.size;
+    o->type =
+        r.memoryTypeBits >> gpu.memory_type & 1 ? gpu.memory_type : (uint32_t)__builtin_ctz(r.memoryTypeBits);
+    o->memory = mvk_memory_get(&o->size, o->type);
+    if (!o->memory || vk.BindImageMemory(gpu.dev, o->image, o->memory, 0) != VK_SUCCESS) return false;
+    transition(cb, o->image, aspect);
+    return true;
+}
 /* A linear image on the surface's memory, when it can be one that has the texture's rows. false: copy. A linear image
  * keeps its bytes through the change from UNDEFINED in Lavapipe and Turnip, the two drivers this runs on. */
 static bool direct(const struct mvk_images *list, const struct mfcs_texture *t, const struct mvk_format *f,
@@ -249,6 +261,7 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
     if (!mvk_use_memory(u, t->handle, &bo)) FAIL("texture without a buffer (%u)", t->handle);
     for (struct mvk_image *i = list->first; i; i = i->next)
         if (i->buffer == bo.buffer && same_memory(&i->t, t) && (i->usage & usage) == usage) return i;
+    if (mvk_ycc(t)) return mvk_ycc_image(list, u, copy, t, &bo, usage, err, err_size);
     const struct mvk_format *f = mvk_format(t->pixel_format);
     if (!f) FAIL("pixel format %u is not supported", t->pixel_format);
     if (t->kind == MFCS_TEX_2D_MS) FAIL("multisample textures are not supported yet");
@@ -311,19 +324,9 @@ struct mvk_image *mvk_image_get(struct mvk_images *list, struct mvk_use *u, VkCo
         .arrayLayers = layers,
         .samples = VK_SAMPLE_COUNT_1_BIT,
         .usage = usage | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
-    if (vk.CreateImage(gpu.dev, &ci, NULL, &o->image) != VK_SUCCESS) goto memory;
-    VkMemoryRequirements r;
-    vk.GetImageMemoryRequirements(gpu.dev, o->image, &r);
-    o->size = r.size;
-    o->type =
-        r.memoryTypeBits >> gpu.memory_type & 1 ? gpu.memory_type : (uint32_t)__builtin_ctz(r.memoryTypeBits);
-    o->memory = mvk_memory_get(&o->size, o->type);
-    if (!o->memory ||
-        vk.BindImageMemory(gpu.dev, o->image, o->memory, 0) != VK_SUCCESS)
-        goto memory;
+    if (!mvk_image_make(&ci, f->aspect, copy, o)) goto memory;
     *i = (struct mvk_image){list->first, *t, f, usage, o->image, bo.buffer, base, false};
     list->first = i;
-    transition(copy, o->image, f->aspect);
     if (fill) {
         const uint64_t n = mvk_image_load(copy, i, NULL);
         if (usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT))

@@ -131,8 +131,7 @@ static bool buffer(struct mvk_use *u, const struct mfcs_buffer *b, bool uniform,
     if (uniform && out->range > gpu.uniform_range) out->range = gpu.uniform_range;
     return true;
 }
-/* A descriptor set of this layout; a new pool when the last one is full */
-static VkDescriptorSet allocate(struct mvk_use *u, VkDescriptorSetLayout l) {
+VkDescriptorSet mvk_set_get(struct mvk_use *u, VkDescriptorSetLayout l) {
     VkDescriptorSet s;
     for (int tries = 0; tries < 2; tries++) {
         const VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, NULL, u->sets,
@@ -148,7 +147,7 @@ bool mvk_bind(struct mvk_use *u, struct mvk_images *images, VkCommandBuffer copy
               const struct mvk_stage *stage, const struct mvk_bindings *b, VkDescriptorSet *out, char *err,
               size_t err_size) {
     const struct air_vk_layout *l = &set->layout;
-    *out = allocate(u, set->dsl);
+    *out = mvk_set_get(u, set->dsl);
     if (!*out) return mvk_fail(err, err_size, "no memory for descriptors");
     for (uint32_t i = 0; i < AIR_VK_BINDINGS; i++) {
         if (!l->used[i]) continue;
