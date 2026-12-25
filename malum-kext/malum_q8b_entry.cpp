@@ -21,6 +21,7 @@
 #include "q8b_thermal_kext.hpp"
 #include "q8b_wifi.hpp"
 #include "q8b_wifi_probe.hpp"
+#include "rt_quantum.hpp"
 #include "usb_host_q8b.hpp"
 #include "usb_storage_rp1.hpp"
 #include "usb_q8b.hpp"
@@ -29,6 +30,21 @@
 #ifdef MALUM_USB_LOOPBACK
 #include "usb_loopback.hpp"
 #endif
+
+extern "C" uint32_t kpi_max_rt_quantum; /* XNU's max_rt_quantum: written once at boot, read by thread_policy_set only */
+
+namespace {
+
+void raise_rt_limit() noexcept {
+    uint64_t hz = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(hz));
+    const uint32_t now = __atomic_load_n(&kpi_max_rt_quantum, __ATOMIC_RELAXED);
+    const uint32_t want = malum::rt_quantum::limit(now, hz);
+    if (want != now) __atomic_store_n(&kpi_max_rt_quantum, want, __ATOMIC_RELAXED);
+    malum::klog("[MALUM-Q8B] real-time limit %u -> %u ticks at %u Hz\n", now, want, static_cast<uint32_t>(hz));
+}
+
+} // namespace
 
 extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootNameSize, uint32_t *rootDev,
                                               uint32_t *flags) {
@@ -40,6 +56,7 @@ extern "C" int malum_q8b_before_find_bsd_root(char *rootName, unsigned int rootN
             malum::klog("[MALUM-Q8B] SC8280XP driver suite starting\n");
             /* The thermal guard first: the board may run passively cooled, and nothing else in the suite watches heat */
             const bool thermal = malum::q8b_thermal_kext::start();
+            raise_rt_limit(); /* before userland: CoreAudio needs it for buffers above 50 ms */
             malum::q8b_adsp_probe::run_if_requested(); /* silent without malum_adsp_probe=1 */
             /* Every OSMetaClass first, so a failure shows before any stage has registered a service */
             const bool classes = malum::nvme_q8b::register_classes() &&

@@ -113,3 +113,10 @@ qebspil was built with its SCM results printed. Each step started once as a tria
   48 kHz, and `afplay` returns 0.
 
 Open: who runs the fan while the ADSP is up, and how it is with the ADSP's fan service; sound over a longer time.
+
+### Videos in Safari did not play
+
+Safari asks for buffers of 4096 frames (85 ms). coreaudiod then wants a real-time thread with a computation of 1,200,000
+ticks, 50 ms at 24 MHz but 62.5 ms at this board's 19.2 MHz, and XNU's limit is 50 ms: measured, 960,000 ticks are
+accepted and 960,001 are not. The kext now raises that limit at boot (`malum-kext/rt_quantum.hpp`; the variable is
+found by `malum-kext/kpi_rt_quantum.py`). After that a device test with 512, 2048 and 4096 frames started each time.

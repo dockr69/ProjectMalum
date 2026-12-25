@@ -15,6 +15,8 @@ import struct
 import subprocess
 from pathlib import Path
 
+from kpi_rt_quantum import find_max_rt_quantum
+
 VIRT_BASE = 0xfffffe0007004000
 
 # Required kernel KPI symbols exported to C++20 pi5_kext via linker PROVIDE().
@@ -1088,6 +1090,7 @@ def main() -> None:
         ld_lines.append("PROVIDE(kpi_clock_initialize_calendar = 0xfffffe00071f0000);")
         ld_lines.append("PROVIDE(kpi_IODMACommand_setSpecification = 0xfffffe00071f0100);")
         ld_lines.append("PROVIDE(kpi_OSKext_sKextLock = 0xfffffe00071f0200);")
+        ld_lines.append("PROVIDE(kpi_max_rt_quantum = 0xfffffe00071f0300);")
         (args.out_dir / "vma2_kpi_addrs.ld").write_text("\n".join(ld_lines) + "\n")
 
         synth_slots = [
@@ -1250,6 +1253,8 @@ def main() -> None:
     ld_lines.append(f"PROVIDE(kpi_OSKext_sKextLock = {s_kext_lock:#018x});")
     if find_kext_lock(raw, syms) != s_kext_lock:
         raise RuntimeError("the two OSKext::sKextLock resolvers disagree")
+    max_rt = find_max_rt_quantum(raw, syms, VIRT_BASE)
+    ld_lines.append(f"PROVIDE(kpi_max_rt_quantum = {max_rt:#018x});")
     (args.out_dir / "vma2_kpi_addrs.ld").write_text("\n".join(ld_lines) + "\n")
 
     # 2. Compute and verify exact vtable sizes & slot indices
